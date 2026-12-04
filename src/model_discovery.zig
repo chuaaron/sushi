@@ -197,7 +197,7 @@ pub fn streamingIndexLayout(allocator: std.mem.Allocator, model_type: []const u8
 fn streamingIndexLayoutRange(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, last_moe_excl: ?u16, ple_shards: u16) ?expert_quant.Layout {
     const layout = expert_quant.layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe, last_moe_excl) orelse return null;
     if (layout != .bf16_fused) return layout;
-    if (!fusedPleShardsComplete(allocator, raw, ple_shards)) return null;
+    if (ple_shards > 0 and !fusedPleShardsComplete(allocator, raw, ple_shards)) return null;
     return layout;
 }
 
@@ -215,7 +215,6 @@ fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_sha
     const seen = allocator.alloc(bool, ple_shards) catch return false;
     defer allocator.free(seen);
     @memset(seen, false);
-    const prefix = "model.language_model.layers.";
     const middle = ".ple.ple_embedding.ngram_embedding.shard_";
     const suffix = ".weight";
     var ple_layer: ?u16 = null;
@@ -223,7 +222,13 @@ fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_sha
     var it = weight_map.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!std.mem.startsWith(u8, key, prefix) or !std.mem.endsWith(u8, key, suffix)) continue;
+        const prefix: []const u8 = if (std.mem.startsWith(u8, key, "model.language_model.layers."))
+            "model.language_model.layers."
+        else if (std.mem.startsWith(u8, key, "language_model.model.layers."))
+            "language_model.model.layers."
+        else
+            continue;
+        if (!std.mem.endsWith(u8, key, suffix)) continue;
         const body = key[prefix.len .. key.len - suffix.len];
         const split = std.mem.indexOf(u8, body, middle) orelse continue;
         const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return false;
@@ -259,7 +264,8 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
     defer allocator.free(raw);
-    const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, 128) orelse return null;
+    const ple_shards: u16 = if (meta.has_ple) meta.split_ngram_parts else 0;
+    const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, ple_shards) orelse return null;
     var shards = indexShardSet(io, dir) orelse return null;
     defer freeShardSet(&shards);
     var keys = shards.keyIterator();
@@ -276,13 +282,26 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
                 .intermediate = geometry.intermediate,
             }) catch return null;
             experts.deinit();
-            var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return null;
-            defer table.deinit();
-            if (table.dim != 160 or table.rows != 320_001_536) return null;
+            if (meta.has_ple) {
+                var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return null;
+                defer table.deinit();
+                if (table.rows == 0 or table.dim == 0) return null;
+                if (meta.ple_n_heads > 0 and meta.ple_embed_dim > 0) {
+                    if (@as(u64, table.dim) * @as(u64, meta.ple_n_heads) != @as(u64, meta.ple_embed_dim)) return null;
+                } else if (table.dim != 160 or table.rows != 320_001_536) {
+                    return null;
+                }
+            }
         },
         .quantized_split => {
-            const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-            if (stat.kind != .file) return null;
+            if (meta.has_ple) {
+                const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
+                    bf16NgramShardsValid(allocator, model_dir, meta);
+                if (!has_bf16_shards) {
+                    const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                    if (stat.kind != .file) return null;
+                }
+            }
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
@@ -291,15 +310,29 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             experts.deinit();
         },
         .exl3_k4 => {
-            if (factsOf(meta.modelType()).expert_source == .language_model_banks) {
-                const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-                if (stat.kind != .file) return null;
+            if (meta.has_ple and factsOf(meta.modelType()).expert_source == .language_model_banks) {
+                const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
+                    bf16NgramShardsValid(allocator, model_dir, meta);
+                if (!has_bf16_shards) {
+                    const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                    if (stat.kind != .file) return null;
+                }
             }
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
     }
     return layout;
+}
+
+fn bf16NgramShardsValid(allocator: std.mem.Allocator, model_dir: []const u8, meta: StubMeta) bool {
+    var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return false;
+    defer table.deinit();
+    if (table.rows == 0 or table.dim == 0) return false;
+    if (meta.ple_n_heads > 0 and meta.ple_embed_dim > 0) {
+        return @as(u64, table.dim) * @as(u64, meta.ple_n_heads) == @as(u64, meta.ple_embed_dim);
+    }
+    return table.dim == 160 and table.rows == 320_001_536;
 }
 
 /// True if `path` names a `.gguf` file or a directory holding one. The engine
@@ -1174,6 +1207,11 @@ pub const StubMeta = struct {
     /// (video piggybacks the vision tower — see src/qwen_vision.zig).
     has_video: bool = false,
     has_chat: bool = false,
+    /// True when the checkpoint installs a PLE n-gram table (`ple_layer_idx >= 0`); false for PLE-off Qwen4 packs.
+    has_ple: bool = true,
+    ple_embed_dim: u32 = 0,
+    ple_n_heads: u32 = 0,
+    split_ngram_parts: u16 = 128,
     /// generation_config.json's thinking default (`ModelConfig.gen_enable_thinking`).
     enable_thinking: ?bool = null,
     model_type_buf: [64]u8 = @splat(0),
@@ -1229,6 +1267,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     meta.hidden_size = cfgU32(root, text_cfg, "hidden_size");
     meta.num_hidden_layers = cfgU32(root, text_cfg, "num_hidden_layers");
     meta.max_position_embeddings = cfgU32(root, text_cfg, "max_position_embeddings");
+    const split_parts = cfgU32(root, text_cfg, "split_ngram_parts");
+    if (split_parts > 0 and split_parts <= std.math.maxInt(u16)) meta.split_ngram_parts = @intCast(split_parts);
     meta.rope = ropeFacts(text_cfg orelse root);
     if (root.get("quantization")) |q| {
         if (q == .object) meta.quant_bits = jsonU32(q.object, "bits");
@@ -1373,6 +1413,11 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
         defer cfg.deinit(allocator);
         meta.context_cap = cfg.contextCap();
         if (cfg.max_position_embeddings > 0) meta.max_position_embeddings = cfg.max_position_embeddings;
+        meta.has_ple = cfg.ple_layer_idx >= 0;
+        if (meta.has_ple and cfg.ngram_size >= 2 and cfg.heads_per_ngram > 0) {
+            meta.ple_embed_dim = cfg.ple_embed_dim;
+            meta.ple_n_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        }
     } else |_| {}
     if (dir.openFile(io, "generation_config.json", .{})) |gen| {
         defer gen.close(io);
@@ -1392,9 +1437,11 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 /// for "this is an instruct/chat model" used to gate chat/tool capabilities on
 /// unloaded stubs.
 fn hasChatTemplate(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
-    if (dir.statFile(io, "chat_template.jinja", .{})) |st| {
-        if (st.kind == .file) return true;
-    } else |_| {}
+    for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |rel| {
+        if (dir.statFile(io, rel, .{})) |st| {
+            if (st.kind == .file) return true;
+        } else |_| {}
+    }
     var f = dir.openFile(io, "tokenizer_config.json", .{}) catch return false;
     defer f.close(io);
     var rbuf: [4096]u8 = undefined;

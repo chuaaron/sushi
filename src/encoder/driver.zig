@@ -231,9 +231,16 @@ pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers:
     const out = try allocator.alloc(bool, layers);
     errdefer allocator.free(out);
     @memset(out, false);
-    const types = parsed.value.object.get("text_config").?.object.get("layer_types") orelse return out;
+    if (parsed.value != .object) return error.SourceConfigInvalid;
+    const text = if (parsed.value.object.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else parsed.value.object;
+    const types = text.get("layer_types") orelse return out;
     if (types != .array or types.array.items.len < layers) return error.SourceConfigInvalid;
-    for (out, types.array.items[0..layers]) |*o, k| o.* = k == .string and std.mem.eql(u8, k.string, "full_attention");
+    for (out, types.array.items[0..layers]) |*o, k| {
+        o.* = k == .string and (std.mem.eql(u8, k.string, "full_attention") or std.mem.eql(u8, k.string, "indexed_attention"));
+    }
     return out;
 }
 
@@ -242,9 +249,10 @@ pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: 
     defer parsed.deinit();
     if (parsed.value != .object) return error.SourceConfigInvalid;
     const root = parsed.value.object;
-    const text_v = root.get("text_config") orelse return error.SourceConfigInvalid;
-    if (text_v != .object) return error.SourceConfigInvalid;
-    const text = text_v.object;
+    const text = if (root.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else root;
     const mtp_layers: usize = if (text.get("mtp_num_hidden_layers")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
     var key: [128]u8 = undefined;
     const has_mtp = mtp_layers > 0 and src.tensors.contains(try std.fmt.bufPrint(&key, "mtp.layers.0.mlp.experts.gate_up_proj", .{}));
@@ -563,7 +571,7 @@ pub fn run(
         const sv = &served.?;
         if (!progress.trunk_done) {
             say(sink, "trunk: copying the non-expert shards of {s}", .{path});
-            const copied = try trunk_from.copy(allocator, io, from, out, perms, sv.ngram != null, opts.trunk == .gptq);
+            const copied = try trunk_from.copy(allocator, io, from, out, perms, sv.ngram != null and !sv.ngram.?.in_safetensors, opts.trunk == .gptq);
             say(sink, "trunk: {d} shards copied", .{copied});
             progress.trunk_done = true;
             progress.ngram_done = true;
@@ -599,8 +607,8 @@ pub fn run(
     }
 
     if (!progress.ngram_done) {
-        say(sink, "n-gram table: merging shards", .{});
-        const result = try pack.writeNgramTable(allocator, io, out, &src, .{});
+        say(sink, "n-gram table: preserving original BF16 safetensors shards", .{});
+        const result = try pack.writeNgramShards(allocator, io, src_dir, out, &src);
         progress.ngram_present = result != null;
         progress.ngram_done = true;
         const carried = try allocator.alloc(OverrideJson, overrides.items.len);
@@ -609,7 +617,7 @@ pub fn run(
         progress.overrides = carried;
         try writeProgress(allocator, io, out, progress);
     }
-    if (progress.ngram_present) ngram_spec = if (served) |sv| sv.ngram else .{};
+    if (progress.ngram_present) ngram_spec = if (served) |sv| sv.ngram else .{ .bits = 16, .group = 0, .in_safetensors = true };
 
     var k_buf: [16]u8 = undefined;
     const k_text = ceiling.kText(&k_buf);
@@ -929,15 +937,17 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
 
     var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
-    for ([_][]const u8{ "config.json", "model.safetensors.index.json", "layer-0.safetensors", "layer-1.safetensors", "mtp-0.safetensors", "ngram_table.bin", "tokenizer.json", "model-trunk-00000.safetensors" }) |n| {
+    for ([_][]const u8{ "config.json", "model.safetensors.index.json", "layer-0.safetensors", "layer-1.safetensors", "mtp-0.safetensors", "ngram-00000.safetensors", "tokenizer.json", "model-trunk-00000.safetensors" }) |n| {
         try pack_dir.access(io, n, .{});
     }
+    try t.expectError(error.FileNotFound, pack_dir.access(io, "ngram_table.bin", .{}));
     try t.expectError(error.FileNotFound, pack_dir.access(io, progress_name, .{}));
 
     const cfg_raw = try pack_dir.readFileAlloc(io, "config.json", t.allocator, .limited(1 << 20));
     defer t.allocator.free(cfg_raw);
     const cfg = try std.json.parseFromSlice(std.json.Value, t.allocator, cfg_raw, .{});
     defer cfg.deinit();
+    try t.expect(cfg.value.object.get("ngram_table") == null);
     const parsed = try api.parseExpertQuant(cfg.value.object);
     try t.expectEqual(@as(u32, 32), parsed.rate.n);
     try t.expectEqual(format.Window.w12, parsed.window);
@@ -948,6 +958,7 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
     const idx = try std.json.parseFromSlice(std.json.Value, t.allocator, idx_raw, .{});
     defer idx.deinit();
     const wm = idx.value.object.get("weight_map").?.object;
+    try t.expectEqualStrings("ngram-00000.safetensors", wm.get("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight").?.string);
     try t.expectEqualStrings("layer-1.safetensors", wm.get("language_model.model.layers.1.mlp.switch_mlp.up_proj.trellis").?.string);
     try t.expectEqualStrings("mtp-0.safetensors", wm.get("language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.suh").?.string);
     try t.expect(wm.get("language_model.lm_head.scales") != null);

@@ -62,7 +62,7 @@ written the way each served pack stores it.
 | routed experts, one shard per layer (`layer-{L}.safetensors`) | EXL3 at `--experts-k`, MCG or MUL1, `--window` |
 | MTP head experts (`mtp-0.safetensors`) | the same rate and codebook as the routed experts |
 | Qwen trunk (`model-trunk-{N}.safetensors`) | MLX affine, 8 bits, group 64, under the served names (`language_model.model.*`, `language_model.mtp.*`, `language_model.lm_head`, `vision_tower.*`) |
-| Qwen n-gram table (`ngram_table.bin`) | the source's n-gram shards merged into one 4-bit group-32 table |
+| Qwen n-gram table | preserves original BF16 tensors in indexed safetensors shards when present. A trunk imported from a served pack retains its existing table format |
 | tokenizer, chat template, generation config, license, preprocessor configs | copied |
 | `model.safetensors.index.json`, `config.json` | written last; `config.json` is the source's plus `quantization`, `ngram_table` and `expert_quant` |
 
@@ -98,7 +98,7 @@ is A/2 pairs, so the default 64 runs 32 pairs, and `--pin-pass 128` runs the who
 PAIR1 pack made before this encoder.
 
 `--trunk-from` takes a served pack's trunk as stored instead of quantizing the source's: every shard of that pack with
-no routed-expert bank and its `ngram_table.bin` are cloned (under `--trunk gptq`, which rounds the trunk itself, its
+no routed-expert bank and any separate `ngram_table.bin` are cloned (under `--trunk gptq`, which rounds the trunk itself, its
 re-rounded `trunk-*` shards stay behind), a planned layer's router is reordered in place in the clone, and
 `config.json` starts from that pack's config with its `quantization` and `ngram_table` settings. The expert shards of the
 served pack are left behind. A pack this encoder wrote with a rate plan already stores its routers in group order, so it
