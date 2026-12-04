@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- STQ conversion supports per-tensor recipes and sharded Hessians. Encoder resume checks include per-layer calibration inputs on Hy4 and Step-5.
+
 - Sushi loads Qwen4 MoE checkpoints with optional PLE, indexed attention, and tokenizer files under `tokenizer-compat/`. The Qwen encoder preserves original BF16 n-gram shards.
 
 - Qwen looped reasoning uses a compatible decode path even when batched GDN is available.
