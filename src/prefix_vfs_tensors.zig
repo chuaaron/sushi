@@ -1,27 +1,34 @@
-//! Tensor files on the prefix VFS: the MLX glue between arrays and `prefix_vfs.zig`'s byte blocks.
+//! Tensor files on the prefix VFS: content-addressed block codec between arrays and `prefix_vfs.zig`'s byte blocks.
 //!
-//! A file is the safetensors file the SSD tier writes today, stored as blocks:
+//! A file is a standard safetensors image stored as blocks:
 //!   - a tensor with a `RowMap` is cut at absolute token positions that are multiples of `GROUP_TOKENS`; one block holds
 //!     one group's rows of one tensor, head by head (`[outer, rows, inner]` gathered per outer index), so a file that
 //!     grows or shifts keeps the blocks of every group it holds whole;
 //!   - any other tensor is cut at `FIXED_PART` bytes;
 //!   - the header block comes last, so the unchanged blocks of a rewritten file are a prefix of its block list.
 //! Every segment is tagged `(tensor | axis + 1 << 24, group or part)`, so a load needs no row map: the file says how to
-//! put itself back. All MLX calls (the readback in `stageTensors`, the arrays `loadTensors` builds) run on the caller's
-//! thread; the VFS steps that follow a `stageTensors` touch bytes only.
+//! put itself back. `loadTensors` pins the file, releases the VFS lock, checks each block's XXH3 hash, and scatters block
+//! bytes directly into Cooler `metal.Buffer` tensors or MLX arrays via `safetensors.zig` without reconstructing any
+//! safetensors byte stream or calling `mlx_load_safetensors_reader`. Blocks are read in pack order, each run of
+//! neighbours in one read straight into its destinations (`Reader`).
 
 const std = @import("std");
 const xxh3 = @import("xxh3.zig");
 const mlx = @import("mlx.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
-const disk_format = @import("disk_format.zig");
+const st = @import("safetensors.zig");
 const log = @import("log.zig");
 
 const Allocator = std.mem.Allocator;
 const Vfs = prefix_vfs.Vfs;
 const Segment = prefix_vfs.Segment;
 
-pub const MetaPair = disk_format.MetaPair;
+pub const MetaPair = st.MetaPair;
+pub const Tensor = st.Tensor;
+pub const Loaded = st.Loaded;
+pub const Named = st.Named;
+pub const Sink = st.Sink;
+pub const bytesOf = st.bytesOf;
 
 /// Rows are grouped by absolute token position in groups of this many tokens.
 pub const GROUP_TOKENS: u64 = 256;
@@ -32,104 +39,15 @@ const AXIS_SHIFT = 24;
 const MAX_TENSORS: usize = 1 << AXIS_SHIFT;
 const MAX_AXIS = 16;
 
-pub const Tensor = struct { key: []const u8, arr: mlx.mlx_array };
-
 /// Which axis of a tensor holds rows, the absolute token position of row 0, and the tokens one row covers.
 pub const RowMap = struct { axis: u8, pos0: u64 = 0, per_row: u32 = 1 };
 
-/// What `mlx_load_safetensors` returns: the caller owns both maps.
-pub const Loaded = struct {
-    tensors: mlx.mlx_map_string_to_array,
-    meta: mlx.mlx_map_string_to_string,
-
-    pub fn deinit(self: Loaded) void {
-        _ = mlx.mlx_map_string_to_array_free(self.tensors);
-        _ = mlx.mlx_map_string_to_string_free(self.meta);
-    }
-};
-
-fn nbytesOf(a: mlx.mlx_array) u64 {
-    return @as(u64, mlx.mlx_array_size(a)) * @as(u64, mlx.mlx_array_itemsize(a));
-}
-
-fn dtypeName(d: mlx.mlx_dtype) ?[]const u8 {
-    return switch (d) {
-        .bool_ => "BOOL",
-        .uint8 => "U8",
-        .uint16 => "U16",
-        .uint32 => "U32",
-        .uint64 => "U64",
-        .int8 => "I8",
-        .int16 => "I16",
-        .int32 => "I32",
-        .int64 => "I64",
-        .float16 => "F16",
-        .float32 => "F32",
-        .bfloat16 => "BF16",
-        else => null,
-    };
-}
-
-fn dtypeFromName(name: []const u8) ?mlx.mlx_dtype {
-    for (std.enums.values(mlx.mlx_dtype)) |d| {
-        if (dtypeName(d)) |n| if (std.mem.eql(u8, n, name)) return d;
-    }
-    return null;
-}
-
-fn itemSize(d: mlx.mlx_dtype) usize {
-    return switch (d) {
-        .bool_, .uint8, .int8 => 1,
-        .uint16, .int16, .float16, .bfloat16 => 2,
-        .uint32, .int32, .float32 => 4,
-        .uint64, .int64, .float64, .complex64 => 8,
-    };
-}
-
-/// The bytes of an evaluated, contiguous array; null for a dtype the tier does not store.
-pub fn bytesOf(arr: mlx.mlx_array) ?[]const u8 {
-    const n: usize = @intCast(nbytesOf(arr));
-    if (n == 0) return &.{};
-    const p: [*]const u8 = switch (mlx.mlx_array_dtype(arr)) {
-        .bool_ => @ptrCast(mlx.mlx_array_data_bool(arr) orelse return null),
-        .uint8, .int8 => @ptrCast(mlx.mlx_array_data_uint8(arr) orelse return null),
-        .uint32, .int32 => @ptrCast(mlx.mlx_array_data_uint32(arr) orelse return null),
-        .float32 => @ptrCast(mlx.mlx_array_data_float32(arr) orelse return null),
-        .float16 => @ptrCast(mlx.mlx_array_data_float16(arr) orelse return null),
-        .bfloat16 => @ptrCast(mlx.mlx_array_data_bfloat16(arr) orelse return null),
-        else => return null,
-    };
-    return p[0..n];
-}
-
-const HeaderSource = struct {
-    tensors: []const Tensor,
-
-    pub fn len(self: HeaderSource) usize {
-        return self.tensors.len;
-    }
-
-    pub fn desc(self: HeaderSource, i: usize) !disk_format.TensorDesc {
-        const t = self.tensors[i];
-        return .{
-            .key = t.key,
-            .dtype = dtypeName(mlx.mlx_array_dtype(t.arr)) orelse return error.DiskCacheBadDtype,
-            .shape = mlx.getShape(t.arr),
-            .nbytes = nbytesOf(t.arr),
-        };
-    }
-};
-
-fn encodeHeader(allocator: Allocator, tensors: []const Tensor, meta: []const MetaPair) ![]u8 {
-    return disk_format.encodeHeader(allocator, HeaderSource{ .tensors = tensors }, meta);
-}
-
 /// The byte size of the safetensors file for `tensors` and `meta`, without reading any array back.
 pub fn encodedSize(allocator: Allocator, tensors: []const Tensor, meta: []const MetaPair) !u64 {
-    const head = try encodeHeader(allocator, tensors, meta);
+    const head = try st.encodeHeader(allocator, tensors, meta);
     defer allocator.free(head);
     var n: u64 = head.len;
-    for (tensors) |t| n += nbytesOf(t.arr);
+    for (tensors) |t| n += st.nbytesOf(t.arr);
     return n;
 }
 
@@ -147,26 +65,6 @@ fn validate(tensors: []const Tensor, row_maps: []const ?RowMap) !void {
     }
 }
 
-/// Every array contiguous and evaluated by one batched `mlx_eval`, as `mlx::core::save_safetensors` does.
-fn materialize(allocator: Allocator, tensors: []const Tensor, s: mlx.mlx_stream) ![]mlx.mlx_array {
-    const out = try allocator.alloc(mlx.mlx_array, tensors.len);
-    var made: usize = 0;
-    errdefer {
-        for (out[0..made]) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(out);
-    }
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    for (tensors, out) |t, *slot| {
-        slot.* = mlx.mlx_array_new();
-        made += 1;
-        try mlx.check(mlx.mlx_contiguous(slot, t.arr, false, s));
-        try mlx.check(mlx.mlx_vector_array_append_value(vec, slot.*));
-    }
-    try mlx.check(mlx.mlx_eval(vec));
-    return out;
-}
-
 const Cut = struct {
     group: u32,
     tensor: u32,
@@ -182,10 +80,13 @@ const Cut = struct {
 fn cutRows(list: *std.ArrayList(Cut), allocator: Allocator, ti: usize, map: RowMap, rows: usize) !void {
     var i: usize = 0;
     while (i < rows) {
-        const g = (map.pos0 + @as(u64, i) * map.per_row) / GROUP_TOKENS;
-        if (g > std.math.maxInt(u32)) return error.DiskCacheBadShape;
+        const step = std.math.mul(u64, @intCast(i), map.per_row) catch return error.DiskCacheBadShape;
+        const pos = std.math.add(u64, map.pos0, step) catch return error.DiskCacheBadShape;
+        const g = pos / GROUP_TOKENS;
+        if (g >= prefix_vfs.UNTAGGED) return error.DiskCacheBadShape;
         // The first row of the next group: the smallest j with pos0 + j * per_row >= (g + 1) * GROUP_TOKENS.
-        const edge = (g + 1) * GROUP_TOKENS - map.pos0;
+        const next_group = std.math.mul(u64, g + 1, GROUP_TOKENS) catch return error.DiskCacheBadShape;
+        const edge = next_group - map.pos0;
         const next = std.math.divCeil(u64, edge, map.per_row) catch unreachable;
         const to: usize = @intCast(@min(next, rows));
         if (to <= i) return error.DiskCacheBadShape;
@@ -206,9 +107,9 @@ fn freeSegments(allocator: Allocator, list: *std.ArrayList(Segment)) void {
 }
 
 /// One segment of a file before its bytes exist: rows `[from, to)` of a row-mapped tensor, bytes `[from, to)` of a
-/// fixed one, or the header.
+/// fixed one, raw bytes `[from, to)` sliced directly from a serialized safetensors buffer, or the header.
 const Piece = struct {
-    what: enum { rows, fixed, head },
+    what: enum { rows, fixed, raw, head },
     ti: u32 = 0,
     tag: u32 = prefix_vfs.UNTAGGED,
     group: u32 = prefix_vfs.UNTAGGED,
@@ -228,7 +129,7 @@ fn planPieces(allocator: Allocator, row_maps: []const ?RowMap, conts: []const ml
         const m = if (row_maps.len == 0) null else row_maps[ti];
         if (m) |map| {
             const shape = mlx.getShape(arr);
-            if (nbytesOf(arr) == 0) continue;
+            if (st.nbytesOf(arr) == 0) continue;
             try cutRows(&cuts, allocator, ti, map, @intCast(shape[map.axis]));
         }
     }
@@ -237,12 +138,12 @@ fn planPieces(allocator: Allocator, row_maps: []const ?RowMap, conts: []const ml
         const arr = conts[c.tensor];
         const map = row_maps[c.tensor].?;
         const rows: usize = @intCast(mlx.getShape(arr)[map.axis]);
-        const row_bytes: usize = @intCast(nbytesOf(arr) / rows);
+        const row_bytes: usize = @intCast(st.nbytesOf(arr) / rows);
         try pieces.append(allocator, .{ .what = .rows, .ti = c.tensor, .tag = rowTag(c.tensor, map.axis), .group = c.group, .from = c.from, .to = c.to, .len = (c.to - c.from) * row_bytes });
     }
     for (conts, 0..) |arr, ti| {
         if (row_maps.len != 0 and row_maps[ti] != null) continue;
-        const n: usize = @intCast(nbytesOf(arr));
+        const n: usize = @intCast(st.nbytesOf(arr));
         var off: usize = 0;
         var part: u32 = 0;
         while (off < n) : (part += 1) {
@@ -258,7 +159,7 @@ fn planPieces(allocator: Allocator, row_maps: []const ?RowMap, conts: []const ml
 /// The bytes of a rows or fixed piece, into `dst` (`p.len` bytes).
 fn fillPiece(p: Piece, row_maps: []const ?RowMap, conts: []const mlx.mlx_array, dst: []u8) !void {
     const arr = conts[p.ti];
-    const src = bytesOf(arr) orelse return error.DiskCacheUnreadable;
+    const src = st.bytesOf(arr) orelse return error.DiskCacheUnreadable;
     switch (p.what) {
         .rows => {
             const map = row_maps[p.ti].?;
@@ -266,11 +167,11 @@ fn fillPiece(p: Piece, row_maps: []const ?RowMap, conts: []const mlx.mlx_array, 
             const rows: usize = @intCast(shape[map.axis]);
             var outer: usize = 1;
             for (shape[0..map.axis]) |d| outer *= @intCast(d);
-            const inner_bytes: usize = @intCast(nbytesOf(arr) / (outer * rows));
+            const inner_bytes: usize = @intCast(st.nbytesOf(arr) / (outer * rows));
             gather(dst, src, outer, rows, inner_bytes, p.from, p.to);
         },
         .fixed => @memcpy(dst, src[p.from..p.to]),
-        .head => unreachable,
+        .raw, .head => unreachable,
     }
 }
 
@@ -279,8 +180,10 @@ fn fillPiece(p: Piece, row_maps: []const ?RowMap, conts: []const mlx.mlx_array, 
 pub const Parts = struct {
     allocator: Allocator,
     head: ?[]u8,
-    conts: []mlx.mlx_array,
-    row_maps: []const ?RowMap,
+    conts: []mlx.mlx_array = &.{},
+    row_maps: []const ?RowMap = &.{},
+    /// Borrowed raw safetensors image when constructed via `initFromBytes`; must outlive `Parts`.
+    raw_bytes: []const u8 = &.{},
     pieces: []Piece,
     next: usize = 0,
     /// The safetensors file's size.
@@ -289,19 +192,66 @@ pub const Parts = struct {
     /// `row_maps` is empty or parallel to `tensors`, and must outlive the `Parts`.
     pub fn init(allocator: Allocator, tensors: []const Tensor, meta: []const MetaPair, row_maps: []const ?RowMap, s: mlx.mlx_stream) !Parts {
         try validate(tensors, row_maps);
-        const head = try encodeHeader(allocator, tensors, meta);
+        const head = try st.encodeHeader(allocator, tensors, meta);
         errdefer allocator.free(head);
-        const conts = try materialize(allocator, tensors, s);
-        errdefer freeConts(allocator, conts);
+        const conts = try st.materialize(allocator, tensors, s);
+        errdefer st.freeArrays(allocator, conts);
         const pieces = try planPieces(allocator, row_maps, conts, head.len);
         var size: u64 = 0;
         for (pieces) |p| size += p.len;
         return .{ .allocator = allocator, .head = head, .conts = conts, .row_maps = row_maps, .pieces = pieces, .size = size };
     }
 
+    /// Slices an already-serialized safetensors image directly into VFS-tagged fixed-tensor pieces + header block
+    /// without round-tripping through MLX/Metal arrays. `bytes` must outlive `Parts`.
+    pub fn initFromBytes(allocator: Allocator, bytes: []const u8) !Parts {
+        if (bytes.len < 8) return error.SafetensorsCorrupt;
+        const hlen = std.mem.readInt(u64, bytes[0..8], .little);
+        if (hlen > st.MAX_HEADER_BYTES) return error.SafetensorsCorrupt;
+        const data_start_u64 = std.math.add(u64, 8, hlen) catch return error.SafetensorsCorrupt;
+        if (data_start_u64 > bytes.len) return error.SafetensorsCorrupt;
+        const data_start: usize = @intCast(data_start_u64);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const parsed = try st.parseHeader(arena.allocator(), bytes[0..data_start]);
+        if (parsed.entries.len >= MAX_TENSORS) return error.DiskCacheBadShape;
+        const data_len: u64 = bytes.len - data_start;
+
+        var pieces: std.ArrayList(Piece) = .empty;
+        errdefer pieces.deinit(allocator);
+        var size: u64 = data_start;
+        for (parsed.entries, 0..) |e, ti| {
+            const data_end = std.math.add(u64, e.offset, e.nbytes) catch return error.SafetensorsCorrupt;
+            if (data_end > data_len) return error.SafetensorsCorrupt;
+            const base = data_start + @as(usize, @intCast(e.offset));
+            var off: usize = 0;
+            var part: u32 = 0;
+            while (off < e.nbytes) : (part += 1) {
+                const len = @min(FIXED_PART, e.nbytes - off);
+                try pieces.append(allocator, .{
+                    .what = .raw,
+                    .ti = @intCast(ti),
+                    .tag = @intCast(ti),
+                    .group = part,
+                    .from = base + off,
+                    .to = base + off + len,
+                    .len = len,
+                });
+                off += len;
+            }
+            size += e.nbytes;
+        }
+        try pieces.append(allocator, .{ .what = .head, .from = 0, .to = data_start, .len = data_start });
+        const head = try allocator.dupe(u8, bytes[0..data_start]);
+        errdefer allocator.free(head);
+        const owned_pieces = try pieces.toOwnedSlice(allocator);
+        return .{ .allocator = allocator, .head = head, .raw_bytes = bytes, .pieces = owned_pieces, .size = size };
+    }
+
     pub fn deinit(self: *Parts) void {
         if (self.head) |h| self.allocator.free(h);
-        freeConts(self.allocator, self.conts);
+        if (self.conts.len > 0) st.freeArrays(self.allocator, self.conts);
         self.allocator.free(self.pieces);
     }
 
@@ -341,7 +291,11 @@ pub const Parts = struct {
             }
             const buf = try a.alloc(u8, p.len);
             errdefer a.free(buf);
-            try fillPiece(p, self.row_maps, self.conts, buf);
+            if (p.what == .raw) {
+                @memcpy(buf, self.raw_bytes[p.from..p.to]);
+            } else {
+                try fillPiece(p, self.row_maps, self.conts, buf);
+            }
             segs.appendAssumeCapacity(.{ .bytes = buf, .tensor = p.tag, .group = p.group });
         }
         self.next = stop;
@@ -349,14 +303,22 @@ pub const Parts = struct {
     }
 };
 
-fn freeConts(allocator: Allocator, conts: []mlx.mlx_array) void {
-    for (conts) |c| _ = mlx.mlx_array_free(c);
-    allocator.free(conts);
+/// Holds an already-serialized safetensors image directly in `vfs` as tagged fixed-tensor blocks + header block.
+pub fn stageSafetensorsBytes(
+    vfs: *Vfs,
+    path: []const u8,
+    mode: prefix_vfs.HoldMode,
+    bytes: []const u8,
+    kind: prefix_vfs.Kind,
+) !prefix_vfs.Ticket {
+    var parts = try Parts.initFromBytes(vfs.allocator, bytes);
+    defer parts.deinit();
+    return vfs.hold(path, mode, try parts.take(std.math.maxInt(u64), kind));
 }
 
-/// Reads `tensors` back from MLX on the caller's thread and holds the file's blocks in `vfs`. The VFS steps that follow
-/// (`appendBlocks`, `fillBlocks`, `journalRecord`, `publishTicket`) never touch an array. `row_maps` is empty or parallel to `tensors`.
-/// The ticket's `size` is the safetensors file's size. A refused input stages nothing.
+/// Reads `tensors` back on the caller's thread and holds the file's blocks in `vfs`. The VFS steps that follow
+/// (`appendBlocks`, `fillBlocks`, `journalRecord`, `publishTicket`) never touch an array. `row_maps` is empty or
+/// parallel to `tensors`. The ticket's `size` is the safetensors file's size. A refused input stages nothing.
 pub fn stageTensors(
     vfs: *Vfs,
     path: []const u8,
@@ -372,7 +334,7 @@ pub fn stageTensors(
     return vfs.hold(path, mode, try parts.take(std.math.maxInt(u64), kind));
 }
 
-/// `stageTensors` and the four VFS steps in one call: the file is visible when it returns. Returns the file's size.
+/// `stageTensors` and the VFS publish in one call: the file is visible when it returns. Returns the file's size.
 pub fn saveTensors(
     vfs: *Vfs,
     path: []const u8,
@@ -394,7 +356,28 @@ const Entry = struct {
     /// 0 for a fixed tensor, `axis + 1` for a row tensor.
     code: u32 = 0,
     blocks: std.ArrayList(u32) = .empty,
+
+    fn named(self: *const Entry) Named {
+        return .{ .key = self.key, .dtype = self.dtype, .shape = self.shape };
+    }
 };
+
+/// Validated row-tensor geometry shared by `Decoded.tensorBytes` and `queueEntry`.
+const RowLayout = struct { rows: usize, outer: usize, inner_bytes: usize, run_unit: usize };
+
+fn rowLayout(e: *const Entry) !RowLayout {
+    const axis = e.code - 1;
+    if (axis >= e.shape.len or e.nbytes == 0) return error.VfsCorrupt;
+    const rows: usize = @intCast(e.shape[axis]);
+    var outer: usize = 1;
+    for (e.shape[0..axis]) |d| outer = std.math.mul(usize, outer, @intCast(d)) catch return error.VfsCorrupt;
+    const outer_rows = std.math.mul(usize, outer, rows) catch return error.VfsCorrupt;
+    if (outer_rows == 0 or e.nbytes % outer_rows != 0) return error.VfsCorrupt;
+    const inner_bytes = e.nbytes / outer_rows;
+    const run_unit = std.math.mul(usize, outer, inner_bytes) catch return error.VfsCorrupt;
+    if (inner_bytes == 0 or run_unit == 0) return error.VfsCorrupt;
+    return .{ .rows = rows, .outer = outer, .inner_bytes = inner_bytes, .run_unit = run_unit };
+}
 
 /// A file's payload, parsed: the header's tensors and which blocks hold each.
 const Decoded = struct {
@@ -436,37 +419,26 @@ const Decoded = struct {
             if (off != e.nbytes) return error.VfsCorrupt;
             return out;
         }
-        const axis = e.code - 1;
-        if (axis >= e.shape.len) return error.VfsCorrupt;
-        const rows: usize = @intCast(e.shape[axis]);
-        var outer: usize = 1;
-        for (e.shape[0..axis]) |d| outer *= @intCast(d);
-        if (outer * rows == 0) return error.VfsCorrupt;
-        const inner_bytes = e.nbytes / (outer * rows);
+        const rl = try rowLayout(e);
         var at: usize = 0;
         var prev: ?u32 = null;
         for (e.blocks.items) |bi| {
             const sg = segs[bi];
             if (prev != null and sg.group <= prev.?) return error.VfsCorrupt;
             prev = sg.group;
-            const run_unit = outer * inner_bytes;
-            if (sg.bytes.len == 0 or sg.bytes.len % run_unit != 0) return error.VfsCorrupt;
-            const n = sg.bytes.len / run_unit;
-            if (n > rows - at) return error.VfsCorrupt;
-            const run = n * inner_bytes;
-            for (0..outer) |o| @memcpy(out[(o * rows + at) * inner_bytes ..][0..run], sg.bytes[o * run ..][0..run]);
+            if (sg.bytes.len == 0 or sg.bytes.len % rl.run_unit != 0) return error.VfsCorrupt;
+            const n = sg.bytes.len / rl.run_unit;
+            if (n > rl.rows - at) return error.VfsCorrupt;
+            const run = n * rl.inner_bytes;
+            for (0..rl.outer) |o| @memcpy(out[(o * rl.rows + at) * rl.inner_bytes ..][0..run], sg.bytes[o * run ..][0..run]);
             at += n;
             a.free(sg.bytes);
             segs[bi].bytes = &.{};
         }
-        if (at != rows) return error.VfsCorrupt;
+        if (at != rl.rows) return error.VfsCorrupt;
         return out;
     }
 };
-
-fn jsonInt(v: std.json.Value) ?i64 {
-    return if (v == .integer) v.integer else null;
-}
 
 fn decode(vfs: *Vfs, allocator: Allocator, path: []const u8) !Decoded {
     var payload = try vfs.readPayload(allocator, path);
@@ -497,117 +469,289 @@ const Layout = struct { entries: []Entry, meta: []MetaPair };
 /// The header `head` (block `hi` of a file whose blocks carry `tags`) parsed: its tensors, each with the blocks that
 /// hold it, and its metadata. Allocated in `aa`.
 fn parseLayout(aa: Allocator, head: []const u8, tags: []const u32, hi: usize) !Layout {
-    if (head.len < 8 or std.mem.readInt(u64, head[0..8], .little) != head.len - 8) return error.VfsCorrupt;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, head[8..], .{ .allocate = .alloc_always }) catch return error.VfsCorrupt;
-    if (root != .object) return error.VfsCorrupt;
-
-    var entries: std.ArrayList(Entry) = .empty;
-    var meta: std.ArrayList(MetaPair) = .empty;
-    var it = root.object.iterator();
-    while (it.next()) |kv| {
-        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
-            if (kv.value_ptr.* != .object) return error.VfsCorrupt;
-            var mit = kv.value_ptr.object.iterator();
-            while (mit.next()) |m| {
-                if (m.value_ptr.* != .string) return error.VfsCorrupt;
-                try meta.append(aa, .{ .key = m.key_ptr.*, .value = m.value_ptr.string });
-            }
-            continue;
-        }
-        const obj = kv.value_ptr.*;
-        if (obj != .object) return error.VfsCorrupt;
-        const dt = obj.object.get("dtype") orelse return error.VfsCorrupt;
-        const sh = obj.object.get("shape") orelse return error.VfsCorrupt;
-        if (dt != .string or sh != .array) return error.VfsCorrupt;
-        const dtype = dtypeFromName(dt.string) orelse return error.VfsCorrupt;
-        const shape = try aa.alloc(c_int, sh.array.items.len);
-        var nbytes: usize = itemSize(dtype);
-        for (sh.array.items, shape) |d, *slot| {
-            const v = std.math.cast(c_int, jsonInt(d) orelse return error.VfsCorrupt) orelse return error.VfsCorrupt;
-            if (v < 0) return error.VfsCorrupt;
-            slot.* = v;
-            nbytes *= @intCast(v);
-        }
-        try entries.append(aa, .{ .key = kv.key_ptr.*, .dtype = dtype, .shape = shape, .nbytes = nbytes });
+    const parsed = st.parseHeader(aa, head) catch |e| return if (e == error.OutOfMemory) e else error.VfsCorrupt;
+    const entries = try aa.alloc(Entry, parsed.entries.len);
+    for (parsed.entries, entries) |pe, *e| {
+        e.* = .{ .key = pe.key, .dtype = pe.dtype, .shape = pe.shape, .nbytes = pe.nbytes };
     }
-
     for (tags, 0..) |tag, i| {
         if (i == hi) continue;
         const ti = tag & (MAX_TENSORS - 1);
         const code = tag >> AXIS_SHIFT;
-        if (ti >= entries.items.len) return error.VfsCorrupt;
-        const e = &entries.items[ti];
+        if (ti >= entries.len) return error.VfsCorrupt;
+        const e = &entries[ti];
         if (e.blocks.items.len != 0 and e.code != code) return error.VfsCorrupt;
         e.code = code;
         try e.blocks.append(aa, @intCast(i));
     }
-    return .{ .entries = entries.items, .meta = meta.items };
+    return .{ .entries = entries, .meta = parsed.meta };
 }
 
-/// The file as `mlx_load_safetensors` would give it: same names, dtypes, shapes, bytes and metadata. A block whose
-/// checksum fails, or a file that does not parse, raises `error.MlxError`, the error a corrupt file raises today. The
-/// file's blocks are pinned and MLX reads them as it reads a plain file: lazily, on its IO threads, into its own
-/// buffers, with no layer lock held. Every tensor is evaluated before the load returns, so a bad block fails here.
-pub fn loadTensors(vfs: *Vfs, path: []const u8) !Loaded {
+/// Loads `path` directly from its VFS blocks into Cooler Metal buffers (when `s` is Cooler's stream) or evaluated MLX
+/// arrays, checking each block's XXH3 hash with no layer lock held. A block whose checksum fails, or a file that does
+/// not parse, raises `error.MlxError`.
+pub fn loadTensors(vfs: *Vfs, path: []const u8, s: mlx.mlx_stream) !Loaded {
     const src = Source.open(vfs, path) catch |e| return loadError(path, e);
-    const reader = mlx.mlx_io_reader_new(src, Source.vtable);
-    if (reader.ctx == null) {
-        src.close();
-        return error.MlxError;
-    }
-    // From here MLX owns `src`: it goes with the reader and the last tensor read from it.
-    defer _ = mlx.mlx_io_reader_free(reader);
-    return loadFrom(src, reader) catch |e| loadError(path, e);
+    defer src.close();
+    return loadPinned(src, s) catch |e| loadError(path, e);
 }
 
-fn loadFrom(src: *Source, reader: mlx.mlx_io_reader) !Loaded {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var loaded: Loaded = .{ .tensors = mlx.mlx_map_string_to_array_new(), .meta = mlx.mlx_map_string_to_string_new() };
+fn loadPinned(src: *Source, s: mlx.mlx_stream) !Loaded {
+    const scope = if (mlx.engine.isStream(s)) mlx.engine.enter(s) else null;
+    defer if (scope) |sc| sc.end();
+    var loaded = Loaded.init(src.vfs.allocator);
     errdefer loaded.deinit();
-    try mlx.check(mlx.mlx_load_safetensors_reader(&loaded.tensors, &loaded.meta, reader, cpu));
-    const all = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(all);
-    const it = mlx.mlx_map_string_to_array_iterator_new(loaded.tensors);
-    defer _ = mlx.mlx_map_string_to_array_iterator_free(it);
-    while (true) {
-        var key: ?[*:0]const u8 = null;
-        var arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(arr);
-        if (mlx.mlx_map_string_to_array_iterator_next(&key, &arr, it) != 0 or key == null) break;
-        try mlx.check(mlx.mlx_vector_array_append_value(all, arr));
+    const BlockFill = struct {
+        src: *Source,
+        e: *const Entry,
+        fn run(ctx: @This(), dst: []u8) anyerror!void {
+            var items: std.ArrayList(Item) = .empty;
+            defer items.deinit(ctx.src.vfs.allocator);
+            var dsts: std.ArrayList([]u8) = .empty;
+            defer dsts.deinit(ctx.src.vfs.allocator);
+            try queueEntry(&items, ctx.src.vfs.allocator, ctx.src, ctx.e, dst);
+            std.mem.sort(Item, items.items, {}, Item.before);
+            var at: usize = 0;
+            var bad: usize = 0;
+            while (at < items.items.len) at = try readRunOf(ctx.src.vfs, &dsts, items.items, at, std.math.maxInt(u64), &bad);
+        }
+    };
+    for (src.entries) |*e| {
+        const arr = try st.makeArrayFilled(src.vfs.allocator, e.dtype, e.shape, e.nbytes, s, BlockFill{ .src = src, .e = e }, BlockFill.run);
+        errdefer _ = mlx.mlx_array_free(arr);
+        try loaded.put(e.key, arr);
     }
-    try mlx.check(mlx.mlx_eval(all));
-    if (src.bad.load(.acquire)) return error.VfsCorrupt;
+    for (src.meta) |m| try loaded.putMeta(m.key, m.value);
     return loaded;
 }
 
-/// A pinned file served to MLX as its safetensors bytes: the header from memory, each tensor gathered from its blocks
-/// when MLX reads it, each block checked against its hash unless this process already has. A read that fails, or that
-/// is not one whole tensor, sets `bad` and leaves its bytes unwritten.
+/// Loads an in-memory safetensors image directly into Cooler Metal buffers or MLX arrays. A buffer that does not parse
+/// raises `error.MlxError`.
+pub fn loadBytes(allocator: Allocator, bytes: []const u8, s: mlx.mlx_stream) !Loaded {
+    return st.loadBytes(allocator, bytes, s) catch |e| switch (e) {
+        error.OutOfMemory => e,
+        else => error.MlxError,
+    };
+}
+
+/// The pinned file `path`'s tensors read into the bytes `sink` names, each block checked as `loadTensors` checks it, and
+/// no array made; its metadata, in `aa`. A file that does not parse or a block that fails raises `error.MlxError`.
+pub fn readInto(vfs: *Vfs, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+    return readIntoOr(vfs, path, aa, sink) catch |e| loadError(path, e);
+}
+
+fn readIntoOr(vfs: *Vfs, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+    var r = Reader.init(vfs);
+    defer r.deinit();
+    const meta = try r.addOr(path, aa, sink);
+    while (try r.stepOr(std.math.maxInt(u64))) {}
+    return meta;
+}
+
+/// One block's read: `outer` runs of `run` bytes, one after another in pack `pack` from `off`, each landing `stride`
+/// bytes past the last from `base` (a row block's heads; a fixed block is one run).
+const Item = struct {
+    pack: u32,
+    off: u64,
+    base: [*]u8,
+    run: usize,
+    outer: usize,
+    stride: usize,
+    xxh: u64,
+    /// Where a matched hash is recorded; null for a block this process already read whole or wrote.
+    checked: ?*bool,
+    src: *const Source,
+
+    fn bytes(it: Item) u64 {
+        return @as(u64, it.run) * it.outer;
+    }
+
+    fn before(_: void, a: Item, b: Item) bool {
+        if (a.pack != b.pack) return a.pack < b.pack;
+        if (a.off != b.off) return a.off < b.off;
+        return @intFromPtr(a.base) < @intFromPtr(b.base);
+    }
+};
+
+/// Queues the reads of entry `e`'s blocks, which put its bytes into `out` in file order (a row tensor's runs back at
+/// each outer index).
+fn queueEntry(items: *std.ArrayList(Item), allocator: Allocator, src: *Source, e: *const Entry, out: []u8) !void {
+    if (out.len != e.nbytes) return error.VfsCorrupt;
+    const placed = src.pf.placed;
+    try items.ensureUnusedCapacity(allocator, e.blocks.items.len);
+    var prev: ?u32 = null;
+    if (e.code == 0) {
+        var off: usize = 0;
+        for (e.blocks.items) |bi| {
+            const pl = placed[bi];
+            if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
+            prev = pl.group;
+            if (pl.len > e.nbytes - off) return error.VfsCorrupt;
+            if (pl.len > 0) items.appendAssumeCapacity(.{ .pack = pl.pack, .off = pl.off, .base = out[off..].ptr, .run = pl.len, .outer = 1, .stride = 0, .xxh = pl.xxh, .checked = if (pl.verified) null else &src.checked[bi], .src = src });
+            off += pl.len;
+        }
+        if (off != e.nbytes) return error.VfsCorrupt;
+        return;
+    }
+    const rl = try rowLayout(e);
+    var at: usize = 0;
+    for (e.blocks.items) |bi| {
+        const pl = placed[bi];
+        if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
+        prev = pl.group;
+        if (pl.len == 0 or pl.len % rl.run_unit != 0) return error.VfsCorrupt;
+        const n = pl.len / rl.run_unit;
+        if (n > rl.rows - at) return error.VfsCorrupt;
+        items.appendAssumeCapacity(.{ .pack = pl.pack, .off = pl.off, .base = out[at * rl.inner_bytes ..].ptr, .run = n * rl.inner_bytes, .outer = rl.outer, .stride = rl.rows * rl.inner_bytes, .xxh = pl.xxh, .checked = if (pl.verified) null else &src.checked[bi], .src = src });
+        at += n;
+    }
+    if (at != rl.rows) return error.VfsCorrupt;
+}
+
+/// Reads the blocks of `items` (sorted by `Item.before`) from `at` on that sit one after another in their pack, in one
+/// `Vfs.readRun`, and checks each against its hash: the first block whatever its size, then those that fit in
+/// `max_bytes`. Returns the index after the last block read; on an error `bad` is the block it is about. The blocks'
+/// destinations are disjoint: a block is hashed where it landed, after the whole run is read.
+fn readRunOf(vfs: *Vfs, dsts: *std.ArrayList([]u8), items: []const Item, at: usize, max_bytes: u64, bad: *usize) !usize {
+    dsts.clearRetainingCapacity();
+    bad.* = at;
+    const first = items[at];
+    var end = first.off;
+    var bytes: u64 = 0;
+    var j = at;
+    while (j < items.len) : (j += 1) {
+        const it = items[j];
+        if (it.pack != first.pack or it.off != end) break;
+        if (j > at and it.bytes() > max_bytes -| bytes) break;
+        try dsts.ensureUnusedCapacity(vfs.allocator, it.outer);
+        for (0..it.outer) |o| dsts.appendAssumeCapacity((it.base + o * it.stride)[0..it.run]);
+        end = std.math.add(u64, end, it.bytes()) catch {
+            bad.* = j;
+            return error.VfsCorrupt;
+        };
+        bytes += it.bytes();
+    }
+    try vfs.readRun(first.pack, first.off, dsts.items);
+    for (items[at..j], at..) |it, i| {
+        const checked = it.checked orelse continue;
+        var h: xxh3.Stream = .{};
+        for (0..it.outer) |o| h.update((it.base + o * it.stride)[0..it.run]);
+        if (h.final() != it.xxh) {
+            bad.* = i;
+            return error.VfsCorrupt;
+        }
+        checked.* = true;
+    }
+    return j;
+}
+
+/// Tensor files read into the bytes their sinks name with no array made, every block of every file in pack order: a run
+/// of blocks that sit one after another on the volume is one read, straight into its destinations, which the sinks
+/// keep disjoint. `add` pins a file and reads its header alone; `step` then reads a bounded part, so a caller may leave
+/// between two steps and come back. The files stay pinned until `deinit`.
+pub const Reader = struct {
+    vfs: *Vfs,
+    sources: std.ArrayList(*Source) = .empty,
+    items: std.ArrayList(Item) = .empty,
+    dsts: std.ArrayList([]u8) = .empty,
+    at: usize = 0,
+    sorted: bool = false,
+    /// Bytes still to read.
+    left: u64 = 0,
+    /// Runs read so far: a run is one read call unless it passes what one call takes (`Vfs.readRun`).
+    runs: u64 = 0,
+    /// The file of the block a step failed on.
+    failed: ?[]const u8 = null,
+
+    pub fn init(vfs: *Vfs) Reader {
+        return .{ .vfs = vfs };
+    }
+
+    /// Unpins the files; the blocks whose hash matched are trusted from here on.
+    pub fn deinit(self: *Reader) void {
+        const a = self.vfs.allocator;
+        for (self.sources.items) |src| src.close();
+        self.sources.deinit(a);
+        self.items.deinit(a);
+        self.dsts.deinit(a);
+    }
+
+    /// Pins the file `path` and queues the read of each tensor `sink` takes; its metadata, in `aa`. Before the first
+    /// `step`. A file that does not parse raises `error.MlxError`.
+    pub fn add(self: *Reader, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+        return self.addOr(path, aa, sink) catch |e| loadError(path, e);
+    }
+
+    fn addOr(self: *Reader, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+        std.debug.assert(self.at == 0);
+        const a = self.vfs.allocator;
+        try self.sources.ensureUnusedCapacity(a, 1);
+        const src = try Source.open(self.vfs, path);
+        errdefer src.close();
+        const from = self.items.items.len;
+        // A file that fails half queued leaves none of its reads or pins behind.
+        errdefer self.items.shrinkRetainingCapacity(from);
+        try sink.begin(src.meta);
+        for (src.entries) |*e| if (try sink.take(e.named(), e.nbytes)) |out| try queueEntry(&self.items, a, src, e, out);
+        const meta = try aa.alloc(MetaPair, src.meta.len);
+        for (src.meta, meta) |m, *d| d.* = .{ .key = try aa.dupe(u8, m.key), .value = try aa.dupe(u8, m.value) };
+        self.sources.appendAssumeCapacity(src);
+        for (self.items.items[from..]) |it| self.left += it.bytes();
+        self.sorted = false;
+        return meta;
+    }
+
+    /// Reads the next blocks in pack order: one whatever its size, then those that fit in `max_bytes`. False once
+    /// every queued block is read. A block that fails its hash raises `error.MlxError`.
+    pub fn step(self: *Reader, max_bytes: u64) !bool {
+        return self.stepOr(max_bytes) catch |e| loadError(self.failed orelse "a planned read", e);
+    }
+
+    fn stepOr(self: *Reader, max_bytes: u64) !bool {
+        const items = self.items.items;
+        if (!self.sorted) {
+            std.mem.sort(Item, items, {}, Item.before);
+            self.sorted = true;
+        }
+        var budget = max_bytes;
+        var took = false;
+        while (self.at < items.len) {
+            if (took and items[self.at].bytes() > budget) break;
+            var bad: usize = self.at;
+            const end = readRunOf(self.vfs, &self.dsts, items, self.at, budget, &bad) catch |e| {
+                self.failed = items[bad].src.path;
+                return e;
+            };
+            self.runs += 1;
+            var read: u64 = 0;
+            for (items[self.at..end]) |it| read += it.bytes();
+            self.at = end;
+            self.left -= read;
+            budget -|= read;
+            took = true;
+        }
+        return self.at < items.len;
+    }
+};
+
+/// `readInto` for a tensor file held in memory as its safetensors bytes.
+pub fn readBytesInto(bytes: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+    return st.readBytesInto(bytes, aa, sink) catch |e| switch (e) {
+        error.OutOfMemory => e,
+        else => error.MlxError,
+    };
+}
+
+/// A pinned VFS file's parsed header and block list, held across reads with no layer lock held.
 const Source = struct {
     vfs: *Vfs,
     arena: std.heap.ArenaAllocator,
+    path: []const u8,
     pf: Vfs.PinnedFile,
     checked: []bool,
     head: []u8,
     entries: []Entry,
-    starts: []u64,
-    size: u64,
-    pos: u64 = 0,
-    bad: std.atomic.Value(bool) = .init(false),
-
-    const vtable: mlx.mlx_io_vtable = .{
-        .is_open = isOpen,
-        .good = good,
-        .tell = tell,
-        .seek = seek,
-        .read = read,
-        .read_at_offset = readAtOffset,
-        .write = write,
-        .label = label,
-        .free = free,
-    };
+    meta: []MetaPair = &.{},
 
     fn open(vfs: *Vfs, path: []const u8) !*Source {
         const a = vfs.allocator;
@@ -616,9 +760,10 @@ const Source = struct {
         errdefer if (pinned) vfs.unpinFile(a, pf, &.{});
         const self = try a.create(Source);
         errdefer a.destroy(self);
-        self.* = .{ .vfs = vfs, .arena = .init(a), .pf = pf, .checked = &.{}, .head = &.{}, .entries = &.{}, .starts = &.{}, .size = 0 };
+        self.* = .{ .vfs = vfs, .arena = .init(a), .path = &.{}, .pf = pf, .checked = &.{}, .head = &.{}, .entries = &.{} };
         errdefer self.arena.deinit();
         const aa = self.arena.allocator();
+        self.path = try aa.dupe(u8, path);
         self.checked = try aa.alloc(bool, pf.placed.len);
         @memset(self.checked, false);
         const tags = try aa.alloc(u32, pf.placed.len);
@@ -628,13 +773,7 @@ const Source = struct {
         try readChecked(vfs, pf.placed[hi], self.head, &self.checked[hi]);
         const lay = try parseLayout(aa, self.head, tags, hi);
         self.entries = lay.entries;
-        self.starts = try aa.alloc(u64, lay.entries.len);
-        var at: u64 = self.head.len;
-        for (lay.entries, self.starts) |e, *st| {
-            st.* = at;
-            at += e.nbytes;
-        }
-        self.size = at;
+        self.meta = lay.meta;
         pinned = false;
         return self;
     }
@@ -644,63 +783,6 @@ const Source = struct {
         self.vfs.unpinFile(a, self.pf, self.checked);
         self.arena.deinit();
         a.destroy(self);
-    }
-
-    fn of(desc: ?*anyopaque) *Source {
-        return @ptrCast(@alignCast(desc.?));
-    }
-
-    fn readAt(self: *Source, dst: []u8, off: u64) void {
-        if (dst.len == 0) return;
-        if (off + dst.len <= self.head.len) {
-            @memcpy(dst, self.head[@intCast(off)..][0..dst.len]);
-            return;
-        }
-        for (self.entries, self.starts) |*e, st| {
-            if (st != off or e.nbytes != dst.len) continue;
-            fillEntry(self.vfs, self.pf, self.checked, e, dst) catch break;
-            return;
-        }
-        self.bad.store(true, .release);
-    }
-
-    fn isOpen(_: ?*anyopaque) callconv(.c) bool {
-        return true;
-    }
-    fn good(desc: ?*anyopaque) callconv(.c) bool {
-        return !of(desc).bad.load(.acquire);
-    }
-    fn tell(desc: ?*anyopaque) callconv(.c) usize {
-        return @intCast(of(desc).pos);
-    }
-    fn seek(desc: ?*anyopaque, off: i64, whence: c_int) callconv(.c) void {
-        const self = of(desc);
-        const base: i64 = switch (whence) {
-            std.c.SEEK.SET => 0,
-            std.c.SEEK.CUR => @intCast(self.pos),
-            std.c.SEEK.END => @intCast(self.size),
-            else => return self.bad.store(true, .release),
-        };
-        const to = base + off;
-        if (to < 0) return self.bad.store(true, .release);
-        self.pos = @intCast(to);
-    }
-    fn read(desc: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) void {
-        const self = of(desc);
-        self.readAt(data[0..n], self.pos);
-        self.pos += n;
-    }
-    fn readAtOffset(desc: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) void {
-        of(desc).readAt(data[0..n], off);
-    }
-    fn write(desc: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) void {
-        of(desc).bad.store(true, .release);
-    }
-    fn label(_: ?*anyopaque) callconv(.c) [*:0]const u8 {
-        return "prefix-vfs";
-    }
-    fn free(desc: ?*anyopaque) callconv(.c) void {
-        of(desc).close();
     }
 };
 
@@ -713,60 +795,9 @@ fn readChecked(vfs: *Vfs, pl: Vfs.Placed, dst: []u8, checked: *bool) !void {
     checked.* = true;
 }
 
-/// Entry `e`'s bytes gathered from its blocks into `out` in file order (a row tensor's runs scattered back per outer
-/// index, as `tensorBytes` does).
-fn fillEntry(vfs: *Vfs, pf: Vfs.PinnedFile, checked: []bool, e: *const Entry, out: []u8) !void {
-    if (out.len != e.nbytes) return error.VfsCorrupt;
-    if (e.code == 0) {
-        var off: usize = 0;
-        var prev: ?u32 = null;
-        for (e.blocks.items) |bi| {
-            const pl = pf.placed[bi];
-            if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
-            prev = pl.group;
-            if (pl.len > e.nbytes - off) return error.VfsCorrupt;
-            try readChecked(vfs, pl, out[off..][0..pl.len], &checked[bi]);
-            off += pl.len;
-        }
-        if (off != e.nbytes) return error.VfsCorrupt;
-        return;
-    }
-    const axis = e.code - 1;
-    if (axis >= e.shape.len) return error.VfsCorrupt;
-    const rows: usize = @intCast(e.shape[axis]);
-    var outer: usize = 1;
-    for (e.shape[0..axis]) |d| outer *= @intCast(d);
-    if (outer * rows == 0) return error.VfsCorrupt;
-    const inner_bytes = e.nbytes / (outer * rows);
-    const run_unit = outer * inner_bytes;
-    var at: usize = 0;
-    var prev: ?u32 = null;
-    for (e.blocks.items) |bi| {
-        const pl = pf.placed[bi];
-        if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
-        prev = pl.group;
-        if (pl.len == 0 or pl.len % run_unit != 0) return error.VfsCorrupt;
-        const n = pl.len / run_unit;
-        if (n > rows - at) return error.VfsCorrupt;
-        const run = n * inner_bytes;
-        var h: xxh3.Stream = .{};
-        for (0..outer) |o| {
-            const d = out[(o * rows + at) * inner_bytes ..][0..run];
-            try vfs.readPlaced(pl, o * run, d);
-            if (!pl.verified) h.update(d);
-        }
-        if (!pl.verified) {
-            if (h.final() != pl.xxh) return error.VfsCorrupt;
-            checked[bi] = true;
-        }
-        at += n;
-    }
-    if (at != rows) return error.VfsCorrupt;
-}
-
 fn loadError(path: []const u8, err: anyerror) anyerror {
     return switch (err) {
-        error.VfsCorrupt => blk: {
+        error.VfsCorrupt, error.SafetensorsCorrupt => blk: {
             log.warn("  [prefix-vfs] {s}: {s}\n", .{ path, @errorName(err) });
             break :blk error.MlxError;
         },

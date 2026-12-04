@@ -1,12 +1,9 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const st = @import("safetensors.zig");
 const trunk = @import("trunk.zig");
 const log = @import("log.zig");
 const tape = @import("restore_tape.zig");
-const pc = @import("prefix_cache.zig");
-const prefix_arch = @import("arch/prefix.zig");
-const dflash_mod = @import("dflash.zig");
-const generate_mod = @import("generate.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -79,49 +76,50 @@ fn dumpRestore(
     const gpa = std.heap.page_allocator;
     const stem = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}-pos{d}", .{ dir, meta.kind, n, meta.pos });
     defer gpa.free(stem);
-    const st_path = try std.fmt.allocPrintSentinel(gpa, "{s}.safetensors", .{stem}, 0);
+    const st_path = try std.fmt.allocPrint(gpa, "{s}.safetensors", .{stem});
     defer gpa.free(st_path);
     const json_path = try std.fmt.allocPrint(gpa, "{s}.json", .{stem});
     defer gpa.free(json_path);
 
-    const map = mlx.mlx_map_string_to_array_new();
-    defer _ = mlx.mlx_map_string_to_array_free(map);
-    const mmap = mlx.mlx_map_string_to_string_new();
-    defer _ = mlx.mlx_map_string_to_string_free(mmap);
+    const scope = if (mlx.engine.isStream(s)) mlx.engine.enter(s) else null;
+    defer if (scope) |sc| sc.end();
+    var map = st.Loaded.init(gpa);
+    defer map.deinit();
     var key_buf: [96]u8 = undefined;
 
-    try putInt(map, try zfmt(&key_buf, "pos", .{}), @intCast(meta.pos));
+    try putInt(&map, "pos", @intCast(meta.pos));
     if (ssm) |entries| {
         for (entries, 0..) |*e, i| {
-            try putArr(map, try zfmt(&key_buf, "layers.{d}.conv_state", .{i}), e.conv_state, s);
-            try putArr(map, try zfmt(&key_buf, "layers.{d}.ssm_state", .{i}), e.ssm_state, s);
-            try putArr(map, try zfmt(&key_buf, "layers.{d}.aux_state", .{i}), e.aux_state, s);
-            try putPooled(map, try zfmt(&key_buf, "layers.{d}.qsa_pooled", .{i}), e, s);
-            try putPlePrev(map, try zfmt(&key_buf, "layers.{d}.ple_prev", .{i}), e);
+            try putArr(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.conv_state", .{i}), e.conv_state);
+            try putArr(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.ssm_state", .{i}), e.ssm_state);
+            try putArr(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.aux_state", .{i}), e.aux_state);
+            try putPooled(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_pooled", .{i}), e, s);
+            try putPlePrev(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.ple_prev", .{i}), e);
             const hist: c_int = if (e.qsa_hist_rows > 0) e.qsa_hist_rows else 0;
+            const key_rows = e.aux_ext.keyRows();
             const held: c_int = if (e.aux_state.ctx != null and mlx.getShape(e.aux_state).len >= 2)
                 mlx.getShape(e.aux_state)[1]
             else
-                e.qsa_key_rows;
+                key_rows;
             const ring_start: c_int = if (held > 0 and hist >= held) hist - held else 0;
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.qsa_rows", .{i}), hist);
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.qsa_key_rows", .{i}), e.qsa_key_rows);
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.qsa_hist_rows", .{i}), hist);
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.qsa_ratio", .{i}), e.qsa_ratio);
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.ring_start", .{i}), ring_start);
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.initialized", .{i}), if (e.initialized) 1 else 0);
-            try putInt(map, try zfmt(&key_buf, "layers.{d}.ple_prev_valid", .{i}), if (e.ple_prev_valid) 1 else 0);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_rows", .{i}), hist);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_key_rows", .{i}), key_rows);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_hist_rows", .{i}), hist);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.qsa_ratio", .{i}), e.qsa_ratio);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.ring_start", .{i}), ring_start);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.initialized", .{i}), if (e.initialized) 1 else 0);
+            try putInt(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}.ple_prev_valid", .{i}), if (e.ple_prev_valid) 1 else 0);
         }
     }
     for (cache.entries, 0..) |*entry, i| {
         if (!entry.initialized) continue;
         var view = cache.denseView(@intCast(i), s) catch continue;
         defer view.deinit();
-        try putKvTail(map, try zfmt(&key_buf, "kv.{d}.k_tail", .{i}), view.k, s);
-        try putKvTail(map, try zfmt(&key_buf, "kv.{d}.v_tail", .{i}), view.v, s);
+        try putKvTail(&map, try std.fmt.bufPrint(&key_buf, "kv.{d}.k_tail", .{i}), view.k, s);
+        try putKvTail(&map, try std.fmt.bufPrint(&key_buf, "kv.{d}.v_tail", .{i}), view.v, s);
     }
 
-    try mlx.check(mlx.mlx_save_safetensors(st_path, map, mmap));
+    _ = try map.writeFile(std.Io.Threaded.global_single_threaded.io(), st_path, s);
 
     const mtp_txt: []const u8 = if (meta.mtp_base) |b|
         try std.fmt.allocPrint(gpa, "{d}", .{b})
@@ -147,72 +145,66 @@ fn zfmt(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     return buf[0..n.len :0];
 }
 
-fn putInt(map: mlx.mlx_map_string_to_array, key: [:0]const u8, v: c_int) !void {
-    const arr = mlx.mlx_array_new_int(v);
-    defer _ = mlx.mlx_array_free(arr);
-    _ = mlx.mlx_array_eval(arr);
-    try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+fn putInt(map: *st.Loaded, key: []const u8, v: c_int) !void {
+    const arr = try mlx.newInt(v);
+    errdefer _ = mlx.mlx_array_free(arr);
+    try map.put(key, arr);
 }
 
-fn putArr(map: mlx.mlx_map_string_to_array, key: [:0]const u8, arr: mlx.mlx_array, s: mlx.mlx_stream) !void {
-    _ = s;
+fn putArr(map: *st.Loaded, key: []const u8, arr: mlx.mlx_array) !void {
     if (arr.ctx == null or mlx.mlx_array_size(arr) == 0) return;
-    _ = mlx.mlx_array_eval(arr);
-    try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+    try map.putRetained(key, arr);
 }
 
-fn putPlePrev(map: mlx.mlx_map_string_to_array, key: [:0]const u8, e: *const SSMCacheEntry) !void {
+fn putPlePrev(map: *st.Loaded, key: []const u8, e: *const SSMCacheEntry) !void {
     const shape = [_]c_int{@intCast(e.ple_prev.len)};
-    const arr = mlx.mlx_array_new_data(@ptrCast(&e.ple_prev), &shape, 1, .uint32);
-    defer _ = mlx.mlx_array_free(arr);
-    _ = mlx.mlx_array_eval(arr);
-    try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+    const arr = try mlx.newData(@ptrCast(&e.ple_prev), &shape, .uint32);
+    errdefer _ = mlx.mlx_array_free(arr);
+    try map.put(key, arr);
 }
 
-fn putPooled(map: mlx.mlx_map_string_to_array, key: [:0]const u8, e: *const SSMCacheEntry, s: mlx.mlx_stream) !void {
+fn putPooled(map: *st.Loaded, key: []const u8, e: *const SSMCacheEntry, s: mlx.mlx_stream) !void {
     if (e.qsa_pooled.ctx == null) return;
     const ratio = @max(e.qsa_ratio, 1);
     const hist: c_int = if (e.qsa_hist_rows > 0) e.qsa_hist_rows else 0;
     const need = @divTrunc(hist, ratio);
     const ps = mlx.getShape(e.qsa_pooled);
     if (ps.len < 2) {
-        try putArr(map, key, e.qsa_pooled, s);
+        try putArr(map, key, e.qsa_pooled);
         return;
     }
     const keep = if (need > 0 and need < ps[1]) need else ps[1];
     if (keep <= 0) return;
     if (keep == ps[1]) {
-        try putArr(map, key, e.qsa_pooled, s);
+        try putArr(map, key, e.qsa_pooled);
         return;
     }
     var sliced = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sliced);
+    errdefer _ = mlx.mlx_array_free(sliced);
     const start = [_]c_int{ 0, 0, 0 };
     const stop = [_]c_int{ ps[0], keep, ps[2] };
     const strides = [_]c_int{ 1, 1, 1 };
     try mlx.check(mlx.mlx_slice(&sliced, e.qsa_pooled, &start, 3, &stop, 3, &strides, 3, s));
-    _ = mlx.mlx_array_eval(sliced);
-    try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, sliced));
+    try map.put(key, sliced);
 }
 
-fn putKvTail(map: mlx.mlx_map_string_to_array, key: [:0]const u8, arr: mlx.mlx_array, s: mlx.mlx_stream) !void {
+fn putKvTail(map: *st.Loaded, key: []const u8, arr: mlx.mlx_array, s: mlx.mlx_stream) !void {
     if (arr.ctx == null or mlx.mlx_array_size(arr) == 0) return;
     const sh = mlx.getShape(arr);
     if (sh.len != 4) {
-        try putArr(map, key, arr, s);
+        try putArr(map, key, arr);
         return;
     }
     const t = sh[2];
     if (t <= 0) return;
     const n: c_int = @min(64, t);
     var tail = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(tail);
+    errdefer _ = mlx.mlx_array_free(tail);
     const start = [_]c_int{ 0, 0, t - n, 0 };
     const stop = [_]c_int{ sh[0], sh[1], t, sh[3] };
     const strides = [_]c_int{ 1, 1, 1, 1 };
     try mlx.check(mlx.mlx_slice(&tail, arr, &start, 4, &stop, 4, &strides, 4, s));
-    _ = mlx.mlx_array_eval(tail);
-    try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, tail));
+    try map.put(key, tail);
 }
 
 // ── restore tape ─────────────────────────────────────────────────────────
@@ -262,18 +254,18 @@ fn feedKvEntry(h: *Sha256, e: *const trunk.KVCacheEntry, matched: usize, s: mlx.
     feedInt(h, e.base);
     // The storage buffers, not the views: a restore fills the buffers and a view exists only after the next append.
     const rows = @min(matched -| e.base, e.offset);
-    inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |a| {
+    inline for (.{ e.keys.array, e.values.array, e.keys_scales.array, e.keys_biases.array, e.values_scales.array, e.values_biases.array }) |a| {
         try feedRows(h, a, 2, rows, s);
     }
 }
 
-fn kvLayerHex(cache: *const KVCache, layer: usize, matched: usize, s: mlx.mlx_stream) !tape.Hex {
+pub fn kvLayerHex(cache: *const KVCache, layer: usize, matched: usize, s: mlx.mlx_stream) !tape.Hex {
     var h = Sha256.init(.{});
     try feedKvEntry(&h, &cache.entries[layer], matched, s);
     return tape.hex(h.finalResult());
 }
 
-fn kvWholeHex(cache: *const KVCache, matched: usize, s: mlx.mlx_stream) !tape.Hex {
+pub fn kvWholeHex(cache: *const KVCache, matched: usize, s: mlx.mlx_stream) !tape.Hex {
     var h = Sha256.init(.{});
     feedInt(&h, cache.step);
     for (cache.entries) |*e| try feedKvEntry(&h, e, matched, s);
@@ -295,110 +287,10 @@ pub fn feedSsmEntry(h: *Sha256, e: *const SSMCacheEntry, s: mlx.mlx_stream) !voi
     h.update(std.mem.sliceAsBytes(e.ple_prev[0..]));
 }
 
-fn ssmLayerHex(e: *const SSMCacheEntry, s: mlx.mlx_stream) !tape.Hex {
+pub fn ssmLayerHex(e: *const SSMCacheEntry, s: mlx.mlx_stream) !tape.Hex {
     var h = Sha256.init(.{});
     try feedSsmEntry(&h, e, s);
     return tape.hex(h.finalResult());
-}
-
-pub const TapeLookup = struct {
-    hc: *const pc.HotPrefixCache,
-    request: u64,
-    prompt: []const u32,
-    matched: usize,
-    cache: *const KVCache,
-    rec: pc.Recurrent,
-    dflash: ?*const dflash_mod.DflashCtx,
-    dflash_base: ?usize,
-    mtp: ?*const generate_mod.MtpCacheRef,
-    mtp_base: ?usize,
-    entry_id: u64,
-    s: mlx.mlx_stream,
-};
-
-pub fn tapeOn() bool {
-    return tape.on();
-}
-
-fn tapeWrite(comptime emit: anytype, args: anytype) void {
-    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer out.deinit();
-    @call(.auto, emit, .{&out.writer} ++ args) catch return;
-    tape.append(out.written());
-}
-
-/// Appends the `lookup` row; a digest that cannot be computed is a null or zero field, never a failed request.
-pub fn tapeLookup(a: TapeLookup) void {
-    const gpa = std.heap.page_allocator;
-    const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
-    const hc = a.hc;
-    const tier: []const u8 = if (a.matched == 0) "none" else if (hc.last_restored_live) "live" else if (hc.last_restored_disk_id != null) "ssd" else "ram";
-    var source_id: u64 = 0;
-    var source_tokens: ?usize = null;
-    if (a.matched > 0 and !hc.last_restored_live) {
-        if (hc.last_restored_disk_id) |id| {
-            source_id = id;
-            if (hc.disk) |*d| for (d.entries.items) |e| if (e.id == id) {
-                source_tokens = e.tokens.len;
-            };
-        } else if (a.entry_id != 0) {
-            source_id = a.entry_id;
-            for (hc.entries.items) |e| if (e.id == a.entry_id) {
-                source_tokens = e.tokens.len;
-            };
-        }
-    }
-    var row: tape.Lookup = .{
-        .seq = tape.nextSeq(),
-        .request = a.request,
-        .prompt_len = a.prompt.len,
-        .prompt_sha = tape.idsHex(a.prompt),
-        .matched = a.matched,
-        .tier = tier,
-        .source_id = source_id,
-        .source_tokens = source_tokens,
-        .dflash = .{ .base = a.dflash_base, .adopted = a.dflash != null },
-        .mtp = .{ .base = a.mtp_base, .adopted = a.mtp != null },
-    };
-    const kv = gpa.alloc(tape.Hex, a.cache.entries.len) catch return;
-    defer gpa.free(kv);
-    var ssm: []tape.Hex = &.{};
-    defer if (ssm.len > 0) gpa.free(ssm);
-    if (a.matched > 0) {
-        for (kv, 0..) |*slot, i| slot.* = kvLayerHex(a.cache, i, a.matched, a.s) catch std.mem.zeroes(tape.Hex);
-        row.kv = kv;
-        if (a.rec == .ssm) {
-            ssm = gpa.alloc(tape.Hex, a.rec.ssm.len) catch &.{};
-            for (ssm, a.rec.ssm) |*slot, *e| slot.* = ssmLayerHex(e, a.s) catch std.mem.zeroes(tape.Hex);
-            row.ssm = ssm;
-        }
-        if (a.rec == .arch) {
-            var h = Sha256.init(.{});
-            if (prefix_arch.stateDigest(a.rec.arch, &h, a.s)) |_| row.arch = tape.hex(h.finalResult()) else |_| {}
-        }
-        if (a.dflash) |d| row.dflash_ctx = kvWholeHex(&d.cache, std.math.maxInt(usize), a.s) catch null;
-        if (a.mtp) |m| {
-            if (m.kv()) |k| row.mtp_kv = kvWholeHex(k, std.math.maxInt(usize), a.s) catch null;
-            if (m.head()) |head| {
-                var h = Sha256.init(.{});
-                if (prefix_arch.headDigest(head, &h, a.s)) |done| {
-                    if (done) row.mtp_head = tape.hex(h.finalResult());
-                } else |_| {}
-            }
-        }
-    }
-    tapeWrite(tape.writeLookup, .{row});
-}
-
-/// Appends the `tier` row: the SSD records after a flush.
-pub fn tapeTier(hc: *const pc.HotPrefixCache, request: u64) void {
-    const d = hc.disk orelse return;
-    tapeWrite(tape.writeTier, .{ std.heap.page_allocator, request, d.entries.items, d.total_bytes });
-}
-
-pub fn tapeGen(request: u64, ids: []const u32, finish: []const u8) void {
-    tapeWrite(tape.writeGen, .{ request, ids, finish });
 }
 
 test "dumpRestoreDirFromEnv: absent or 0 is off" {
@@ -411,14 +303,38 @@ test "dumpRestoreDirFromEnv: absent or 0 is off" {
 }
 
 test "tape digest: a layer's hash is stable, per layer, and moves with the rows and the stored length" {
+    const Helper = struct {
+        fn fill(cache: *KVCache, s: mlx.mlx_stream, n_layers: u32, tokens: u32) !void {
+            var written: u32 = 0;
+            while (written < tokens) {
+                const step: u32 = @min(64, tokens - written);
+                cache.bound(@max(cache.end_tokens, written + step));
+                var li: u32 = 0;
+                while (li < n_layers) : (li += 1) {
+                    var flat = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(flat);
+                    const count: f64 = @floatFromInt(step * 8);
+                    const base: f64 = @floatFromInt(written * 8 + li * 1_000_000);
+                    try mlx.check(mlx.mlx_arange(&flat, base, base + count, 1.0, .float32, s));
+                    var k = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(k);
+                    const shape = [_]c_int{ 1, 1, @intCast(step), 8 };
+                    try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
+                    var view = try cache.update(li, k, k, s, 0);
+                    view.deinit();
+                }
+                written += step;
+            }
+        }
+    };
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var short = try KVCache.init(std.testing.allocator, 3);
     defer short.deinit();
     var long = try KVCache.init(std.testing.allocator, 3);
     defer long.deinit();
-    try pc.testFillCache(&short, s, 3, 8);
-    try pc.testFillCache(&long, s, 3, 12);
+    try Helper.fill(&short, s, 3, 8);
+    try Helper.fill(&long, s, 3, 12);
     var layer_hex: [3]tape.Hex = undefined;
     for (&layer_hex, 0..) |*slot, i| {
         slot.* = try kvLayerHex(&short, i, 8, s);
@@ -428,7 +344,7 @@ test "tape digest: a layer's hash is stable, per layer, and moves with the rows 
     try std.testing.expect(!std.mem.eql(u8, &layer_hex[0], &(try kvLayerHex(&short, 0, 7, s))));
     var again = try KVCache.init(std.testing.allocator, 3);
     defer again.deinit();
-    try pc.testFillCache(&again, s, 3, 8);
+    try Helper.fill(&again, s, 3, 8);
     for (layer_hex, 0..) |want, i| try std.testing.expectEqualSlices(u8, &want, &(try kvLayerHex(&again, i, 8, s)));
     // A restore fills the storage buffers and leaves the views empty until the next append.
     for (again.entries) |*e| {

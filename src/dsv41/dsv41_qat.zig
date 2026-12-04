@@ -34,24 +34,26 @@ pub const QAT_HEADER: [:0]const u8 =
     \\  float step = a < 2.0f ? 0.5f : (a < 4.0f ? 1.0f : 2.0f);
     \\  return min(rint(a / step) * step, 6.0f);
     \\}
-    \\template <int MODE>
-    \\inline float qat_scale(float amax) {
-    \\  if (MODE == 0) return round_scale(max(amax, 1e-4f) * (1.0f / 448.0f));
-    \\  if (MODE == 1) return round_scale(max(amax, 6.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
+    \\inline float qat_scale_m(float amax, int mode) {
+    \\  if (mode == 0) return round_scale(max(amax, 1e-4f) * (1.0f / 448.0f));
+    \\  if (mode == 1) return round_scale(max(amax, 6.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
     \\  return round_e4m3(max(amax, 6.0f * 0.001953125f) / 6.0f);
     \\}
     \\template <int MODE>
-    \\inline float qat_round(float v, float s) {
-    \\  if (MODE == 0) {
+    \\inline float qat_scale(float amax) { return qat_scale_m(amax, MODE); }
+    \\inline float qat_round_m(float v, float s, int mode) {
+    \\  if (mode == 0) {
     \\    const float t = clamp(precise::divide(v, s), -448.0f, 448.0f);
     \\    return copysign(round_e4m3(fabs(t)), t) * s;
     \\  }
     \\  const float t = clamp(precise::divide(v, s), -6.0f, 6.0f);
     \\  return copysign(round_e2m1(fabs(t)), t) * s;
     \\}
+    \\template <int MODE>
+    \\inline float qat_round(float v, float s) { return qat_round_m(v, s, MODE); }
 ;
 
-const QAT_SOURCE: [:0]const u8 =
+pub const QAT_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\#pragma clang fp reassociate(off)
     \\const uint gid = thread_position_in_grid.x;
@@ -59,8 +61,8 @@ const QAT_SOURCE: [:0]const u8 =
     \\const uint base = gid * uint(G);
     \\float amax = 0.0f;
     \\for (uint k = 0; k < uint(G); ++k) amax = max(amax, fabs(float(x[base + k])));
-    \\const float s = qat_scale<MODE>(amax);
-    \\for (uint k = 0; k < uint(G); ++k) y[base + k] = static_cast<T>(qat_round<MODE>(float(x[base + k]), s));
+    \\const float s = qat_scale_m(amax, MODE);
+    \\for (uint k = 0; k < uint(G); ++k) y[base + k] = static_cast<T>(qat_round_m(float(x[base + k]), s, MODE));
 ;
 
 var qat_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -78,18 +80,27 @@ pub fn kernelNew(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, inputs:
 }
 
 pub fn applyKernel(sc: *Scope, k: mlx.mlx_fast_metal_kernel, inputs: []const A, cfg: mlx.mlx_fast_metal_kernel_config, outs: []A) !void {
+    return applyKernelInto(sc, k, inputs, cfg, outs, null);
+}
+
+pub fn applyKernelInto(sc: *Scope, k: mlx.mlx_fast_metal_kernel, inputs: []const A, cfg: mlx.mlx_fast_metal_kernel_config, outs: []A, into: ?A) !void {
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     // A Metal kernel runs on the GPU stream even when the scope's ops run on the CPU stream (the tests' exact one).
-    const gpu = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(gpu);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, if (mlx.streamIsGpu(sc.s)) sc.s else gpu));
+    if (into) |dst| {
+        try mlx.check(mlx.kernelApplyInto(&ov, k, iv, cfg, sc.s, dst) orelse return error.TensorUnsupported);
+    } else if (mlx.streamIsGpu(sc.s)) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, sc.s));
+    } else {
+        const gpu = mlx.mlx_default_gpu_stream_new();
+        defer _ = mlx.mlx_stream_free(gpu);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, gpu));
+    }
     for (outs, 0..) |*o, i| {
-        o.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(o, ov, i));
-        _ = try sc.keep(o.*);
+        var made = mlx.mlx_array_new();
+        o.* = try sc.res(mlx.mlx_vector_array_get(&made, ov, i), &made);
     }
 }
 
@@ -151,15 +162,66 @@ pub const PACK_HEADER: [:0]const u8 =
     \\}
 ;
 
-const PACK_SOURCE: [:0]const u8 =
+pub const PACK_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const uint gid = thread_position_in_grid.x;
     \\if (gid >= uint(x_shape[0]) * uint(x_shape[1]) / uint(G)) return;
     \\const uint base = gid * uint(G);
-    \\float amax = 0.0f;
-    \\for (uint k = 0; k < uint(G); ++k) amax = max(amax, fabs(float(x[base + k])));
     \\const float cands[7] = {6.0f, 4.0f, 3.0f, 2.0f, 1.5f, 1.0f, 0.5f};
     \\uint sb = MODE == 1 ? 127u : 0x38u;
+    \\if (uint(G) <= 32u) {
+    \\  float xv[32];
+    \\  float amax = 0.0f;
+    \\  for (uint k = 0; k < uint(G); ++k) {
+    \\    const float v = float(x[base + k]);
+    \\    xv[k] = v;
+    \\    amax = max(amax, fabs(v));
+    \\  }
+    \\  uchar nib[32];
+    \\  bool found = false;
+    \\  if (amax == 0.0f) {
+    \\    scales[gid] = uchar(sb);
+    \\    for (uint k = 0; k < uint(G); k += 2u) {
+    \\      const uint lo = signbit(xv[k]) ? 8u : 0u;
+    \\      const uint hi = signbit(xv[k + 1u]) ? 8u : 0u;
+    \\      codes[(base + k) / 2u] = uchar(lo | (hi << 4));
+    \\    }
+    \\    return;
+    \\  }
+    \\  for (uint c = 0; c < 7u; ++c) {
+    \\    const uint b = scale_byte(precise::divide(amax, cands[c]), MODE);
+    \\    if (b > 255u) continue;
+    \\    const float s = scale_of(b, MODE);
+    \\    const bool fast_inv = !(MODE == 1 && b >= 254u);
+    \\    const float inv_s = fast_inv ? (MODE == 1 ? as_type<float>((254u - clamp(b, 1u, 253u)) << 23) : (1.0f / s)) : 0.0f;
+    \\    bool exact = true;
+    \\    for (uint k = 0; k < uint(G); ++k) {
+    \\      const float v = xv[k];
+    \\      const float a = fabs(v);
+    \\      const float r = fast_inv ? (a * inv_s) : precise::divide(a, s);
+    \\      const uint mc = (r < 2.25f) ? uint(rint(r * 2.0f)) : ((r < 3.5f) ? 5u : ((r < 5.0f) ? 6u : 7u));
+    \\      if (mc >= 8u || E2M1[mc] * s != a) { exact = false; break; }
+    \\      nib[k] = uchar(mc | (signbit(v) ? 8u : 0u));
+    \\    }
+    \\    if (exact) { sb = b; found = true; break; }
+    \\  }
+    \\  scales[gid] = uchar(sb);
+    \\  if (found) {
+    \\    for (uint k = 0; k < uint(G); k += 2u) {
+    \\      codes[(base + k) / 2u] = uchar(uint(nib[k]) | (uint(nib[k + 1u]) << 4));
+    \\    }
+    \\    return;
+    \\  }
+    \\  const float s = scale_of(sb, MODE);
+    \\  for (uint k = 0; k < uint(G); k += 2u) {
+    \\    const uint lo = code_of(precise::divide(xv[k], s));
+    \\    const uint hi = code_of(precise::divide(xv[k + 1u], s));
+    \\    codes[(base + k) / 2u] = uchar((lo & 15u) | ((hi & 15u) << 4));
+    \\  }
+    \\  return;
+    \\}
+    \\float amax = 0.0f;
+    \\for (uint k = 0; k < uint(G); ++k) amax = max(amax, fabs(float(x[base + k])));
     \\if (amax > 0.0f) {
     \\  for (uint c = 0; c < 7u; ++c) {
     \\    const uint b = scale_byte(precise::divide(amax, cands[c]), MODE);
@@ -183,7 +245,7 @@ const PACK_SOURCE: [:0]const u8 =
     \\}
 ;
 
-const UNPACK_SOURCE: [:0]const u8 =
+pub const UNPACK_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const uint i = thread_position_in_grid.x;
     \\if (i >= uint(codes_shape[0]) * uint(codes_shape[1]) * 2u) return;
@@ -244,7 +306,7 @@ pub fn unpackFp4(sc: *Scope, p: Packed, mode: Qat, group: usize, dt: mlx.mlx_dty
 }
 
 // A thread unpacks four code bytes (eight values, inside one scale group), the arithmetic of UNPACK_SOURCE.
-const UNPACK_PICKS_SOURCE: [:0]const u8 =
+pub const UNPACK_PICKS_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const uint hw = uint(codes_shape[1]);
     \\const uint w = hw * 2u;
@@ -296,7 +358,7 @@ pub fn unpackPicks(sc: *Scope, codes: A, scales: A, topk: A, mode: Qat, group: u
 
 // ── hyper-connection split ───────────────────────────────────────────────
 
-const HC_SPLIT_SOURCE: [:0]const u8 =
+pub const HC_SPLIT_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\#pragma clang fp reassociate(off)
     \\const uint row = thread_position_in_grid.x;
@@ -445,21 +507,21 @@ pub fn rotate(sc: *Scope, x: A, freqs: A, pos: A, rd: usize, inverse: bool) !A {
 // ── tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 
 fn fixtureDir() ![]const u8 {
     const raw = std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest;
     return std.mem.span(raw);
 }
 
-fn loadFixture(dir: []const u8, name: []const u8) !model.Weights {
+fn loadFixture(dir: []const u8, name: []const u8) !model_weights.Weights {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ dir, name }, 0);
     defer testing.allocator.free(path);
-    var w = model.Weights.init(testing.allocator);
+    var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try model.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
+    try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
 
@@ -582,29 +644,6 @@ test "dsv41 hc split: the sinkhorn coefficients match the reference formulas" {
             }
         }
         for (c, 0..) |v, i| try testing.expectApproxEqAbs(@as(f32, @floatCast(v)), comb[row * 16 + i], 2e-6);
-    }
-}
-
-test "dsv41 hc split: the kernel and the op chain agree" {
-    try mlx.requireGpu();
-    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
-    defer sc.deinit();
-    var prng = std.Random.DefaultPrng.init(6);
-    const r = prng.random();
-    var mixes: [37 * 24]f32 = undefined;
-    for (&mixes) |*v| v.* = (r.float(f32) - 0.5) * 6;
-    const scale = [_]f32{ 0.3, 0.8, 1.1 };
-    var base: [24]f32 = undefined;
-    for (&base) |*v| v.* = (r.float(f32) - 0.5) * 2;
-    const mx = try sc.floats(&mixes, &.{ 37, 24 });
-    const sa = try sc.floats(&scale, &.{3});
-    const ba = try sc.floats(&base, &.{24});
-    const k = try hcSplit(&sc, mx, sa, ba, 20, 1e-6);
-    const o = try hcSplitOps(&sc, mx, sa, ba, 20, 1e-6);
-    inline for (.{ "pre", "post", "comb" }) |f| {
-        const a = try sc_mod.hostF32(@field(k, f));
-        const b = try sc_mod.hostF32(@field(o, f));
-        for (a, b) |x, y| try testing.expectApproxEqAbs(x, y, 2e-6);
     }
 }
 

@@ -22,19 +22,7 @@ const bar_h: f64 = 38;
 
 const Range = extern struct { location: usize, length: usize };
 
-fn Buf(comptime N: usize) type {
-    return struct {
-        data: [N]u8 = undefined,
-        len: usize = 0,
-        fn set(self: *@This(), s: []const u8) void {
-            self.len = @min(s.len, N);
-            @memcpy(self.data[0..self.len], s[0..self.len]);
-        }
-        fn get(self: *const @This()) []const u8 {
-            return self.data[0..self.len];
-        }
-    };
-}
+const Buf = logic.FixedStr;
 
 var window: id = null;
 var text_view: id = null;
@@ -74,11 +62,9 @@ fn nsData(bytes: []const u8) id {
     return null;
 }
 
-fn color(name: [*:0]const u8) id {
-    return msg(id, objc.class("NSColor"), name, .{});
-}
+const color = objc.color;
 
-fn control(cls: [*:0]const u8, frame: NSRect) id {
+fn control(comptime cls: [*:0]const u8, frame: NSRect) id {
     return msg(id, msg(id, objc.class(cls), "alloc", .{}), "initWithFrame:", .{frame});
 }
 
@@ -171,8 +157,7 @@ fn copyDone(_: id, _: objc.SEL, _: id) callconv(.c) void {
 
 fn fileUrlPath() ?id {
     if (!has_file) return null;
-    var b: [1100]u8 = undefined;
-    return objc.nsString(z(&b, shown_path.get()));
+    return objc.nsText(shown_path.get());
 }
 
 fn consoleAction(_: id, _: objc.SEL, _: id) callconv(.c) void {
@@ -194,9 +179,19 @@ fn pushButton(title: [*:0]const u8, frame: NSRect, selector: [*:0]const u8) id {
     msg(void, b, "setControlSize:", .{@as(isize, 1)});
     msg(void, b, "setFont:", .{msg(id, objc.class("NSFont"), "systemFontOfSize:", .{@as(f64, 12)})});
     msg(void, b, "setTarget:", .{controller});
-    msg(void, b, "setAction:", .{objc.sel(selector)});
+    msg(void, b, "setAction:", .{objc.selDyn(selector)});
     msg(void, b, "setAutoresizingMask:", .{@as(usize, 1 | 8)});
     return b;
+}
+
+var on_close: ?*const fn () void = null;
+
+pub fn setOnClose(cb: *const fn () void) void {
+    on_close = cb;
+}
+
+fn windowWillClose(_: id, _: objc.SEL, _: id) callconv(.c) void {
+    if (on_close) |cb| cb();
 }
 
 fn build() void {
@@ -208,10 +203,12 @@ fn build() void {
         .{ .selector = "revealLog:", .imp = @ptrCast(&revealAction), .types = "v@:@" },
         .{ .selector = "newLines:", .imp = @ptrCast(&newLinesAction), .types = "v@:@" },
         .{ .selector = "findLog:", .imp = @ptrCast(&findAction), .types = "v@:@" },
+        .{ .selector = "windowWillClose:", .imp = @ptrCast(&windowWillClose), .types = "v@:@" },
     });
     controller = objc.new(controller);
     const style: usize = 1 | 2 | 4 | 8;
     window = msg(id, msg(id, objc.class("NSWindow"), "alloc", .{}), "initWithContentRect:styleMask:backing:defer:", .{ NSRect{ .x = 0, .y = 0, .w = win_w, .h = win_h }, style, @as(usize, 2), false });
+    msg(void, window, "setDelegate:", .{controller});
     msg(void, window, "setReleasedWhenClosed:", .{false});
     msg(void, window, "setMinSize:", .{NSSize{ .width = 420, .height = 240 }});
     msg(void, window, "center", .{});
@@ -284,16 +281,14 @@ fn build() void {
 fn titleFor(port: u16, src: logic.LogSource) void {
     var tb: [64]u8 = undefined;
     const title = std.fmt.bufPrint(&tb, "sushi log — port {d}", .{port}) catch "sushi log";
-    var zb: [96]u8 = undefined;
-    msg(void, window, "setTitle:", .{objc.nsString(z(&zb, title))});
-    var pb: [1100]u8 = undefined;
+    msg(void, window, "setTitle:", .{objc.nsText(title)});
     const shown = switch (src.kind) {
         .standard, .given => src.path,
         .off => "no log file (--log-file off)",
         .relative => src.path,
     };
-    msg(void, path_label, "setStringValue:", .{objc.nsString(z(&pb, shown))});
-    msg(void, path_label, "setToolTip:", .{objc.nsString(z(&pb, shown))});
+    msg(void, path_label, "setStringValue:", .{objc.nsText(shown)});
+    msg(void, path_label, "setToolTip:", .{objc.nsText(shown)});
 }
 
 // ── Reading ──
@@ -319,13 +314,18 @@ fn readAt(fd: c_int, offset: u64, want: usize, buf: []u8) []u8 {
     return buf[0..@intCast(@max(got, 0))];
 }
 
+const stack_read_cap: usize = 64 * 1024;
+
 /// Replaces the text with the last lines of the file.
 fn reload(o: Opened, restarted: bool) void {
-    const a = std.heap.page_allocator;
     const start: u64 = if (o.size > read_cap) o.size - read_cap else 0;
-    const buf = a.alloc(u8, read_cap) catch return;
-    defer a.free(buf);
-    var chunk = readAt(o.fd, start, @intCast(o.size - start), buf);
+    const want: usize = @intCast(o.size - start);
+    const a = std.heap.page_allocator;
+    var stack_buf: [stack_read_cap]u8 = undefined;
+    const heap_buf: ?[]u8 = if (want > stack_read_cap) (a.alloc(u8, want) catch return) else null;
+    defer if (heap_buf) |hb| a.free(hb);
+    const buf: []u8 = heap_buf orelse stack_buf[0..want];
+    var chunk = if (want > 0) readAt(o.fd, start, want, buf) else buf[0..0];
     var chunk_at = start;
     // A read that began mid-file starts mid-line.
     if (start > 0) {
@@ -347,13 +347,29 @@ fn reload(o: Opened, restarted: bool) void {
 }
 
 fn extend(o: Opened) void {
+    const want: usize = @intCast(@min(o.size - follow.offset, read_cap));
+    if (want == 0) return;
     const a = std.heap.page_allocator;
-    const buf = a.alloc(u8, read_cap) catch return;
-    defer a.free(buf);
-    const chunk = readAt(o.fd, follow.offset, @intCast(o.size - follow.offset), buf);
+    var stack_buf: [stack_read_cap]u8 = undefined;
+    const heap_buf: ?[]u8 = if (want > stack_read_cap) (a.alloc(u8, want) catch return) else null;
+    defer if (heap_buf) |hb| a.free(hb);
+    const buf: []u8 = heap_buf orelse stack_buf[0..want];
+    const chunk = readAt(o.fd, follow.offset, want, buf);
     var take = logic.completeLen(chunk);
-    // A line longer than one read would otherwise never be shown.
-    if (take == 0 and chunk.len == read_cap) take = chunk.len;
+    // A line longer than one read would otherwise never be shown; back off an incomplete trailing UTF-8 sequence.
+    if (take == 0 and chunk.len == read_cap) {
+        var end = chunk.len;
+        var cont: usize = 0;
+        while (cont < 3 and end > 0 and (chunk[end - 1] & 0xC0) == 0x80) : (cont += 1) end -= 1;
+        if (end > 0) {
+            const lead = chunk[end - 1];
+            const need: usize = if (lead < 0x80) 1 else if ((lead & 0xE0) == 0xC0) 2 else if ((lead & 0xF0) == 0xE0) 3 else if ((lead & 0xF8) == 0xF0) 4 else 1;
+            take = if (cont + 1 < need) end - 1 else chunk.len;
+        } else {
+            take = chunk.len;
+        }
+        if (take == 0) take = chunk.len;
+    }
     if (take == 0) return;
     append(chunk[0..take]);
     follow.offset += take;
@@ -448,17 +464,10 @@ pub fn renderPng(path: [*:0]const u8, dark: bool, shown: ?struct { port: u16, sr
         has_file = s.has_file;
         showFileButtons();
     }
-    const name = if (dark) "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua";
-    msg(void, window, "setAppearance:", .{msg(id, objc.class("NSAppearance"), "appearanceNamed:", .{objc.nsString(name)})});
+    objc.setAppearance(window, dark);
     // The frame view carries the title bar and the window background the content view does not draw itself.
     const content = msg(id, msg(id, window, "contentView", .{}), "superview", .{});
     msg(void, content, "layoutSubtreeIfNeeded", .{});
     msg(void, msg(id, text_view, "layoutManager", .{}), "ensureLayoutForTextContainer:", .{msg(id, text_view, "textContainer", .{})});
-    const bounds = msg(NSRect, content, "bounds", .{});
-    const rep = msg(id, content, "bitmapImageRepForCachingDisplayInRect:", .{bounds});
-    if (rep == null) return false;
-    msg(void, content, "cacheDisplayInRect:toBitmapImageRep:", .{ bounds, rep });
-    const data = msg(id, rep, "representationUsingType:properties:", .{ @as(isize, 4), @as(id, null) });
-    if (data == null) return false;
-    return msg(bool, data, "writeToFile:atomically:", .{ objc.nsString(path), true });
+    return objc.writeViewPng(content, msg(NSRect, content, "bounds", .{}), path);
 }

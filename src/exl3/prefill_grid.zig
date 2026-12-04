@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const base = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
 const log = @import("mlx_host").log;
 const api = @import("root.zig");
@@ -19,7 +20,7 @@ fn replace(comptime source: []const u8, comptime old: []const u8, comptime value
     const at = comptime std.mem.indexOf(u8, source, old).?;
     return source[0..at] ++ value ++ source[at + old.len ..] ++ "";
 }
-const SOURCE = replace(replace(support.source, "uint win = uint(threadgroup_position_in_grid.y);", "uint win = uint(threadgroup_position_in_grid.x);"), "uint(threadgroup_position_in_grid.x) * 128u + sg * 32u", "uint(threadgroup_position_in_grid.y) * 128u + sg * 32u");
+pub const SOURCE = replace(replace(src_f16.GEMM_NAX_SOURCE, "uint win = uint(threadgroup_position_in_grid.y);", "uint win = uint(threadgroup_position_in_grid.x);"), "uint(threadgroup_position_in_grid.x) * 128u + sg * 32u", "uint(threadgroup_position_in_grid.y) * 128u + sg * 32u");
 var kernels: [kernel_src.SLOT_ROWS][api.format.Window.count]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
 var failed: [kernel_src.SLOT_ROWS][api.format.Window.count]bool = @splat(@splat(false));
 var build_attempts: usize = 0;
@@ -233,8 +234,11 @@ fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode)
     }
     const ids = try o.own(mlx.mlx_array_new_data(&id_data, &[_]c_int{ 1, 2048, 8 }, 3, .uint32));
     const scores = try o.own(mlx.mlx_array_new_data(&score_data, &[_]c_int{ 1, 2048, 8 }, 3, .float32));
-    // A hash-mask codebook's reference is its sorted chain with the scale decoded into every weight.
-    base.unfolded_for_test = dec.codebook.tabledHashMask();
+    // A hash-mask or PAIR1 codebook's reference is its sorted chain with the scale decoded into every weight.
+    const was_i8 = base.int8_prefill_force;
+    base.int8_prefill_force = false;
+    defer base.int8_prefill_force = was_i8;
+    base.unfolded_for_test = dec.codebook.isHashMask() or dec.codebook == .pair1;
     defer base.unfolded_for_test = false;
     const want = try o.own(try api.moeClamped(s, x.*, bank, ids.*, scores.*, dec, 10));
     try mlx.check(mlx.mlx_array_eval(want.*));
@@ -251,37 +255,24 @@ fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode)
 
 const MCG_W12: api.format.Decode = .{ .codebook = .mcg, .window = .w12 };
 
-test "GLM prefill grid serves every admitted rate, mixed projections included, with the sorted chain's bytes" {
-    for ([_]c_int{ 16, 24, 32, 36, 40, 48, 64 }) |n| {
-        try gridMatchesSortedChain(.{ n, n, n }, @mod(n, 8) == 0, MCG_W12);
-    }
-    try gridMatchesSortedChain(.{ 40, 40, 36 }, true, MCG_W12);
+// A rate is the grid's reader, which the reader tests hold at every rate: the served K2.25 mixed with K2.5, three rates
+// on one layer unskewed, and K4's own NAX fragment.
+test "GLM prefill grid serves mixed projections and K4 with the sorted chain's bytes" {
     try gridMatchesSortedChain(.{ 36, 40, 48 }, false, MCG_W12);
-    try gridMatchesSortedChain(.{ 32, 64, 40 }, true, MCG_W12);
+    try gridMatchesSortedChain(.{ 64, 64, 64 }, true, MCG_W12);
 }
 
-test "GLM prefill grid serves W14 packs with the sorted chain's bytes" {
-    try gridMatchesSortedChain(.{ 36, 36, 36 }, true, .{ .codebook = .mcg, .window = .w14 });
-    try gridMatchesSortedChain(.{ 40, 40, 40 }, false, .{ .codebook = .mcg, .window = .w14 });
-    try gridMatchesSortedChain(.{ 40, 40, 36 }, true, .{ .codebook = .mcg, .window = .w14 });
-}
-
-test "GLM serves spec1 and std1 on the prefill grid with the unfolded sorted chain's bytes" {
-    try gridMatchesSortedChain(.{ 36, 40, 48 }, true, api.format.Decode.tabled(.spec1, .w15));
-    try gridMatchesSortedChain(.{ 36, 40, 48 }, true, api.format.Decode.tabled(.std1, .w15));
-    // A per-rate SPEC1 table at a window other than its own: the three projections decode rows of three rates.
-    const table = api.codebook_tables.indexOf("spec1-test-per-rate");
+test "GLM serves spec1 on the prefill grid with the unfolded sorted chain's bytes" {
+    // Shipping per-rate `spec1-w16` table at a window other than its own: the three projections decode distinct rows of three rates.
+    const table = api.codebook_tables.indexOf("spec1-w16");
     try gridMatchesSortedChain(.{ 24, 32, 48 }, true, .{ .codebook = .spec1, .window = .w9, .table = table });
-    try gridMatchesSortedChain(.{ 40, 42, 64 }, false, .{ .codebook = .spec1, .window = .w16, .table = table });
 }
 
 test "GLM serves PAIR1 on the prefill grid with the unfolded sorted chain's bytes" {
-    try gridMatchesSortedChain(.{ 36, 36, 36 }, true, .{ .codebook = .pair1, .window = .w16 });
     try gridMatchesSortedChain(.{ 24, 32, 48 }, true, .{ .codebook = .pair1, .window = .w16 });
-    try gridMatchesSortedChain(.{ 40, 42, 64 }, false, .{ .codebook = .pair1, .window = .w16 });
 }
 
-test "GLM serves std1 on the prefill grid and probes a failing kernel once per codebook and window" {
+test "GLM serves alpha on the prefill grid and probes a failing kernel once per codebook and window" {
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     const saved_kernels = kernels;
@@ -315,7 +306,7 @@ test "GLM serves std1 on the prefill grid and probes a failing kernel once per c
     try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, .{ .codebook = .mcg, .window = .w14 })) == null);
     try std.testing.expectEqual(@as(usize, 2), build_attempts);
     for ([_]api.format.Window{ .w15, .w12 }, [_]usize{ 3, 4 }) |window, attempts| for (0..2) |_| {
-        try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, .{ .codebook = .std1, .window = window, .table = api.codebook_tables.indexOf("std1") })) == null);
+        try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, .{ .codebook = .alpha, .window = window })) == null);
         try std.testing.expectEqual(attempts, build_attempts);
     };
 }

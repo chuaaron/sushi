@@ -8,8 +8,18 @@ const Trunk = trunk.Trunk;
 const std = @import("std");
 const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3_kernels = sushi_exl3.kernels;
+const chains = @import("../tensor/chains.zig");
+const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const mlx = @import("../mlx.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const linear_mod = @import("../linear.zig");
+const affine_int8 = @import("../affine_int8_nax.zig");
+const fp8_int8 = @import("../fp8_int8_nax.zig");
+const nax_gate = @import("../nax_gate.zig");
+const hc_prefill = @import("../hc_prefill.zig");
+const qwen4_common = @import("qwen4_common.zig");
+
+const PreQuantPlan = linear_mod.PreQuantPlan;
+const PreQuantActivation = linear_mod.PreQuantActivation;
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -24,7 +34,6 @@ const ModelConfig = trunk.ModelConfig;
 const PleWeights = trunk.PleWeights;
 const SSMCacheEntry = trunk.SSMCacheEntry;
 const bf16Scalar = trunk.bf16Scalar;
-const getHcFusedKernel = qwen4_forward.getHcFusedKernel;
 const MAX_BATCH_ROWS = trunk.MAX_BATCH_ROWS;
 const ProfClock = trunk.ProfClock;
 const diagEnvOnCached = trunk.diagEnvOnCached;
@@ -37,7 +46,6 @@ const standinOnes = trunk.standinOnes;
 const standinRef = trunk.standinRef;
 const verifySharedHardware = trunk.verifySharedHardware;
 
-
 pub fn claimPleSpecCapture(entry: *SSMCacheEntry, n: usize, ctx_len: usize, capturing: bool) bool {
     if (capturing and ctx_len + n <= entry.spec_ple_tokens.len) {
         entry.spec_ple_len = @intCast(ctx_len + n);
@@ -47,59 +55,103 @@ pub fn claimPleSpecCapture(entry: *SSMCacheEntry, n: usize, ctx_len: usize, capt
     return false;
 }
 
+/// qwen4_exp: compile the four hyper-connection elementwise tails.
+pub fn compileQwen4Hc(self: *Trunk) void {
+    // The KLD loader calls this beside model_load.compileClosures: a Cooler load applies no MLX closure.
+    if (mlx.engine.isStream(self.s)) return;
+    const specs = .{
+        .{ &self.arch_state.qwen4.compiled_hc_silu, &hcSiluCallback, true },
+        .{ &self.arch_state.qwen4.compiled_hc_mix, &hcMixCallback, false },
+        .{ &self.arch_state.qwen4.compiled_hc_inj, &hcInjCallback, true },
+        .{ &self.arch_state.qwen4.compiled_hc_write, &hcWriteCallback, true },
+    };
+    var n: usize = 0;
+    inline for (specs) |sp| {
+        const raw = mlx.mlx_closure_new_func_payload(sp[1], @ptrCast(self), null);
+        var compiled = mlx.mlx_closure{ .ctx = null };
+        const rc = mlx.mlx_compile(&compiled, raw, sp[2]);
+        _ = mlx.mlx_closure_free(raw);
+        if (rc == 0 and compiled.ctx != null) {
+            sp[0].* = compiled;
+            n += 1;
+        }
+    }
+    if (n > 0) log.info("[qwen4] hyper-connection tails compiled ({d}/4 kernels)\n", .{n});
+}
+
 pub fn hcSiluCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const x = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const x = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(x);
     const y = self.silu(x) catch return -1;
-    return qwen4_forward.closureOut(res, y);
+    return qwen4_common.closureOut(res, y);
 }
 
 pub fn hcMixCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const up4 = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const up4 = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(up4);
-    const n4 = qwen4_forward.closureIn(input, 1) orelse return -1;
+    const n4 = qwen4_common.closureIn(input, 1) orelse return -1;
     defer _ = mlx.mlx_array_free(n4);
-    var mix = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mix);
-    if (mlx.mlx_sigmoid(&mix, up4, self.s) != 0) return -1;
-    var prod = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prod);
-    if (mlx.mlx_multiply(&prod, mix, n4, self.s) != 0) return -1;
-    var mixed = mlx.mlx_array_new();
-    if (mlx.mlx_mean_axis(&mixed, prod, 2, false, self.s) != 0) return -1;
-    return qwen4_forward.closureOut(res, mixed);
+    return qwen4_common.closureOut(res, hcMixChain(self, up4, n4) catch return -1);
 }
 
 pub fn hcInjCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const x = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const x = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(x);
-    var sig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sig);
-    if (mlx.mlx_sigmoid(&sig, x, self.s) != 0) return -1;
-    const two = scalarOf(2.0, mlx.mlx_array_dtype(x), self.s) catch return -1;
-    defer _ = mlx.mlx_array_free(two);
-    var g = mlx.mlx_array_new();
-    if (mlx.mlx_multiply(&g, sig, two, self.s) != 0) return -1;
-    return qwen4_forward.closureOut(res, g);
+    return qwen4_common.closureOut(res, hcInjChain(self, x) catch return -1);
 }
 
 pub fn hcWriteCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
     const self: *Trunk = @ptrCast(@alignCast(payload.?));
-    const stream4 = qwen4_forward.closureIn(input, 0) orelse return -1;
+    const stream4 = qwen4_common.closureIn(input, 0) orelse return -1;
     defer _ = mlx.mlx_array_free(stream4);
-    const out4 = qwen4_forward.closureIn(input, 1) orelse return -1;
+    const out4 = qwen4_common.closureIn(input, 1) orelse return -1;
     defer _ = mlx.mlx_array_free(out4);
-    const inj = qwen4_forward.closureIn(input, 2) orelse return -1;
+    const inj = qwen4_common.closureIn(input, 2) orelse return -1;
     defer _ = mlx.mlx_array_free(inj);
+    return qwen4_common.closureOut(res, hcWriteChain(self, stream4, out4, inj) catch return -1);
+}
+
+/// `mean(sigmoid(up4) * n4, axis 2)`: the mix closure's body and the forward's chain where it is not compiled.
+pub fn hcMixChain(self: *const Trunk, up4: mlx.mlx_array, n4: mlx.mlx_array) !mlx.mlx_array {
+    var mix = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mix);
+    try mlx.check(mlx.mlx_sigmoid(&mix, up4, self.s));
+    var prod = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prod);
+    try mlx.check(mlx.mlx_multiply(&prod, mix, n4, self.s));
+    var mixed = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(mixed);
+    try mlx.check(mlx.mlx_mean_axis(&mixed, prod, 2, false, self.s));
+    return mixed;
+}
+
+/// `2 * sigmoid(raw)` in raw's dtype: the inject closure's body and the forward's chain.
+pub fn hcInjChain(self: *const Trunk, raw: mlx.mlx_array) !mlx.mlx_array {
+    if (try mlx.engine.fusedChain(chains.twice_sigmoid, self.s, &.{raw})) |g| return g;
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, raw, self.s));
+    const two = try scalarOf(2.0, mlx.mlx_array_dtype(raw), self.s);
+    defer _ = mlx.mlx_array_free(two);
+    var g = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(g);
+    try mlx.check(mlx.mlx_multiply(&g, sig, two, self.s));
+    return g;
+}
+
+/// `stream4 + out4 * inj`: the write closure's body and the forward's chain.
+pub fn hcWriteChain(self: *const Trunk, stream4: mlx.mlx_array, out4: mlx.mlx_array, inj: mlx.mlx_array) !mlx.mlx_array {
+    if (try mlx.engine.fusedChain(chains.multiply_add, self.s, &.{ stream4, out4, inj })) |next| return next;
     var add4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(add4);
-    if (mlx.mlx_multiply(&add4, out4, inj, self.s) != 0) return -1;
+    try mlx.check(mlx.mlx_multiply(&add4, out4, inj, self.s));
     var next = mlx.mlx_array_new();
-    if (mlx.mlx_add(&next, stream4, add4, self.s) != 0) return -1;
-    return qwen4_forward.closureOut(res, next);
+    errdefer _ = mlx.mlx_array_free(next);
+    try mlx.check(mlx.mlx_add(&next, stream4, add4, self.s));
+    return next;
 }
 
 pub const HcRead = struct {
@@ -110,6 +162,224 @@ pub const HcRead = struct {
         if (self.inj.ctx != null) _ = mlx.mlx_array_free(self.inj);
     }
 };
+
+pub const HcReadPreQuant = struct {
+    qa: ?PreQuantActivation,
+    inj: mlx.mlx_array, // [B, S, hc, 1] (null-ctx on the mixer)
+
+    pub fn deinit(self: *@This()) void {
+        if (self.qa) |q| q.deinit();
+        self.qa = null;
+        if (self.inj.ctx != null) _ = mlx.mlx_array_free(self.inj);
+        self.inj = .{};
+    }
+
+    pub fn xqArray(self: *const @This()) mlx.mlx_array {
+        const q = self.qa orelse return .{};
+        return switch (q) {
+            .affine => |a| a.xq,
+            .fp8 => |f| f.xq,
+        };
+    }
+};
+
+/// Fused hyper-connection prefill mix -> symmetric `int8` (`GS in {32, 64, 128}`, `WITH_QSUM in {0, 1}`).
+/// Mirrors `hc_prefill_mix.metal`'s exact BF16 rounding (`sigtab[up] * normed`, sequential BF16 sum,
+/// multiply by `T(1/HC)`), quantizing directly to `(xq, xs)` with zero BF16 `[B, S, H]` materialization.
+pub const HC_MIX_INT8_HEADER: [:0]const u8 = affine_int8.QUANT_HEADER ++ fp8_int8.QUANT_HEADER;
+
+pub const HC_MIX_INT8_SOURCE: [:0]const u8 =
+    \\const int M = normed_shape[0] * normed_shape[1];
+    \\const int K = H;
+    \\const int RPAD = int(threads_per_grid.y);
+    \\const int KG = (GS == 128) ? (K >> 7) : ((GS == 64) ? (K >> 6) : (K >> 5));
+    \\const uint simd_lid = thread_index_in_simdgroup;
+    \\const int k = int(thread_position_in_grid.x) * 8;
+    \\const int row = int(thread_position_in_grid.y);
+    \\const bool valid = k < K;
+    \\vec<T, 8> v = vec<T, 8>(0);
+    \\if (valid && row < M) {
+    \\  const T inv_hc = T(1.0f / float(HC));
+    \\  const float inv_hc_f = float(inv_hc);
+    \\  for (int h = 0; h < HC; h++) {
+    \\    const int64_t off = (int64_t(row) * HC + h) * K + k;
+    \\    const vec<T, 8> uv = *(const device vec<T, 8>*)(up + off);
+    \\    const vec<T, 8> nv = *(const device vec<T, 8>*)(normed + off);
+    \\    #pragma clang loop unroll(full)
+    \\    for (short j = 0; j < 8; j++) {
+    \\      const T sig = sigtab[as_type<ushort>(uv[j])];
+    \\      const T product = T(float(sig) * float(nv[j]));
+    \\      v[j] = (h == 0) ? product : T(float(product) + float(v[j]));
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (short j = 0; j < 8; j++) {
+    \\    v[j] = T(float(v[j]) * inv_hc_f);
+    \\  }
+    \\}
+    \\if (WITH_QSUM != 0) {
+    \\  affine_int8_quantize_vec8<T>(v, valid, k, row, K, KG, GS, simd_lid, xq, xs);
+    \\} else {
+    \\  fp8_int8_quantize_vec8<T>(v, valid, k, row, 0, K, RPAD, KG, GS, simd_lid, xq, xs);
+    \\}
+;
+
+pub var hc_mix_int8_calls: u64 = 0;
+
+var hc_mix_int8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getHcMixInt8Kernel() !mlx.mlx_fast_metal_kernel {
+    if (hc_mix_int8_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "up", "normed", "sigtab" };
+    const output_names = [_][*:0]const u8{ "xq", "xs" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_qwen4_hc_mix_int8", in_vec, out_vec, HC_MIX_INT8_SOURCE, HC_MIX_INT8_HEADER, true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_mix_int8_kernel = kernel;
+    return kernel;
+}
+
+pub fn hcMixPreQuantEligible(batch: c_int, seq_len: c_int, hc: u32, hidden: u32, dt: mlx.mlx_dtype, plan: PreQuantPlan) bool {
+    if (plan == .none or dt != .bfloat16 or !nax_gate.verifyQmmNaxAvailable()) return false;
+    return batch >= 1 and seq_len >= 1 and hc >= 1 and hc <= 8 and hidden >= 128 and hidden <= 4096 and hidden % 128 == 0;
+}
+
+/// Fused `mean(sigmoid(up4) * n4, axis 2)` -> `PreQuantActivation` `(xq, xs)`.
+pub fn hcMixPreQuant(s: mlx.mlx_stream, up4: mlx.mlx_array, n4: mlx.mlx_array, batch: c_int, seq_len: c_int, plan: PreQuantPlan) !?PreQuantActivation {
+    if (plan == .none or !mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
+    if (up4.ctx == null or n4.ctx == null or mlx.mlx_array_dtype(up4) != .bfloat16 or mlx.mlx_array_dtype(n4) != .bfloat16) return null;
+    const shape4 = mlx.getShape(n4);
+    if (shape4.len != 4 or batch <= 0 or seq_len <= 0 or shape4[0] != batch or shape4[1] != seq_len) return null;
+    const hc = shape4[2];
+    const hidden = shape4[3];
+    if (hc < 1 or hc > 8 or hidden < 128 or hidden > 4096 or @mod(hidden, 128) != 0) return null;
+    const total_rows = std.math.mul(c_int, batch, seq_len) catch return null;
+    const count = std.math.mul(usize, @intCast(total_rows), @as(usize, @intCast(hc)) * @as(usize, @intCast(hidden))) catch return null;
+    if (mlx.mlx_array_size(up4) != count or mlx.mlx_array_size(n4) != count) return null;
+
+    const gs: u32 = switch (plan) {
+        .none => return null,
+        .affine_g64 => 64,
+        .affine_g128, .fp8_block_g128 => 128,
+        .mxfp8_g32 => 32,
+    };
+    const gs_c: c_int = @intCast(gs);
+    const with_qsum = plan == .affine_g64 or plan == .affine_g128;
+    const kg: c_int = @divExact(hidden, gs_c);
+    const rpad: c_int = std.math.cast(c_int, @divTrunc(@as(i64, total_rows) + 63, 64) * 64) orelse return null;
+    const tx: c_int = std.math.cast(c_int, @divTrunc(@as(i64, @divExact(hidden, 8)) + 31, 32) * 32) orelse return null;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    if (with_qsum) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, hidden }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * kg }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, hidden }, 3, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, rpad, kg }, 3, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tx, rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(tx, 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ints = .{
+        .{ "HC", hc },
+        .{ "H", hidden },
+        .{ "GS", gs_c },
+        .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
+    };
+    inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+
+    const kernel = try getHcMixInt8Kernel();
+    const ins = mlx.mlx_vector_array_new_data(&.{ up4, n4, try hc_prefill.sigmoidTable(s) }, 3);
+    defer _ = mlx.mlx_vector_array_free(ins);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kernel, ins, cfg, s));
+    if (mlx.mlx_vector_array_size(outs) != 2) return error.MetalKernelBadOutputCount;
+    var xq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xq);
+    var xs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_vector_array_get(&xq, outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&xs, outs, 1));
+    hc_mix_int8_calls +%= 1;
+    return if (with_qsum)
+        .{ .affine = .{ .xq = xq, .xs = xs, .rows = total_rows, .k = hidden, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } }
+    else
+        .{ .fp8 = .{ .xq = xq, .xs = xs, .batch = 1, .rows = total_rows, .k = hidden, .rpad = rpad, .dtype = .bfloat16, .group_size = gs } };
+}
+
+fn hcReadNormedPreQuant(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, raw_inject: ?mlx.mlx_array, plan: PreQuantPlan) !HcReadPreQuant {
+    const hc: c_int = @intCast(self.config.hc_count);
+    const hidden: c_int = @intCast(self.config.hidden_size);
+    const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
+    var n_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(n_flat);
+    try mlx.check(mlx.mlx_reshape(&n_flat, n4, &flat_shape, 3, self.s));
+
+    const qa = blk_qa: {
+        const down = try self.qmatmul(n_flat, &w.down);
+        defer _ = mlx.mlx_array_free(down);
+        const act = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
+        defer _ = mlx.mlx_array_free(act);
+        const up = try self.qmatmul(act, &w.up);
+        defer _ = mlx.mlx_array_free(up);
+        const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
+        break :blk_qa (try hcMixPreQuant(self.s, up4, n4, batch, seq_len, plan)) orelse return error.PreQuantApplyFailed;
+    };
+    errdefer qa.deinit();
+
+    var inj = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(inj);
+    if (w.inject != .absent) {
+        const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, &w.inject);
+        defer _ = mlx.mlx_array_free(raw);
+        const g = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse try hcInjChain(self, raw);
+        defer _ = mlx.mlx_array_free(g);
+        const inj_shape = [_]c_int{ batch, seq_len, hc, 1 };
+        try mlx.check(mlx.mlx_reshape(&inj, g, &inj_shape, 4, self.s));
+    }
+    return .{ .qa = qa, .inj = inj };
+}
+
+/// Prefill `hcReadPending` emitting `PreQuantActivation` directly via `sushi_qwen4_hc_mix_int8`,
+/// bypassing `[B, S, hidden]` BF16 `mixed` materialization. Returns `null` without mutating `h`
+/// or `pending` when ineligible.
+pub fn hcReadPendingPreQuant(self: *Trunk, h: *mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, pending: *?HcPending, plan: PreQuantPlan) !?HcReadPreQuant {
+    if (!mlx.streamIsGpu(self.s) or w.norm_w.ctx == null or mlx.mlx_array_dtype(w.norm_w) != .bfloat16 or
+        !hcMixPreQuantEligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, mlx.mlx_array_dtype(h.*), plan))
+    {
+        return null;
+    }
+    if (self.scalars.rms_eps_arr.ctx != null and hc_prefill.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(h.*))) {
+        const pend_in: ?hc_prefill.Pending = if (pending.*) |p| .{ .out = p.out, .inj = p.inj } else null;
+        if (try hc_prefill.norm(self.s, h.*, w.norm_w, w.inject_flat, self.scalars.rms_eps_arr, batch, seq_len, pend_in)) |n| {
+            defer n.deinit();
+            if (pending.*) |*pd| {
+                const next_stream = try standinRef(n.stream);
+                pd.deinit();
+                pending.* = null;
+                _ = mlx.mlx_array_free(h.*);
+                h.* = next_stream;
+            }
+            return try hcReadNormedPreQuant(self, n.normalized, w, batch, seq_len, n.raw_inject, plan);
+        }
+    }
+    if (pending.*) |*pd| {
+        defer pending.* = null;
+        defer pd.deinit();
+        h.* = try hcWrite(self, h.*, pd.out, pd.inj, batch, seq_len);
+    }
+    const n4 = try hcGroupNorm(self, h.*, w.norm_w, batch, seq_len);
+    defer _ = mlx.mlx_array_free(n4);
+    return try hcReadNormedPreQuant(self, n4, w, batch, seq_len, null, plan);
+}
 
 /// `hcRead` that first applies a deferred write (`*pending`, consumed):
 /// fused when the N kernel takes it, else the chain's hcWrite. `h` is
@@ -149,8 +419,8 @@ pub fn fusedQuant(self: *const Trunk, w: *const HcWeights) ?trunk.QuantParams {
         // A read built by hand solves its banks per call.
         const hc: u32 = @intCast(self.config.hc_count);
         break :probe .{
-            self.quantParamsHinted(w.down_w, w.down_s, hc * @as(u32, @intCast(self.config.hidden_size))),
-            self.quantParamsFor(w.up_w, w.up_s),
+            self.quantParamsHinted(w.down_w, w.down_s, hc * @as(u32, @intCast(self.config.hidden_size))) catch return null,
+            self.quantParamsFor(w.up_w, w.up_s) catch return null,
         };
     };
     if (dqp.bits != uqp.bits or dqp.group_size != uqp.group_size or dqp.mode != .affine or uqp.mode != .affine) return null;
@@ -167,18 +437,18 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
     const hidden: c_int = @intCast(self.config.hidden_size);
     const hp = @import("../hc_prefill.zig");
     if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
-        if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
+        if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.scalars.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
             defer n.deinit();
             var read = try hcReadNormed(self, n.normalized, w, batch, seq_len, n.raw_inject);
             errdefer read.deinit();
             return .{ .stream = try standinRef(n.stream), .mixed = read.mixed, .inj = read.inj };
         }
     }
-    if (trunk.linear_tap != null or batch * seq_len > HC_FUSED_MAX_ROWS or w.down_s.ctx == null or w.up_s.ctx == null or (w.inject_w.ctx != null and w.inject_flat.ctx == null)) return null;
+    if (trunk.linear_tap != null or batch * seq_len > hcFusedMaxRows(self.s) or w.down_s.ctx == null or w.up_s.ctx == null or (w.inject != .absent and w.inject_flat.ctx == null)) return null;
     const dqp = fusedQuant(self, w) orelse return null;
-    if (self.verifyFeatureEnabled(.hc_graph, qwen4_forward.mtp_verify_hc_prepared_active, batch, seq_len) and batch == 1 and hc == 4 and hidden == 2560 and dqp.bits == 8 and dqp.group_size == 64) {
+    if (self.verifyFeatureEnabled(.hc_graph, qwen4_common.mtp_verify_hc_prepared_active, batch, seq_len) and batch == 1 and hc == 4 and hidden == 2560 and dqp.bits == 8 and dqp.group_size == 64) {
         if (try hcReadPrepared(self.s, stream, w.*, seq_len, self.config.rms_norm_eps, pend)) |result| {
-            qwen4_forward.mtp_verify_hc_prepared_calls +%= 1;
+            qwen4_common.mtp_verify_hc_prepared_calls +%= 1;
             const Once = struct {
                 var logged = false;
             };
@@ -199,7 +469,7 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
     var with_ple = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(with_ple);
     if (comptime @import("builtin").is_test) {
-        if (qwen4_forward.verify_fault_after_ple_row == index) mlx.fault.arm(1);
+        if (qwen4_common.verify_fault_after_ple_row == index) mlx.fault.arm(1);
     }
     try mlx.check(mlx.mlx_add(&with_ple, row.h, add, self.s));
     _ = mlx.mlx_array_free(row.h);
@@ -207,11 +477,11 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
 }
 
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
-    if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or self.config.hidden_size != 2560 or rows.len < 2 or rows.len > 8) return null;
+    if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or self.config.hidden_size != 2560 or rows.len < 2 or rows.len > @as(usize, @intCast(hcFusedMaxRows(self.s)))) return null;
     const width = rows[0].seq;
     const has_pending = rows[0].pending != null;
-    var inputs: [8]mlx.mlx_array = undefined;
-    var pending: [8]HcPending = undefined;
+    var inputs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
+    var pending: [@intCast(HC_FUSED_MAX_ROWS)]HcPending = undefined;
     for (rows, 0..) |row, i| {
         if (row.seq != width or (row.pending != null) != has_pending) return null;
         inputs[i] = row.h;
@@ -250,7 +520,7 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
 pub fn hcWriteOrDefer(self: *Trunk, h: *mlx.mlx_array, out: mlx.mlx_array, inj: mlx.mlx_array, batch: c_int, seq_len: c_int, inject_flat: mlx.mlx_array, pending: *?HcPending) !void {
     std.debug.assert(pending.* == null);
     const prefill = @import("../hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, inject_flat, mlx.mlx_array_dtype(h.*)) and mlx.mlx_array_dtype(inj) == .bfloat16;
-    if ((prefill or (batch * seq_len <= HC_FUSED_MAX_ROWS)) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
+    if ((prefill or (batch * seq_len <= hcFusedMaxRows(self.s))) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
         var pd: HcPending = undefined;
         pd.out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(pd.out);
@@ -284,8 +554,9 @@ pub fn hcGroupNorm(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, batch: c_in
     try mlx.check(mlx.mlx_reshape(&x4, x, &shape4, 4, self.s));
     var n4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n4);
-    try mlx.check(mlx.mlx_fast_rms_norm(&n4, x4, self.ones_hidden.?, self.config.rms_norm_eps, self.s));
+    try mlx.check(mlx.mlx_fast_rms_norm(&n4, x4, self.arch_state.qwen4.ones_hidden.?, self.config.rms_norm_eps, self.s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_multiply(&out, n4, w, self.s));
     return out;
 }
@@ -313,7 +584,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     // down/inject carry the reference's `/hc` in their weights (load-time fold).
     const down = try self.qmatmul(n_flat, &w.down);
     defer _ = mlx.mlx_array_free(down);
-    const act = (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
+    const act = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_silu, &.{down})) orelse try self.silu(down);
     defer _ = mlx.mlx_array_free(act);
     const up = try self.qmatmul(act, &w.up);
     defer _ = mlx.mlx_array_free(up);
@@ -325,34 +596,19 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     const prefill_mix = if (@import("../hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) try @import("../hc_prefill.zig").mix(self.s, up4, n4, batch, seq_len) else null;
     if (prefill_mix) |m| {
         mixed = m;
-    } else if (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_mix, &.{ up4, n4 })) |m| {
+    } else if (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_mix, &.{ up4, n4 })) |m| {
         mixed = m;
     } else {
-        var mix = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mix);
-        try mlx.check(mlx.mlx_sigmoid(&mix, up4, self.s));
-        var prod = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prod);
-        try mlx.check(mlx.mlx_multiply(&prod, mix, n4, self.s));
-        mixed = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_mean_axis(&mixed, prod, 2, false, self.s));
+        mixed = try hcMixChain(self, up4, n4);
     }
     errdefer _ = mlx.mlx_array_free(mixed);
 
     var inj = mlx.mlx_array_new();
-    if (w.inject_w.ctx != null) {
+    errdefer _ = mlx.mlx_array_free(inj);
+    if (w.inject != .absent) {
         const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, &w.inject);
         defer _ = mlx.mlx_array_free(raw);
-        const g = (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse blk: {
-            var sig = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sig);
-            try mlx.check(mlx.mlx_sigmoid(&sig, raw, self.s));
-            const two = try scalarOf(2.0, mlx.mlx_array_dtype(raw), self.s);
-            defer _ = mlx.mlx_array_free(two);
-            var g2 = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_multiply(&g2, sig, two, self.s));
-            break :blk g2;
-        };
+        const g = (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse try hcInjChain(self, raw);
         defer _ = mlx.mlx_array_free(g);
         const inj_shape = [_]c_int{ batch, seq_len, hc, 1 };
         try mlx.check(mlx.mlx_reshape(&inj, g, &inj_shape, 4, self.s));
@@ -362,6 +618,13 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
 
 /// Apply control vector projection on the 4 HC residual streams:
 /// For layer L in [4, 44]: h_proj = h - (h @ d_col) * d_row
+pub fn applyControlVector(self: *Trunk, h: *mlx.mlx_array, layer_idx: usize, batch: c_int, seq_len: c_int, pending: *?HcPending) !void {
+    const model = self.arch_state.qwen4.model orelse return;
+    if (model.control_vectors == null or layer_idx < 4 or layer_idx > 44) return;
+    try hcFlush(self, h, batch, seq_len, pending);
+    h.* = try projectControlVector(self, h.*, layer_idx, batch, seq_len);
+}
+
 pub fn projectControlVector(self: *Trunk, stream: mlx.mlx_array, layer_idx: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
     const q4 = self.arch_state.qwen4.model orelse return stream;
     const cvs = q4.control_vectors orelse return stream;
@@ -418,14 +681,10 @@ pub fn hcWrite(self: *Trunk, stream: mlx.mlx_array, out: mlx.mlx_array, inj: mlx
     defer _ = mlx.mlx_array_free(stream4);
     try mlx.check(mlx.mlx_reshape(&stream4, stream, &shape4, 4, self.s));
     var next4: mlx.mlx_array = undefined;
-    if (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_write, &.{ stream4, out4, inj })) |n| {
+    if (try qwen4_common.applyClosure(self.arch_state.qwen4.compiled_hc_write, &.{ stream4, out4, inj })) |n| {
         next4 = n;
     } else {
-        var add4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(add4);
-        try mlx.check(mlx.mlx_multiply(&add4, out4, inj, self.s));
-        next4 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_add(&next4, stream4, add4, self.s));
+        next4 = try hcWriteChain(self, stream4, out4, inj);
     }
     defer _ = mlx.mlx_array_free(next4);
     var next = mlx.mlx_array_new();
@@ -463,10 +722,11 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
         }
         break :blk pleClaimSpecCapture(self, entry, n);
     };
-    if (ctx.lazy_ids and pleDeferrable(&self.config, n)) {
+    // The engine of our own runs each op as it is built: a leaf filled after the build would already have been read.
+    if (ctx.lazy_ids and !mlx.engine.isStream(self.s) and pleDeferrable(&self.config, n)) {
         if (ctx.arch_ctx.qwen4.ple_pending != null) return error.PlePendingAlreadySet;
         @memset(pk, 0);
-        const emb = mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);
+        const emb = try mlx.newData(pk.ptr, &shape, .bfloat16);
         errdefer _ = mlx.mlx_array_free(emb);
         var emb_ref = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(emb_ref);
@@ -478,7 +738,7 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
         return emb;
     }
     try pleGatherBf16(self, ctx, token_ids, entry, layer, seq_len, pk, capture);
-    return mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);
+    return try mlx.newData(pk.ptr, &shape, .bfloat16);
 }
 
 /// A build that reads its routing back on the HOST cannot carry a deferred
@@ -512,34 +772,15 @@ pub fn plePreEval(self: *Trunk, ctx: *ForwardCtx) !void {
 
 /// Qwen4ExpTextPLELayer.forward → the `[B,S,hc*hidden]` addend. Batched
 /// decode hands in the MERGED conv window as `entry.aux_state`.
-pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
-    const cfg = &self.config;
-    const hc: c_int = @intCast(cfg.hc_count);
-    const hidden: c_int = @intCast(cfg.hidden_size);
-    const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
-    defer _ = mlx.mlx_array_free(emb);
-    if (qwen4_forward.qwen4_trace) |tr| qwen4_forward.Qwen4Trace.set(&tr.ple_emb, emb);
-
-    const key_raw = try self.qmatmul(emb, &pw.key);
-    defer _ = mlx.mlx_array_free(key_raw);
-    const key4 = try hcGroupNorm(self, key_raw, pw.norm_key, batch, seq_len);
-    defer _ = mlx.mlx_array_free(key4);
-    const value = try self.qmatmul(emb, &pw.value);
-    defer _ = mlx.mlx_array_free(value);
-    const query4 = try hcGroupNorm(self, stream, pw.norm_query, batch, seq_len);
-    defer _ = mlx.mlx_array_free(query4);
-
-    var kq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kq);
-    try mlx.check(mlx.mlx_multiply(&kq, key4, query4, self.s));
-    var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
-    try mlx.check(mlx.mlx_sum_axis(&gate, kq, -1, true, self.s)); // [B,S,hc,1]
+/// The PLE gate, `sigmoid(sqrt(max(|g / sqrt(hidden)|, 1e-6)) * sign(g / sqrt(hidden)))` over `gate` `[B,S,hc,1]`,
+/// each step rounded to the activation dtype as its op rounds. On the engine it is one kernel of the same bytes.
+pub fn pleGate(self: *Trunk, gate: mlx.mlx_array, hidden: c_int) !mlx.mlx_array {
     // Scalars in the activation dtype: an f32 scalar promotes the gate
     // and, through the value product, the whole residual stream.
     const gate_dt = mlx.mlx_array_dtype(gate);
     const inv_sqrt_h = try scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), gate_dt, self.s);
     defer _ = mlx.mlx_array_free(inv_sqrt_h);
+    if (try mlx.engine.fusedChain(mlx.engine.chains.ple_gate, self.s, &.{ gate, inv_sqrt_h })) |g| return g;
     var gate_sc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sc);
     try mlx.check(mlx.mlx_multiply(&gate_sc, gate, inv_sqrt_h, self.s));
@@ -562,70 +803,155 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     defer _ = mlx.mlx_array_free(g_signed);
     try mlx.check(mlx.mlx_multiply(&g_signed, g_sqrt, g_sign, self.s));
     var g_sig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sig);
+    errdefer _ = mlx.mlx_array_free(g_sig);
     try mlx.check(mlx.mlx_sigmoid(&g_sig, g_signed, self.s));
+    return g_sig;
+}
 
-    const v_shape = [_]c_int{ batch, seq_len, 1, hidden };
-    var value4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(value4);
-    try mlx.check(mlx.mlx_reshape(&value4, value, &v_shape, 4, self.s));
-    var gv4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv4);
-    try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
+pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+    const cfg = &self.config;
+    const hc: c_int = @intCast(cfg.hc_count);
+    const hidden: c_int = @intCast(cfg.hidden_size);
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
-    var gv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv);
-    try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, self.s));
-    const gvn4 = try hcGroupNorm(self, gv, pw.norm_conv, batch, seq_len);
-    defer _ = mlx.mlx_array_free(gvn4);
-    var gvn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gvn);
-    try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
 
-    // Dilated depthwise causal conv over [state | gvn].
-    const dilation: c_int = @intCast(cfg.ngram_size);
-    const state_len: c_int = (@as(c_int, @intCast(cfg.ple_conv_kernel)) - 1) * dilation;
-    var prev_state = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prev_state);
-    if (entry.aux_state.ctx != null) {
-        try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
-    } else {
-        const zshape = [_]c_int{ batch, state_len, hc * hidden };
-        try mlx.check(mlx.mlx_zeros(&prev_state, &zshape, 3, .bfloat16, self.s));
-    }
-    const parts = [_]mlx.mlx_array{ prev_state, gvn };
-    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var cat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cat);
-    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, self.s));
-    var conv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conv);
-    try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
-    const conv_act = try self.silu(conv);
+    // Scope each wide `[B, S, hc*H]` stage tightly so dead 80 MB intermediates release before the next stage allocates.
+    const gv = blk_gv: {
+        const value = blk_val: {
+            const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
+            defer _ = mlx.mlx_array_free(emb);
+            if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
+
+            const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
+            var key_raw: mlx.mlx_array = undefined;
+            var v: mlx.mlx_array = undefined;
+            if (total_rows >= @min(affine_int8.MIN_M, @min(fp8_int8.block_min_m, fp8_int8.mxfp8_min_m))) {
+                var kv_pair: [2]mlx.mlx_array = undefined;
+                try self.qmatmulShared(emb, &.{ &pw.key, &pw.value }, &kv_pair);
+                key_raw = kv_pair[0];
+                v = kv_pair[1];
+            } else {
+                key_raw = try self.qmatmul(emb, &pw.key);
+                errdefer _ = mlx.mlx_array_free(key_raw);
+                v = try self.qmatmul(emb, &pw.value);
+            }
+            break :blk_val .{ .key_raw = key_raw, .value = v };
+        };
+        defer _ = mlx.mlx_array_free(value.value);
+
+        const g_sig = blk_gate: {
+            var key_raw = value.key_raw;
+            defer if (key_raw.ctx != null) {
+                _ = mlx.mlx_array_free(key_raw);
+            };
+            const gate = blk_kq: {
+                const key4 = try hcGroupNorm(self, key_raw, pw.norm_key, batch, seq_len);
+                _ = mlx.mlx_array_free(key_raw);
+                key_raw = .{ .ctx = null };
+                defer _ = mlx.mlx_array_free(key4);
+                const query4 = try hcGroupNorm(self, stream, pw.norm_query, batch, seq_len);
+                defer _ = mlx.mlx_array_free(query4);
+                var kq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(kq);
+                try mlx.check(mlx.mlx_multiply(&kq, key4, query4, self.s));
+                var g = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(g);
+                try mlx.check(mlx.mlx_sum_axis(&g, kq, -1, true, self.s)); // [B,S,hc,1]
+                break :blk_kq g;
+            };
+            defer _ = mlx.mlx_array_free(gate);
+            break :blk_gate try pleGate(self, gate, hidden);
+        };
+        defer _ = mlx.mlx_array_free(g_sig);
+
+        const v_shape = [_]c_int{ batch, seq_len, 1, hidden };
+        var value4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(value4);
+        try mlx.check(mlx.mlx_reshape(&value4, value.value, &v_shape, 4, self.s));
+        var gv4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gv4);
+        try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, gv4, &flat_shape, 3, self.s));
+        break :blk_gv flat;
+    };
+    defer _ = mlx.mlx_array_free(gv);
+
+    const conv_act = blk_act: {
+        const conv = blk_conv: {
+            // Dilated depthwise causal conv over [state | gvn].
+            const dilation: c_int = @intCast(cfg.ngram_size);
+            const state_len: c_int = (@as(c_int, @intCast(cfg.ple_conv_kernel)) - 1) * dilation;
+            const cat = blk_cat: {
+                const gvn = blk_gvn: {
+                    const gvn4 = try hcGroupNorm(self, gv, pw.norm_conv, batch, seq_len);
+                    defer _ = mlx.mlx_array_free(gvn4);
+                    var g = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(g);
+                    try mlx.check(mlx.mlx_reshape(&g, gvn4, &flat_shape, 3, self.s));
+                    break :blk_gvn g;
+                };
+                defer _ = mlx.mlx_array_free(gvn);
+                var prev_state = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(prev_state);
+                if (entry.aux_state.ctx != null) {
+                    try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
+                } else {
+                    const zshape = [_]c_int{ batch, state_len, hc * hidden };
+                    try mlx.check(mlx.mlx_zeros(&prev_state, &zshape, 3, .bfloat16, self.s));
+                }
+                const parts = [_]mlx.mlx_array{ prev_state, gvn };
+                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                var c = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(c);
+                try mlx.check(mlx.mlx_concatenate_axis(&c, vec, 1, self.s));
+                break :blk_cat c;
+            };
+            defer _ = mlx.mlx_array_free(cat);
+            var c_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(c_out);
+            try mlx.check(mlx.mlx_conv1d(&c_out, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+            // New state = the last state_len rows of the concat (materialized —
+            // a view outliving `cat` pins the whole buffer).
+            {
+                const total: c_int = state_len + seq_len;
+                const start = [_]c_int{ 0, total - state_len, 0 };
+                const stop = [_]c_int{ batch, total, hc * hidden };
+                const strides = [_]c_int{ 1, 1, 1 };
+                var view = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(view);
+                try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
+                if (entry.ple_fixed[0] != null) {
+                    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+                    entry.aux_state = .{ .ctx = null };
+                    entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
+                } else {
+                    const owned = try materializedOwnedCopy(self.s, view);
+                    ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
+                    entry.aux_state = owned;
+                }
+            }
+            if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
+                if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
+                entry.spec_ple_input = .{ .ctx = null };
+                if (entry.spec_ple_fixed != null) {
+                    entry.spec_ple_input = try fixed_ring.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
+                } else {
+                    entry.spec_ple_input = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+                }
+            }
+            break :blk_conv c_out;
+        };
+        defer _ = mlx.mlx_array_free(conv);
+        break :blk_act try self.silu(conv);
+    };
     defer _ = mlx.mlx_array_free(conv_act);
-    // New state = the last state_len rows of the concat (materialized —
-    // a view outliving `cat` pins the whole buffer).
-    {
-        const total: c_int = state_len + seq_len;
-        const start = [_]c_int{ 0, total - state_len, 0 };
-        const stop = [_]c_int{ batch, total, hc * hidden };
-        const strides = [_]c_int{ 1, 1, 1 };
-        var view = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
-        const owned = try materializedOwnedCopy(self.s, view);
-        ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
-        entry.aux_state = owned;
-    }
-    if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
-        if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
-        entry.spec_ple_input = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
-    }
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_add(&out, gv, conv_act, self.s));
-    if (qwen4_forward.qwen4_trace) |tr| qwen4_forward.Qwen4Trace.set(&tr.ple_out, out);
+    if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_out, out);
     return out;
 }
 
@@ -666,7 +992,11 @@ pub const HC_FUSED_N_SOURCE =
     \\uint h = threadgroup_position_in_grid.x;
     \\uint row = threadgroup_position_in_grid.y;
     \\threadgroup float tgs[8];
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup float tgi[64];
+    \\#else
     \\threadgroup float tgi[8 * HC];
+    \\#endif
     \\const int base = int(h) * H;
     \\const int PER = H / 256;
     \\// Rows (batch*seq) are independent: every per-row buffer is offset here once.
@@ -675,7 +1005,11 @@ pub const HC_FUSED_N_SOURCE =
     \\device T* xs = xs_out + (WR ? (size_t)row * (size_t)(HC * H) : 0);
     \\device float* ipart = ipart_out + (size_t)row * (size_t)(HC * HC);
     \\const device T* wo = wo_in + (size_t)row * (size_t)H;
+    \\#ifdef SUSHI_METALLIB
+    \\float xv[16];
+    \\#else
     \\float xv[PER];
+    \\#endif
     \\if (WR) {
     \\  // Pending hcWrite: stream' = T(stream + T(out * inj)), the chain's two roundings.
     \\  // (`wi_in` can be < 8 elements and land in `constant`: no pointer rebind.)
@@ -697,7 +1031,11 @@ pub const HC_FUSED_N_SOURCE =
     \\float t = 0.0f;
     \\for (int g = 0; g < 8; ++g) t += tgs[g];
     \\float rsh = rsqrt(t / float(H) + eps[0]);
+    \\#ifdef SUSHI_METALLIB
+    \\float ip[8];
+    \\#else
     \\float ip[HC];
+    \\#endif
     \\for (int c = 0; c < HC; ++c) ip[c] = 0.0f;
     \\for (int i = 0; i < PER; ++i) {
     \\  int k = base + int(tid) + 256 * i;
@@ -737,27 +1075,40 @@ pub const HC_FUSED_D_SOURCE =
     \\  size_t wbase = (size_t)n * (size_t)K_by_p;
     \\  size_t gbase = (size_t)n * (size_t)K_by_gs;
     \\  int p0 = int(sg) * SLICE + int(lane);
+    \\  #ifdef SUSHI_METALLIB
+    \\  uint32_t pw[16];
+    \\  #else
     \\  uint32_t pw[ITERS];
+    \\  #endif
     \\  for (int i = 0; i < ITERS; ++i) pw[i] = dw_q[wbase + (size_t)(p0 + 32 * i)];
     \\  float a0[ROWS], a1[ROWS], a2[ROWS], a3[ROWS];
+    \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < ROWS; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; a2[r] = 0.0f; a3[r] = 0.0f; }
     \\  for (int i = 0; i < ITERS; ++i) {
-    \\    int k_base = (p0 + 32 * i) * VPW;
-    \\    int gi = k_base / GS;
-    \\    float sj = float(dw_s[gbase + (size_t)gi]);
-    \\    float bj = float(dw_b[gbase + (size_t)gi]);
+    \\    const int k_base = (p0 + 32 * i) * VPW;
+    \\    const int gi = k_base / GS;
+    \\    const float sj = float(dw_s[gbase + (size_t)gi]);
+    \\    const float bj = float(dw_b[gbase + (size_t)gi]);
+    \\    const uint32_t word = pw[i];
     \\    for (int ki = 0; ki < VPW; ki += 4) {
-    \\      int k = k_base + ki;
-    \\      uint32_t q = pw[i] >> (ki * BITS);
+    \\      const int k = k_base + ki;
+    \\      const uint32_t q = word >> (ki * BITS);
+    \\      const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\      const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\      const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\      const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
+    \\      #pragma clang loop unroll(full)
     \\      for (int r = 0; r < ROWS; ++r) {
     \\        const device T* xn = xn_in + (size_t)min(row0 + uint(r), uint(NROWS - 1)) * (size_t)K;
-    \\        a0[r] += float(xn[k + 0]) * (float((q >> (0 * BITS)) & mask) * sj + bj);
-    \\        a1[r] += float(xn[k + 1]) * (float((q >> (1 * BITS)) & mask) * sj + bj);
-    \\        a2[r] += float(xn[k + 2]) * (float((q >> (2 * BITS)) & mask) * sj + bj);
-    \\        a3[r] += float(xn[k + 3]) * (float((q >> (3 * BITS)) & mask) * sj + bj);
+    \\        const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(xn + k);
+    \\        a0[r] += float(xv.x) * w0;
+    \\        a1[r] += float(xv.y) * w1;
+    \\        a2[r] += float(xv.z) * w2;
+    \\        a3[r] += float(xv.w) * w3;
     \\      }
     \\    }
     \\  }
+    \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < ROWS; ++r) {
     \\    float acc = simd_sum((a0[r] + a1[r]) + (a2[r] + a3[r]));
     \\    if (lane == 0) part[r * 8 + int(sg)] = acc;
@@ -794,50 +1145,151 @@ pub const HC_FUSED_U_SOURCE =
     \\const int RIT = (R_by_p + 31) / 32;
     \\uint mask = (1u << BITS) - 1u;
     \\float sum[ROWS];
+    \\#pragma clang loop unroll(full)
     \\for (int r = 0; r < ROWS; ++r) sum[r] = 0.0f;
     \\for (int h = 0; h < HC; ++h) {
     \\  size_t row = (size_t)h * (size_t)H + (size_t)j;
     \\  size_t wbase = row * (size_t)R_by_p;
     \\  size_t gbase = row * (size_t)R_by_gs;
     \\  float a0[ROWS], a1[ROWS], a2[ROWS], a3[ROWS];
+    \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < ROWS; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; a2[r] = 0.0f; a3[r] = 0.0f; }
-    \\  for (int i = 0; i < RIT; ++i) {
-    \\    int pack = int(lane) + 32 * i;
-    \\    if (pack < R_by_p) {
-    \\      uint32_t pw = uw_q[wbase + (size_t)pack];
-    \\      int k_base = pack * VPW;
-    \\      int gi = k_base / GS;
-    \\      float sj = float(uw_s[gbase + (size_t)gi]);
-    \\      float bj = float(uw_b[gbase + (size_t)gi]);
-    \\      for (int ki = 0; ki < VPW; ki += 4) {
-    \\        int k = k_base + ki;
-    \\        uint32_t q = pw >> (ki * BITS);
-    \\        for (int r = 0; r < ROWS; ++r) {
-    \\          const device T* act = act_in + (size_t)min(row0 + uint(r), uint(NROWS - 1)) * (size_t)R;
-    \\          a0[r] += float(act[k + 0]) * (float((q >> (0 * BITS)) & mask) * sj + bj);
-    \\          a1[r] += float(act[k + 1]) * (float((q >> (1 * BITS)) & mask) * sj + bj);
-    \\          a2[r] += float(act[k + 2]) * (float((q >> (2 * BITS)) & mask) * sj + bj);
-    \\          a3[r] += float(act[k + 3]) * (float((q >> (3 * BITS)) & mask) * sj + bj);
+    \\  if (RIT <= 4) {
+    \\    // Preload all weight words and group scale/bias for this stream up front
+    \\    // (full MLP across RIT), then hoist weight dequantization across ROWS.
+    \\    uint32_t pw_buf[4];
+    \\    T sj_buf[4], bj_buf[4];
+    \\    for (int i = 0; i < RIT; ++i) {
+    \\      int pack = int(lane) + 32 * i;
+    \\      if (pack < R_by_p) {
+    \\        pw_buf[i] = uw_q[wbase + (size_t)pack];
+    \\        int gi = (pack * VPW) / GS;
+    \\        sj_buf[i] = uw_s[gbase + (size_t)gi];
+    \\        bj_buf[i] = uw_b[gbase + (size_t)gi];
+    \\      }
+    \\    }
+    \\    for (int i = 0; i < RIT; ++i) {
+    \\      int pack = int(lane) + 32 * i;
+    \\      if (pack < R_by_p) {
+    \\        const uint32_t pw = pw_buf[i];
+    \\        const float sj = float(sj_buf[i]);
+    \\        const float bj = float(bj_buf[i]);
+    \\        const int k_base = pack * VPW;
+    \\        for (int ki = 0; ki < VPW; ki += 4) {
+    \\          const int k = k_base + ki;
+    \\          const uint32_t q = pw >> (ki * BITS);
+    \\          const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\          const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\          const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\          const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int r = 0; r < ROWS; ++r) {
+    \\            const uint rr = (ROWS == 1) ? row0 : min(row0 + uint(r), uint(NROWS - 1));
+    \\            const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(act_in + (size_t)rr * (size_t)R + (size_t)k);
+    \\            a0[r] += float(xv.x) * w0;
+    \\            a1[r] += float(xv.y) * w1;
+    \\            a2[r] += float(xv.z) * w2;
+    \\            a3[r] += float(xv.w) * w3;
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  } else {
+    \\    for (int i = 0; i < RIT; ++i) {
+    \\      int pack = int(lane) + 32 * i;
+    \\      if (pack < R_by_p) {
+    \\        uint32_t pw = uw_q[wbase + (size_t)pack];
+    \\        int k_base = pack * VPW;
+    \\        int gi = k_base / GS;
+    \\        float sj = float(uw_s[gbase + (size_t)gi]);
+    \\        float bj = float(uw_b[gbase + (size_t)gi]);
+    \\        for (int ki = 0; ki < VPW; ki += 4) {
+    \\          int k = k_base + ki;
+    \\          uint32_t q = pw >> (ki * BITS);
+    \\          const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\          const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\          const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\          const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int r = 0; r < ROWS; ++r) {
+    \\            const uint rr = (ROWS == 1) ? row0 : min(row0 + uint(r), uint(NROWS - 1));
+    \\            const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(act_in + (size_t)rr * (size_t)R + (size_t)k);
+    \\            a0[r] += float(xv.x) * w0;
+    \\            a1[r] += float(xv.y) * w1;
+    \\            a2[r] += float(xv.z) * w2;
+    \\            a3[r] += float(xv.w) * w3;
+    \\          }
     \\        }
     \\      }
     \\    }
     \\  }
+    \\  // Keep sum[r] simdgroup-uniform (no lane==0 guard here) so it stays in uniform
+    \\  // scalar registers rather than consuming ROWS vector registers across HC.
+    \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < ROWS; ++r) {
-    \\    const device T* xn = xn_in + (size_t)min(row0 + uint(r), uint(NROWS - 1)) * (size_t)(HC * H);
+    \\    const uint rr = (ROWS == 1) ? row0 : min(row0 + uint(r), uint(NROWS - 1));
+    \\    const device T* xn = xn_in + (size_t)rr * (size_t)(HC * H);
     \\    float acc = simd_sum((a0[r] + a1[r]) + (a2[r] + a3[r]));
     \\    T u = T(acc);
     \\    T sg = T(1.0f / (1.0f + metal::exp(-float(u))));
     \\    sum[r] += float(T(float(sg) * float(xn[row])));
     \\  }
     \\}
-    \\for (int r = 0; r < ROWS; ++r) {
-    \\  if (lane == 0 && row0 + uint(r) < uint(NROWS)) mixed_out[(size_t)(row0 + uint(r)) * (size_t)H + j] = T(float(T(sum[r])) * float(T(1.0f / float(HC))));
+    \\if (lane == 0) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < ROWS; ++r) {
+    \\    if (row0 + uint(r) < uint(NROWS)) mixed_out[(size_t)(row0 + uint(r)) * (size_t)H + j] = T(float(T(sum[r])) * float(T(1.0f / float(HC))));
+    \\  }
     \\}
 ;
 
 pub const HcFusedKey = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };
 
 pub var hc_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
+
+pub fn getHcFusedKernel(which: usize) !mlx.mlx_fast_metal_kernel {
+    if (hc_fused_kernels[which]) |k| return k;
+    const n_inputs = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in" };
+    const n_outputs = [_][*:0]const u8{ "xn_out", "ipart_out", "xs_out" };
+    const d_inputs = [_][*:0]const u8{ "xn_in", "dw_q", "dw_s", "dw_b", "ipart_in" };
+    const d_outputs = [_][*:0]const u8{ "act_out", "inj_out" };
+    const u_inputs = [_][*:0]const u8{ "xn_in", "act_in", "uw_q", "uw_s", "uw_b" };
+    const u_outputs = [_][*:0]const u8{"mixed_out"};
+    const inputs: []const [*:0]const u8 = switch (which) {
+        0 => &n_inputs,
+        1 => &d_inputs,
+        else => &u_inputs,
+    };
+    const outputs: []const [*:0]const u8 = switch (which) {
+        0 => &n_outputs,
+        1 => &d_outputs,
+        else => &u_outputs,
+    };
+    const in_vec = mlx.mlx_vector_string_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(outputs.ptr, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        switch (which) {
+            0 => "sushi_hc_read_n",
+            1 => "sushi_hc_read_d",
+            else => "sushi_hc_read_u",
+        },
+        in_vec,
+        out_vec,
+        switch (which) {
+            0 => HC_FUSED_N_SOURCE,
+            1 => HC_FUSED_D_SOURCE,
+            else => HC_FUSED_U_SOURCE,
+        },
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_fused_kernels[which] = kernel;
+    return kernel;
+}
 
 /// One config set per row count, inject and pending write: MTP alternates widths every round, a
 /// forward's first read and any read after a flush have no pending write, and the mixer no inject.
@@ -851,9 +1303,16 @@ pub var hc_fused_cfg_builds: usize = 0;
 /// Rows one D/U dispatch group carries (each lane holds four accumulators per row).
 pub const HC_ROW_GROUP: c_int = 8;
 
-pub var hc_fused_eps: ?mlx.mlx_array = null;
+/// One a side: an array belongs to the side that made it (1 the engine's, 0 MLX's).
+var hc_fused_eps: @import("sushi_exl3").side_cache.SideCache(f32, 1) = .{};
 
-pub var hc_fused_eps_val: f32 = 0;
+pub fn prepareSharedCache(s: mlx.mlx_stream, eps: f32) !void {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (hc_fused_eps.get(side, eps) != null) return;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    _ = try hc_fused_eps.put(side, eps, mlx.mlx_array_new_data(&eps, &[_]c_int{1}, 1, .float32));
+}
 
 pub var hc_fused_engaged = false;
 
@@ -880,7 +1339,12 @@ pub const HcPending = struct {
 /// `.stream` (null-ctx otherwise). Returns `mixed [B,S,hidden]` +
 /// `inj [B,S,hc,1]`, or null when the geometry/quant is outside the kernel
 /// (caller keeps the chain).
-pub const HC_FUSED_MAX_ROWS: c_int = 16;
+pub const HC_FUSED_MAX_ROWS: c_int = 32;
+
+/// Joined-row ceiling for fused HC reads: 32 on Sushi Cooler, 16 on legacy MLX.
+pub inline fn hcFusedMaxRows(s: mlx.mlx_stream) c_int {
+    return if (mlx.engine.isStream(s)) HC_FUSED_MAX_ROWS else qwen4_common.MLX_JOINED_MAX_ROWS;
+}
 
 pub const HcPrepared = struct {
     // Mutable tensors stay explicit inputs so the cached graph can outlive a model.
@@ -925,7 +1389,8 @@ pub fn hcReadPrepared(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, width: 
 }
 
 pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, pending: ?HcPending, max_width: c_int) !?HcFusedOut {
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or width < 2 or width > max_width) return null;
+    // An MLX closure would leave the engine of our own; the caller's fallback is the closure's own body.
+    if (!mlx.streamIsGpu(s) or mlx.engine.isStream(s) or !verifySharedHardware() or width < 2 or width > max_width) return null;
     if (x.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(x), &.{ 1, width, 10240 })) return null;
     const arrays = [_]mlx.mlx_array{ x, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, if (pending) |pd| pd.out else x, if (pending) |pd| pd.inj else x };
     const shapes = .{ &[_]c_int{ 4, 2560 }, &[_]c_int{ 320, 2560 }, &[_]c_int{ 320, 160 }, &[_]c_int{ 320, 160 }, &[_]c_int{ 10240, 80 }, &[_]c_int{ 10240, 5 }, &[_]c_int{ 10240, 5 }, &[_]c_int{ 10240, 4 } };
@@ -978,9 +1443,10 @@ pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, wi
 }
 
 pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len > 8 or width < 1) return null;
+    const max_rows = hcFusedMaxRows(s);
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows)) or width < 1) return null;
     const total = @as(c_int, @intCast(inputs.len)) * width;
-    if (total > HC_FUSED_MAX_ROWS or w.inject_flat.ctx == null) return null;
+    if (total > max_rows or w.inject_flat.ctx == null) return null;
     for (inputs) |input| {
         if (input.ctx == null or mlx.mlx_array_dtype(input) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(input), &.{ 1, width, 10240 })) return null;
     }
@@ -1009,8 +1475,8 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
         _ = mlx.mlx_array_free(p.inj);
     };
     if (pending) |values| {
-        var outs: [8]mlx.mlx_array = undefined;
-        var injs: [8]mlx.mlx_array = undefined;
+        var outs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
+        var injs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
         for (values, 0..) |p, i| {
             outs[i] = p.out;
             injs[i] = p.inj;
@@ -1019,7 +1485,9 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
         errdefer _ = mlx.mlx_array_free(out);
         joined_pending = .{ .out = out, .inj = try Join.array(s, injs[0..values.len]) };
     }
-    const full = (try hcReadPreparedWidth(s, joined, w, total, eps, joined_pending, HC_FUSED_MAX_ROWS)) orelse return null;
+    // On the engine of our own the prepared closure declines; the fused read takes every request's rows in one launch.
+    const full = (try hcReadPreparedWidth(s, joined, w, total, eps, joined_pending, qwen4_common.MLX_JOINED_MAX_ROWS)) orelse
+        (try hcReadFused(s, joined, 1, total, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, 2560, 8, 64, joined_pending)) orelse return null;
     defer inline for (.{ "mixed", "inj", "stream" }) |name| {
         if (@field(full, name).ctx != null) _ = mlx.mlx_array_free(@field(full, name));
     };
@@ -1070,7 +1538,7 @@ pub fn hcReadFused(
     if (!mlx.streamIsGpu(s)) return null;
     if (bits != 2 and bits != 4 and bits != 8) return null;
     const rows = batch * seq;
-    if (rows < 1 or rows > HC_FUSED_MAX_ROWS) return null;
+    if (rows < 1 or rows > hcFusedMaxRows(s)) return null;
     const vpw: c_int = @intCast(32 / bits);
     if (@rem(@as(c_int, @intCast(group_size)), vpw) != 0) return null;
     if (ds.ctx == null or db.ctx == null or us.ctx == null or ub.ctx == null) return null;
@@ -1088,8 +1556,8 @@ pub fn hcReadFused(
     if (ush[0] != K or ush[1] * vpw != R) return null;
     const gsi: c_int = @intCast(group_size);
     if (@rem(K, gsi) != 0 or @rem(R, gsi) != 0) return null;
-    // N: 256 threads per stream; D: 8 simdgroups × 32 lanes split each row's words.
-    if (@rem(hidden, 256) != 0 or @rem(dsh[1], 256) != 0 or @rem(R, vpw) != 0) return null;
+    // N: 256 threads per stream (`xv[16]` caps hidden <= 4096); D: 8 simdgroups × 32 lanes (`pw[16]` caps dsh[1] <= 4096).
+    if (@rem(hidden, 256) != 0 or hidden > 4096 or @rem(dsh[1], 256) != 0 or dsh[1] > 4096 or @rem(R, vpw) != 0) return null;
     const inj: c_int = @intFromBool(iw.ctx != null);
     const wr: c_int = @intFromBool(pend != null);
     if (pend) |pd| {
@@ -1157,13 +1625,12 @@ pub fn hcReadFused(
         hc_fused_cfg_builds += 1;
     }
     const cfgs = slot.*.?.cfgs;
-    if (hc_fused_eps == null or hc_fused_eps_val != eps) {
-        if (hc_fused_eps) |e| _ = mlx.mlx_array_free(e);
-        const esh = [_]c_int{1};
-        var ev = eps;
-        hc_fused_eps = mlx.mlx_array_new_data(&ev, &esh, 1, .float32);
-        hc_fused_eps_val = eps;
-    }
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const eps_arr = hc_fused_eps.get(side, eps) orelse blk: {
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        break :blk try hc_fused_eps.put(side, eps, mlx.mlx_array_new_data(&eps, &[_]c_int{1}, 1, .float32));
+    };
 
     const apply = struct {
         fn f(st: mlx.mlx_stream, which: usize, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, n_out: usize, outs: []mlx.mlx_array) !void {
@@ -1188,7 +1655,7 @@ pub fn hcReadFused(
     var n_out: [3]mlx.mlx_array = undefined;
     const wo = if (pend) |pd| pd.out else nw;
     const wi = if (pend) |pd| pd.inj else nw;
-    try apply(s, 0, cfgs[0], &.{ x, nw, if (inj == 1) iw else nw, hc_fused_eps.?, wo, wi }, 3, &n_out);
+    try apply(s, 0, cfgs[0], &.{ x, nw, if (inj == 1) iw else nw, eps_arr, wo, wi }, 3, &n_out);
     const xn = n_out[0];
     defer _ = mlx.mlx_array_free(xn);
     const ipart = n_out[1];
@@ -1227,6 +1694,7 @@ pub fn hcReadFused(
     if (inj == 1) {
         const ishape = [_]c_int{ batch, seq, hc, 1 };
         inj_out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(inj_out);
         try mlx.check(mlx.mlx_reshape(&inj_out, inj_flat, &ishape, 4, s));
     }
     if (!hc_fused_engaged) {
@@ -1307,7 +1775,7 @@ pub fn flushDeferredPleGroup(self: *Trunk, ctxs: []const *ForwardCtx) !void {
     if (n == 0) return;
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     try mlx.check(mlx.mlx_eval(vec));
-    self.verify_laps.ple_sync_ns = sync_lap.read();
+    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
     kv_cache.deferred_ple_group_syncs += 1;
     var k: usize = 0;
     for (ctxs) |ctx| {
@@ -1348,13 +1816,28 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     const ids_c = try plePrepareIds(self, token_ids);
     defer _ = mlx.mlx_array_free(ids_c);
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    try mlx.check(mlx.mlx_array_eval(ids_c));
-    self.verify_laps.ple_sync_ns = sync_lap.read();
+    // On the engine, wait only on the pass that wrote `ids_c`: `mlx_array_eval` also runs
+    // `evalPoint()`, which drains the entire open pass (Layer 0) whenever the arena is active.
+    if (mlx.engine.isStream(self.s) and mlx.engine.isOurs(ids_c)) {
+        try mlx.engine.waitWritten(ids_c);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(ids_c));
+    }
+    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
     return pleFillFromIds(self, ctx, ids_c, entry, layer, seq_len, pk, capture);
 }
 
 /// The gather ids as one contiguous int32 array, still LAZY: a group evaluates every
 /// row's ids together so the flush costs ONE host sync, not one per row.
+/// On the engine, hands the pass that writes `token_ids` (a sampled token) to the GPU before a forward encodes on it:
+/// the PLE's host read of the ids then waits for that pass alone, as MLX waits for the sample's graph alone.
+pub fn handOverIdsWriter(s: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
+    if (!mlx.engine.isStream(s)) return;
+    var ready = false;
+    try mlx.check(mlx._mlx_array_is_available(&ready, token_ids));
+    if (!ready) try mlx.engine.submit();
+}
+
 pub fn plePrepareIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
     var ids_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i32);
@@ -1371,13 +1854,18 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const st = self.arch_state.qwen4.model.?;
     const ctx_len: usize = st.hash.ngram_size - 1;
     const n: usize = mlx.mlx_array_size(ids_c);
-    const ids = try self.allocator.alloc(u32, n);
-    defer self.allocator.free(ids);
-    const src = mlx.mlx_array_data_int32(ids_c) orelse return error.TokenIdsUnreadable;
+    var ids_stack: [16]u32 = undefined;
+    const ids_heap = n > ids_stack.len;
+    const ids = if (ids_heap) try self.allocator.alloc(u32, n) else ids_stack[0..n];
+    defer if (ids_heap) self.allocator.free(ids);
+    const vocab_bound: ?u32 = if (self.config.vocab_size > 0) @intCast(self.config.vocab_size) else null;
+    const src = try mlx.hostResult(i32, ids_c, vocab_bound);
     for (0..n) |i| ids[i] = @intCast(src[i]);
     const nh = st.hash.n_heads;
-    const rows = try self.allocator.alloc(i64, n * nh);
-    defer self.allocator.free(rows);
+    var rows_stack: [16 * @import("qwen4_exp.zig").MAX_HEADS]i64 = undefined;
+    const rows_heap = n * nh > rows_stack.len;
+    const rows = if (rows_heap) try self.allocator.alloc(i64, n * nh) else rows_stack[0 .. n * nh];
+    defer if (rows_heap) self.allocator.free(rows);
     if (ctx.batch_slots) |slots| {
         const S: usize = @intCast(seq_len);
         std.debug.assert(n == slots.len * S);
@@ -1407,17 +1895,21 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     }
     const emb_dim: usize = st.table.dim * nh;
     const raw_bf16 = st.table.bits == 16 and st.table.bf16 == null;
-    const host: []f32 = if (raw_bf16) &.{} else try self.allocator.alloc(f32, n * emb_dim);
-    defer if (!raw_bf16) self.allocator.free(host);
-    var gclk: ProfClock = if (diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) ProfClock.init() else undefined;
+    const direct_quant_bf16 = st.table.bf16 == null and st.table.bits < 16;
+    const need_host = !raw_bf16 and !direct_quant_bf16;
+    const host: []f32 = if (need_host) try self.allocator.alloc(f32, n * emb_dim) else &.{};
+    defer if (need_host) self.allocator.free(host);
+    var gclk: ProfClock = if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) ProfClock.init() else undefined;
     const kv_len: u64 = @intCast(ctx.moe_seq_offset.*);
     if (raw_bf16) {
         try st.table.gatherBf16Checked(self.allocator, rows, pk, kv_len);
+    } else if (direct_quant_bf16) {
+        try st.table.gatherQuantToBf16Checked(rows, pk, kv_len);
     } else {
         try st.table.gatherChecked(rows, host, kv_len);
     }
-    if (diagEnvOnCached(&qwen4_forward.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
-    if (!raw_bf16) {
+    if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
+    if (need_host) {
         std.debug.assert(pk.len == host.len);
         for (host, 0..) |v, i| {
             const u: u32 = @bitCast(v);
@@ -1460,6 +1952,7 @@ test "fused hyper-connection read keeps one config set per row count, inject and
     const filled = struct {
         fn f(st: mlx.mlx_stream, shape: []const c_int) !mlx.mlx_array {
             var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_ones(&out, shape.ptr, shape.len, .bfloat16, st));
             return out;
         }
@@ -1568,6 +2061,7 @@ test "fused hyper-connection read matches the op chain per element" {
             const a32 = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
             defer _ = mlx.mlx_array_free(a32);
             var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_astype(&out, a32, .bfloat16, st));
             return out;
         }
@@ -1876,9 +2370,9 @@ test "hc write compilation preserves the serial pending-write rounding" {
     var compiled = mlx.mlx_closure{ .ctx = null };
     try mlx.check(mlx.mlx_compile(&compiled, raw, true));
     defer _ = mlx.mlx_closure_free(compiled);
-    const base = bf16Scalar(-1.015625, s);
+    const base = try bf16Scalar(-1.015625, s);
     defer _ = mlx.mlx_array_free(base);
-    const val = bf16Scalar(1.0078125, s);
+    const val = try bf16Scalar(1.0078125, s);
     defer _ = mlx.mlx_array_free(val);
     for ([_]c_int{ 1, 2, 3, 8 }) |rows| {
         var stream = mlx.mlx_array_new();
@@ -1921,7 +2415,7 @@ test "fused hyper-connection gate: banks solved at load decide as the per-call s
     const rnd = prng.random();
     var xfm: Trunk = undefined;
     xfm.config = .{ .hc_count = 4, .hidden_size = 512, .quant_bits = 4, .quant_group_size = 64 };
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     for ([_][2]u32{ .{ 8, 8 }, .{ 4, 4 }, .{ 8, 4 } }) |b| {
         const down = try quantizedHc(s, rnd, 128, 4 * 512, b[0]);
         const up = try quantizedHc(s, rnd, 4 * 512, 128, b[1]);
@@ -1938,4 +2432,1003 @@ test "fused hyper-connection gate: banks solved at load decide as the per-call s
         try testing.expectEqual(probed, bound);
         try testing.expectEqual(b[0] == b[1], bound != null);
     }
+}
+
+test "qwen4 hc: on the engine's stream the prepared verify read declines, so no MLX closure is compiled or applied mid-forward" {
+    try mlx.requireGpu();
+    if (!verifySharedHardware()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const gpu = mlx.gpuStream();
+    var owned: [9]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (owned[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const specs = [_]struct { shape: []const c_int, dtype: mlx.mlx_dtype }{
+        .{ .shape = &.{ 1, 4, 10240 }, .dtype = .bfloat16 },
+        .{ .shape = &.{ 4, 2560 }, .dtype = .bfloat16 },
+        .{ .shape = &.{ 320, 2560 }, .dtype = .uint32 },
+        .{ .shape = &.{ 320, 160 }, .dtype = .bfloat16 },
+        .{ .shape = &.{ 320, 160 }, .dtype = .bfloat16 },
+        .{ .shape = &.{ 10240, 80 }, .dtype = .uint32 },
+        .{ .shape = &.{ 10240, 5 }, .dtype = .bfloat16 },
+        .{ .shape = &.{ 10240, 5 }, .dtype = .bfloat16 },
+        .{ .shape = &.{ 10240, 4 }, .dtype = .bfloat16 },
+    };
+    for (specs, &owned) |spec, *o| {
+        o.* = mlx.mlx_array_new();
+        made += 1;
+        try mlx.check(mlx.mlx_zeros(o, spec.shape.ptr, spec.shape.len, spec.dtype, gpu));
+        try mlx.check(mlx.mlx_array_eval(o.*));
+    }
+    const w: HcWeights = .{ .norm_w = owned[1], .down_w = owned[2], .down_s = owned[3], .down_b = owned[4], .up_w = owned[5], .up_s = owned[6], .up_b = owned[7], .inject_flat = owned[8] };
+    const calls = mlx.engine.mlxCalls();
+    try std.testing.expect((try hcReadPreparedWidth(mlx.engine.stream(), owned[0], w, 4, 1e-6, null, 16)) == null);
+    try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
+    for (hc_prepared_entries) |e| try std.testing.expect(e.stream.ctx == null or !mlx.engine.isStream(e.stream));
+}
+
+test "a closure's op chain gives MLX's bytes on the engine's stream with no MLX op; compiled, its bf16 tails keep those bytes" {
+    try mlx.requireGpu();
+    const gpu = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = gpu;
+    xfm.config.hc_count = 4;
+    xfm.config.hidden_size = 64;
+    @import("qwen4_gdn.zig").compileGdnGate(&xfm);
+    compileQwen4Hc(&xfm);
+    defer xfm.arch_state.qwen4.clearCompiled();
+    const st = &xfm.arch_state.qwen4;
+
+    var prng = std.Random.DefaultPrng.init(0x0C3);
+    const rnd = prng.random();
+    const Input = struct { shape: []const c_int, scale: f32 = 4 };
+    // `exact`: the compiled closure has the chain's bytes. The f32 gate's compiled kernel is ulps off MLX's own chain
+    // (the bar of "gdn gate at f32"); a bf16 output rounds that away.
+    const Case = struct { name: []const u8, closure: ?mlx.mlx_closure, inputs: []const Input, exact: bool = true };
+    const cases = [_]Case{
+        .{ .name = "gdn gate", .closure = st.compiled_gdn_gate, .inputs = &.{ .{ .shape = &.{48} }, .{ .shape = &.{ 1, 3, 48 }, .scale = 16 }, .{ .shape = &.{48} } }, .exact = false },
+        .{ .name = "hc silu", .closure = st.compiled_hc_silu, .inputs = &.{.{ .shape = &.{ 1, 3, 40 } }} },
+        .{ .name = "hc mix", .closure = st.compiled_hc_mix, .inputs = &.{ .{ .shape = &.{ 1, 3, 4, 64 } }, .{ .shape = &.{ 1, 3, 4, 64 } } } },
+        .{ .name = "hc inj", .closure = st.compiled_hc_inj, .inputs = &.{.{ .shape = &.{ 1, 3, 4 } }} },
+        .{ .name = "hc write", .closure = st.compiled_hc_write, .inputs = &.{ .{ .shape = &.{ 1, 3, 4, 64 } }, .{ .shape = &.{ 1, 3, 1, 64 } }, .{ .shape = &.{ 1, 3, 4, 1 } } } },
+    };
+    for (cases) |c| {
+        var in: [3]mlx.mlx_array = undefined;
+        for (c.inputs, 0..) |spec, i| in[i] = try test_support.attn256RandBf16Scaled(rnd, spec.shape, spec.scale, gpu);
+        defer for (in[0..c.inputs.len]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const args = in[0..c.inputs.len];
+        xfm.s = gpu;
+        const want = try closureChain(&xfm, c.name, args);
+        defer _ = mlx.mlx_array_free(want);
+        try mlx.check(mlx.mlx_array_eval(want));
+        if (c.exact) {
+            const fused = (try qwen4_common.applyClosure(c.closure, args)) orelse return error.ClosureNotCompiled;
+            defer _ = mlx.mlx_array_free(fused);
+            try mlx.check(mlx.mlx_array_eval(fused));
+            errdefer std.debug.print("closure {s}: compiled\n", .{c.name});
+            try expectSameBytes(want, fused);
+        }
+
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer mlx.engine.enabled = was;
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        xfm.s = es;
+        const ops_before = mlx.engine.mlx_ops;
+        const got = try closureChain(&xfm, c.name, args);
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+        errdefer std.debug.print("closure {s}: engine\n", .{c.name});
+        try testing.expectEqual(ops_before, mlx.engine.mlx_ops);
+        try testing.expect(mlx.engine.isOurs(got) and !mlx.engine.isOurs(want));
+        try expectSameBytes(want, got);
+    }
+}
+
+fn expectSameBytes(want: mlx.mlx_array, got: mlx.mlx_array) !void {
+    try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
+    try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+    const n = mlx.mlx_array_size(want) * mlx.mlx_array_itemsize(want);
+    try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(want).?[0..n], mlx.mlx_array_data_uint8(got).?[0..n]);
+}
+
+/// The op chain the forward runs where a closure is not compiled, by the closure's name.
+fn closureChain(xfm: *Trunk, name: []const u8, in: []const mlx.mlx_array) !mlx.mlx_array {
+    if (std.mem.eql(u8, name, "gdn gate")) return @import("qwen4_gdn.zig").gdnGateChain(in[0], in[1], in[2], xfm.config.gdnGateDtype(), xfm.s);
+    if (std.mem.eql(u8, name, "hc silu")) return xfm.silu(in[0]);
+    if (std.mem.eql(u8, name, "hc mix")) return hcMixChain(xfm, in[0], in[1]);
+    if (std.mem.eql(u8, name, "hc inj")) return hcInjChain(xfm, in[0]);
+    if (std.mem.eql(u8, name, "hc write")) return hcWriteChain(xfm, in[0], in[1], in[2]);
+    unreachable;
+}
+
+test "a forward's PLE read of a sampled token waits for the sample's pass, not for the forward's layers encoded after it" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    var xfm = test_support.testTrunk("qwen4_exp");
+    xfm.s = mlx.engine.stream();
+    const vals = [_]f32{ 0.5, 3.0, -1.0, 2.0 };
+    const host = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(host);
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_add(&logits, host, host, xfm.s));
+    try mlx.check(mlx.mlx_array_eval(logits));
+    var token = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(token);
+    try mlx.check(mlx.mlx_argmax_axis(&token, logits, -1, false, xfm.s));
+    try handOverIdsWriter(xfm.s, token);
+    // The forward's first layers, encoded before the PLE layer reads the ids.
+    var layer = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(layer);
+    try mlx.check(mlx.mlx_multiply(&layer, logits, logits, xfm.s));
+    const ids = try plePrepareIds(&xfm, token);
+    defer _ = mlx.mlx_array_free(ids);
+    try mlx.check(mlx.mlx_array_eval(ids));
+    try t.expectEqual(@as(i32, 1), mlx.mlx_array_data_int32(ids).?[0]);
+    try t.expect(mlx.engine.openDispatches() > 0);
+}
+
+test "the PLE gate on the engine is one dispatch with MLX's bytes, at decode and prefill widths" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    var xfm = test_support.testTrunk("qwen4_exp");
+    var rng = std.Random.DefaultPrng.init(0x91e);
+    for ([_]c_int{ 1, 7, 4096 }) |rows| {
+        const n: usize = @intCast(rows * 4);
+        const host = try t.allocator.alloc(u16, n);
+        defer t.allocator.free(host);
+        for (host, 0..) |*v, i| v.* = switch (i % 8) {
+            0 => 0,
+            1 => 0x8000,
+            2 => 0x3380, // about 6e-8: under the floor once scaled
+            else => @truncate(@as(u32, @bitCast((rng.random().float(f32) - 0.5) * 400.0)) >> 16),
+        };
+        var bytes: [2][]u8 = undefined;
+        var made: usize = 0;
+        defer for (bytes[0..made]) |b| t.allocator.free(b);
+        for ([_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() }, 0..) |s, side| {
+            xfm.s = s;
+            const scope = if (side == 1) mlx.engine.enter(s) else null;
+            defer if (scope) |sc| sc.end();
+            const h = try mlx.newData(host.ptr, &.{ 1, rows, 4, 1 }, .bfloat16);
+            defer _ = mlx.mlx_array_free(h);
+            var gate = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gate);
+            try mlx.check(mlx.mlx_contiguous(&gate, h, false, s));
+            try mlx.check(mlx.mlx_array_eval(gate));
+            const d0 = mlx.engine.stats().dispatches;
+            const out = try pleGate(&xfm, gate, 2560);
+            defer _ = mlx.mlx_array_free(out);
+            if (side == 1) try t.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
+            try mlx.check(mlx.mlx_array_eval(out));
+            bytes[side] = try t.allocator.dupe(u8, mlx.mlx_array_data_uint8(out).?[0 .. n * 2]);
+            made += 1;
+        }
+        try t.expectEqualSlices(u8, bytes[0], bytes[1]);
+    }
+}
+
+test "qwen4 hc: a joined verify read on the engine's stream reads every request's rows at once, each with its own read's bytes" {
+    try mlx.requireGpu();
+    // A verify of four requests' rows, as the joined forward sets it.
+    const verify_moe = @import("../verify_moe.zig");
+    verify_moe.group_rows = 4;
+    defer verify_moe.group_rows = 1;
+    if (!verifySharedHardware()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4843_4a4e);
+    const rnd = prng.random();
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |x| _ = mlx.mlx_array_free(x);
+        owned.deinit(a);
+    }
+    const Make = struct {
+        fn bf16(al: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), r: std.Random, st: mlx.mlx_stream, shape: []const c_int, scale: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const host = try al.alloc(f32, n);
+            defer al.free(host);
+            for (host) |*v| v.* = scale * r.floatNorm(f32);
+            const f = mlx.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(out));
+            try list.append(al, out);
+            return out;
+        }
+        fn quant8(al: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), r: std.Random, st: mlx.mlx_stream, rows: c_int, cols: c_int) ![3]mlx.mlx_array {
+            const w = try bf16(al, list, r, st, &.{ rows, cols }, 0.05);
+            var triple = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(triple);
+            try mlx.check(mlx.mlx_quantize(&triple, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, st));
+            var q: [3]mlx.mlx_array = undefined;
+            for (&q, 0..) |*x, i| {
+                x.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_vector_array_get(x, triple, i));
+                try mlx.check(mlx.mlx_array_eval(x.*));
+                try list.append(al, x.*);
+            }
+            return q;
+        }
+    };
+    const down = try Make.quant8(a, &owned, rnd, s, 320, 10240);
+    const up = try Make.quant8(a, &owned, rnd, s, 10240, 320);
+    const w: HcWeights = .{ .norm_w = try Make.bf16(a, &owned, rnd, s, &.{ 4, 2560 }, 1), .down_w = down[0], .down_s = down[1], .down_b = down[2], .up_w = up[0], .up_s = up[1], .up_b = up[2], .inject_flat = try Make.bf16(a, &owned, rnd, s, &.{ 10240, 4 }, 0.05) };
+    const width: c_int = 3;
+    for ([_]bool{ false, true }) |with_pending| {
+        var inputs: [4]mlx.mlx_array = undefined;
+        var pending: [4]HcPending = undefined;
+        for (&inputs, &pending) |*x, *p| {
+            x.* = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 10240 }, 1);
+            p.* = .{ .out = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 2560 }, 1), .inj = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 4, 1 }, 1) };
+        }
+        const calls = mlx.engine.mlxCalls();
+        const joined = (try hcReadJoined(a, s, &inputs, w, width, 1e-6, if (with_pending) &pending else null)) orelse return error.JoinedReadDeclined;
+        defer {
+            for (joined) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                if (@field(r, name).ctx != null) _ = mlx.mlx_array_free(@field(r, name));
+            };
+            a.free(joined);
+        }
+        try testing.expectEqual(calls, mlx.engine.mlxCalls());
+        for (inputs, pending, joined) |x, p, got| {
+            const want = (try hcReadFused(s, x, 1, width, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, if (with_pending) p else null)) orelse return error.HcFusedDeclined;
+            defer inline for (.{ "mixed", "inj", "stream" }) |name| {
+                if (@field(want, name).ctx != null) _ = mlx.mlx_array_free(@field(want, name));
+            };
+            inline for (.{ "mixed", "inj", "stream" }) |name| {
+                const wv = @field(want, name);
+                const gv = @field(got, name);
+                try testing.expectEqual(wv.ctx != null, gv.ctx != null);
+                if (wv.ctx != null) {
+                    var gc = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(gc);
+                    try mlx.check(mlx.mlx_contiguous(&gc, gv, false, s));
+                    try mlx.check(mlx.mlx_array_eval(wv));
+                    try mlx.check(mlx.mlx_array_eval(gc));
+                    const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.MlxArrayDataNull;
+                    const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
+                    const n = mlx.mlx_array_size(wv);
+                    try testing.expectEqual(n, mlx.mlx_array_size(gc));
+                    try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
+                }
+            }
+        }
+    }
+}
+
+test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically while legacy MLX declines >16 rows" {
+    try mlx.requireGpu();
+    const verify_moe = @import("../verify_moe.zig");
+    verify_moe.group_rows = 8;
+    defer verify_moe.group_rows = 1;
+    if (!verifySharedHardware()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const a = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4843_3232);
+    const rnd = prng.random();
+    const Make = struct {
+        fn bf16(al: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), r: std.Random, st: mlx.mlx_stream, shape: []const c_int, scale: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const host = try al.alloc(f32, n);
+            defer al.free(host);
+            for (host) |*v| v.* = scale * r.floatNorm(f32);
+            const f = mlx.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(out));
+            try list.append(al, out);
+            return out;
+        }
+        fn quant8(al: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), r: std.Random, st: mlx.mlx_stream, rows: c_int, cols: c_int) ![3]mlx.mlx_array {
+            const w = try bf16(al, list, r, st, &.{ rows, cols }, 0.05);
+            var triple = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(triple);
+            try mlx.check(mlx.mlx_quantize(&triple, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, st));
+            var q: [3]mlx.mlx_array = undefined;
+            for (&q, 0..) |*x, i| {
+                x.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_vector_array_get(x, triple, i));
+                try mlx.check(mlx.mlx_array_eval(x.*));
+                try list.append(al, x.*);
+            }
+            return q;
+        }
+    };
+
+    // 1. Cooler stream: 8 requests x width 4 = 32 total rows matches per-slot hcReadFused bit-for-bit.
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        var owned: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (owned.items) |x| _ = mlx.mlx_array_free(x);
+            owned.deinit(a);
+        }
+        const down = try Make.quant8(a, &owned, rnd, s, 320, 10240);
+        const up = try Make.quant8(a, &owned, rnd, s, 10240, 320);
+        const w: HcWeights = .{
+            .norm_w = try Make.bf16(a, &owned, rnd, s, &.{ 4, 2560 }, 1),
+            .down_w = down[0],
+            .down_s = down[1],
+            .down_b = down[2],
+            .up_w = up[0],
+            .up_s = up[1],
+            .up_b = up[2],
+            .inject_flat = try Make.bf16(a, &owned, rnd, s, &.{ 10240, 4 }, 0.05),
+        };
+        const width: c_int = 4;
+        var inputs: [8]mlx.mlx_array = undefined;
+        var pending: [8]HcPending = undefined;
+        for (&inputs, &pending) |*x, *p| {
+            x.* = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 10240 }, 1);
+            p.* = .{
+                .out = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 2560 }, 1),
+                .inj = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 4, 1 }, 1),
+            };
+        }
+        const joined = (try hcReadJoined(a, s, &inputs, w, width, 1e-6, &pending)) orelse return error.JoinedRead32Declined;
+        defer {
+            for (joined) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                if (@field(r, name).ctx != null) _ = mlx.mlx_array_free(@field(r, name));
+            };
+            a.free(joined);
+        }
+        // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically.
+        {
+            const simd = sushi_exl3.device.forceMatrix(false);
+            defer simd.end();
+            const joined_simd = (try hcReadJoined(a, s, &inputs, w, width, 1e-6, &pending)) orelse return error.JoinedRead32SimdDeclined;
+            defer {
+                for (joined_simd) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    if (@field(r, name).ctx != null) _ = mlx.mlx_array_free(@field(r, name));
+                };
+                a.free(joined_simd);
+            }
+            for ([_]usize{ 0, 7 }) |idx| {
+                inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    try qkvExpectBitsEqual(s, @field(joined[idx], name), @field(joined_simd[idx], name));
+                }
+            }
+        }
+        for ([_]usize{ 0, 5, 7 }) |idx| {
+            const want = (try hcReadFused(s, inputs[idx], 1, width, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, pending[idx])) orelse return error.HcFusedDeclined;
+            defer inline for (.{ "mixed", "inj", "stream" }) |name| {
+                if (@field(want, name).ctx != null) _ = mlx.mlx_array_free(@field(want, name));
+            };
+            inline for (.{ "mixed", "inj", "stream" }) |name| {
+                const wv = @field(want, name);
+                const gv = @field(joined[idx], name);
+                var gc = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(gc);
+                try mlx.check(mlx.mlx_contiguous(&gc, gv, false, s));
+                try mlx.check(mlx.mlx_array_eval(wv));
+                try mlx.check(mlx.mlx_array_eval(gc));
+                const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.MlxArrayDataNull;
+                const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
+                const n = mlx.mlx_array_size(wv);
+                try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
+            }
+        }
+    }
+
+    // 2. Legacy MLX stream: >16 rows stays declined.
+    {
+        const s = mlx.gpuStream();
+        var owned: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (owned.items) |x| _ = mlx.mlx_array_free(x);
+            owned.deinit(a);
+        }
+        const down = try Make.quant8(a, &owned, rnd, s, 320, 10240);
+        const up = try Make.quant8(a, &owned, rnd, s, 10240, 320);
+        const norm_w = try Make.bf16(a, &owned, rnd, s, &.{ 4, 2560 }, 1);
+        const inj_w = try Make.bf16(a, &owned, rnd, s, &.{ 10240, 4 }, 0.05);
+        const x17 = try Make.bf16(a, &owned, rnd, s, &.{ 1, 17, 10240 }, 1);
+        try testing.expect((try hcReadFused(s, x17, 1, 17, norm_w, down[0], down[1], down[2], up[0], up[1], up[2], inj_w, 1e-6, 4, 2560, 8, 64, null)) == null);
+    }
+}
+
+test "qwen4 metallib FC bounds: resolver rejects OOB static TG/register parameters and accepts valid specs" {
+    const catalog = @import("../metallib_catalog.zig");
+    var res: catalog.Resolved = .{};
+
+    // sushi_hc_read_n: H <= 4096, H % 256 == 0, HC in 1..8, INJ/WR in {0, 1}.
+    const n_in = [_]catalog.RuntimeInput{
+        .{ .name = "x_in", .dtype = .bfloat16 },
+        .{ .name = "nw", .dtype = .bfloat16 },
+        .{ .name = "iw", .dtype = .bfloat16 },
+        .{ .name = "eps", .dtype = .float32 },
+        .{ .name = "wo_in", .dtype = .bfloat16 },
+        .{ .name = "wi_in", .dtype = .bfloat16 },
+    };
+    const n_out = [_]catalog.Dtype{ .bfloat16, .float32, .bfloat16 };
+    try testing.expect(catalog.resolve("sushi_hc_read_n", &n_in, &n_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+        .{ .name = "WR", .value = .{ .int = 0 } },
+    }, &res));
+    try testing.expectEqualStrings("sushi_k_sushi_hc_read_n_bf16__bf16_bf16_bf16_f32_bf16_bf16__bf16_f32_bf16", res.fnName());
+    try testing.expect(!catalog.resolve("sushi_hc_read_n", &n_in, &n_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HC", .value = .{ .int = 9 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+        .{ .name = "WR", .value = .{ .int = 0 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_n", &n_in, &n_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 4352 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+        .{ .name = "WR", .value = .{ .int = 0 } },
+    }, &res));
+
+    // sushi_hc_read_d: ROWS in 1..8, BITS in {2,4,8}, HC in 1..8, ITERS = HC*H/(256*VPW) <= 16.
+    const d_in = [_]catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = .bfloat16 },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = .bfloat16 },
+        .{ .name = "dw_b", .dtype = .bfloat16 },
+        .{ .name = "ipart_in", .dtype = .float32 },
+    };
+    const d_out = [_]catalog.Dtype{ .bfloat16, .bfloat16 };
+    try testing.expect(catalog.resolve("sushi_hc_read_d", &d_in, &d_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 8 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "ROWS", .value = .{ .int = 8 } },
+        .{ .name = "NROWS", .value = .{ .int = 320 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d", &d_in, &d_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 8 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "ROWS", .value = .{ .int = 9 } },
+        .{ .name = "NROWS", .value = .{ .int = 320 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d", &d_in, &d_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 6 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "ROWS", .value = .{ .int = 4 } },
+        .{ .name = "NROWS", .value = .{ .int = 320 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d", &d_in, &d_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 8 } },
+        .{ .name = "HC", .value = .{ .int = 8 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "ROWS", .value = .{ .int = 4 } },
+        .{ .name = "NROWS", .value = .{ .int = 320 } },
+    }, &res));
+
+    // sushi_hc_read_u: ROWS in 1..8, BITS in {2,4,8}, R % GS == 0.
+    const u_in = [_]catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = .bfloat16 },
+        .{ .name = "act_in", .dtype = .bfloat16 },
+        .{ .name = "uw_q", .dtype = .uint32 },
+        .{ .name = "uw_s", .dtype = .bfloat16 },
+        .{ .name = "uw_b", .dtype = .bfloat16 },
+    };
+    const u_out = [_]catalog.Dtype{.bfloat16};
+    try testing.expect(catalog.resolve("sushi_hc_read_u", &u_in, &u_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 4 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "ROWS", .value = .{ .int = 8 } },
+        .{ .name = "NROWS", .value = .{ .int = 10240 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_u", &u_in, &u_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 4 } },
+        .{ .name = "HC", .value = .{ .int = 4 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "ROWS", .value = .{ .int = 9 } },
+        .{ .name = "NROWS", .value = .{ .int = 10240 } },
+    }, &res));
+
+    // sushi_attn_qsa256_packed: NSG in 1..8, BITS in {2,3,4,6,8}, GS in {32,64,128}, RATIO >= 1.
+    const qp_in = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "k", .dtype = .uint32 },
+        .{ .name = "v", .dtype = .uint32 },
+        .{ .name = "scl", .dtype = .float32 },
+        .{ .name = "blocks", .dtype = .int32 },
+        .{ .name = "ksc", .dtype = .bfloat16 },
+        .{ .name = "kbi", .dtype = .bfloat16 },
+        .{ .name = "vsc", .dtype = .bfloat16 },
+        .{ .name = "vbi", .dtype = .bfloat16 },
+    };
+    const qp_out = [_]catalog.Dtype{.bfloat16};
+    try testing.expect(catalog.resolve("sushi_attn_qsa256_packed", &qp_in, &qp_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+        .{ .name = "BK", .value = .{ .int = 32 } },
+        .{ .name = "RATIO", .value = .{ .int = 4 } },
+        .{ .name = "BITS", .value = .{ .int = 3 } },
+        .{ .name = "GS", .value = .{ .int = 128 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_attn_qsa256_packed", &qp_in, &qp_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "NSG", .value = .{ .int = 9 } },
+        .{ .name = "BK", .value = .{ .int = 32 } },
+        .{ .name = "RATIO", .value = .{ .int = 4 } },
+        .{ .name = "BITS", .value = .{ .int = 4 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_attn_qsa256_packed", &qp_in, &qp_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "NSG", .value = .{ .int = 2 } },
+        .{ .name = "BK", .value = .{ .int = 32 } },
+        .{ .name = "RATIO", .value = .{ .int = 4 } },
+        .{ .name = "BITS", .value = .{ .int = 5 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+    }, &res));
+
+    // sushi_gdn_verify_fold: TL >= 1, GATE_F32 in {0,1}, NT in {1024, 2048}, CAP in {2,4,9}.
+    const vf_in = [_]catalog.RuntimeInput{
+        .{ .name = "qkv", .dtype = .bfloat16 },
+        .{ .name = "a_in", .dtype = .bfloat16 },
+        .{ .name = "b_in", .dtype = .bfloat16 },
+        .{ .name = "conv_state", .dtype = .bfloat16 },
+        .{ .name = "state_in", .dtype = .float32 },
+        .{ .name = "conv_w", .dtype = .bfloat16 },
+        .{ .name = "A_log", .dtype = .float32 },
+        .{ .name = "dt_bias", .dtype = .bfloat16 },
+        .{ .name = "q_scale", .dtype = .bfloat16, .scalar = true },
+        .{ .name = "k_scale", .dtype = .bfloat16, .scalar = true },
+        .{ .name = "z", .dtype = .bfloat16 },
+        .{ .name = "norm_w", .dtype = .bfloat16 },
+        .{ .name = "eps", .dtype = .float32, .scalar = true },
+    };
+    const vf_out = [_]catalog.Dtype{ .bfloat16, .bfloat16, .float32, .float32, .bfloat16 };
+    try testing.expect(catalog.resolve("sushi_gdn_verify_fold", &vf_in, &vf_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "StT", .value = .{ .dtype = .float32 } },
+        .{ .name = "GATE_F32", .value = .{ .int = 1 } },
+        .{ .name = "HK", .value = .{ .int = 1 } },
+        .{ .name = "HV", .value = .{ .int = 2 } },
+        .{ .name = "DK", .value = .{ .int = 128 } },
+        .{ .name = "DV", .value = .{ .int = 128 } },
+        .{ .name = "C", .value = .{ .int = 512 } },
+        .{ .name = "NT", .value = .{ .int = 1024 } },
+        .{ .name = "SPLIT", .value = .{ .int = 1 } },
+        .{ .name = "CAP", .value = .{ .int = 9 } },
+        .{ .name = "TL", .value = .{ .int = 19 } },
+        .{ .name = "SWISH", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_gdn_verify_fold", &vf_in, &vf_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "StT", .value = .{ .dtype = .float32 } },
+        .{ .name = "GATE_F32", .value = .{ .int = 1 } },
+        .{ .name = "HK", .value = .{ .int = 1 } },
+        .{ .name = "HV", .value = .{ .int = 2 } },
+        .{ .name = "DK", .value = .{ .int = 128 } },
+        .{ .name = "DV", .value = .{ .int = 128 } },
+        .{ .name = "C", .value = .{ .int = 512 } },
+        .{ .name = "NT", .value = .{ .int = 1024 } },
+        .{ .name = "SPLIT", .value = .{ .int = 1 } },
+        .{ .name = "CAP", .value = .{ .int = 9 } },
+        .{ .name = "TL", .value = .{ .int = 0 } },
+        .{ .name = "SWISH", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_gdn_verify_fold", &vf_in, &vf_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "StT", .value = .{ .dtype = .float32 } },
+        .{ .name = "GATE_F32", .value = .{ .int = 2 } },
+        .{ .name = "HK", .value = .{ .int = 1 } },
+        .{ .name = "HV", .value = .{ .int = 2 } },
+        .{ .name = "DK", .value = .{ .int = 128 } },
+        .{ .name = "DV", .value = .{ .int = 128 } },
+        .{ .name = "C", .value = .{ .int = 512 } },
+        .{ .name = "NT", .value = .{ .int = 1024 } },
+        .{ .name = "SPLIT", .value = .{ .int = 1 } },
+        .{ .name = "CAP", .value = .{ .int = 9 } },
+        .{ .name = "TL", .value = .{ .int = 5 } },
+        .{ .name = "SWISH", .value = .{ .int = 1 } },
+    }, &res));
+
+    // gated_delta_pipelined_tb12 accepts InT=float32 (f16 checkpoints promote activations to f32).
+    const gp_in = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .float32 },
+        .{ .name = "k", .dtype = .float32 },
+        .{ .name = "v", .dtype = .float32 },
+        .{ .name = "g", .dtype = .bfloat16 },
+        .{ .name = "beta", .dtype = .float32 },
+        .{ .name = "state_in", .dtype = .float32 },
+        .{ .name = "T", .dtype = .int32, .scalar = true },
+    };
+    const gp_out = [_]catalog.Dtype{ .bfloat16, .float32 };
+    try testing.expect(catalog.resolve("gated_delta_pipelined_tb12", &gp_in, &gp_out, &.{
+        .{ .name = "InT", .value = .{ .dtype = .float32 } },
+        .{ .name = "StT", .value = .{ .dtype = .float32 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "Dk", .value = .{ .int = 128 } },
+        .{ .name = "Dv", .value = .{ .int = 128 } },
+        .{ .name = "Hk", .value = .{ .int = 2 } },
+        .{ .name = "Hv", .value = .{ .int = 4 } },
+    }, &res));
+    try testing.expectEqualStrings("sushi_k_gated_delta_pipelined_tb12_f32_f32_bf16_128__f32_f32_f32_bf16_f32_f32_i32s__bf16_f32", res.fnName());
+}
+
+test "fused hyper-connection multi-row read is bit-identical to single-row read across ROWS=1..9, BITS=2/4/8, INJ, WR" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5EED1234);
+    const rnd = prng.random();
+
+    const HC: c_int = 4;
+    const H: c_int = 1024;
+    const K: c_int = HC * H;
+    const R: c_int = 320;
+    const gs: u32 = 64;
+    const eps: f32 = 1e-6;
+    const max_rows: c_int = 9;
+
+    const randF16 = struct {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, dt: mlx.mlx_dtype, shape: []const c_int, scale: f32, offset: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale + offset;
+            const a32 = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, dt, st));
+            return out;
+        }
+    }.f;
+    const Q = struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array };
+    const quantRandom = struct {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, dt: mlx.mlx_dtype, rows: c_int, cols: c_int, b: c_int) !Q {
+            const buf = try a.alloc(f32, @intCast(rows * cols));
+            defer a.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.2;
+            const sh = [_]c_int{ rows, cols };
+            const w32 = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
+            defer _ = mlx.mlx_array_free(w32);
+            var wb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wb);
+            try mlx.check(mlx.mlx_astype(&wb, w32, dt, st));
+            var triple = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(triple);
+            try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(b), "affine", .{}, st));
+            var q: Q = undefined;
+            q.w = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&q.w, triple, 0));
+            q.sc = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&q.sc, triple, 1));
+            q.bi = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&q.bi, triple, 2));
+            return q;
+        }
+    }.f;
+    const readBytes = struct {
+        fn f(a: std.mem.Allocator, arr: mlx.mlx_array) ![]u8 {
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const nb = mlx.mlx_array_size(arr) * 2;
+            const p = mlx.mlx_array_data_uint8(arr) orelse return error.ReadFailed;
+            const out = try a.alloc(u8, nb);
+            @memcpy(out, p[0..nb]);
+            return out;
+        }
+    }.f;
+
+    for ([_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() }) |s| {
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const x_all = try randF16(allocator, rnd, s, .bfloat16, &.{ 1, max_rows, K }, 4.0, 0.0);
+        defer _ = mlx.mlx_array_free(x_all);
+        const wo_all = try randF16(allocator, rnd, s, .bfloat16, &.{ 1, max_rows, H }, 2.0, 0.0);
+        defer _ = mlx.mlx_array_free(wo_all);
+        const wi_all = try randF16(allocator, rnd, s, .bfloat16, &.{ 1, max_rows, HC, 1 }, 2.0, 1.0);
+        defer _ = mlx.mlx_array_free(wi_all);
+        const nw = try randF16(allocator, rnd, s, .bfloat16, &.{ HC, H }, 1.0, 1.0);
+        defer _ = mlx.mlx_array_free(nw);
+        const iw = try randF16(allocator, rnd, s, .bfloat16, &.{ K, HC }, 0.1, 0.0);
+        defer _ = mlx.mlx_array_free(iw);
+
+        for ([_]u32{ 2, 4, 8 }) |bits| {
+            const down = try quantRandom(allocator, rnd, s, .bfloat16, R, K, @intCast(bits));
+            defer {
+                _ = mlx.mlx_array_free(down.w);
+                _ = mlx.mlx_array_free(down.sc);
+                _ = mlx.mlx_array_free(down.bi);
+            }
+            const up = try quantRandom(allocator, rnd, s, .bfloat16, K, R, @intCast(bits));
+            defer {
+                _ = mlx.mlx_array_free(up.w);
+                _ = mlx.mlx_array_free(up.sc);
+                _ = mlx.mlx_array_free(up.bi);
+            }
+            const arms: []const [2]bool = if (bits == 8)
+                &.{ .{ true, true }, .{ true, false }, .{ false, true }, .{ false, false } }
+            else
+                &.{ .{ true, true }, .{ false, false } };
+            for (arms) |arm| {
+                const use_inj = arm[0];
+                const use_wr = arm[1];
+                // Compute single-row reference outputs for each row 0..max_rows-1.
+                var ref_mix = try allocator.alloc(u8, @intCast(max_rows * H * 2));
+                defer allocator.free(ref_mix);
+                var ref_inj = try allocator.alloc(u8, @intCast(max_rows * HC * 2));
+                defer allocator.free(ref_inj);
+                var ref_str = try allocator.alloc(u8, @intCast(max_rows * K * 2));
+                defer allocator.free(ref_str);
+                for (0..@intCast(max_rows)) |ri| {
+                    const r_c: c_int = @intCast(ri);
+                    var xr = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(xr);
+                    try mlx.check(mlx.mlx_slice(&xr, x_all, &.{ 0, r_c, 0 }, 3, &.{ 1, r_c + 1, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                    var wor = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wor);
+                    try mlx.check(mlx.mlx_slice(&wor, wo_all, &.{ 0, r_c, 0 }, 3, &.{ 1, r_c + 1, H }, 3, &.{ 1, 1, 1 }, 3, s));
+                    var wir = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wir);
+                    try mlx.check(mlx.mlx_slice(&wir, wi_all, &.{ 0, r_c, 0, 0 }, 4, &.{ 1, r_c + 1, HC, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                    const pend: ?HcPending = if (use_wr) .{ .out = wor, .inj = wir } else null;
+                    const o1 = (try hcReadFused(s, xr, 1, 1, nw, down.w, down.sc, down.bi, up.w, up.sc, up.bi, if (use_inj) iw else .{ .ctx = null }, eps, HC, H, bits, gs, pend)) orelse return error.HcFusedDeclined;
+                    defer {
+                        _ = mlx.mlx_array_free(o1.mixed);
+                        if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
+                        if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
+                    }
+                    const mix1 = try readBytes(allocator, o1.mixed);
+                    defer allocator.free(mix1);
+                    @memcpy(ref_mix[ri * @as(usize, @intCast(H * 2)) ..][0..@intCast(H * 2)], mix1);
+                    if (use_inj) {
+                        const inj1 = try readBytes(allocator, o1.inj);
+                        defer allocator.free(inj1);
+                        @memcpy(ref_inj[ri * @as(usize, @intCast(HC * 2)) ..][0..@intCast(HC * 2)], inj1);
+                    }
+                    if (use_wr) {
+                        const str1 = try readBytes(allocator, o1.stream);
+                        defer allocator.free(str1);
+                        @memcpy(ref_str[ri * @as(usize, @intCast(K * 2)) ..][0..@intCast(K * 2)], str1);
+                    }
+                }
+                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }) |rows| {
+                    var xm = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(xm);
+                    try mlx.check(mlx.mlx_slice(&xm, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                    var wom = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wom);
+                    try mlx.check(mlx.mlx_slice(&wom, wo_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, H }, 3, &.{ 1, 1, 1 }, 3, s));
+                    var wim = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wim);
+                    try mlx.check(mlx.mlx_slice(&wim, wi_all, &.{ 0, 0, 0, 0 }, 4, &.{ 1, rows, HC, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                    const pend: ?HcPending = if (use_wr) .{ .out = wom, .inj = wim } else null;
+                    const om = (try hcReadFused(s, xm, 1, rows, nw, down.w, down.sc, down.bi, up.w, up.sc, up.bi, if (use_inj) iw else .{ .ctx = null }, eps, HC, H, bits, gs, pend)) orelse return error.HcFusedDeclined;
+                    defer {
+                        _ = mlx.mlx_array_free(om.mixed);
+                        if (om.inj.ctx != null) _ = mlx.mlx_array_free(om.inj);
+                        if (om.stream.ctx != null) _ = mlx.mlx_array_free(om.stream);
+                    }
+                    const mm = try readBytes(allocator, om.mixed);
+                    defer allocator.free(mm);
+                    try testing.expectEqualSlices(u8, ref_mix[0..@intCast(rows * H * 2)], mm);
+                    if (use_inj) {
+                        const im = try readBytes(allocator, om.inj);
+                        defer allocator.free(im);
+                        try testing.expectEqualSlices(u8, ref_inj[0..@intCast(rows * HC * 2)], im);
+                    }
+                    if (use_wr) {
+                        const sm = try readBytes(allocator, om.stream);
+                        defer allocator.free(sm);
+                        try testing.expectEqualSlices(u8, ref_str[0..@intCast(rows * K * 2)], sm);
+                    }
+                }
+            }
+        }
+
+        // Cover HC_FUSED_U RIT > 4 fallback branch (R=640, BITS=8 => R_by_p=160 => RIT=5)
+        // and float16 dtype parity across multi-row reads.
+        const extra_cases = [_]struct { dt: mlx.mlx_dtype, r_dim: c_int }{
+            .{ .dt = .bfloat16, .r_dim = 640 },
+            .{ .dt = .float16, .r_dim = 320 },
+        };
+        for (extra_cases) |ec| {
+            const xe = try randF16(allocator, rnd, s, ec.dt, &.{ 1, 4, K }, 4.0, 0.0);
+            defer _ = mlx.mlx_array_free(xe);
+            const nwe = try randF16(allocator, rnd, s, ec.dt, &.{ HC, H }, 1.0, 1.0);
+            defer _ = mlx.mlx_array_free(nwe);
+            const iwe = try randF16(allocator, rnd, s, ec.dt, &.{ K, HC }, 0.1, 0.0);
+            defer _ = mlx.mlx_array_free(iwe);
+            const de = try quantRandom(allocator, rnd, s, ec.dt, ec.r_dim, K, 8);
+            defer {
+                _ = mlx.mlx_array_free(de.w);
+                _ = mlx.mlx_array_free(de.sc);
+                _ = mlx.mlx_array_free(de.bi);
+            }
+            const ue = try quantRandom(allocator, rnd, s, ec.dt, K, ec.r_dim, 8);
+            defer {
+                _ = mlx.mlx_array_free(ue.w);
+                _ = mlx.mlx_array_free(ue.sc);
+                _ = mlx.mlx_array_free(ue.bi);
+            }
+            var ref_m = try allocator.alloc(u8, @intCast(4 * H * 2));
+            defer allocator.free(ref_m);
+            for (0..4) |ri| {
+                const r_c: c_int = @intCast(ri);
+                var xr = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xr);
+                try mlx.check(mlx.mlx_slice(&xr, xe, &.{ 0, r_c, 0 }, 3, &.{ 1, r_c + 1, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                const o1 = (try hcReadFused(s, xr, 1, 1, nwe, de.w, de.sc, de.bi, ue.w, ue.sc, ue.bi, iwe, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+                defer {
+                    _ = mlx.mlx_array_free(o1.mixed);
+                    if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
+                }
+                const m1 = try readBytes(allocator, o1.mixed);
+                defer allocator.free(m1);
+                @memcpy(ref_m[ri * @as(usize, @intCast(H * 2)) ..][0..@intCast(H * 2)], m1);
+            }
+            for ([_]c_int{ 3, 4 }) |rows| {
+                var xm = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xm);
+                try mlx.check(mlx.mlx_slice(&xm, xe, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                const om = (try hcReadFused(s, xm, 1, rows, nwe, de.w, de.sc, de.bi, ue.w, ue.sc, ue.bi, iwe, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+                defer {
+                    _ = mlx.mlx_array_free(om.mixed);
+                    if (om.inj.ctx != null) _ = mlx.mlx_array_free(om.inj);
+                }
+                const mm = try readBytes(allocator, om.mixed);
+                defer allocator.free(mm);
+                try testing.expectEqualSlices(u8, ref_m[0..@intCast(rows * H * 2)], mm);
+            }
+        }
+    }
+}
+
+test "pleGatherBf16 inside an active Cooler narrow arena waits only for token_ids without draining open Layer 0 dispatches" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const core = @import("../tensor/core.zig");
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = t.allocator;
+    xfm.s = mlx.engine.stream();
+    xfm.config.vocab_size = 16;
+    const scope = mlx.engine.enter(xfm.s);
+    defer scope.end();
+
+    const hash = try qwen4_exp.NgramHash.init(16, 2, 1, 4, 4, 12345, 0, 0);
+    const dim: u32 = 4;
+    const map_bytes = try t.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @intCast(hash.total_rows * dim * 2));
+    defer t.allocator.free(map_bytes);
+    const words = std.mem.bytesAsSlice(u16, map_bytes);
+    for (words, 0..) |*w, i| w.* = @intCast(0x3f80 + (i % 64));
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .map = map_bytes,
+            .rows = hash.total_rows,
+            .dim = dim,
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = dim,
+            .scols = 0,
+        },
+    };
+    xfm.arch_state.qwen4.model = &qstate;
+
+    const vals = [_]f32{ 0.5, 3.0, -1.0, 2.0 };
+    const host = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(host);
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_add(&logits, host, host, xfm.s));
+    try mlx.check(mlx.mlx_array_eval(logits));
+
+    // Sample token id (= 1) in pass 1 and hand it off to GPU before entering the narrow arena.
+    var token = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(token);
+    try mlx.check(mlx.mlx_argmax_axis(&token, logits, -1, false, xfm.s));
+    try handOverIdsWriter(xfm.s, token);
+
+    var cache = try KVCache.init(t.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+    var ctx = ForwardCtx{
+        .cache = &cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    var entry = SSMCacheEntry{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+    };
+
+    const na = try core.narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer core.narrowArenaDestroy(na) catch {};
+    try core.beginNarrowOn(na);
+    var ended = false;
+    defer if (!ended) core.abortNarrow();
+
+    // Encode Layer 0 work into the active narrow arena pass before calling pleGatherBf16.
+    var layer = mlx.mlx_array_new();
+    defer if (layer.ctx != null) {
+        _ = mlx.mlx_array_free(layer);
+    };
+    try mlx.check(mlx.mlx_multiply(&layer, logits, logits, xfm.s));
+    try t.expect(mlx.engine.openDispatches() > 0);
+
+    var pk: [dim]u16 = @splat(0);
+    try pleGatherBf16(&xfm, &ctx, token, &entry, 0, 1, &pk, false);
+    // Regression check: mlx_array_eval inside an active arena calls evalPoint() -> syncState(),
+    // which would have drained Layer 0 (openDispatches() == 0). waitWritten keeps Layer 0 open.
+    try t.expect(mlx.engine.openDispatches() > 0);
+
+    var expected_row: [1]i64 = undefined;
+    hash.rowIds(&.{hash.eos}, &.{1}, &expected_row);
+    const row_off: usize = @intCast(expected_row[0] * dim);
+    try t.expectEqualSlices(u16, words[row_off .. row_off + dim], &pk);
+
+    try mlx.check(mlx.mlx_array_eval(layer));
+    _ = mlx.mlx_array_free(layer);
+    layer = .{ .ctx = null };
+    try core.endNarrow();
+    ended = true;
 }

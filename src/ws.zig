@@ -1,15 +1,14 @@
 //! Minimal RFC 6455 WebSocket framing + handshake.
 //!
 //! Server-side only — no masking on outbound frames; rejects fragmented
-//! control frames per spec; tear down on payloads >16 MiB.
+//! control frames per spec; tear down on a message over the caller's live limit.
 //!
 //! Designed to layer on top of `server.Conn`: the caller drives the read/write
 //! loop and decides what to do with text frames.
 
 const std = @import("std");
-
-/// Server-imposed cap on a single message's reassembled payload.
-pub const max_message_bytes: usize = 16 * 1024 * 1024;
+const http_head = @import("http_head.zig");
+const ByteBudget = @import("byte_budget.zig").ByteBudget;
 
 /// Magic GUID per RFC 6455 §1.3.
 const ws_magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -30,21 +29,91 @@ pub const Message = struct {
     payload: []u8,
 };
 
+/// Concrete byte-stream transport interface used by WebSocket framing and handshake.
+/// Keeps `ws.zig` independent of `server.zig` without duck-typed `anytype` helpers.
+pub const Transport = struct {
+    ctx: *anyopaque,
+    read_fn: *const fn (*anyopaque, []u8, ?i64) anyerror!usize,
+    write_all_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+    write_all_no_flush_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+    flush_fn: *const fn (*anyopaque) anyerror!void,
+    now_ms_fn: ?*const fn (*anyopaque) i64 = null,
+
+    pub fn from(comptime ConnT: type, conn: *ConnT) Transport {
+        const Adapter = struct {
+            fn read(ctx: *anyopaque, buf: []u8, limit_ms: ?i64) anyerror!usize {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.read(buf, limit_ms);
+            }
+            fn writeAll(ctx: *anyopaque, data: []const u8) anyerror!void {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.writeAll(data);
+            }
+            fn writeAllNoFlush(ctx: *anyopaque, data: []const u8) anyerror!void {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.writeAllNoFlush(data);
+            }
+            fn flush(ctx: *anyopaque) anyerror!void {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.flush();
+            }
+            fn nowMs(ctx: *anyopaque) i64 {
+                const self: *ConnT = @ptrCast(@alignCast(ctx));
+                return self.nowMs();
+            }
+        };
+        return .{
+            .ctx = @ptrCast(conn),
+            .read_fn = Adapter.read,
+            .write_all_fn = Adapter.writeAll,
+            .write_all_no_flush_fn = Adapter.writeAllNoFlush,
+            .flush_fn = Adapter.flush,
+            .now_ms_fn = if (comptime @hasDecl(ConnT, "nowMs")) Adapter.nowMs else null,
+        };
+    }
+
+    pub fn read(self: Transport, buf: []u8, limit_ms: ?i64) !usize {
+        return self.read_fn(self.ctx, buf, limit_ms);
+    }
+
+    pub fn writeAll(self: Transport, data: []const u8) !void {
+        return self.write_all_fn(self.ctx, data);
+    }
+
+    pub fn writeAllNoFlush(self: Transport, data: []const u8) !void {
+        return self.write_all_no_flush_fn(self.ctx, data);
+    }
+
+    pub fn flush(self: Transport) !void {
+        return self.flush_fn(self.ctx);
+    }
+};
+
 /// Minimal `Conn`-like interface used by this module. Keeps `ws.zig`
-/// independent of `server.zig`. Any caller that exposes `read(buf) -> usize`
+/// independent of `server.zig`. Any caller that exposes `read(buf, limit_ms) -> usize`
 /// and `writeAll([]const u8) -> !void` works.
 pub fn WsConn(comptime ConnT: type) type {
     return struct {
         const Self = @This();
         conn: *ConnT,
+        /// The cap on a reassembled message, read once when the message starts.
+        limit: *const std.atomic.Value(usize),
+        /// The cap of the message being read, or of the last one.
+        message_limit: usize = 0,
+        /// How long a frame, once its first byte came, may wait for each of the rest (null: no limit), as a request
+        /// body waits.
+        frame_limit_ms: ?i64 = null,
         /// Set when a control or fragmented data message has been partially
         /// reassembled. When non-null, any incoming frame with opcode != 0
         /// (continuation) and != control is a protocol violation.
         in_message: ?std.ArrayList(u8) = null,
         in_opcode: Opcode = .continuation,
+        /// What the fragments read so far cost: their payload against `message_limit`; an empty fragment's whole frame
+        /// as idle framing, so frames that carry nothing still end.
+        budget: ByteBudget = .init(0),
 
-        pub fn init(conn: *ConnT) Self {
-            return .{ .conn = conn };
+        pub fn init(conn: *ConnT, limit: *const std.atomic.Value(usize)) Self {
+            return .{ .conn = conn, .limit = limit };
         }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
@@ -56,8 +125,10 @@ pub fn WsConn(comptime ConnT: type) type {
         /// the same allocator. On close/ping/pong, the corresponding opcode
         /// is returned with its payload — the caller decides how to respond.
         pub fn readMessage(self: *Self, allocator: std.mem.Allocator) !Message {
+            const tr = Transport.from(ConnT, self.conn);
             while (true) {
-                const frame = try readFrame(self.conn, allocator);
+                if (self.in_message == null) self.message_limit = self.limit.load(.monotonic);
+                const frame = try readFrame(tr, allocator, self.message_limit, self.frame_limit_ms);
                 // The payload is freed on every exit except the ones that hand it to the caller.
                 var returned = false;
                 defer if (!returned) allocator.free(frame.payload);
@@ -79,7 +150,10 @@ pub fn WsConn(comptime ConnT: type) type {
                         returned = true;
                         return .{ .opcode = frame.opcode, .payload = frame.payload };
                     }
-                    // First frame of a fragmented message.
+                    // First frame of a fragmented message. Charge before storing `in_message` so an error
+                    // cannot run both `errdefer buf.deinit` and `WsConn.deinit` on the same buffer.
+                    self.budget = .init(self.message_limit);
+                    try self.charge(frame);
                     var buf: std.ArrayList(u8) = .empty;
                     errdefer buf.deinit(allocator);
                     try buf.appendSlice(allocator, frame.payload);
@@ -88,7 +162,7 @@ pub fn WsConn(comptime ConnT: type) type {
                 } else {
                     if (frame.opcode != .continuation) return error.WsProtocol;
                     var buf = &self.in_message.?;
-                    if (buf.items.len + frame.payload.len > max_message_bytes) return error.WsTooLarge;
+                    try self.charge(frame);
                     try buf.appendSlice(allocator, frame.payload);
                     if (frame.fin) {
                         const owned = try buf.toOwnedSlice(allocator);
@@ -100,16 +174,23 @@ pub fn WsConn(comptime ConnT: type) type {
             }
         }
 
+        fn charge(self: *Self, frame: RawFrame) error{ WsTooLarge, WsFraming }!void {
+            self.budget.take(frame.payload.len, if (frame.payload.len == 0) frame.wire else 0) catch |err| return switch (err) {
+                error.TooLarge => error.WsTooLarge,
+                error.FramingOverAllowance => error.WsFraming,
+            };
+        }
+
         pub fn writeText(self: *Self, payload: []const u8) !void {
-            try writeFrame(self.conn, .text, true, payload);
+            try writeFrame(Transport.from(ConnT, self.conn), .text, true, payload);
         }
 
         pub fn writePing(self: *Self, payload: []const u8) !void {
-            try writeFrame(self.conn, .ping, true, payload);
+            try writeFrame(Transport.from(ConnT, self.conn), .ping, true, payload);
         }
 
         pub fn writePong(self: *Self, payload: []const u8) !void {
-            try writeFrame(self.conn, .pong, true, payload);
+            try writeFrame(Transport.from(ConnT, self.conn), .pong, true, payload);
         }
 
         pub fn writeClose(self: *Self, code: u16, reason: []const u8) !void {
@@ -117,7 +198,7 @@ pub fn WsConn(comptime ConnT: type) type {
             const n = @min(reason.len, buf.len - 2);
             std.mem.writeInt(u16, buf[0..2], code, .big);
             @memcpy(buf[2 .. 2 + n], reason[0..n]);
-            try writeFrame(self.conn, .close, true, buf[0 .. 2 + n]);
+            try writeFrame(Transport.from(ConnT, self.conn), .close, true, buf[0 .. 2 + n]);
         }
     };
 }
@@ -140,20 +221,38 @@ const RawFrame = struct {
     opcode: Opcode,
     fin: bool,
     payload: []u8,
+    /// The frame's bytes on the wire: its head, extended length, mask and payload.
+    wire: usize,
 };
 
-fn readExact(conn: anytype, buf: []u8) !void {
+fn readExact(conn: Transport, buf: []u8, deadline_ms: ?i64, fallback_limit_ms: ?i64) !void {
     var off: usize = 0;
     while (off < buf.len) {
-        const n = try conn.read(buf[off..]);
+        const limit: ?i64 = if (conn.now_ms_fn) |now_ms| blk: {
+            if (deadline_ms) |dl| {
+                const left = dl -| now_ms(conn.ctx);
+                if (left <= 0) return error.ReadStalled;
+                break :blk left;
+            }
+            break :blk fallback_limit_ms;
+        } else fallback_limit_ms;
+        const n = try conn.read(buf[off..], limit);
         if (n == 0) return error.WsClosed;
         off += n;
     }
 }
 
-fn readFrame(conn: anytype, allocator: std.mem.Allocator) !RawFrame {
+/// One frame. The wait for its first byte has no limit (a socket idle between messages); once the first byte arrives,
+/// the remainder of the frame must complete within `frame_limit_ms` (total per-frame deadline when `conn` provides
+/// `nowMs`, or per-read limit on test mocks without a clock), so a frame dripped past the limit is dropped.
+fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_limit_ms: ?i64) !RawFrame {
     var hdr: [2]u8 = undefined;
-    try readExact(conn, &hdr);
+    try readExact(conn, hdr[0..1], null, null);
+    const frame_deadline: ?i64 = if (conn.now_ms_fn) |now_ms|
+        if (frame_limit_ms) |ms| now_ms(conn.ctx) +| ms else null
+    else
+        null;
+    try readExact(conn, hdr[1..], frame_deadline, frame_limit_ms);
 
     const fin = (hdr[0] & 0x80) != 0;
     const rsv = (hdr[0] & 0x70) != 0;
@@ -164,32 +263,36 @@ fn readFrame(conn: anytype, allocator: std.mem.Allocator) !RawFrame {
     const masked = (hdr[1] & 0x80) != 0;
     if (!masked) return error.WsProtocol; // Client→server MUST be masked.
     const len7: u8 = hdr[1] & 0x7F;
+    // RFC 6455 §5.5: control frames cannot be fragmented and payload length must be <= 125 (never 126/127).
+    // Reject before reading extended length or allocating the payload buffer.
+    if (isControlOpcode(opcode) and (!fin or len7 > 125)) return error.WsProtocol;
 
     var payload_len: u64 = len7;
     if (len7 == 126) {
         var ext: [2]u8 = undefined;
-        try readExact(conn, &ext);
+        try readExact(conn, &ext, frame_deadline, frame_limit_ms);
         payload_len = std.mem.readInt(u16, &ext, .big);
     } else if (len7 == 127) {
         var ext: [8]u8 = undefined;
-        try readExact(conn, &ext);
+        try readExact(conn, &ext, frame_deadline, frame_limit_ms);
         payload_len = std.mem.readInt(u64, &ext, .big);
     }
-    if (payload_len > max_message_bytes) return error.WsTooLarge;
+    if (payload_len > limit) return error.WsTooLarge;
 
     var mask_key: [4]u8 = undefined;
-    try readExact(conn, &mask_key);
+    try readExact(conn, &mask_key, frame_deadline, frame_limit_ms);
 
     const len_usize: usize = @intCast(payload_len);
     const payload = try allocator.alloc(u8, len_usize);
     errdefer allocator.free(payload);
-    if (len_usize > 0) try readExact(conn, payload);
+    if (len_usize > 0) try readExact(conn, payload, frame_deadline, frame_limit_ms);
     for (payload, 0..) |*b, i| b.* ^= mask_key[i & 3];
 
-    return .{ .opcode = opcode, .fin = fin, .payload = payload };
+    const ext_len: usize = if (len7 == 126) 2 else if (len7 == 127) 8 else 0;
+    return .{ .opcode = opcode, .fin = fin, .payload = payload, .wire = 2 + ext_len + 4 + len_usize };
 }
 
-fn writeFrame(conn: anytype, opcode: Opcode, fin: bool, payload: []const u8) !void {
+fn writeFrame(conn: Transport, opcode: Opcode, fin: bool, payload: []const u8) !void {
     var hdr_buf: [10]u8 = undefined;
     var off: usize = 0;
     hdr_buf[off] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode));
@@ -226,39 +329,15 @@ pub fn computeAccept(out: *[28]u8, key: []const u8) void {
     _ = enc.encode(out, &digest);
 }
 
-/// Find a header value (case-insensitive name). Returns the value substring
-/// (trimmed of leading/trailing whitespace) or null.
-pub fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
-    var lines = std.mem.splitSequence(u8, headers, "\r\n");
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const lname = line[0..colon];
-        if (lname.len != name.len) continue;
-        var match = true;
-        for (lname, name) |a, b| {
-            if (std.ascii.toLower(a) != std.ascii.toLower(b)) {
-                match = false;
-                break;
-            }
-        }
-        if (!match) continue;
-        return std.mem.trim(u8, line[colon + 1 ..], " \t");
-    }
-    return null;
-}
 
 /// Returns true if the given headers represent a WebSocket upgrade request.
 pub fn isUpgrade(headers: []const u8) bool {
-    const upg = findHeader(headers, "Upgrade") orelse return false;
-    const conn = findHeader(headers, "Connection") orelse return false;
-    if (std.ascii.findIgnoreCase(upg, "websocket") == null) return false;
-    if (std.ascii.findIgnoreCase(conn, "upgrade") == null) return false;
-    return true;
+    return http_head.hasToken(headers, "upgrade", "websocket") and http_head.hasToken(headers, "connection", "upgrade");
 }
 
 /// Perform the server-side handshake. Writes the 101 response.
-pub fn handshake(conn: anytype, headers: []const u8) !void {
-    const key = findHeader(headers, "Sec-WebSocket-Key") orelse return error.WsHandshake;
+pub fn handshake(conn: Transport, headers: []const u8) !void {
+    const key = http_head.value(headers, "Sec-WebSocket-Key") orelse return error.WsHandshake;
     var accept_buf: [28]u8 = undefined;
     computeAccept(&accept_buf, key);
 
@@ -277,20 +356,14 @@ test "computeAccept matches RFC 6455 §1.3 example" {
     try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &out);
 }
 
-test "findHeader case insensitive" {
-    const hdrs = "Host: example.com\r\nUpgrade: websocket\r\nSec-WebSocket-Key: abc123\r\n";
-    try testing.expectEqualStrings("websocket", findHeader(hdrs, "Upgrade").?);
-    try testing.expectEqualStrings("websocket", findHeader(hdrs, "upgrade").?);
-    try testing.expectEqualStrings("abc123", findHeader(hdrs, "sec-websocket-key").?);
-    try testing.expect(findHeader(hdrs, "missing") == null);
-}
-
 test "isUpgrade detects upgrade headers" {
     try testing.expect(isUpgrade("Upgrade: websocket\r\nConnection: Upgrade\r\n"));
     try testing.expect(isUpgrade("Upgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n"));
     try testing.expect(!isUpgrade("Upgrade: h2c\r\nConnection: Upgrade\r\n"));
     try testing.expect(!isUpgrade("Connection: keep-alive\r\n"));
 }
+
+var test_limit = std.atomic.Value(usize).init(1 << 20);
 
 // MockConn — exercises the framing path without a real socket.
 const MockConn = struct {
@@ -307,7 +380,7 @@ const MockConn = struct {
         self.write_buf.deinit(self.allocator);
     }
 
-    pub fn read(self: *MockConn, buf: []u8) !usize {
+    pub fn read(self: *MockConn, buf: []u8, _: ?i64) !usize {
         const remaining = self.read_data.len - self.read_pos;
         if (remaining == 0) return 0;
         // Simulate short reads to exercise the readExact loop.
@@ -360,7 +433,7 @@ test "round-trip a small text frame" {
 
     var mock = MockConn.init(a, frame_bytes);
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     const msg = try ws.readMessage(a);
@@ -380,7 +453,7 @@ test "fragmented text reassembles" {
 
     var mock = MockConn.init(a, all);
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     const msg = try ws.readMessage(a);
@@ -402,7 +475,7 @@ test "ping interleaved during fragmented data is reported separately" {
 
     var mock = MockConn.init(a, all);
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     const m1 = try ws.readMessage(a);
@@ -420,7 +493,7 @@ test "writeText emits unmasked frame with correct length encoding" {
     const a = testing.allocator;
     var mock = MockConn.init(a, "");
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     try ws.writeText("hi");
@@ -434,7 +507,7 @@ test "writeText with 16-bit length boundary" {
     const a = testing.allocator;
     var mock = MockConn.init(a, "");
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     const payload = try a.alloc(u8, 200);
@@ -453,7 +526,7 @@ test "unmasked client frame is rejected" {
     const bytes = [_]u8{ 0x81, 0x02, 'h', 'i' };
     var mock = MockConn.init(a, &bytes);
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     try testing.expectError(error.WsProtocol, ws.readMessage(a));
@@ -466,7 +539,7 @@ test "fragmented control frame is rejected" {
     defer a.free(bytes);
     var mock = MockConn.init(a, bytes);
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
     try testing.expectError(error.WsProtocol, ws.readMessage(a));
@@ -474,20 +547,116 @@ test "fragmented control frame is rejected" {
 
 test "a fragmented message over the cap frees each payload once" {
     const a = testing.allocator;
-    const first_len = max_message_bytes;
-    const bytes = try a.alloc(u8, 14 + first_len + 7);
-    defer a.free(bytes);
-    @memset(bytes, 0);
-    // Masked 127-length text frame (FIN=0, zero mask key), then a masked 1-byte continuation (FIN=1).
-    bytes[0] = 0x01;
-    bytes[1] = 0x80 | 127;
-    std.mem.writeInt(u64, bytes[2..10], first_len, .big);
-    bytes[14 + first_len] = 0x80;
-    bytes[14 + first_len + 1] = 0x80 | 1;
+    var limit = std.atomic.Value(usize).init(8);
+    const f1 = try buildClientFrame(a, .text, false, "12345678");
+    defer a.free(f1);
+    const f2 = try buildClientFrame(a, .continuation, true, "9");
+    defer a.free(f2);
+    const all = try std.mem.concat(a, u8, &.{ f1, f2 });
+    defer a.free(all);
 
-    var mock = MockConn.init(a, bytes);
+    var mock = MockConn.init(a, all);
     defer mock.deinit();
-    var ws = WsConn(MockConn).init(&mock);
+    var ws = WsConn(MockConn).init(&mock, &limit);
     defer ws.deinit(a);
     try testing.expectError(error.WsTooLarge, ws.readMessage(a));
+    try testing.expectEqual(@as(usize, 8), ws.message_limit);
+}
+
+test "a message reads the live limit when it starts: one under it is read, one over it is refused" {
+    const a = testing.allocator;
+    var limit = std.atomic.Value(usize).init(5);
+    const under = try buildClientFrame(a, .text, true, "12345");
+    defer a.free(under);
+    const over = try buildClientFrame(a, .text, true, "1234");
+    defer a.free(over);
+    const all = try std.mem.concat(a, u8, &.{ under, over });
+    defer a.free(all);
+
+    var mock = MockConn.init(a, all);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &limit);
+    defer ws.deinit(a);
+    const msg = try ws.readMessage(a);
+    defer a.free(msg.payload);
+    try testing.expectEqualStrings("12345", msg.payload);
+    limit.store(3, .monotonic);
+    try testing.expectError(error.WsTooLarge, ws.readMessage(a));
+    try testing.expectEqual(@as(usize, 3), ws.message_limit);
+}
+
+test "a fragmented message keeps the limit it started with across an interleaved ping" {
+    const a = testing.allocator;
+    var limit = std.atomic.Value(usize).init(5);
+    const f1 = try buildClientFrame(a, .text, false, "abc");
+    defer a.free(f1);
+    const ping = try buildClientFrame(a, .ping, true, "p");
+    defer a.free(ping);
+    const f2 = try buildClientFrame(a, .continuation, true, "de");
+    defer a.free(f2);
+    const all = try std.mem.concat(a, u8, &.{ f1, ping, f2 });
+    defer a.free(all);
+
+    var mock = MockConn.init(a, all);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &limit);
+    defer ws.deinit(a);
+    const m1 = try ws.readMessage(a);
+    defer a.free(m1.payload);
+    try testing.expectEqual(Opcode.ping, m1.opcode);
+    limit.store(2, .monotonic);
+    const m2 = try ws.readMessage(a);
+    defer a.free(m2.payload);
+    try testing.expectEqualStrings("abcde", m2.payload);
+}
+
+test "oversized control frame is rejected as WsProtocol before reading extended length or allocating" {
+    const a = testing.allocator;
+    // Masked ping (FIN=1, opcode=0x9) declaring 16-bit extended length (len7=126), with no further bytes.
+    // Must fail immediately as WsProtocol without trying to read extended length or allocate a payload buffer.
+    const hdr_only = [_]u8{ 0x89, 0x80 | 126 };
+    var mock = MockConn.init(a, &hdr_only);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
+    defer ws.deinit(a);
+    try testing.expectError(error.WsProtocol, ws.readMessage(a));
+}
+
+test "readFrame enforces a single per-frame deadline across dripped reads" {
+    const a = testing.allocator;
+    const SlowConn = struct {
+        data: []const u8,
+        pos: usize = 0,
+        clock_ms: i64 = 1000,
+        step_ms: i64 = 15,
+
+        pub fn nowMs(self: *const @This()) i64 {
+            return self.clock_ms;
+        }
+
+        pub fn read(self: *@This(), buf: []u8, limit_ms: ?i64) !usize {
+            if (limit_ms) |ms| {
+                if (ms <= 0) return error.ReadStalled;
+            }
+            if (self.pos >= self.data.len) return 0;
+            // Deliver 1 byte per read and advance the clock so each read would stay under limit_ms=40
+            // individually, but total frame time exceeds 40 ms.
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            if (limit_ms != null) self.clock_ms += self.step_ms;
+            return 1;
+        }
+
+        pub fn writeAll(_: *@This(), _: []const u8) !void {}
+        pub fn writeAllNoFlush(_: *@This(), _: []const u8) !void {}
+        pub fn flush(_: *@This()) !void {}
+    };
+
+    const frame = try buildClientFrame(a, .text, true, "abcdefgh");
+    defer a.free(frame);
+    var slow = SlowConn{ .data = frame };
+    var ws = WsConn(SlowConn).init(&slow, &test_limit);
+    ws.frame_limit_ms = 40;
+    defer ws.deinit(a);
+    try testing.expectError(error.ReadStalled, ws.readMessage(a));
 }

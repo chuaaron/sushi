@@ -3,7 +3,8 @@
 // No model, network image, npm dependency or private conversation data is needed.
 const fs = require('node:fs');
 const path = require('node:path');
-const html = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const html = assembleWebuiHtml();
 const app = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const purifier = html.match(/<script id="dompurify">([\s\S]*?)<\/script>/)?.[1] || '';
 const helpers = app.slice(app.indexOf('function icon('), app.indexOf('async function copyText('));
@@ -63,6 +64,25 @@ const checks = async function () {
     const bad = inlineNodes('![Bad](javascript:alert%281%29)');
     assert(!bad.querySelector('img'), 'unsafe image URL accepted');
   });
+  await test('L-109: imagePreviewCache holds > 32 URLs with LRU and evicts rejected promises on failure', async () => {
+    assert(IMAGE_PREVIEW_CACHE_MAX >= 128, `expected cap >= 128, got ${IMAGE_PREVIEW_CACHE_MAX}`);
+    const failRow = el('div');
+    failRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(failRow.querySelector('a').textContent.includes('preview unavailable'), 'first attempt shows fallback');
+    assert(!imagePreviewCache.has('https://example.com/flaky.png'), 'rejected promise evicted');
+    const retryRow = el('div');
+    retryRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(retryRow.querySelector('img').src.startsWith('data:image/png;base64,'), 'retry succeeds after eviction');
+    const before = imageRequests;
+    for (let i = 0; i < 40; i++) inlineNodes(`![U${i}](https://example.com/bulk-${i}.png)`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(imageRequests - before === 40, '40 distinct URLs fetched once');
+    for (let i = 0; i < 40; i++) inlineNodes(`![U${i}](https://example.com/bulk-${i}.png)`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(imageRequests - before === 40, '40 distinct URLs stay cached without thrashing');
+  });
   await test('Markdown fences: info strings, longer and tilde marks, fences in list items', () => {
     const host = el('div');
     host.appendChild(renderMarkdown('``` python\nprint(1)\n```\n\n```js title="a.js"\nx\n```\n\n````md\n```js\ny\n```\n````\n\n~~~\nt\n~~~\n\n1. step\n   ```sh\n   ls\n   ```\n2. next\n\nAfter'));
@@ -91,14 +111,56 @@ const checks = async function () {
     assert(last.querySelectorAll('em > strong').length === 1 && last.querySelectorAll('strong').length === 2 && last.querySelectorAll('em').length === 2, 'triple stars');
     assert(last.textContent === 'both and bold and it', `stray stars: ${last.textContent}`);
   });
+  await test('L-36: literal U+E000/U+E001 sentinels and 3500 nested blockquotes render without crashing', () => {
+    const sentinelHost = el('div');
+    sentinelHost.appendChild(renderMarkdown('before \uE0005\uE001 `code` \uE0000\uE001 after'));
+    assert(sentinelHost.querySelector('code')?.textContent === 'code', 'real code span survived');
+    assert(sentinelHost.textContent.includes('before') && sentinelHost.textContent.includes('after'), 'surrounding text survived');
+    const quoteHost = el('div');
+    quoteHost.appendChild(renderMarkdown('>'.repeat(3500) + ' deep'));
+    assert(quoteHost.querySelectorAll('blockquote').length >= 1 && quoteHost.querySelectorAll('blockquote').length <= 32, 'deep blockquote is depth-capped');
+    assert(quoteHost.textContent.includes('deep'), 'deep blockquote text survived');
+  });
+  await test('R3W-01: renderMarkdown stays linear on unclosed TeX, brackets, and trailing URL parens', () => {
+    for (const [label, input] of [
+      ['40k unclosed \\[', '\\['.repeat(40000)],
+      ['40k unclosed [', '['.repeat(40000)],
+      ['10k trailing URL )', 'https://example.com/' + ')'.repeat(10000)],
+    ]) {
+      const t0 = performance.now();
+      renderMarkdown(input);
+      const ms = performance.now() - t0;
+      assert(ms <= 100, `${label} took ${ms.toFixed(1)}ms (> 100ms)`);
+    }
+    const valid = el('div');
+    valid.appendChild(renderMarkdown('$$a * b$$ and \\(c * d\\) and \\[e * f\\] and (https://en.wikipedia.org/wiki/Foo_(bar))'));
+    assert(!valid.querySelector('em'), 'TeX stars stayed literal');
+    assert(valid.querySelector('a')?.href === 'https://en.wikipedia.org/wiki/Foo_(bar)', 'balanced paren URL preserved');
+  });
+  await test('R3W-06: escaped chars in link and image URLs unmask cleanly while blocking XSS schemes', async () => {
+    const host = el('div');
+    host.appendChild(renderMarkdown('[C#](https://en.wikipedia.org/wiki/C\\_sharp\\-v1\\.0) ![pic](https://example.com/my\\_pic.png)'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const link = host.querySelector('a:not(.image-source)');
+    assert(link?.href === 'https://en.wikipedia.org/wiki/C_sharp-v1.0', `unexpected href: ${link?.href}`);
+    assert(lastImageUrl === 'https://example.com/my_pic.png', `unexpected view_image url: ${lastImageUrl}`);
+    const xss = el('div');
+    xss.appendChild(renderMarkdown('[a](javascript:alert(1)) [b](java\\-script:alert(1)) [c](data:text/html,hi) [d](vbscript:msgbox(1)) ![e](javascript:alert(1))'));
+    assert(!xss.querySelector('a') && !xss.querySelector('img'), 'unsafe URL schemes blocked');
+  });
   document.title = failures ? `${failures} FAILED` : 'All renderer checks passed';
   results.prepend(el('h2', null, document.title));
 };
 const stubs = `let imageRequests = 0;
+let flakyFailed = false;
+let lastImageUrl = '';
 function copyText() {}
 async function callResearchTools(body) {
-  if (body.name !== 'view_image' || body.arguments !== JSON.stringify({path_or_url:'https://example.com/photo.png'})) throw new Error('Unexpected image request');
+  const url = body.name === 'view_image' ? JSON.parse(body.arguments).path_or_url : '';
+  lastImageUrl = url;
+  if (body.name !== 'view_image' || !/^https:\\/\\/example\\.com\\/(photo|flaky|my_pic|bulk-\\d+)\\.png$/.test(url)) throw new Error('Unexpected image request');
   imageRequests++;
+  if (url === 'https://example.com/flaky.png' && !flakyFailed) { flakyFailed = true; throw new Error('Transient failure'); }
   return { image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=' };
 }`;
 const escapeScript = (s) => s.replace(/<\/script/gi, '<\\/script');

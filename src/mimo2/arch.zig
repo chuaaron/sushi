@@ -27,6 +27,9 @@ pub const packs = struct { // slot:packs (S2h)
 pub const flags = @import("mimo2_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("mimo2_drafter.zig");
+pub const spec_rounds = struct {
+    pub const nextDflash = @import("../dflash_round.zig").nextDflash;
+};
 
 pub const sched = @import("mimo2_sched.zig"); // slot:sched (S2b)
 
@@ -56,7 +59,6 @@ pub const config_facts: arch_config.Facts = .{
     .expert_source = .flat_banks,
     .sliding_ring = true,
     .sushi_quant_memory_bill = true,
-    .declared_wired_ceiling = true,
     .mtp_adaptive_calibrated = true,
     // Its verify rows stay cheap until its global layers read many keys, so below this its rounds beat serial even on
     // prose and a probe could only cost.
@@ -72,7 +74,7 @@ pub fn adoptLayout(config: *Config) void {
     if (mimo_config.usesSourceTrunk(config)) config.attn_fused_qkv = false;
 }
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     if (!mimo_config.usesSourceTrunk(config)) return null;
     var streamed = config.*;
     streamed.expert_streaming = true;
@@ -140,6 +142,21 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{};
 }
 
+pub const memory_bill = struct {
+    pub fn catalogResidentSplit(
+        allocator: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        config: *const Config,
+        _: bool,
+        want_vision: bool,
+        mtp_on: bool,
+        _: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        if (!mimo_config.usesSourceTrunk(config)) return null;
+        return try @import("mimo_source.zig").splitBytesFromCatalog(allocator, catalog, config, want_vision, mtp_on);
+    }
+};
+
 test "a model stamped as mimo2 is dispatched to mimo2" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;
@@ -148,7 +165,7 @@ test "a model stamped as mimo2 is dispatched to mimo2" {
 }
 
 test "a MiMo config leaves the QSA budget zero, so the QSA arming is qwen4's alone" {
-    var config = try @import("../model.zig").parseConfigFromJson(std.testing.allocator, chat.fixtures.config);
+    var config = try @import("../model_parse.zig").parseConfigFromJson(std.testing.allocator, chat.fixtures.config);
     defer config.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), config.indexer_budget);
 }

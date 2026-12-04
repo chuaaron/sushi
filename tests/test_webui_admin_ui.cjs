@@ -15,18 +15,30 @@ function loadPlaywright() {
   return null;
 }
 
-const html = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const html = assembleWebuiHtml();
 const ORIGIN = 'http://sushi.test';
 const GiB = 2 ** 30;
 const KEYS = [
   { name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] },
-  { name: 'mtp', type: 'bool' }, { name: 'mtp_acceptance', type: 'choice', choices: ['exact', 'typical', 'tokenv3'] }, { name: 'mtp_greedy_tail', type: 'bool' },
+  { name: 'mtp', type: 'bool' },
+  { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
-  { name: 'preserve_thinking', type: 'bool' }, { name: 'think_penalty', type: 'number', min: 0, max: 20 }, { name: 'vision', type: 'bool' },
+  { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['2', '4'] },
+  { name: 'expert_cache_bias', type: 'number', min: 0, max: 2 },
+  { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
+  { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
+  { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
+  { name: 'prefix_cache_disk_gb', type: 'int', min: 0, max: 1048576 },
+  { name: 'prefix_cache_mem_gb', type: 'number', min: 0, max: 512, max_decimals: 1 },
+  { name: 'loop', type: 'bool' },
+  { name: 'loop_depth', type: 'int', min: 1, max: 8 },
+  { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 },
+  { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] },
 ];
 const keyState = (extra = {}) => ({ file: null, flag: null, source: 'default', locked: false, ...extra });
-const BASE_KEYS = ['ctx_size', 'kv_quant', 'mtp', 'mtp_acceptance', 'mtp_greedy_tail', 'preserve_thinking', 'think_penalty', 'max_tokens'];
+const BASE_KEYS = ['ctx_size', 'kv_quant', 'mtp', 'preserve_thinking', 'max_tokens', 'max_concurrent'];
 const allKeys = (over = {}) => Object.fromEntries(KEYS.map((k) => [k.name, over[k.name] ?? keyState()]));
 
 // A stub server: its state lives here in node, every call is recorded, and a test can hold a response back.
@@ -35,21 +47,27 @@ function makeServer(opts = {}) {
   const gates = {};
   const state = {
     gpuLimit: { total_ram_bytes: 48 * GiB, iogpu_mb: 40960, global_user_wire_bytes: 40960 * 2 ** 20, user_wire_bytes: 38 * GiB, in_use_mb: 40960, standard_mb: 45056, command: 'sudo sysctl iogpu.wired_limit_mb=45056 vm.global_user_wire_limit=47244640256 vm.user_wire_limit=47244640256', applies: 'run it in Terminal, then restart sushi' },
-    folders: { '/h/.sushi/models': ['beamster'], '/h/.sushi': ['models'], '/Volumes/ssd': ['models', 'other'], '/Volumes/ssd/models': [] }, browseRefused: false,
+    folders: { '/h/.sushi/models': ['beamster'], '/h/.sushi': ['models'], '/Volumes/ssd': ['models', 'other'], '/Volumes/ssd/models': [] }, denied: {}, browseRefused: false,
     failSettings: 0, loadDelay: null, settingsDelay: [], loadFails: false, down: false, hooks: {},
     models: [
       { id: 'Qwen-A', state: 'ready', bytes_on_disk: 38 * GiB, bytes_resident: 40 * GiB, context_length: 262144, input_modalities: ['text', 'image'], keys: [...BASE_KEYS, 'vision'], settings: allKeys({ ctx_size: keyState({ file: 65536, source: 'file' }), kv_quant: keyState({ flag: '8', source: 'flag', locked: true }) }) },
       { id: 'GLM-B', state: 'unloaded', bytes_on_disk: 61 * GiB, context_length: 131072, input_modalities: ['text'], keys: BASE_KEYS, settings: allKeys({ kv_quant: keyState({ file: 'off', source: 'file' }) }) },
-      { id: 'Deep-C', state: 'unloaded', bytes_on_disk: 96 * GiB, bytes_linked: 40 * GiB, pack_update: { current: '1.0', latest: '2.0', command: 'sushi pull deepseek-v4.1-flash', repo: 'beamster/Deep-Sushi' }, streaming: true, context_length: 131072, input_modalities: ['text'], keys: [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch'], settings: allKeys() },
+      { id: 'Deep-C', state: 'unloaded', bytes_on_disk: 96 * GiB, bytes_linked: 40 * GiB, pack_update: { current: '1.0', latest: '2.0', command: 'sushi pull deepseek-v4.1-flash', repo: 'beamster/Deep-Sushi' }, streaming: true, context_length: 131072, input_modalities: ['text'], keys: [...BASE_KEYS, 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch'], settings: allKeys() },
       { id: 'Broke-D', state: 'error_state', bytes_on_disk: 20 * GiB, context_length: 8192, input_modalities: ['text'], keys: BASE_KEYS, settings: allKeys() },
     ],
     server: {
       models_dir: { default: '/h/.sushi/models', boot_roots: ['/models'], file: null, flag: '', source: 'default', locked: !!opts.dirLocked, applies: 'models are rescanned at once' },
       prefix_cache_disk_gb: { file: 100, flag: null, source: 'file', locked: false, effective_bytes: 100 * GiB, ask_bytes: 100 * GiB, applies: 'a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load' },
+      prefix_cache_mem_gb: { file: null, flag: null, source: 'default', locked: false, ask_bytes: 0, default_bytes: 0, min: 0, max: 512, max_decimals: 1, applies: "applies at each model's next load; a model's own value outranks it" },
       update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
       pack_update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
       skip_mem_preflight: { file: null, flag: null, default: false, source: 'default', locked: false, applies: 'applies at once' },
+      continue_after_thought: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+      hf_cache: { file: null, flag: null, path: '/h/.cache/huggingface/hub', default: false, source: 'default', locked: false, applies: 'models are rescanned at once' },
       port: { file: null, flag: null, default: 12345, source: 'default', locked: false, applies: 'the next start; a running server keeps its port' },
+      wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
+      max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
+      max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once to new requests; uploads already in progress keep their limit' },
     },
     cache: {
       root: '/h/.sushi/kv-cache', volume: { free_bytes: 1399 * GiB, total_bytes: 3722 * GiB }, total_bytes: 71.5 * GiB,
@@ -60,35 +78,38 @@ function makeServer(opts = {}) {
       ],
     },
   };
-  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}) } })) });
+  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
-    state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' },
-      mtp_acceptance: { requires: { mtp: true }, why: 'Used only while MTP is on.' }, mtp_greedy_tail: { requires: { mtp: true }, why: 'Used only while MTP is on.' } };
-    state.models[2].keys = ['ctx_size', 'mtp', 'ssd_budget_gb', 'ssd_prefetch', 'think_penalty', 'vision'];
+    state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
+    state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
     state.models[2].limits = { kv_quant: { disabled: true, why: 'This model keeps no KV cache to quantize.' }, preserve_thinking: { disabled: true, why: 'No preserve-thinking switch in this chat template.' },
-      mtp: { unset: ['ssd_budget_gb'], why: 'An SSD budget makes this model stream its experts, and its MTP head cannot run while they stream.' } };
+      mtp: { unset: ['memory_budget_gb', 'ssd_budget_gb'], why: 'A memory budget makes this model stream its experts, and its MTP head cannot run while they stream.' } };
   }
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   const hold = (name) => new Promise((resolve) => { gates[name] = resolve; });
   async function handle(route) {
     const request = route.request(), url = new URL(request.url()), p = url.pathname, method = request.method();
-    if (/^\/(chat|dashboard|models|settings)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+    if (/^\/(chat|dashboard|models|settings|downloads)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
     const body = method === 'POST' ? JSON.parse(request.postData() || '{}') : null;
-    calls.push({ path: p, method, body, auth: request.headers().authorization });
+    calls.push({ path: p, method, body, auth: request.headers().authorization, query: url.search });
     if (state.down) return route.abort('failed');
     const hook = state.hooks[p];
-    if (hook) { const answer = await hook(body, method); if (answer) return route.fulfill(answer); }
+    if (hook) { const answer = await hook(body, method, url); if (answer) return route.fulfill(answer); }
     switch (p) {
       case '/v1/models': return route.fulfill(json(modelsBody()));
       case '/v1/settings':
         if (method === 'POST') {
           const m = state.models.find((x) => x.id === body.model);
-          if (opts.limits && body.set && 'think_penalty' in body.set) return route.fulfill(json({ error: { message: 'think_penalty is not supported by this model' } }, 400));
+          if (opts.limits && body.set && 'max_concurrent' in body.set && body.set.max_concurrent !== null) return route.fulfill(json({ error: { message: 'max_concurrent is not supported by this model' } }, 400));
           for (const [k, v] of Object.entries(body.set ?? {})) if (m) m.settings[k] = keyState({ file: v, source: v === null ? 'default' : 'file' });
-          if (body.server && 'models_dir' in body.server && body.server.models_dir !== null && !(body.server.models_dir in state.folders)) return route.fulfill(json({ error: { message: 'models_dir does not exist or cannot be read' } }, 400));
-          for (const [k, v] of Object.entries(body.server ?? {})) { state.server[k] = { ...state.server[k], file: v, source: v === null ? 'default' : 'file' }; if (k === 'prefix_cache_disk_gb') state.server[k].effective_bytes = state.server[k].ask_bytes = (v ?? 20) * GiB; }
+          if (body.server && 'models_dir' in body.server && body.server.models_dir !== null && !(body.server.models_dir in state.folders)) return route.fulfill(json({ error: { message: 'models_dir: no such folder' } }, 400));
+          for (const [k, v] of Object.entries(body.server ?? {})) {
+            state.server[k] = { ...state.server[k], file: v, source: v === null ? 'default' : 'file' };
+            if (k === 'prefix_cache_disk_gb') state.server[k].effective_bytes = state.server[k].ask_bytes = (v ?? 20) * GiB;
+            if (k === 'prefix_cache_mem_gb') state.server[k].ask_bytes = Math.round((v ?? 0) * GiB);
+          }
           const cacheNote = body.server?.prefix_cache_disk_gb ? 'applied to the running tiers' : 'saved; applies at the next model load';
           return route.fulfill(json({ applied: Object.fromEntries(Object.keys(body.set ?? body.server ?? {}).map((k) => [k, k === 'prefix_cache_disk_gb' ? cacheNote : 'saved'])), model_loaded: m?.state === 'ready' }));
         }
@@ -110,12 +131,19 @@ function makeServer(opts = {}) {
       }
       case '/v1/unload-model': { state.models.find((x) => x.id === body.model).state = 'unloaded'; return route.fulfill(json({ ok: true })); }
       case '/v1/models/rescan': return route.fulfill(json({ added: 2 }));
-      case '/props': return route.fulfill(json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {} }, memory: { available_bytes: 5e9, total_bytes: 128 * GiB }, batching: {} }));
+      case '/props': {
+        const mid = url.searchParams.get('model');
+        const pm = mid ? state.models.find((x) => x.id === mid) : state.models.find((x) => x.state === 'ready');
+        const loopProp = pm?.propsLoop ?? pm?.loop ?? { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+        return route.fulfill(json({ settings: { version: '9.9.9', mtp: {}, prefix_cache: {}, loop: loopProp }, memory: { available_bytes: 5e9, total_bytes: 128 * GiB }, batching: {} }));
+      }
       case '/v1/tools': {
         if (!body?.browse) return route.fulfill(json({ edit_default: false }));
         if (state.browseRefused) return route.fulfill(json({ error: { message: "Tools require this Mac's chat page Origin and a loopback server bind" } }, 403));
-        const root = body.directory ?? '/h/.sushi/models';
-        if (!(root in state.folders)) return route.fulfill(json({ error: { message: 'no such folder' } }, 400));
+        // As the server's realpath does, a trailing slash names the same folder.
+        const root = (body.directory ?? '/h/.sushi/models').replace(/(.)\/+$/, '$1');
+        if (root in state.denied) return route.fulfill(json({ error: { message: state.denied[root] } }, 400));
+        if (!(root in state.folders)) return route.fulfill(json({ error: { message: 'no such folder' } }, 404));
         return route.fulfill(json({ root, parent: root.replace(/\/[^/]+$/, '') || '/', directories: state.folders[root], truncated: false }));
       }
       case '/metrics.json': case '/metrics': return route.fulfill(json({ error: { message: 'metrics off' } }, 503));
@@ -176,7 +204,7 @@ async function main() {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       // Every Default says what the server would use; a model with no known default keeps the bare word.
       const server = makeServer();
-      server.state.models[0].defaults = { kv_quant: '8', mtp: true, mtp_acceptance: 'exact', mtp_greedy_tail: false, preserve_thinking: true, think_penalty: 0, vision: false, max_tokens: 256000 };
+      server.state.models[0].defaults = { kv_quant: '8', mtp: true, preserve_thinking: true, max_concurrent: 1, vision: false, max_tokens: 256000 };
       const { page, context, errors } = await open(browser, server, '/models#Qwen-A', { viewport, mode: 'advanced' });
       await page.waitForSelector(`${row('max_tokens')} input`);
       const first = (key) => page.evaluate((k) => { const r = document.querySelector(`.set[data-key="${k}"]`); const o = r.querySelector('select option'); return o ? o.textContent : r.querySelector('.tri button').textContent; }, key);
@@ -184,19 +212,17 @@ async function main() {
       assert.match(await page.textContent(`${row('max_tokens')} .lab`), /Max generated tokens/);
       assert.equal(await page.getAttribute(`${row('ctx_size')} input`, 'placeholder'), 'Default', 'a default measured at load is not guessed');
       assert.equal(await first('kv_quant'), 'Default (8-bit)', 'a choice shows its label');
-      assert.equal(await first('mtp_acceptance'), 'Default (Exact)');
       assert.equal(await first('mtp'), 'Default (On)', 'a switch shows On or Off');
-      assert.equal(await first('mtp_greedy_tail'), 'Default (Off)');
-      assert.equal(await page.getAttribute(`${row('think_penalty')} input`, 'placeholder'), 'Default (0)');
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (1)');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no horizontal overflow');
       await page.evaluate(() => { window.__mutations = 0; window.__where = []; new MutationObserver((list) => { window.__mutations += list.length; for (const m of list) window.__where.push(`${m.type}:${m.attributeName ?? ''}:${m.target.nodeName}.${m.target.className}`); }).observe(document.querySelector('#modelsDetail .rows'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['placeholder'] }); });
       await settle(page, 16_000);
       assert.equal(await page.evaluate(() => window.__mutations), 0, `an unchanged poll writes nothing (${await page.evaluate(() => window.__where.slice(0, 5))})`);
-      server.state.models[0].defaults = { ...server.state.models[0].defaults, kv_quant: 'off', max_tokens: 0, mtp: false };
+      server.state.models[0].defaults = { ...server.state.models[0].defaults, kv_quant: 'off', max_tokens: 32768, mtp: false };
       await settle(page, 16_000);
       assert.equal(await first('kv_quant'), 'Default (16-bit)');
       assert.equal(await first('mtp'), 'Default (Off)');
-      assert.equal(await page.getAttribute(`${row('max_tokens')} input`, 'placeholder'), 'Default (rest of the context window)', 'no cap of its own means the window');
+      assert.equal(await page.getAttribute(`${row('max_tokens')} input`, 'placeholder'), 'Default (32,768)', 'no cap of its own means the engine default');
       await page.goto(`${ORIGIN}/models#GLM-B`);
       await page.waitForSelector(`${row('max_tokens')} input`);
       assert.equal(await page.getAttribute(`${row('max_tokens')} input`, 'placeholder'), 'Default', 'a model that is not loaded keeps the bare word');
@@ -255,6 +281,79 @@ async function main() {
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'GLM-B', set: { mtp: true } });
       assert.deepEqual(errors, []);
       await context.close();
+    }
+
+    {
+      // DeepSeek 4.1's Sushi Cooler engine: a checkbox under its own heading, ticked by default, with the report link.
+      const server = makeServer();
+      server.state.models[2].keys = [...BASE_KEYS, 'ds41_cooler'];
+      const { page, context, errors } = await open(browser, server, '/models#Deep-C');
+      const box = `${row('ds41_cooler')} input[type="checkbox"]`;
+      await page.waitForSelector(box);
+      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('h4')?.textContent), 'DeepSeek 4.1 Inference');
+      assert.match(await page.textContent(`${row('ds41_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
+      assert.equal(await page.isChecked(box), true, 'ticked by default');
+      assert.equal(await page.getAttribute(`${row('ds41_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
+      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => !!n.closest('details')), false, 'not hidden in the More settings fold');
+      await page.click(box);
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.toast');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { ds41_cooler: false } }, 'unticking saves false');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    {
+      // A saved false shows unticked and ticking it again removes the key; the launch flag locks it unticked and is named.
+      const server = makeServer();
+      server.state.models[2].keys = [...BASE_KEYS, 'ds41_cooler'];
+      server.state.models[2].settings = allKeys({ ds41_cooler: keyState({ file: false, source: 'file' }) });
+      const { page, context } = await open(browser, server, '/models#Deep-C');
+      const box = `${row('ds41_cooler')} input[type="checkbox"]`;
+      await page.waitForSelector(box);
+      assert.equal(await page.isChecked(box), false);
+      await page.click(box);
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.toast');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { ds41_cooler: null } }, 'ticking again removes the key');
+      await context.close();
+      const locked = makeServer();
+      locked.state.models[2].keys = [...BASE_KEYS, 'ds41_cooler'];
+      locked.state.models[2].settings = allKeys({ ds41_cooler: keyState({ flag: '--ds41-mlx-engine', source: 'flag', locked: true }) });
+      const second = await open(browser, locked, '/models#Deep-C');
+      await second.page.waitForSelector(box);
+      assert.equal(await second.page.isDisabled(box), true);
+      assert.equal(await second.page.isChecked(box), false, 'the flag means MLX');
+      assert.match(await second.page.textContent(row('ds41_cooler')), /--ds41-mlx-engine/);
+      await second.context.close();
+    }
+
+    {
+      // Qwen3.8's Sushi Cooler engine: its own heading and key, the same checkbox; its launch flag locks it unticked.
+      const server = makeServer();
+      server.state.models[0].keys = [...BASE_KEYS, 'vision', 'qwen_cooler'];
+      const { page, context, errors } = await open(browser, server, '/models#Qwen-A');
+      const box = `${row('qwen_cooler')} input[type="checkbox"]`;
+      await page.waitForSelector(box);
+      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('h4')?.textContent), 'Qwen3.8 Inference');
+      assert.match(await page.textContent(`${row('qwen_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
+      assert.equal(await page.isChecked(box), true, 'ticked by default');
+      assert.equal(await page.getAttribute(`${row('qwen_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
+      await page.click(box);
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.toast');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Qwen-A', set: { qwen_cooler: false } }, 'unticking saves false');
+      assert.deepEqual(errors, []);
+      await context.close();
+      const locked = makeServer();
+      locked.state.models[0].keys = [...BASE_KEYS, 'vision', 'qwen_cooler'];
+      locked.state.models[0].settings = allKeys({ qwen_cooler: keyState({ flag: '--qwen-mlx-engine', source: 'flag', locked: true }) });
+      const second = await open(browser, locked, '/models#Qwen-A');
+      await second.page.waitForSelector(box);
+      assert.equal(await second.page.isDisabled(box), true);
+      assert.equal(await second.page.isChecked(box), false, 'the flag means MLX');
+      assert.match(await second.page.textContent(row('qwen_cooler')), /--qwen-mlx-engine/);
+      await second.context.close();
     }
 
     {
@@ -332,7 +431,7 @@ async function main() {
       await page.waitForSelector('.detail .alert.err');
       const shown = await page.textContent('.detail .alert.err');
       assert.doesNotMatch(shown, /ExpertCacheTooSmall/);
-      assert.match(shown, /Memory for SSD streaming/);
+      assert.match(shown, /Memory budget/);
       assert.match(await page.textContent('.list [data-id="GLM-B"]'), /Load failed/);
       await context.close();
     }
@@ -376,10 +475,11 @@ async function main() {
       assert.match(await page.textContent(row('kv_quant')), /--kv-quant 8/);
       assert.match(await page.textContent(row('kv_quant')), /Set at launch/);
       assert.equal(await page.isVisible(row('vision')), true, 'an image model lists its vision tower');
+      assert.equal(await page.locator(row('memory_budget_gb')).count(), 0, 'a resident model has no memory budget row');
       assert.equal(await page.locator(row('ssd_budget_gb')).count(), 0, 'a resident model has no SSD budget row');
       await page.click('.list [data-id="Deep-C"]');
-      await page.waitForSelector(row('ssd_budget_gb'));
-      assert.equal(await page.isVisible(row('ssd_budget_gb')), true, 'a streamed model shows it in Compact');
+      await page.waitForSelector(row('memory_budget_gb'));
+      assert.equal(await page.isVisible(row('memory_budget_gb')), true, 'a streamed model shows memory_budget_gb in Compact');
       assert.equal(await page.locator(row('vision')).count(), 0, 'a text model has no vision row');
       assert.equal(await page.evaluate(() => location.hash), '#Deep-C');
       // `streaming` only says the pack can stream; with no budget it loads resident.
@@ -513,31 +613,28 @@ async function main() {
       assert.equal(await page.isDisabled(four), true);
       assert.match(await page.textContent(four), /not for this model/);
       assert.match(await page.textContent(row('kv_quant')), /need a different cache layout/, 'the reason is on the row, not only in a tooltip');
-      assert.equal(await page.isDisabled(`${row('mtp_acceptance')} select`), false, 'MTP at its default leaves acceptance usable');
-      await page.click(`${row('mtp')} button:text-is("Off")`);
-      assert.equal(await page.isDisabled(`${row('mtp_acceptance')} select`), true, 'turning MTP off disables acceptance at once');
-      assert.match(await page.textContent(row('mtp_acceptance')), /Used only while MTP is on/);
-      assert.equal(await page.isDisabled(`${row('mtp_greedy_tail')} button:text-is("On")`), true);
-      await page.click(`${row('mtp')} button:text-is("On")`);
-      assert.equal(await page.isDisabled(`${row('mtp_acceptance')} select`), false);
       await page.click(`${row('mtp')} button:text-is("Off")`);
       await page.click('.savebar button:text-is("Save")');
       await settle(page, 1000);
       assert.deepEqual(server.calls.find((c) => c.path === '/v1/settings' && c.method === 'POST').body.set, { mtp: false }, 'only the usable change is sent');
-      await page.fill(`${row('think_penalty')} input`, '2');
+      await page.fill(`${row('max_concurrent')} input`, '2');
       await page.click('.savebar button:text-is("Save")');
       await settle(page, 1000);
-      assert.match(await page.textContent(`${row('think_penalty')} .bad`), /not supported by this model/, 'a refusal naming a setting shows on its row');
+      assert.match(await page.textContent(`${row('max_concurrent')} .bad`), /not supported by this model/, 'a refusal naming a setting shows on its row');
       await page.click('.list [data-id="Deep-C"]');
       await page.click('#confirmDialog button.danger-fill');
       await page.waitForFunction(() => document.querySelector('.detail h2')?.textContent === 'Deep-C');
       assert.equal(await page.isDisabled(`${row('kv_quant')} select`), true, 'Advanced lists a key the model lacks, greyed');
       assert.match(await page.textContent(row('kv_quant')), /no KV cache to quantize/);
-      assert.equal(await page.locator(row('mtp_acceptance')).count(), 0, 'a key without a limits entry is not listed');
+      assert.equal(await page.locator(row('max_tokens')).count(), 0, 'a key without a limits entry is not listed');
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
+      await page.fill(`${row('memory_budget_gb')} input`, '45.5');
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'a memory budget switches MTP off at once');
+      assert.match(await page.textContent(row('mtp')), /cannot run while they stream/);
+      await page.fill(`${row('memory_budget_gb')} input`, '');
       assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
       await page.fill(`${row('ssd_budget_gb')} input`, '8');
-      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'an SSD budget switches MTP off at once');
-      assert.match(await page.textContent(row('mtp')), /cannot run while they stream/);
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'a legacy SSD budget also switches MTP off at once');
       await page.fill(`${row('ssd_budget_gb')} input`, '');
       assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
       assert.deepEqual(errors, []);
@@ -679,30 +776,18 @@ async function main() {
       assert.match(await page.textContent('#cacheCard'), /Set at launch/);
       assert.doesNotMatch(await page.textContent('.set[data-key="prefix_cache_disk_gb"] .badges'), /Now|Next/, 'a pinned size has no timing badge');
     });
-    await scenario('a flag that pins MTP acceptance prints its own spelling', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => {
-      s.state.models[0].settings.mtp_acceptance = keyState({ flag: '--mtp-tokenv3 0.5', source: 'flag', locked: true });
+    await scenario('a value-only lock on a choice shows the choice it names', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.models[0].settings.kv_quant = keyState({ flag: '4', source: 'flag', locked: true });
     } }, async ({ page }) => {
-      await page.waitForSelector(row('mtp_acceptance'));
-      const text = await page.textContent(row('mtp_acceptance'));
-      assert.match(text, /--mtp-tokenv3 0\.5/);
-      assert.doesNotMatch(text, /--mtp-typical|\bset\b/);
-      assert.equal(await page.$eval(`${row('mtp_acceptance')} select`, (n) => n.selectedOptions[0].textContent), 'TokenV3 (faster)');
-    });
-    await scenario('a value-only lock on MTP acceptance shows the choice it names', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => {
-      s.state.models[0].settings.mtp_acceptance = keyState({ flag: 'typical', source: 'flag', locked: true });
-    } }, async ({ page }) => {
-      await page.waitForSelector(row('mtp_acceptance'));
-      assert.equal(await page.$eval(`${row('mtp_acceptance')} select`, (n) => n.selectedOptions[0].textContent), 'Typical (faster)');
-      assert.match(await page.textContent(row('mtp_acceptance')), /Set by a launch flag\./);
+      await page.waitForSelector(row('kv_quant'));
+      assert.equal(await page.$eval(`${row('kv_quant')} select`, (n) => n.selectedOptions[0].textContent), '4-bit');
+      assert.match(await page.textContent(row('kv_quant')), /Set by --kv-quant 4 at launch/);
     });
     await scenario('a flag the page cannot read shows Set at launch, never "set"', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => {
-      s.state.models[0].settings.mtp_acceptance = keyState({ flag: 'set', source: 'flag', locked: true });
-      s.state.models[0].settings.mtp_greedy_tail = keyState({ flag: '--mtp-greedy-tail', source: 'flag', locked: true });
+      s.state.models[0].settings.kv_quant = keyState({ flag: 'set', source: 'flag', locked: true });
     } }, async ({ page }) => {
-      await page.waitForSelector(row('mtp_acceptance'));
-      assert.equal(await page.$eval(`${row('mtp_acceptance')} select`, (n) => n.selectedOptions[0].textContent), 'Set at launch');
-      assert.doesNotMatch(await page.textContent(row('mtp_acceptance')), /--mtp-typical/);
-      assert.match(await page.textContent(row('mtp_greedy_tail')), /Set by --mtp-greedy-tail at launch/);
+      await page.waitForSelector(row('kv_quant'));
+      assert.equal(await page.$eval(`${row('kv_quant')} select`, (n) => n.selectedOptions[0].textContent), 'Set at launch');
     });
     await scenario('saving one server setting keeps the other one\'s draft', { path: '/settings' }, async ({ page }) => {
       await page.waitForSelector('#portNum');
@@ -813,13 +898,13 @@ async function main() {
       await page.waitForSelector('#modelsDetail h2');
       assert.equal(await page.textContent('#modelsDetail h2'), 'A1');
     });
-    await scenario('an invalid value in a closed fold opens it and says so', { path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
-      await page.waitForSelector(`${row('think_penalty')} input`);
-      await page.fill(`${row('think_penalty')} input`, 'abc');
+    await scenario('an invalid value in a closed fold opens it and says so', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => { s.state.models[0].keys = [...BASE_KEYS, 'ssd_prefetch']; } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ssd_prefetch')} input`);
+      await page.fill(`${row('ssd_prefetch')} input`, 'abc');
       await page.click('#modeToggle [data-mode="compact"]');
       await settle(page);
       assert.equal(await page.evaluate(() => document.querySelector('details.more-set').open), true, 'the fold holding the error is open');
-      assert.equal(await page.isVisible(`${row('think_penalty')} .bad`), true);
+      assert.equal(await page.isVisible(`${row('ssd_prefetch')} .bad`), true);
       assert.match(await page.textContent('details.more-set summary'), /1 invalid/);
     });
     await scenario('a saved value on a disabled key can be removed', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
@@ -1050,6 +1135,27 @@ async function main() {
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { skip_mem_preflight: true } });
       assert.match(await row.locator('.badges').textContent(), /Now/);
     });
+    await scenario('the continue-after-thought switch defaults to On, says what it does, and saves Off', { path: '/settings', open: { mode: 'advanced' } }, async ({ page, server }) => {
+      await page.waitForSelector('.set[data-key="continue_after_thought"]');
+      const row = page.locator('.set[data-key="continue_after_thought"]');
+      assert.equal(await row.locator('.lab > .tip-u').textContent(), 'Continue a reply that ends its turn with only its thinking');
+      assert.match(await row.locator('.lab > .tip-u').getAttribute('data-term'), /continue_after_thought.*--no-continue-after-thought/);
+      assert.equal(await row.locator('.help').textContent(), 'When a model ends its turn with its thinking and no answer or tool call, sushi closes the thought and lets it continue once, so agents do not receive an empty turn. On by default.');
+      assert.equal(await row.locator('button[data-value="null"]').textContent(), 'Default (On)');
+      assert.equal(await row.locator('button[data-value="null"]').getAttribute('aria-pressed'), 'true');
+      await row.locator('button[data-value="false"]').click();
+      await page.waitForFunction(() => document.querySelector('.set[data-key="continue_after_thought"] button[data-value="false"]').getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { continue_after_thought: false } });
+    });
+    await scenario('--no-continue-after-thought locks the continue-after-thought switch off', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.continue_after_thought, { flag: '--no-continue-after-thought', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector('.set[data-key="continue_after_thought"]');
+      const row = page.locator('.set[data-key="continue_after_thought"]');
+      assert.equal(await row.locator('button[data-value="true"]').isDisabled(), true);
+      assert.equal(await row.locator('button[data-value="false"]').getAttribute('aria-pressed'), 'true');
+      assert.match(await row.textContent(), /Set by --no-continue-after-thought at launch/);
+    });
     await scenario('--skip-mem-preflight locks the memory-check switch on', { path: '/settings', setup: (s) => {
       Object.assign(s.state.server.skip_mem_preflight, { flag: '--skip-mem-preflight', source: 'flag', locked: true });
     } }, async ({ page }) => {
@@ -1058,6 +1164,39 @@ async function main() {
       assert.equal(await row.locator('button[data-value="false"]').isDisabled(), true);
       assert.equal(await row.locator('button[data-value="true"]').getAttribute('aria-pressed'), 'true');
       assert.match(await row.textContent(), /Set by --skip-mem-preflight at launch/);
+    });
+    await scenario('the Hugging Face cache switch defaults to Off, shows its path, and can be toggled from Settings or Models', { path: '/settings', open: { mode: 'advanced' } }, async ({ page, server }) => {
+      await page.waitForSelector('.set[data-key="hf_cache"]');
+      const row = page.locator('.set[data-key="hf_cache"]');
+      assert.equal(await row.locator('.lab > .tip-u').textContent(), 'Hugging Face Hub cache');
+      assert.match(await row.locator('.lab > .tip-u').getAttribute('data-term'), /hf_cache.*--hf-cache/);
+      assert.match(await row.locator('.help').textContent(), /\/h\/\.cache\/huggingface\/hub/);
+      assert.equal(await row.locator('button[data-value="null"]').textContent(), 'Default (Off)');
+      assert.equal(await row.locator('button[data-value="null"]').getAttribute('aria-pressed'), 'true');
+      await row.locator('button[data-value="true"]').click();
+      await page.waitForFunction(() => document.querySelector('.set[data-key="hf_cache"] button[data-value="true"]').getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { hf_cache: true } });
+      await page.click('#navModels');
+      await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === 'HF cache: On');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-pressed'), 'true');
+      await page.click('#modelsHfCache');
+      await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === '+ HF cache');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-pressed'), 'false');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings')[1].body, { server: { hf_cache: false } });
+    });
+    await scenario('--hf-cache locks the Hugging Face cache switch on in Settings and Models', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.hf_cache, { flag: '--hf-cache', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector('.set[data-key="hf_cache"]');
+      const row = page.locator('.set[data-key="hf_cache"]');
+      assert.equal(await row.locator('button[data-value="false"]').isDisabled(), true);
+      assert.equal(await row.locator('button[data-value="true"]').getAttribute('aria-pressed'), 'true');
+      assert.match(await row.textContent(), /Set by --hf-cache at launch/);
+      await page.click('#navModels');
+      await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === 'HF cache: On');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-disabled'), 'true');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-pressed'), 'true');
+      assert.match(await page.getAttribute('#modelsHfCache', 'data-tip'), /--hf-cache/);
     });
     await scenario('the default port shows its ghost text, refuses a bad number and saves a good one', { path: '/settings' }, async ({ page, server }) => {
       await page.waitForSelector('#portNum');
@@ -1075,6 +1214,77 @@ async function main() {
       await page.click('#portSave');
       await page.waitForFunction(() => document.querySelector('#portNum').value === '');
       assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings')[1].body, { server: { port: null } });
+    });
+    await scenario('request size limit validates, saves and resets without a restart', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#requestMb', { timeout: 3000 });
+      assert.equal(await page.getAttribute('#requestMb', 'placeholder'), 'Default (128)');
+      assert.match(await page.textContent('.set[data-key="max_request_mb"] .help'), /images.*memory/, 'the row says what the limit covers and what raising it costs');
+      for (const value of ['0', '1025', '1.5', 'abc']) {
+        await page.fill('#requestMb', value);
+        assert.equal(await page.isDisabled('#requestSave'), true);
+        assert.equal(await page.getAttribute('#requestMb', 'aria-invalid'), 'true');
+        assert.equal(await page.textContent('.set[data-key="max_request_mb"] .bad'), 'Enter a whole number from 1 to 1024 MiB.');
+      }
+      await page.fill('#requestMb', '5');
+      await page.click('#requestSave');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="max_request_mb"] .badges').textContent.includes('Saved'));
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { max_request_mb: 5 } });
+      assert.match(await page.textContent('.set[data-key="max_request_mb"] .badges'), /Now/);
+      await page.fill('#requestMb', '');
+      await page.click('#requestSave');
+      await page.waitForFunction(() => document.querySelector('#requestMb').value === '');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings')[1].body, { server: { max_request_mb: null } });
+    });
+    await scenario('the safety margin sits under the GPU limit command, validates, saves and resets', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#marginGib', { timeout: 3000 });
+      const order = await page.evaluate(() => { const cmd = document.querySelector('#wiredCard .cmd'), row = document.querySelector('#wiredCard .set[data-key="wired_margin_gib"]'); return !!(cmd.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING); });
+      assert.equal(order, true, 'the safety margin row follows the command row in the GPU memory card');
+      assert.equal(await page.textContent('.set[data-key="wired_margin_gib"] label'), 'Safety margin (GB)');
+      assert.equal(await page.getAttribute('#marginGib', 'placeholder'), 'Default (0)');
+      assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .help'), /macOS, the window server and your other apps/, 'the row says who the margin protects');
+      assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .help'), /Raise it if your Mac stutters or apps misbehave while sushi works\. It applies once a GPU limit is set with the command above\.$/, 'the row says the margin binds only under a declared GPU limit');
+      for (const value of ['33', '1.5', 'abc']) {
+        await page.fill('#marginGib', value);
+        assert.equal(await page.isDisabled('#marginSave'), true);
+        assert.equal(await page.textContent('.set[data-key="wired_margin_gib"] .bad'), 'Enter a whole number from 0 to 32 GB.');
+      }
+      for (const value of ['0', '32']) {
+        await page.fill('#marginGib', value);
+        assert.equal(await page.isDisabled('#marginSave'), false, `${value} is inside 0-32`);
+      }
+      await page.fill('#marginGib', '6');
+      await page.click('#marginSave');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="wired_margin_gib"] .badges').textContent.includes('Saved'));
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { wired_margin_gib: 6 } });
+      assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .badges'), /Now/);
+      await page.fill('#marginGib', '');
+      await page.click('#marginSave');
+      await page.waitForFunction(() => document.querySelector('#marginGib').value === '');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings')[1].body, { server: { wired_margin_gib: null } });
+    });
+    await scenario('a launch flag shows its value read-only in the safety margin row and says where it comes from', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.wired_margin_gib, { file: 8, flag: '3', source: 'flag', locked: true, applies: 'set by --wired-margin-gib until a start without it' });
+    } }, async ({ page }) => {
+      await page.waitForSelector('#marginGib', { timeout: 3000 });
+      assert.equal(await page.inputValue('#marginGib'), '3', 'the flag outranks the saved 8');
+      assert.equal(await page.isDisabled('#marginGib'), true);
+      assert.equal(await page.isHidden('#marginSave'), true);
+      assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .hint'), /--wired-margin-gib 3 at launch/);
+      assert.match(await page.textContent('.set[data-key="wired_margin_gib"] .badges'), /Set at launch/);
+    });
+    await scenario('the request size limit takes its range from the server', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.max_request_mb, { min: 2, max: 300 });
+    } }, async ({ page }) => {
+      await page.waitForSelector('#requestMb', { timeout: 3000 });
+      for (const value of ['1', '301']) {
+        await page.fill('#requestMb', value);
+        assert.equal(await page.isDisabled('#requestSave'), true, `${value} is outside 2-300`);
+        assert.equal(await page.textContent('.set[data-key="max_request_mb"] .bad'), 'Enter a whole number from 2 to 300 MiB.');
+      }
+      for (const value of ['2', '300']) {
+        await page.fill('#requestMb', value);
+        assert.equal(await page.isDisabled('#requestSave'), false, `${value} is inside 2-300`);
+      }
     });
     await scenario('--port locks the default port and names the flag', { path: '/settings', setup: (s) => {
       Object.assign(s.state.server.port, { flag: '9000', source: 'flag', locked: true });
@@ -1119,12 +1329,13 @@ async function main() {
         assert.equal(await page.evaluate(() => document.getElementById('tip').firstChild.textContent), rows[0].label.tip, 'keyboard focus opens the tooltip');
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
-    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', mtp_acceptance: null, mtp_greedy_tail: '--mtp-greedy-tail', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
-      preserve_thinking: '--preserve-thinking', think_penalty: '--think-penalty', vision: '--vision', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', models_dir: null, port: '--port',
-      update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight' };
-    const WORDS = { ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/ };
+    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
+      preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
+      prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
+      update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
+    const WORDS = { memory_budget_gb: /total memory budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
     // A label that is already the common term keeps only the key and flag in its technical name.
-    const KEY_ONLY = { kv_quant: 'kv_quant (--kv-quant)', mtp: 'mtp (--mtp)', mtp_acceptance: 'mtp_acceptance', vision: 'vision (--vision)' };
+    const KEY_ONLY = { kv_quant: 'kv_quant (--kv-quant)', mtp: 'mtp (--mtp)', vision: 'vision (--vision)' };
     const BADGE_TERMS = { Saved: /model-settings\.json/, 'Set at launch': /launch flag/, Now: /live/, 'Next load': /model load/, 'Next start': /server start/ };
     const termsOf = (page) => page.$$eval('.set', (rows) => rows.filter((r) => r.offsetParent || r.closest('details')).map((r) => ({ key: r.dataset.key, term: r.querySelector('.lab [data-tip]')?.dataset.term ?? '',
       badges: [...r.querySelectorAll('.badges .badge')].map((b) => [b.textContent, b.dataset.term ?? '']) })));
@@ -1158,12 +1369,10 @@ async function main() {
         s.state.cache.namespaces.push({ id: 'dddddddd44444444', bytes: Math.round(3 * GiB), entries: 2, newest_mtime: Date.now() / 1000 - 5 * 86400, model: null, stale: true, held_by_other_process: false, tier: null });
       } }, async ({ page }) => {
         await page.waitForSelector('.set .lab');
-        if (path === '/settings') assert.equal(await page.textContent('#cacheCard .card-h'), 'Prompt cache (SSD)');
+        if (path === '/settings') assert.equal(await page.textContent('#cacheCard .card-h'), 'Prompt cache');
         else {
           const labels = await page.$$eval('.set', (rows) => Object.fromEntries(rows.map((r) => [r.dataset.key, r.querySelector('.lab [data-tip]')?.textContent])));
-          assert.deepEqual([labels.kv_quant, labels.mtp, labels.mtp_acceptance, labels.vision], ['KV cache precision', 'Speculative decoding', 'Draft acceptance', 'Vision (image input)']);
-          const options = await page.$eval(`${row('mtp_acceptance')} select`, (n) => [...n.options].map((o) => o.textContent).join('|'));
-          assert.equal(options, 'Default|Exact (same output)|Typical (faster)|TokenV3 (faster)', options);
+          assert.deepEqual([labels.kv_quant, labels.mtp, labels.vision], ['KV cache precision', 'Speculative decoding', 'Vision (image input)']);
           assert.ok((await page.$$eval('.sect h3', (ns) => ns.map((n) => n.textContent))).includes('Prompt cache'), 'the model page names its cache section');
         }
         const words = await page.evaluate(() => [...document.querySelectorAll('body *:not(script):not(style)')].flatMap((n) => [...n.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent)
@@ -1330,14 +1539,61 @@ async function main() {
       await page.fill('#portNum', '81');
       assert.equal(await page.textContent('.set[data-key="port"] .bad'), '', 'typing clears the refusal');
     });
+    await scenario('Expert cache bias is an enable toggle, off by default, whose slider starts at 0.2 and stops at 2, and turning it off saves 0', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 }; } }, async ({ page, server }) => {
+      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
+      await page.waitForSelector(toggle);
+      assert.match(await page.textContent(`${row('expert_cache_bias')} .lab`), /Expert cache bias/);
+      assert.match(await page.textContent(`${row('expert_cache_bias')}`), /Approximate routing for faster SSD streaming/);
+      assert.equal(await page.isChecked(toggle), false, 'off, so exact, until the person enables it');
+      assert.equal(await page.isVisible(slider), false, 'no slider while off');
+      await page.check(toggle);
+      assert.equal(await page.isVisible(slider), true);
+      assert.equal(await page.inputValue(slider), '0.2', 'enabling starts at 0.2');
+      assert.equal(await page.getAttribute(slider, 'max'), '2');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.toast');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0.2 } });
+    });
+    await scenario('a saved Expert cache bias value the server ignores shows on its row, with the toggle off', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
+        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'a number from 0 to 2' } }) }); } }, async ({ page }) => {
+      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`;
+      await page.waitForSelector(toggle);
+      assert.equal(await page.isChecked(toggle), false, 'an ignored saved value loads exact, so the toggle is off');
+      const bad = await page.textContent(`${row('expert_cache_bias')} .bad`);
+      assert.match(bad, /3/);
+      assert.match(bad, /a number from 0 to 2/);
+      assert.match(bad, /ignored/);
+    });
+    await scenario('turning Expert cache bias off saves 0 and hides its slider', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
+        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ file: 0.6, source: 'file' }) }); } }, async ({ page, server }) => {
+      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
+      await page.waitForSelector(toggle);
+      assert.equal(await page.isChecked(toggle), true);
+      assert.equal(await page.inputValue(slider), '0.6');
+      await page.uncheck(toggle);
+      assert.equal(await page.isVisible(slider), false);
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForSelector('.toast');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0 } });
+    });
+    await scenario('--expert-cache-bias at launch locks Expert cache bias and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: '0.3', source: 'flag', locked: true }) }); } }, async ({ page }) => {
+      const box = `${row('expert_cache_bias')} input[type="checkbox"]`;
+      await page.waitForSelector(box);
+      assert.equal(await page.isDisabled(box), true);
+      assert.match(await page.textContent(row('expert_cache_bias')), /--expert-cache-bias 0\.3/);
+    });
     await scenario('a refused model setting names a label, not a key, and raises no toast', { serverOpts: { limits: true }, path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
-      await page.waitForSelector(`${row('think_penalty')} input`);
-      await page.fill(`${row('think_penalty')} input`, '2');
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      await page.fill(`${row('max_concurrent')} input`, '2');
       await page.click('.savebar button:text-is("Save")');
       await settle(page, 500);
-      const bad = await page.textContent(`${row('think_penalty')} .bad`);
-      assert.match(bad, /^Shorter thinking is not supported by this model/);
-      assert.doesNotMatch(bad, /think_penalty/);
+      const bad = await page.textContent(`${row('max_concurrent')} .bad`);
+      assert.match(bad, /^Max concurrent requests is not supported by this model/);
+      assert.doesNotMatch(bad, /max_concurrent/);
       assert.equal(await page.locator('#toastHost .toast').count(), 0);
     });
     await scenario('a bad number says "1 or more" and the save bar counts the invalid one', { path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
@@ -1348,7 +1604,7 @@ async function main() {
       assert.doesNotMatch(await page.textContent(`${row('max_tokens')} .bad`), /4294967295/);
       assert.match(await page.textContent('.savebar'), /2 changes · 1 invalid/);
       await page.fill(`${row('max_tokens')} input`, '');
-      await page.fill(`${row('think_penalty')} input`, '1');
+      await page.fill(`${row('max_concurrent')} input`, '2');
       assert.match(await page.textContent('.savebar'), /2 changes/);
       assert.doesNotMatch(await page.textContent('.savebar'), /invalid/);
     });
@@ -1390,27 +1646,53 @@ async function main() {
       assert.deepEqual(await page.$$eval('#settingsPanel section.card:not([hidden])', (cs) => cs.filter((c) => !c.inert).map((c) => c.id)), []);
     });
 
-    await scenario('the model page shows the three wire limits now and one copyable command that sets all three', { path: '/models#Deep-C' }, async ({ page }) => {
-      await page.waitForSelector('#modelsDetail .gpu-limit:not([hidden])');
-      assert.equal(await page.textContent('#modelsDetail .gpu-limit code'), 'sudo sysctl iogpu.wired_limit_mb=45056 vm.global_user_wire_limit=47244640256 vm.user_wire_limit=47244640256');
-      assert.equal(await page.textContent('#modelsDetail .gpu-limit .kv'), 'iogpu.wired_limit_mb40.0 GiBvm.global_user_wire_limit40.0 GiBvm.user_wire_limit38.0 GiBStandard44.0 GiB (48.0 GiB of RAM less 4 GiB)');
-      assert.equal(await page.isVisible('#modelsDetail .gpu-limit .warn'), false, 'sushi uses the GPU limit that reads now');
-      assert.match(await page.innerText('#modelsDetail .gpu-limit'), /then restart sushi/);
-      assert.ok(await page.isVisible('#modelsDetail .gpu-limit button[aria-label="Copy command"]'));
+    await scenario('the model page has no GPU memory limit; Settings shows the three wire limits now beside its command', { path: '/models#Deep-C' }, async ({ page }) => {
+      await page.waitForSelector('#modelsDetail h2');
+      await settle(page);
+      assert.equal(await page.locator('#modelsDetail .gpu-limit').count(), 0, 'the limit lives on Settings alone');
+      await page.click('#navSettings');
+      await page.waitForSelector('#wiredCard:not([hidden])');
+      assert.equal(await page.textContent('#wiredCard .kv'), 'iogpu.wired_limit_mb40.0 GiBvm.global_user_wire_limit40.0 GiBvm.user_wire_limit38.0 GiB');
+      assert.equal(await page.isVisible('#wiredCard .warn'), false, 'sushi uses the GPU limit that reads now');
     });
-    await scenario('a GPU limit raised since start says to restart; an undeclared one reads macOS default', { path: '/models#Deep-C', setup: (s) => { s.state.gpuLimit.iogpu_mb = 45056; } }, async ({ page, server }) => {
-      await page.waitForSelector('#modelsDetail .gpu-limit .warn:not([hidden])');
-      assert.equal(await page.textContent('#modelsDetail .gpu-limit .warn'), 'sushi started with 40.0 GiB. Restart sushi to use the new GPU limit.');
+    await scenario('a GPU limit raised since start says on Settings to restart; an undeclared one reads macOS default', { path: '/settings', setup: (s) => { s.state.gpuLimit.iogpu_mb = 45056; } }, async ({ page, server }) => {
+      await page.waitForSelector('#wiredCard .warn:not([hidden])');
+      assert.equal(await page.textContent('#wiredCard .warn'), 'sushi started with 40.0 GiB. Restart sushi to use the new GPU limit.');
       Object.assign(server.state.gpuLimit, { iogpu_mb: 0, in_use_mb: 0 });
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       await settle(page);
-      assert.match(await page.textContent('#modelsDetail .gpu-limit .kv'), /^iogpu\.wired_limit_mbmacOS default/);
-      assert.equal(await page.isVisible('#modelsDetail .gpu-limit .warn'), false);
+      assert.match(await page.textContent('#wiredCard .kv'), /^iogpu\.wired_limit_mbmacOS default/);
+      assert.equal(await page.isVisible('#wiredCard .warn'), false);
     });
-    await scenario('unknown RAM shows no GPU limit section', { path: '/models#Deep-C', setup: (s) => { s.state.gpuLimit = null; } }, async ({ page }) => {
-      await page.waitForSelector('#modelsDetail h2');
-      await settle(page);
-      assert.equal(await page.isVisible('#modelsDetail .gpu-limit'), false);
+    await scenario('Settings opens with a copyable wired-limit command, adjustable and saved in the browser', { path: '/settings' }, async ({ page }) => {
+      await page.waitForSelector('#wiredCard:not([hidden])');
+      assert.equal(await page.evaluate(() => document.getElementById('wiredCard').compareDocumentPosition(document.getElementById('secStorage')) & 4), 4, 'it sits before Storage');
+      assert.equal(await page.inputValue('#wiredMb'), '44000', 'the default is the RAM in GB less 4');
+      assert.equal(await page.textContent('#wiredCmd'), 'sudo sysctl iogpu.wired_limit_mb=44000 vm.global_user_wire_limit=46137344000 vm.user_wire_limit=46137344000');
+      assert.equal(await page.isVisible('#wiredSave'), false, 'nothing to save yet');
+      await page.fill('#wiredMb', '125000');
+      assert.equal(await page.textContent('#wiredCmd'), 'sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000');
+      await page.evaluate(() => { window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (t) => { window.__copied = t; } } }); });
+      await page.click('#wiredCard button[aria-label="Copy command"]');
+      await page.waitForFunction(() => window.__copied);
+      assert.equal(await page.evaluate(() => window.__copied), 'sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000');
+      await page.fill('#wiredMb', '12e3');
+      assert.equal(await page.isDisabled('#wiredSave'), true, 'a value that is not a whole number cannot be saved');
+      await page.fill('#wiredMb', '125000');
+      await page.click('#wiredSave');
+      await page.reload();
+      await page.waitForSelector('#wiredCard:not([hidden])');
+      assert.equal(await page.inputValue('#wiredMb'), '125000', 'the saved value survives a reload');
+      assert.match(await page.textContent('#wiredCmd'), /^sudo sysctl iogpu\.wired_limit_mb=125000 /);
+      await page.fill('#wiredMb', '');
+      await page.click('#wiredSave');
+      await page.reload();
+      await page.waitForSelector('#wiredCard:not([hidden])');
+      assert.equal(await page.inputValue('#wiredMb'), '44000', 'an empty box goes back to the default');
+    });
+    await scenario('unknown RAM hides the wired-limit command', { path: '/settings', setup: (s) => { s.state.gpuLimit = null; } }, async ({ page }) => {
+      await page.waitForSelector('#cacheCard:not([hidden])');
+      assert.equal(await page.isVisible('#wiredCard'), false);
     });
 
     await scenario('Change folder browses the server\'s folders and saves the pick, then rescans', { path: '/models' }, async ({ page, server }) => {
@@ -1436,7 +1718,7 @@ async function main() {
       assert.equal(await page.isDisabled('#folderChoose'), true, 'only an absolute path is taken as typed');
       await page.fill('#folderPath', '/nowhere');
       await page.click('#folderChoose');
-      await page.waitForFunction(() => document.getElementById('folderError').textContent.includes('not a folder sushi can read'));
+      await page.waitForFunction(() => document.getElementById('folderError').textContent === 'No such folder.');
       assert.equal(await page.evaluate(() => document.getElementById('folderPicker').open), true);
       await page.fill('#folderPath', '/Volumes/ssd');
       await page.click('#folderChoose');
@@ -1450,6 +1732,24 @@ async function main() {
       assert.equal(await page.inputValue('#folderPath'), '/h/.sushi', 'it shows the nearest folder that exists');
       assert.match(await page.textContent('#folderNote'), /\/h\/\.sushi\/models does not exist yet/);
       assert.equal(await page.isEnabled('#folderChoose'), true);
+    });
+    const privacy = 'no permission to read this folder: macOS privacy settings keep it from sushi; allow the app that runs sushi in System Settings → Privacy & Security → Files and Folders (Removable Volumes for an external drive) or Full Disk Access';
+    await scenario('a models folder macOS keeps from sushi is named so, never "Not a folder", and is not swapped for a parent', { path: '/models', setup: (s) => { s.state.denied['/Volumes/ETH-Storage-ZHITAI/Models'] = privacy; s.state.server.models_dir.file = '/Volumes/ETH-Storage-ZHITAI/Models'; s.state.server.models_dir.source = 'file'; } }, async ({ page, server }) => {
+      const sentence = `N${privacy.slice(1)}.`;
+      await page.click('#modelsDirChange');
+      await page.waitForSelector('#folderError:not([hidden])');
+      assert.equal(await page.textContent('#folderError'), sentence);
+      assert.equal(await page.isVisible('#folderNote'), false, 'a folder it may not read is not called missing');
+      assert.equal(await page.inputValue('#folderPath'), '/Volumes/ETH-Storage-ZHITAI/Models');
+      const browses = () => server.calls.filter((c) => c.path === '/v1/tools' && c.body?.browse).length;
+      assert.equal(browses(), 1, 'no walk up to a parent');
+      assert.equal(await page.isDisabled('#folderChoose'), true);
+      await page.fill('#folderPath', '/Volumes/ETH-Storage-ZHITAI/Models/');
+      await page.press('#folderPath', 'Enter');
+      await page.waitForFunction(() => document.getElementById('folderList').textContent === '' && !document.getElementById('folderError').hidden);
+      assert.equal(browses(), 2);
+      assert.equal(await page.textContent('#folderError'), sentence);
+      assert.equal(await page.isDisabled('#folderChoose'), true);
     });
     await scenario('a typed path that is no folder gets a plain sentence and cannot be used', { path: '/models' }, async ({ page, server }) => {
       await page.click('#modelsDirChange');
@@ -1489,8 +1789,7 @@ async function main() {
       assert.equal(server.count('/v1/settings', 'POST'), 0, 'a chat folder is not the models folder');
     });
 
-    const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };
-    await scenario('Context extension offers Model default, YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
+    const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };    await scenario('Context extension offers Model default, YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
       server.state.models[0].state = 'unloaded';
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .lab`), /Context extension/);
@@ -1518,6 +1817,664 @@ async function main() {
       assert.match(await page.textContent(row('yarn_factor')), /Set at launch/);
     });
 
+    // The prefill chunk bounds are a choice of five widths on every model, whatever its arch.
+    const withChunks = (s) => { s.state.models[0].keys = [...BASE_KEYS, 'prefill_chunk_max', 'prefill_chunk_min']; s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), prefill_chunk_max: 4096, prefill_chunk_min: 512 }; };
+    await scenario('the prefill chunk bounds are a select of the five widths every model takes', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: withChunks }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('prefill_chunk_max')} select`);
+      for (const [key, def] of [['prefill_chunk_max', '4096'], ['prefill_chunk_min', '512']]) {
+        const opts = await page.$$eval(`${row(key)} select option`, (o) => o.map((n) => n.textContent));
+        assert.deepEqual(opts, [`Default (${def})`, '512', '1024', '2048', '4096', '8192'], `${key} offers the five widths (${opts.join('|')})`);
+      }
+      await page.selectOption(`${row('prefill_chunk_max')} select`, '2048');
+      await page.selectOption(`${row('prefill_chunk_min')} select`, '512');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="prefill_chunk_max"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { prefill_chunk_max: '2048', prefill_chunk_min: '512' } });
+    });
+
+    // Concurrency and the KV token pool sit grouped with context & KV precision at the top, outside More settings.
+    const withCaps = (s) => { s.state.models[0].keys = [...BASE_KEYS, 'max_kv_tokens']; s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), max_concurrent: 1, max_kv_tokens: 0 }; };
+    await scenario('concurrency and the KV token budget sit grouped with context and KV precision outside More settings, show their defaults, and save', { path: '/models#Qwen-A', setup: withCaps }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      const ctxGroup = await page.evaluate(() => {
+        const g = document.querySelector('.grp[data-group="context"]');
+        return {
+          heading: g?.querySelector('h4')?.textContent ?? null,
+          inDetails: !!g?.closest('details'),
+          keys: [...(g?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key),
+          labels: [...(g?.querySelectorAll('.set .lab > [data-tip]') ?? [])].map((n) => n.textContent),
+        };
+      });
+      assert.equal(ctxGroup.heading, 'Context & KV cache');
+      assert.equal(ctxGroup.inDetails, false, 'Context & KV cache group is visible outside More settings');
+      assert.deepEqual(ctxGroup.keys, ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent']);
+      assert.deepEqual(ctxGroup.labels, ['Context length', 'KV cache precision', 'Total KV cache (tokens)', 'Max concurrent requests']);
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (1)');
+      assert.equal(await page.getAttribute(`${row('max_kv_tokens')} input`, 'placeholder'), 'No cap');
+      await page.fill(`${row('max_concurrent')} input`, '4');
+      await page.fill(`${row('max_kv_tokens')} input`, '65536');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="max_concurrent"] .badges')?.textContent.includes('Saved'));
+      const posted = server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1);
+      assert.deepEqual(posted, { model: 'Qwen-A', set: { max_concurrent: 4, max_kv_tokens: 65536 } });
+    });
+    await scenario('a budget below the context a launch flag holds is refused on its row, never posted', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => { withCaps(s); s.state.models[0].settings.ctx_size = keyState({ file: 131072, flag: '65536', source: 'flag', locked: true }); } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('max_kv_tokens')} input`);
+      await page.fill(`${row('max_kv_tokens')} input`, '4096');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => /--ctx-size 65536/.test(document.querySelector('.set[data-key="max_kv_tokens"]')?.textContent ?? ''));
+      assert.match(await page.textContent(row('max_kv_tokens')), /--ctx-size 65536 is above this model's .*4096/);
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings'), [], 'the refused save is never posted');
+    });
+    await scenario('a model without its own max_concurrent shows the value it inherits as its placeholder', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => { withCaps(s); s.state.models[0].defaults.max_concurrent = 3; } }, async ({ page }) => {
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (3)');
+    });
+    await scenario('the server Settings page sets every model\'s max_concurrent in Inference → Concurrency, saves it, and shows a launch flag read-only', { path: '/settings' }, async ({ page, server }) => {
+      const set = '#concurrencyCard .set[data-key="max_concurrent"]';
+      await page.waitForSelector(`${set} input`);
+      assert.equal(await page.isVisible('#secInference'), true, 'Inference section stays visible when Concurrency card is shown');
+      assert.equal(await page.isVisible('#concurrencyCard'), true, 'Concurrency card is visible under Inference');
+      assert.equal(await page.textContent('#concurrencyCard .card-h'), 'Concurrency');
+      assert.equal(await page.evaluate(() => {
+        const sec = document.getElementById('secInference');
+        const card = document.getElementById('concurrencyCard');
+        const srv = document.getElementById('secServer');
+        return Boolean(sec && card && srv && (sec.compareDocumentPosition(card) & 4) && (card.compareDocumentPosition(srv) & 4));
+      }), true, 'Concurrency card sits under Inference before Server');
+      assert.equal(await page.locator('#requestCard .set[data-key="max_concurrent"]').count(), 0, 'max_concurrent is no longer buried in HTTP requests');
+      assert.equal(await page.getAttribute(`${set} input`, 'placeholder'), 'Default (1)');
+      assert.match(await page.textContent(`${set} .help`), /model's own value/);
+      await page.fill(`${set} input`, '0');
+      assert.equal(await page.textContent(`${set} .bad`), 'Enter a whole number from 1 to 32.');
+      await page.fill(`${set} input`, '3');
+      await page.click(`${set} button:text-is("Save")`);
+      await page.waitForFunction((sel) => document.querySelector(`${sel} .badges`).textContent.includes('Saved'), set);
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { max_concurrent: 3 } });
+    });
+    await scenario('unloaded models inherit global server.max_concurrent as Default (N), clamped to each model limit', { path: '/settings', serverOpts: { limits: true }, setup: (s) => {
+      s.state.models[1].limits = { max_concurrent: { max: 8, why: 'This model serves up to 8 requests at a time.' } };
+      s.state.models[2].keys = [...BASE_KEYS];
+      s.state.models[2].limits = { max_concurrent: { max: 1, why: 'This model serves one request at a time.' } };
+    } }, async ({ page }) => {
+      const set = '#concurrencyCard .set[data-key="max_concurrent"]';
+      await page.waitForSelector(`${set} input`);
+      await page.fill(`${set} input`, '4');
+      await page.click(`${set} button:text-is("Save")`);
+      await page.waitForFunction((sel) => document.querySelector(`${sel} .badges`).textContent.includes('Saved'), set);
+
+      await page.click('#navModels');
+      await page.waitForSelector('.list [data-id="GLM-B"]');
+      await page.click('.list [data-id="GLM-B"]');
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (4)', 'unloaded eligible model inherits global default 4');
+
+      await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (1)', 'unloaded exclusive-decode model clamps inherited default to 1');
+      assert.equal(await page.isDisabled(`${row('max_concurrent')} input`), true);
+    });
+    await scenario('a launch flag --max-concurrent locks the server field and shows its value', { path: '/settings', setup: (s) => { Object.assign(s.state.server.max_concurrent, { file: 2, flag: '4', source: 'flag', locked: true, applies: 'set by --max-concurrent until a start without it' }); } }, async ({ page }) => {
+      const set = '#concurrencyCard .set[data-key="max_concurrent"]';
+      await page.waitForSelector(`${set} input`);
+      assert.equal(await page.inputValue(`${set} input`), '4');
+      assert.equal(await page.isDisabled(`${set} input`), true);
+      assert.match(await page.textContent(`${set} .hint`), /--max-concurrent 4 at launch/);
+    });
+    await scenario('an exclusive model shows max_concurrent disabled at 1 with its reason', { path: '/models#Qwen-A', open: { mode: 'advanced' }, serverOpts: { limits: true }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'max_concurrent'];
+      s.state.models[0].limits = { max_concurrent: { max: 1, why: 'This model serves one request at a time.' } };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      const box = `${row('max_concurrent')} input`;
+      assert.equal(await page.isDisabled(box), true);
+      assert.equal(await page.inputValue(box), '1');
+      assert.match(await page.textContent(`${row('max_concurrent')} .help`), /one request at a time/);
+    });
+    await scenario('a fixed setting with a saved override displays the saved value, conflict notice, and Remove saved value', { path: '/models#Qwen-A', open: { mode: 'advanced' }, serverOpts: { limits: true }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'max_concurrent'];
+      s.state.models[0].limits = { max_concurrent: { max: 1, why: 'This model serves one request at a time.' } };
+      s.state.models[0].settings.max_concurrent = { file: 4, flag: null, source: 'file', locked: false };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('max_concurrent')} input`);
+      const box = `${row('max_concurrent')} input`;
+      const removeBtn = `${row('max_concurrent')} button:text-is("Remove saved value")`;
+      assert.equal(await page.isDisabled(box), true);
+      assert.equal(await page.inputValue(box), '4', 'saved override is not overwritten with 1');
+      assert.match(await page.textContent(`${row('max_concurrent')} .badges`), /Saved/);
+      assert.match(await page.textContent(`${row('max_concurrent')} .hint`), /4.*1|capped at 1/i);
+      assert.equal(await page.isVisible(removeBtn), true, 'Remove saved value stays visible on a fixed row');
+      await page.click(removeBtn);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.value === '1', box);
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Qwen-A', set: { max_concurrent: null } });
+      assert.equal(await page.isVisible(removeBtn), false, 'Remove saved value hides once cleared');
+    });
+
+    // One refresh rule: an action that moves server state re-reads what it moved, and every view shows the latest answer.
+    const reply = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    const listIds = (page) => page.evaluate(() => [...document.querySelectorAll('#modelsList .row')].map((r) => r.dataset.id));
+    const metaOfRow = (page, id) => page.evaluate((i) => document.querySelector(`#modelsList .row[data-id="${i}"] .meta`)?.textContent ?? null, id);
+    // A load that fails the way the engine stores it: the entry goes to error_state and /v1/models carries the reason.
+    const failLoadHook = (server, id) => {
+      server.state.hooks['/v1/load-model'] = (body) => {
+        const m = server.state.models.find((x) => x.id === body.model);
+        if (m.id !== id) return null;
+        m.state = 'error_state'; m.error = 'Failed to load model: ExpertCacheTooSmall';
+        return reply({ error: { message: 'Failed to load model: ExpertCacheTooSmall' } }, 500);
+      };
+    };
+    // The server forgets a stored failure on a rescan and on a settings save: the entry is unloaded again, without its error.
+    const forgetFailure = (server, id) => { const m = server.state.models.find((x) => x.id === id); m.state = 'unloaded'; delete m.error; };
+    await scenario('a rescan drops a vanished model from the list, the chat picker and the open detail', { path: '/models#GLM-B' }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      server.state.hooks['/v1/models/rescan'] = () => { server.state.models = server.state.models.filter((m) => m.id !== 'GLM-B'); return reply({ added: 0 }); };
+      await page.click('#modelsRescan');
+      await settle(page, 500);
+      assert.equal((await listIds(page)).includes('GLM-B'), false, 'the list drops the vanished model');
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll('#modelSelect option')].some((o) => o.value === 'GLM-B')), false, 'the chat picker drops it');
+      assert.notEqual(await page.evaluate(() => document.querySelector('#modelsDetail h2')?.textContent ?? null), 'GLM-B', 'the detail of the vanished model goes');
+    });
+    await scenario('a rescan that clears a stored load failure clears the row\'s Load failed', { path: '/models#Qwen-A', setup: (s) => failLoadHook(s, 'GLM-B') }, async ({ page, server }) => {
+      await page.waitForSelector('#modelsList .row[data-id="GLM-B"] button');
+      await page.click('#modelsList .row[data-id="GLM-B"] button');
+      await settle(page, 500);
+      assert.match(await metaOfRow(page, 'GLM-B'), /Load failed/, 'the failure shows');
+      server.state.hooks['/v1/models/rescan'] = () => { forgetFailure(server, 'GLM-B'); return reply({ added: 0 }); };
+      await page.click('#modelsRescan');
+      await settle(page, 500);
+      const after = await metaOfRow(page, 'GLM-B');
+      assert.doesNotMatch(after, /Load failed/, `the server reports unloaded; the row reads "${after}"`);
+    });
+    await scenario('a settings save that clears a stored load failure clears the row and the detail alert', { path: '/models#GLM-B', setup: (s) => failLoadHook(s, 'GLM-B') }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.click('#modelsList .row[data-id="GLM-B"] button');
+      await settle(page, 500);
+      assert.match(await metaOfRow(page, 'GLM-B'), /Load failed/, 'the failure shows');
+      assert.match(await page.textContent('#modelsDetail'), /needs more memory for SSD streaming/);
+      server.state.hooks['/v1/settings'] = (body, method) => { if (method === 'POST') forgetFailure(server, 'GLM-B'); return null; };
+      await page.fill(`${row('ctx_size')} input`, '4096');
+      await page.click('.savebar button:text-is("Save")');
+      await settle(page, 1000);
+      const after = await metaOfRow(page, 'GLM-B');
+      assert.equal(server.count('/v1/settings', 'POST'), 1, 'the save posted');
+      assert.doesNotMatch(after, /Load failed/, `the server reports unloaded; the row reads "${after}"`);
+      assert.doesNotMatch(await page.textContent('#modelsDetail'), /needs more memory for SSD streaming/, 'the detail alert goes too');
+    });
+    // A refusal (not enough memory) leaves the entry unloaded, so only this page remembers it: it forgets it when the
+    // user changes what the refusal depends on, or the server restarts.
+    for (const [name, act] of [
+      ['a settings save', async (page) => { await page.fill(`${row('ctx_size')} input`, '4096'); await page.click('.savebar button:text-is("Save")'); }],
+      ['a rescan', async (page) => { await page.click('#modelsRescan'); }],
+    ]) {
+      await scenario(`a refused load's note goes after ${name}`, { path: '/models#GLM-B', setup: (s) => { s.state.loadFails = true; } }, async ({ page, server }) => {
+        await page.waitForSelector(`${row('ctx_size')} input`);
+        await page.click('.d-actions >> text=Load');
+        await page.waitForSelector('.detail .alert.err:not([hidden])');
+        assert.match(await metaOfRow(page, 'GLM-B'), /Load failed/, 'the refusal shows');
+        server.state.loadFails = false;
+        await act(page);
+        await settle(page, 1000);
+        assert.doesNotMatch(await metaOfRow(page, 'GLM-B'), /Load failed/, 'the note is gone');
+        assert.equal(await page.isVisible('.detail .alert.err'), false, 'and so is the alert');
+      });
+    }
+    await scenario('a refused load\'s note goes after a saved value is removed', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.models[2].settings.preserve_thinking = keyState({ file: true, source: 'file' });
+      s.state.loadFails = true;
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('.d-actions >> text=Load');
+      await page.click('.d-actions >> text=Load');
+      await page.waitForSelector('.detail .alert.err:not([hidden])');
+      server.state.loadFails = false;
+      await page.click(`${row('preserve_thinking')} button:text-is("Remove saved value")`);
+      await settle(page, 1000);
+      assert.doesNotMatch(await metaOfRow(page, 'Deep-C'), /Load failed/, 'the note is gone');
+      assert.equal(await page.isVisible('.detail .alert.err'), false, 'and so is the alert');
+    });
+    await scenario('a refused load\'s note goes once the server is back from a restart', { path: '/models#Qwen-A', setup: (s) => { s.state.loadFails = true; } }, async ({ page, server }) => {
+      await page.waitForSelector('#modelsList .row[data-id="GLM-B"] button');
+      await page.click('#modelsList .row[data-id="GLM-B"] button');
+      await settle(page, 500);
+      assert.match(await metaOfRow(page, 'GLM-B'), /Load failed/, 'the refusal shows');
+      server.state.down = true;
+      await settle(page, 6000);
+      server.state.down = false;
+      await settle(page, 6000);
+      assert.doesNotMatch(await metaOfRow(page, 'GLM-B'), /Load failed/, 'the restarted server knows no refusal');
+    });
+    await scenario('a failed /v1/settings during a rescan does not keep the vanished model in the list', { path: '/models' }, async ({ page, server }) => {
+      await page.waitForSelector('#modelsList .row[data-id="GLM-B"]');
+      server.state.hooks['/v1/models/rescan'] = () => { server.state.models = server.state.models.filter((m) => m.id !== 'GLM-B'); server.state.failSettings = 1; return reply({ added: 0 }); };
+      await page.click('#modelsRescan');
+      await settle(page, 300);
+      const ids = await listIds(page);
+      assert.equal(ids.includes('GLM-B'), false, `/v1/models dropped GLM-B; the list shows ${ids}`);
+    });
+    const cacheProps = (server) => {
+      server.state.diskUsed = 41 * GiB;
+      server.state.diskBudget = 100 * GiB;
+      server.state.hooks['/props'] = () => {
+        const ready = server.state.models.some((m) => m.state === 'ready');
+        return reply({ settings: { version: '9.9.9', mtp: {}, ...(ready ? { prefix_cache: { disk_bytes: server.state.diskBudget, disk_used_bytes: server.state.diskUsed, disk_entries: server.state.diskUsed ? 37 : 0 } } : {}) }, memory: { available_bytes: 5e9, total_bytes: 48 * GiB }, batching: {} });
+      };
+      server.state.hooks['/v1/prefix-cache/clear'] = (body) => {
+        if (body.scope !== 'model' && body.scope !== 'all') return null;
+        server.state.cache.namespaces = server.state.cache.namespaces.filter((n) => body.scope === 'all' ? n.held_by_other_process : n.model !== body.model);
+        server.state.diskUsed = 0;
+        return reply({ freed_bytes: 41 * GiB });
+      };
+    };
+    const chatMeter = (page) => page.evaluate(() => ({ hidden: document.getElementById('prefixCacheSection').hidden, usage: document.getElementById('prefixCacheUsage').textContent }));
+    await scenario('the chat\'s prompt-cache meter follows Clear all caches on Settings', { path: '/chat', open: { mode: 'advanced' }, setup: cacheProps }, async ({ page, server }) => {
+      await page.waitForFunction(() => /41\.0/.test(document.getElementById('prefixCacheUsage').textContent));
+      await page.click('#navSettings');
+      await page.waitForSelector('#clearAll:not([disabled])');
+      await page.click('#clearAll');
+      await page.click('#cdOk');
+      await settle(page, 500);
+      await page.click('#navChat');
+      await settle(page, 500);
+      assert.equal(server.state.diskUsed, 0, 'the clear reached the server');
+      const m = await chatMeter(page);
+      assert.doesNotMatch(m.usage, /41\.0/, `/props reports nothing used; the meter reads "${m.usage}"`);
+    });
+    await scenario('the chat\'s prompt-cache meter goes when the model is unloaded on Models', { path: '/chat', open: { mode: 'advanced' }, setup: cacheProps }, async ({ page, server }) => {
+      await page.waitForFunction(() => /41\.0/.test(document.getElementById('prefixCacheUsage').textContent));
+      await page.click('#navModels');
+      await page.waitForSelector('#modelsDetail button:text-is("Unload")');
+      await page.click('#modelsDetail button:text-is("Unload")');
+      await settle(page, 500);
+      await page.click('#navChat');
+      await settle(page, 500);
+      assert.equal(server.state.models[0].state, 'unloaded');
+      const m = await chatMeter(page);
+      assert.equal(m.hidden, true, `no model is loaded and /props has no prefix_cache; the meter shows "${m.usage}"`);
+    });
+    await scenario('the chat\'s prompt-cache meter follows a saved cache size', { path: '/chat', open: { mode: 'advanced' }, setup: cacheProps }, async ({ page, server }) => {
+      await page.waitForFunction(() => /41\.0 \/ 100\.0/.test(document.getElementById('prefixCacheUsage').textContent));
+      server.state.hooks['/v1/settings'] = (body, method) => { if (method === 'POST' && body.server?.prefix_cache_disk_gb) server.state.diskBudget = body.server.prefix_cache_disk_gb * GiB; return null; };
+      await page.click('#navSettings');
+      await page.waitForSelector('#cacheGb');
+      await page.fill('#cacheGb', '50');
+      await page.press('#cacheGb', 'Enter');
+      await page.waitForSelector('.toast');
+      await page.click('#navChat');
+      await settle(page, 500);
+      const m = await chatMeter(page);
+      assert.match(m.usage, /41\.0 \/ 50\.0/, `the budget is 50 GiB now; the meter reads "${m.usage}"`);
+    });
+    await scenario('the API-key overlay goes once the server answers without a key', { path: '/models', setup: (s) => {
+      s.state.needKey = true;
+      for (const p of ['/v1/models', '/v1/settings', '/props', '/v1/prefix-cache', '/metrics.json', '/v1/tools']) s.state.hooks[p] = () => s.state.needKey ? { status: 401, contentType: 'application/json', headers: { 'WWW-Authenticate': 'Basic realm="sushi"' }, body: JSON.stringify({ error: { message: 'invalid api key' } }) } : null;
+    } }, async ({ page, server }) => {
+      await page.waitForFunction(() => !document.getElementById('keyOverlay').hidden);
+      server.state.needKey = false;
+      await settle(page, 35_000);
+      assert.equal(await page.evaluate(() => !document.getElementById('keyOverlay').hidden), false, 'the modal overlay is gone');
+      assert.equal(await page.evaluate(() => document.getElementById('appShell').inert), false, 'and the page takes input again');
+    });
+
+    // One answer per store: staleness is decided before ok or error, and a failed read keeps the last good value.
+    await scenario('a failed prefix-cache read beside a new settings answer keeps the settings answer', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#portNum');
+      await settle(page, 500);
+      server.state.server.port = { ...server.state.server.port, file: 8080, source: 'file' };
+      let served = 0;
+      server.state.hooks['/v1/prefix-cache'] = () => (served++ < 1 ? { status: 500, contentType: 'text/plain', body: 'boom' } : null);
+      await settle(page, 10_500);
+      await settle(page, 4_500);
+      assert.ok(served >= 1, 'the failure was served');
+      await settle(page, 10_500);
+      assert.equal(await page.inputValue('#portNum'), '8080', `the server's saved port is 8080 (alert: "${(await page.textContent('#settingsAlert')).trim()}")`);
+    });
+    await scenario('a late failed settings read does not override a newer good one', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#portNum');
+      await settle(page, 500);
+      let release, polls = 0;
+      const held = new Promise((r) => { release = r; });
+      server.state.hooks['/v1/settings'] = async (body, method) => { if (method === 'GET' && polls++ === 0) { await held; return { status: 502, contentType: 'text/plain', body: 'proxy reset' }; } return null; };
+      await page.clock.runFor(10_100);
+      await page.waitForTimeout(100);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.waitForTimeout(200);
+      release();
+      await page.waitForTimeout(200);
+      assert.equal((await page.textContent('#settingsAlert')).trim(), '', 'the newest settings answer was good');
+      assert.equal(await page.evaluate(() => document.getElementById('portCard').inert), false, 'and Settings takes input');
+    });
+    await scenario('Clear unused caches keeps the cleared table when the settings read after it fails once', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#clearStale:not([disabled])');
+      await settle(page, 300);
+      let fail = 1, armed = false;
+      server.state.hooks['/v1/prefix-cache/clear'] = () => { armed = true; return null; };
+      server.state.hooks['/v1/settings'] = (body, method) => (method === 'GET' && armed && fail-- > 0 ? { status: 503, contentType: 'application/json', body: JSON.stringify({ error: { message: 'server is not ready' } }) } : null);
+      await page.click('#clearStale');
+      await page.click('#confirmDialog button.danger-fill');
+      await page.waitForFunction(() => /Freed 22\.1 GiB/.test(document.getElementById('toastHost').textContent));
+      await settle(page, 4_500);
+      await settle(page, 10_500);
+      assert.equal((await page.textContent('#settingsAlert')).trim(), '', 'the error has passed');
+      assert.equal(server.state.cache.namespaces.some((n) => n.stale), false, 'the server holds nothing stale');
+      assert.equal(await page.isDisabled('#clearStale'), true, `nothing stale is left to clear, yet the button offers "${await page.textContent('#clearStale')}"`);
+    });
+    await scenario('a models answer sent before a refused load does not erase its note', { path: '/models#GLM-B' }, async ({ page, server }) => {
+      await page.waitForSelector('#modelsDetail button:text-is("Load")');
+      const g = server.state.models.find((m) => m.id === 'GLM-B');
+      let releaseLoad, releaseOld, releaseNew, hold = null;
+      server.state.hooks['/v1/load-model'] = async () => { g.state = 'loading'; await new Promise((r) => { releaseLoad = r; }); g.state = 'unloaded'; return reply({ error: { message: 'out of memory: needs 61 GiB' } }, 503); };
+      server.state.hooks['/v1/models'] = async () => {
+        // The old poll answers from what the server held when it was handled: GLM-B loading.
+        if (hold === 'old') { hold = null; const snap = server.state.models.map((m) => ({ ...m })); await new Promise((r) => { releaseOld = r; }); const now = server.state.models; server.state.models = snap; setTimeout(() => { server.state.models = now; }, 0); return null; }
+        if (hold === 'new') { hold = null; await new Promise((r) => { releaseNew = r; }); }
+        return null;
+      };
+      await page.click('#modelsDetail button:text-is("Load")');
+      await page.waitForTimeout(100);
+      hold = 'old';
+      await page.clock.runFor(2100); // the busy poll goes out while GLM-B loads, and answers after the refusal
+      await page.waitForTimeout(150);
+      assert.ok(releaseOld, 'the poll is held');
+      hold = 'new';
+      releaseLoad();
+      await page.waitForTimeout(150);
+      assert.ok(releaseNew, 'the read after the refusal is held');
+      releaseOld();
+      await page.waitForTimeout(150);
+      releaseNew();
+      await page.waitForTimeout(300);
+      const note = await page.evaluate(() => document.getElementById('modelsDetail').innerText);
+      assert.match(note, /out of memory/, `the refusal is shown (detail: ${JSON.stringify(note.slice(0, 200))})`);
+    });
+    await scenario('Available opened directly names an installed pack\'s in-memory size', { path: '/downloads', setup: (s) => {
+      const pack = { repo: 'beamster/Deep-Sushi', name: 'deep', tag: '', size_bytes: 150 * GiB, tier_gb: 64, fits: true, streams_experts: true, recommended: false, installed: true, path: '/models/Deep-C', partial_bytes: null, update: null, launch: null };
+      s.state.hooks['/v1/downloads'] = () => reply({ ram_bytes: 128 * GiB, ram_gb: 128, update_check: true, catalog: 'ready', refreshing: false, dest: { path: '/models', source: 'default', locked: false, free_bytes: 900 * GiB, volume: 'Data' }, jobs: [], packs: [pack] });
+    } }, async ({ page }) => {
+      await page.waitForSelector('.dl-row');
+      await settle(page, 3000);
+      assert.match(await page.textContent('.dl-row[data-repo="beamster/Deep-Sushi"] .meta'), /96\.0 GiB in-memory size/);
+    });
+    await scenario('Reload now takes the not-in-use callout down once the model runs its saved settings', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].loaded_with = { ctx_size: 32768 };
+      s.state.hooks['/v1/load-model'] = (body) => { s.state.models.find((x) => x.id === body.model).loaded_with = { ctx_size: 65536 }; return null; };
+    } }, async ({ page }) => {
+      await page.click('#modelsDetail .callout:not([hidden]) >> text=Reload now');
+      await page.waitForFunction(() => /Reloaded Qwen-A/.test(document.getElementById('toastHost').textContent));
+      await settle(page, 1000);
+      const up = await page.evaluate(() => [...document.querySelectorAll('#modelsDetail .callout')].some((c) => !c.hidden && /not in use yet/.test(c.textContent)));
+      assert.equal(up, false, 'the model runs its saved settings');
+    });
+
+    // /props answers for the registry's default model (Qwen-A here) unless ?model=<id> names another, and carries a prefix cache only while that model is loaded.
+    const perModelProps = (server) => {
+      const tiers = { 'Qwen-A': 41 * GiB, 'GLM-B': 3 * GiB };
+      server.state.hooks['/props'] = (body, method, url) => {
+        const m = server.state.models.find((x) => x.id === (url.searchParams.get('model') || 'Qwen-A'));
+        const cache = m?.state === 'ready' ? { prefix_cache: { disk_bytes: 100 * GiB, disk_used_bytes: tiers[m.id], disk_entries: 5 } } : {};
+        return reply({ settings: { version: '9.9.9', mtp: {}, ...cache }, memory: { available_bytes: 5e9, total_bytes: 48 * GiB }, batching: {} });
+      };
+    };
+    await scenario('the chat\'s prompt-cache meter reads the chat model\'s cache, not the default model\'s', { path: '/chat', open: { mode: 'advanced' }, setup: (s) => { perModelProps(s); s.state.models[0].state = 'unloaded'; s.state.models[1].state = 'ready'; } }, async ({ page, server }) => {
+      await page.waitForFunction(() => document.getElementById('modelSelect').value === 'GLM-B');
+      await settle(page, 3000);
+      const m = await chatMeter(page);
+      const asked = server.calls.filter((c) => c.path === '/props').map((c) => c.query || '(bare)');
+      assert.equal(m.hidden, false, `the chat is on GLM-B, loaded with a 3 GiB cache, yet the meter is hidden (reads: ${asked})`);
+      assert.match(m.usage, /3\.00 \/ 100\.0/);
+    });
+    await scenario('the chat\'s prompt-cache meter follows the model picker', { path: '/chat', open: { mode: 'advanced' }, setup: (s) => { perModelProps(s); s.state.models[1].state = 'ready'; } }, async ({ page }) => {
+      await page.waitForFunction(() => /41\.0 \/ 100\.0/.test(document.getElementById('prefixCacheUsage').textContent));
+      await page.selectOption('#modelSelect', 'GLM-B');
+      await settle(page, 500);
+      assert.match((await chatMeter(page)).usage, /3\.00 \/ 100\.0/, 'the picker is on GLM-B (3 GiB used)');
+    });
+    await scenario('the chat\'s prompt-cache meter hides while no model is chosen', { path: '/chat', open: { mode: 'advanced' }, setup: (s) => { perModelProps(s); s.state.models[0].state = 'unloaded'; } }, async ({ page, server }) => {
+      await settle(page, 3000);
+      assert.equal((await chatMeter(page)).hidden, true, 'no chat model, so no meter');
+      assert.deepEqual(server.calls.filter((c) => c.path === '/props' && c.query).map((c) => c.query), [], 'and no read for a model');
+    });
+    await scenario('a 401 to a request sent before the key was entered leaves the overlay closed over a good key', { path: '/chat', setup: (s) => {
+      for (const p of ['/v1/models', '/v1/settings', '/props', '/v1/prefix-cache', '/metrics.json', '/v1/tools']) s.state.hooks[p] = async () => {
+        if (s.calls.at(-1)?.auth === 'Bearer K') return null;
+        if (p === '/v1/models' && s.state.holdNext) { s.state.holdNext = false; await new Promise((r) => { s.state.held = r; }); }
+        return { status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'invalid api key' } }) };
+      };
+    } }, async ({ page, server }) => {
+      await page.waitForFunction(() => !document.getElementById('keyOverlay').hidden);
+      server.state.holdNext = true;
+      await page.clock.runFor(31_000); // a keyless poll goes out, and its 401 is slow
+      await page.waitForTimeout(100);
+      assert.ok(server.state.held, 'a keyless poll is in flight');
+      await page.fill('#keyInput', 'K');
+      await page.press('#keyInput', 'Enter');
+      await page.waitForTimeout(300);
+      assert.equal(await page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'the good key closes the overlay');
+      server.state.held();
+      await page.waitForTimeout(300);
+      const shown = await page.evaluate(() => ({ hidden: document.getElementById('keyOverlay').hidden, err: document.getElementById('keyError').textContent }));
+      assert.equal(shown.hidden, true, `the key K is accepted, yet the overlay is back saying "${shown.err}"`);
+    });
+    await scenario('Settings RAM cache size validates decimals, saves, and respects --prefix-cache-mem lock', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#cacheMemGb');
+      assert.equal(await page.getAttribute('#cacheMemGb', 'placeholder'), 'Default (Off)');
+      assert.equal(await page.isVisible('#cacheMemSave'), false);
+      await page.fill('#cacheMemGb', '1.25');
+      assert.equal(await page.getAttribute('#cacheMemGb', 'aria-invalid'), 'true');
+      assert.equal(await page.isDisabled('#cacheMemSave'), true);
+      await page.fill('#cacheMemGb', '2.5');
+      assert.equal(await page.getAttribute('#cacheMemGb', 'aria-invalid'), 'false');
+      assert.equal(await page.isDisabled('#cacheMemSave'), false);
+      await page.click('#cacheMemSave');
+      await page.waitForSelector('#cacheMemSave', { state: 'hidden' });
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { server: { prefix_cache_mem_gb: 2.5 } });
+      await page.fill('#cacheMemGb', '0');
+      await page.click('#cacheMemSave');
+      await page.waitForSelector('#cacheMemSave', { state: 'hidden' });
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { server: { prefix_cache_mem_gb: 0 } });
+    });
+    await scenario('a launch flag --prefix-cache-mem locks the Settings RAM cache input and shows its value', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.prefix_cache_mem_gb, { file: 2.5, flag: '4 GB', source: 'flag', locked: true, ask_bytes: 4 * GiB });
+    } }, async ({ page }) => {
+      await page.waitForSelector('#cacheMemGb');
+      assert.equal(await page.isDisabled('#cacheMemGb'), true);
+      assert.equal(await page.inputValue('#cacheMemGb'), '4 GB');
+      assert.match(await page.textContent('.set[data-key="prefix_cache_mem_gb"] .help'), /--prefix-cache-mem 4 GB/);
+    });
+    await scenario('per-model SSD and RAM prompt cache settings sit under Prompt cache, show inherited defaults, validate, save, and lock under flags', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'];
+      s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), prefix_cache_disk_gb: 100, prefix_cache_mem_gb: 0 };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('prefix_cache_disk_gb')} input`);
+      const grp = await page.evaluate(() => {
+        const d = document.querySelector('.set[data-key="prefix_cache_disk_gb"]')?.closest('.grp');
+        return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
+      });
+      assert.equal(grp.heading, 'Prompt cache');
+      assert.equal(grp.inDetails, false);
+      assert.deepEqual(grp.keys, ['prefix_cache_disk_gb', 'prefix_cache_mem_gb']);
+      assert.equal(await page.getAttribute(`${row('prefix_cache_disk_gb')} input`, 'placeholder'), 'Default (100)');
+      assert.equal(await page.getAttribute(`${row('prefix_cache_mem_gb')} input`, 'placeholder'), 'Default (Off)');
+      await page.fill(`${row('prefix_cache_mem_gb')} input`, '1.25');
+      assert.equal(await page.getAttribute(`${row('prefix_cache_mem_gb')} input`, 'aria-invalid'), 'true');
+      await page.fill(`${row('prefix_cache_disk_gb')} input`, '0');
+      await page.fill(`${row('prefix_cache_mem_gb')} input`, '3.5');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="prefix_cache_mem_gb"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 3.5 } });
+    });
+    await scenario('launch flags lock per-model SSD and RAM prompt cache settings', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'];
+      s.state.models[0].settings.prefix_cache_disk_gb = keyState({ flag: 'off', source: 'flag', locked: true });
+      s.state.models[0].settings.prefix_cache_mem_gb = keyState({ flag: '4 GB', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('prefix_cache_disk_gb')} input`);
+      assert.equal(await page.isDisabled(`${row('prefix_cache_disk_gb')} input`), true);
+      assert.equal(await page.inputValue(`${row('prefix_cache_disk_gb')} input`), 'off');
+      assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
+      assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
+    });
+    await scenario('Looped reasoning section stays hidden for unsupported arches and models without a baked adapter (compact and advanced)', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
+      s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].limits = { loop: { disabled: true, why: 'This model does not support looped reasoning.' } };
+      s.state.models[2].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on unsupported arch even in advanced mode');
+      assert.equal(await page.locator(row('loop')).count(), 0);
+      await page.goto(`${ORIGIN}/models#Deep-C`);
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on supported arch with no baked adapter and inactive');
+      assert.equal(await page.locator(row('loop')).count(), 0);
+    });
+    await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: true, active: false, depth: 1, trained_passes: 4, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].loaded_with = { ctx_size: 65536, loop: null, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('.grp[data-group="loop"]');
+      const grp = await page.evaluate(() => {
+        const d = document.querySelector('.grp[data-group="loop"]');
+        return { heading: d?.querySelector('h4')?.textContent ?? null, inDetails: !!d?.closest('details'), keys: [...(d?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key) };
+      });
+      assert.equal(grp.heading, 'Looped reasoning (experimental)');
+      assert.equal(grp.inDetails, false);
+      assert.deepEqual(grp.keys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref']);
+      assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (4 trained)');
+      assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
+      assert.equal(await page.getAttribute(`${row('loop_cd_omega')} input`, 'step'), '0.05');
+      assert.match(await page.textContent(`${row('loop')} .badges`), /Next load/);
+
+      // Save round-trip.
+      await page.click(`${row('loop')} button:text-is("On")`);
+      await page.fill(`${row('loop_depth')} input`, '3');
+      await page.fill(`${row('loop_cd_omega')} input`, '0.25');
+      await page.selectOption(`${row('loop_cd_ref')} select`, 'first');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Qwen-A', set: { loop: true, loop_depth: 3, loop_cd_omega: 0.25, loop_cd_ref: 'first' } },
+      );
+
+      // Clear round-trip back to defaults.
+      await page.click(`${row('loop')} .tri button:first-child`);
+      await page.fill(`${row('loop_depth')} input`, '');
+      await page.fill(`${row('loop_cd_omega')} input`, '');
+      await page.selectOption(`${row('loop_cd_ref')} select`, '');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="loop"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Qwen-A', set: { loop: null, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null } },
+      );
+    });
+    await scenario('launch flags lock Looped reasoning controls and display Set at launch badges', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 4, trained_passes: 4, cd_omega: 0.25, cd_ref: 'first', source: 'flag' };
+      s.state.models[0].settings.loop = keyState({ flag: '--loop', source: 'flag', locked: true });
+      s.state.models[0].settings.loop_depth = keyState({ flag: '4', source: 'flag', locked: true });
+      s.state.models[0].settings.loop_cd_omega = keyState({ flag: '0.25', source: 'flag', locked: true });
+      s.state.models[0].settings.loop_cd_ref = keyState({ flag: 'first', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector('.grp[data-group="loop"]');
+      for (const k of ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref']) {
+        assert.match(await page.textContent(`${row(k)} .badges`), /Set at launch/);
+      }
+      assert.equal(await page.isDisabled(`${row('loop')} button:text-is("On")`), true);
+      assert.equal(await page.getAttribute(`${row('loop')} button:text-is("On")`, 'aria-pressed'), 'true');
+      assert.equal(await page.isDisabled(`${row('loop_depth')} input`), true);
+      assert.equal(await page.inputValue(`${row('loop_depth')} input`), '4');
+      assert.equal(await page.isDisabled(`${row('loop_cd_omega')} input`), true);
+      assert.equal(await page.inputValue(`${row('loop_cd_omega')} input`), '0.25');
+      assert.equal(await page.isDisabled(`${row('loop_cd_ref')} select`), true);
+      assert.match(await page.textContent(`${row('loop')} .help`), /--loop at launch/);
+    });
+    await scenario('unloading an active-only loop model hides Looped reasoning immediately and reloading refreshes props.settings.loop', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 4, trained_passes: 4, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('.grp[data-group="loop"]');
+      assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
+
+      // Unload: stale A.props must be cleared so Looped reasoning disappears on the unloaded adapterless model.
+      await page.click('.d-actions button:text-is("Unload")');
+      await page.waitForFunction(() => !document.querySelector('.grp[data-group="loop"]'));
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0);
+
+      // Update /props to report a different trained pass count on reload, then Load and confirm fresh /props renders.
+      server.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 6, trained_passes: 6, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
+      await page.click('.d-actions button:text-is("Load")');
+      await page.waitForSelector('.grp[data-group="loop"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] .hint')?.textContent.includes('Trained for 6 passes'));
+      assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (6 trained)');
+    });
+    await scenario('dynamic limit update refreshes reused row spec.max, DOM bounds, and re-validates edited values', { path: '/models#Qwen-A', serverOpts: { limits: true }, open: { clock: false }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: true, active: false, trained_passes: 4 };
+      s.state.models[0].settings = allKeys();
+      s.state.models[0].limits = { ctx_size: { max: 131072, why: 'Max context is 131072.' }, loop_cd_omega: { max: 4 } };
+    } }, async ({ page, server }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.waitForSelector(`${row('loop_cd_omega')} input`);
+
+      // Tighten ctx_size.max (131072 -> 32768) and loop_cd_omega.max (4 -> 2) dynamically via /v1/settings refresh.
+      server.state.models[0].limits.ctx_size = { max: 32768, why: 'Tightened to 32768.' };
+      server.state.models[0].limits.loop_cd_omega = { max: 2, why: 'Tightened omega to 2.' };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_cd_omega"] input')?.getAttribute('max') === '2');
+
+      // Typing 65536 (valid under old 131072, invalid under new 32768) must show the new error and keep Save bar visible.
+      await page.fill(`${row('ctx_size')} input`, '65536');
+      await page.click(`${row('mtp')} button:text-is("Off")`);
+      assert.match(await page.textContent(`${row('ctx_size')} .bad`), /32768/, 'onChange must read updated S.spec.max');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), false, 'Save bar must remain visible with invalid change');
+      assert.equal(await page.isDisabled('.savebar button:text-is("Save")'), true, 'Save stays disabled while invalid');
+
+      // Loosening ctx_size.max back to 131072 while 65536 is already in P.texts must re-validate and clear the error.
+      server.state.models[0].limits.ctx_size = { max: 131072, why: 'Max context is 131072.' };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ctx_size"] .bad')?.textContent === '');
+      assert.equal(await page.isDisabled('.savebar button:text-is("Save")'), false, 'Save re-enables once re-validation passes');
+    });
+    await scenario('Discard on model switch (leaveOk) clears refused/saveError state and Discard clears number badInput', { path: '/models#Qwen-A', open: { clock: false }, setup: (s) => {
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].propsLoop = { supported: true, baked_available: true, active: false, trained_passes: 4 };
+      s.state.models[0].settings = allKeys();
+      s.state.hooks['/v1/settings'] = (body, method) => {
+        if (method === 'POST' && body?.set && 'ctx_size' in body.set) {
+          return { status: 400, contentType: 'application/json', body: JSON.stringify({ error: { message: 'ctx_size exceeds server ceiling' } }) };
+        }
+        return null;
+      };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.waitForSelector(`${row('loop_cd_omega')} input`);
+
+      // Part A: trigger server refusal on ctx_size, switch to GLM-B confirming Discard, switch back to Qwen-A.
+      await page.fill(`${row('ctx_size')} input`, '16384');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ctx_size"] .bad')?.textContent.includes('exceeds server ceiling'));
+
+      await page.click('#modelsList .row[data-id="GLM-B"] .main');
+      await page.waitForSelector('#confirmDialog[open]');
+      await page.click('#cdOk');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'GLM-B');
+
+      await page.click('#modelsList .row[data-id="Qwen-A"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Qwen-A');
+      assert.equal(await page.textContent(`${row('ctx_size')} .bad`), '', 'leaveOk must clear P.refused');
+      assert.equal(await page.$eval(row('ctx_size'), (n) => n.classList.contains('dirty')), false, 'row .dirty must be cleared');
+
+      // Part B: invalid <input type="number"> text ("1e") enters validity.badInput; Discard must reset it.
+      const omega = page.locator(`${row('loop_cd_omega')} input`);
+      await omega.click();
+      await page.keyboard.type('1e');
+      assert.equal(await omega.evaluate((el) => el.validity.badInput), true, 'precondition: browser marks "1e" as badInput');
+      await page.click('.savebar button:text-is("Discard")');
+      const after = await omega.evaluate((el) => ({ value: el.value, badInput: el.validity.badInput }));
+      assert.equal(after.badInput, false, 'Discard must clear badInput on <input type="number">');
+      assert.equal(after.value, '', 'Discard restores default empty value');
+    });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');
   } finally {

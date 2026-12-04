@@ -28,14 +28,14 @@ pub const HEADER: [:0]const u8 =
     \\#include <metal_simdgroup>
     \\#include <metal_stdlib>
     \\using namespace metal;
-    \\template <int K, int GS, int FST, int RPS>
-    \\inline void qmv_rows(const device uint8_t* w, const device bfloat16_t* sc, const device bfloat16_t* bi, const device bfloat16_t* x, uint lane, thread float* result) {
+    \\template <int K, int GS, int FST, int RPS, typename ScPtr, typename BiPtr>
+    \\inline void qmv_rows(const device uint8_t* w, ScPtr sc, BiPtr bi, const device bfloat16_t* x, uint lane, thread float* result) {
     \\  constexpr int VPT = FST != 0 ? 8 : 4;
     \\  constexpr int BLOCK = VPT * 32;
     \\  constexpr int GROUPS = K / GS;
     \\  const device uint8_t* ws = w + lane * VPT;
-    \\  const device bfloat16_t* sp = sc + lane / (GS / VPT);
-    \\  const device bfloat16_t* bp = bi + lane / (GS / VPT);
+    \\  ScPtr sp = sc + lane / (GS / VPT);
+    \\  BiPtr bp = bi + lane / (GS / VPT);
     \\  const device bfloat16_t* xp = x + lane * VPT;
     \\  int k = 0;
     \\  for (; k < (FST != 0 ? K : K - BLOCK); k += BLOCK) {
@@ -123,11 +123,11 @@ const GATE_UP_BLOCK: [:0]const u8 =
     \\}
 ;
 
-const GATE_UP: [:0]const u8 = GATE_UP_OPEN ++ GATE_UP_BLOCK;
-const GATE_UP_LOGIT: [:0]const u8 = GATE_UP_OPEN ++ LOGIT_BRANCH ++ GATE_UP_BLOCK;
+pub const GATE_UP: [:0]const u8 = GATE_UP_OPEN ++ GATE_UP_BLOCK;
+pub const GATE_UP_LOGIT: [:0]const u8 = GATE_UP_OPEN ++ LOGIT_BRANCH ++ GATE_UP_BLOCK;
 
 /// Sixteen rows a threadgroup, a simdgroup of four each; `x` is [rows, K], `y` [rows, N].
-const DOWN: [:0]const u8 =
+pub const DOWN: [:0]const u8 =
     \\const uint lane = thread_index_in_simdgroup;
     \\const int row = int(threadgroup_position_in_grid.y);
     \\const int r0 = int(threadgroup_position_in_grid.x) * 16 + int(simdgroup_index_in_threadgroup) * 4;
@@ -195,7 +195,7 @@ pub fn geometryFits(geo: Geometry, sh: Shared) bool {
 
 /// The same logit as one more threadgroup along the trellis gate/up grid, past its `TILES` columns of blocks: row
 /// `x - TILES`.
-const LOGIT_ROW: [:0]const u8 = "if (threadgroup_position_in_grid.x >= uint(TILES)) {\n  if (threadgroup_position_in_grid.y == 0u && simdgroup_index_in_threadgroup == 0u) {\n" ++
+pub const LOGIT_ROW: [:0]const u8 = "if (threadgroup_position_in_grid.x >= uint(TILES)) {\n  if (threadgroup_position_in_grid.y == 0u && simdgroup_index_in_threadgroup == 0u) {\n" ++
     "const uint lane = thread_index_in_simdgroup;\nconst int row = int(threadgroup_position_in_grid.x) - TILES;\nconst device bfloat16_t* xr = x + size_t(row) * K;\n" ++ LOGIT_CALC ++ "  }\n} else\n";
 
 fn trellisGateUp(alloc: std.mem.Allocator, geo: Geometry, rows: c_int, with_logit: bool) !fuse.Part {
@@ -292,4 +292,4 @@ pub const Routing = struct {
 };
 
 /// The widest row count the riders serve: the verify and batched decode widths.
-pub const max_rows: c_int = 8;
+pub const max_rows: c_int = @import("policy.zig").GATED_FOLD_MAX_ROWS;

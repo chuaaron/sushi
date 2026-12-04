@@ -4,16 +4,290 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
-## Unreleased
+## v1.9.0 — Cooler-Native Looped Reasoning, 32-Row NAX Decode, STQ Tensor Quantizer & 5x Faster Test Suite (2026-12-03)
 
-- **Prefill with the SSD prompt cache is back to full speed**: saving a long prompt to the SSD cache no longer stalls
-  the next prefill chunk, which had cost 1.6.0 up to about 5% of prefill speed on Qwen3.8-Flash-Next.
-- **Follow-up turns restore from the SSD prompt cache faster**: a restore reads the cache in parallel again, as 1.5.1
-  did, instead of taking about twice as long as in 1.6.0.
-- **Less CPU while saving to the SSD prompt cache**: the checksums of saved blocks are computed about 25 times
-  faster, which takes about 6% off the server's CPU over a full benchmark run. Existing caches stay valid.
-- **Less CPU for the same work**: the server spends about 20% less CPU over a full benchmark run on
-  Qwen3.8-Flash-Next, decodes about 5% faster and prefills about 2% faster, with the same output.
+- **Cooler-native Looped Reasoning (experimental) on DeepSeek-V4.1 & Qwen3.8-Flash-Next**: adds test-time recurrent depth across CLI, Web UI, and baked `loop/` pack weights with fused precompiled Metal kernels, LoopCD-Hidden contrastive decoding, prefix-cache key salting, DSpark/MTP speculative verify rollback, bit-exact `T=1` parity with Stock, and 0 late PSO / 0 PlanEscape across all 10 verified M5 Ultra A/B arms.
+- **Non-NAX Apple Silicon (M1–M4) Qwen3.8 Cooler fix & 4-arch Cooler arena standardization**: fixes non-NAX `WideFull` on Qwen3.8 Cooler loads without MTP (`narrowMaxRows` gating, `8->9` non-NAX cliff probing, narrow vs wide refusal labels, automatic `qwen4-v2` envelope invalidation), unifies narrow/wide dispatch, hardware cliff probes, streaming/loop envelope keys, and `planReach` across DeepSeek-V4.1, Hy4-Flash, Qwen3.8, and Step-5, and fixes Qwen4 DFlash 16-row verify/rollback wide arena & fixed-ring retention, non-STQ DeepSeek-V4.1 joined decode logits, and KV-mismatch drafter arena routing.
+- **Tool-calling, constrained JSON, and API security & reliability hardening**: prevents `<function=` payload hijacking inside JSON/XML/fenced tool-call arguments, fixes `<channel|>` inside closed `<think>` blocks, unwraps nested `function` tools on `/v1/responses`, fixes `tool_schema` coerce-before-hoist & `$ref` preservation, enforces RFC 3629 UTF-8 / UTF-16 surrogate pairing and recursive `anyOf` depth in constrained JSON decoding, aligns streamed `finish_reason` on stop+`max_tokens` boundaries, and fixes Jinja metering, media alignment, WebUI ReDoS, and CLI validation.
+- **Multi-model admission, residency, billing, and disk-cache hardening**: eliminates cross-model head-of-line admission starvation via per-ledger FIFO, fixes resident `memory-bill` MTP/concurrency parity, `ModelRegistry` static-ledger floor accounting under `--max-resident-mem`, dual-tier RAM+SSD `copy_cap` across `qwen4`/`step5`/`hy4flash`, `FileCache` FD ownership, `CheckpointCatalog` path-traversal rejection, and SSD prefix restore/persist rollback safety.
+- **Architecture-agnostic `sushi convert stq` tensor quantizer**: converts safetensors weights to pair-major STQ packs using configurable codebooks and `--hessians` calibration without model-specific wiring ([docs/usage-stq.md](docs/usage-stq.md)).
+- **Native Gemini API surface & `sushi launch agy`**: serves native Gemini generateContent/streaming endpoints alongside OpenAI and Anthropic routes and launches Antigravity (`agy`) against local Sushi servers.
+- **Architecture/scheduler cleanup, Engram quarantine, and security/reliability hardening**: completes Track G scheduler/model extractions and removes 83 production `anytype` parameters (`#303`), adds Engram read-timeout worker quarantine (preserving `EngramReadTimeout` through Hy4 disk gather), and ships multi-wave HTTP/streaming/memory hardening.
+- **5x faster test & build suite and `v1.9.0-dev3` 6-pack baselines**: introduces `-Dtest-profile=80g|200g`, POSIX `flock` 3-lane concurrency throttling, LPT wave balancing, `-Dstrip=true` ReleaseFast DWARF stripping, auto-scoped arch test domains, and 3-way `test-host` splitting (`122s` warm 200G / `148s` warm 80G / `340s` cold 80G full 73-step suite on M5 Ultra; [docs/process-test-optimization.md](docs/process-test-optimization.md)), alongside 6-pack M5 Ultra context ladders (`4k–128k`) and the 10-arm looped-reasoning A/B ([docs/bench/v1.9.0-dev3/summary.md](docs/bench/v1.9.0-dev3/summary.md)).
+
+- **32-row joined decode on Hy4-Flash (`NAX_ROWS_MAX = 32`)**: grouped DFly2 on M5 Macs now verifies and drafts up to 32 total rows per tick (up to 4 rows/slot across 8 concurrent requests or 2 rows/slot across 16) by routing 17–32-row dense EXL3 trunk and `lm_head` projections through precompiled `sushi_exl3_dense_row32_i8` (`projectRowsI8`) with zero new `sushi.metallib` functions, zero late pipeline compilations, `2×16` `hy4_row` chunking for bit-exact f32 router/indexer/Engram linears, and per-request `logits_fixed` / `hy4_ledger` storage decoupled at `max_concurrent_slots = 16`.
+- **32-row joined decode and verify on Qwen3.8-Flash-Next (Sushi Cooler, M5 NAX)**: resident Qwen3.8 Cooler loads now join up to 32 concurrent decode rows and up to 32 total grouped-verify rows on M5 Macs (legacy MLX `--qwen-mlx-engine` stays capped at 16, SIMD/M1 at 8), routing 17–32-row unstacked EXL3 STQ projections (`fa.o`, `la.out`, `mw.shared_down`, `lm_head`) through precompiled `sushi_exl3_dense_row32_i8` (`projectRowsI8`) and keeping stacked STQ banks (`projectRowsSegmented`) and Affine trunks (`mtp_qmv`, `sushi_hc_read_*`) at +0 B `sushi.metallib` delta and 0 late pipelines while decoupling MTP/verify-only fixed rings (`max_mtp_joined_slots = 16`).
+- **Per-model SSD and RAM prefix-cache controls and Hy4-Flash RAM-only reuse**: each model can now configure `prefix_cache_disk_gb` (whole GiB, `0` = off) and `prefix_cache_mem_gb` (0–512 GiB, up to 1 decimal place, `0` = off) in `model-settings.json` and the WebUI alongside server defaults (`server.prefix_cache_disk_gb`, `server.prefix_cache_mem_gb`) with 4-tier precedence (`flag > model > server > default`), live per-model SSD tier resizing, zero cross-talk between co-loaded models, `sushi memory-bill --prefix-cache-disk/--prefix-cache-mem` support, and seat-backed RAM prefix reuse on Hy4-Flash even when the SSD tier is off.
+- **32-row joined decode on DeepSeek-V4.1 (`NAX_ROWS_MAX = 32`)**: grouped DSpark on M5 Macs now verifies and drafts up to 32 total rows per tick (up to 4 rows/slot across 8 concurrent requests) by routing 17–32-row dense EXL3 projections through precompiled `sushi_exl3_dense_row32_i8` (`projectRowsI8`) with zero new `sushi.metallib` functions, zero late pipeline compilations, decoupled 16-slot `PassFixed` / per-request `logits_fixed` storage, and Hy4-Flash / Qwen4 / Step-5 kept capped at 16 rows.
+- **Experimental Step-5 (`step5_vl`) architecture support (no published pack yet)**: adds Sushi Cooler-only runtime, compiled Metal 4.0 kernels (sliding-window and DSA sparse attention with E4M3fn block-8 summaries, FP32 residual stream, post-SiLU clamped SwiGLU in `sushi_exl3`), native MTP-3 speculative and grouped decoding, `perception_encoder` vision with `Step3p7ImageProcessor` crop+overview parity, static memory bill (`step5_bill.zig`), SSD-first prefix cache (`step5-state-v1`), layer-major calibration capture (`MLX_ENABLE_TF32=0`), and `sushi convert exl3` / `convert vision-affine8` encoder support (`pair_major` STQ + `bf16_split` streaming). Verified on tiny BF16 and STQ fixtures; no full-scale STQ pack has been published yet.
+- **Faster four-node DeepSeek-V4.1 tensor-parallel decode (+11.6% at 4k, +12.5% at 32k on 4x M5 Ultra)**: four-rank hidden-row sums and gathers now run in one direct Thunderbolt 5 RDMA exchange without readiness-credit round-trips alongside byte-identical Sushi Cooler decode kernel optimizations, while exact/joined decode keeps the one-row shared-expert sum order and grouped verify validates locally before broadcasting to followers.
+- **A long cold DeepSeek-V4.1 prompt no longer fails with WideFull**: the wide prefill region now holds a chunk at every aligned start, and its large blocks keep one offset whatever the chunk start, where it used to be sized from three sampled starts and could fall short at a chunk start in between.
+- **Faster INT8 NAX prefill with fused producer kernels on M5 Macs**: Affine, MXFP8, and STQ packs prefill faster on M5 GPUs with lower peak activation memory, combining fused norm/activation-to-INT8 Metal kernels across DeepSeek-V4.1, Qwen3.8, GLM-5.3, and Hy4-Flash with double-buffered dense STQ INT8 NAX and precompiled `sushi.metallib` coverage so warm and cold prefills compile nothing late.
+- **Offline memory breakdown and multi-model load preview**: `sushi memory-bill <pack>` prints a pack's memory breakdown without waking the GPU or loading weights (text and `--json`), and `/v1/models/load-preview` plus the WebUI Models view preview how a new load fits beside already-resident models before loading it.
+- **More cached experts per layer on Hy4-Flash**: Hy4-Flash now fills expert slabs in place and sizes its vision encode arena in closed form, freeing multi-gigabyte staging memory for additional cached expert slots per layer on streamed loads.
+- **Stronger runtime, admission, and HTTP/WebSocket hardening**: fixes admission free-memory saturation checks, Cooler pool lifetime and alias teardown safety, MTP/streaming lifecycle handling, HTTP/WebSocket timeout and framing limits, EXL3 host-side stream scoping, and removes legacy dead code while splitting the core scheduler, billing, model-load, HTTP ingress, EXL3, and architecture modules behind acyclic layering lints.
+- **Correct prefill and decode speeds for JSON-schema and forced tool-call requests**: on Sushi Cooler, the time a grammar-constrained or forced-tool-call request spent reading the end of its prompt is no longer counted as decode time, so its logged and reported prompt speed is no longer inflated and its decode speed no longer deflated.
+- **Reading a long conversation back from SSD no longer holds up other replies**: a Hy4-Flash or DeepSeek-V4.1 conversation restored from the SSD cache is read in a few large reads in the order it lies on the disk instead of one small read per block, and the requests already streaming keep streaming between its parts; every model's cache files load with fewer reads.
+- **DeepSeek-V4.1 with several requests drafting at once**: grouped DSpark rounds now run on the model's fixed memory plan like single-request rounds, and their GPU kernels are built at load, so the first such round no longer compiles inside a request; a rebuilt `sushi.metallib` always invalidates the saved pipeline cache.
+- **A conversation's next turn reuses the whole last reply more often, and the SSD cache keeps more of it**: a prompt whose history the tokenizer spells differently from the tokens the model generated is now matched to the cached reply by its text, so the turn restores at the reply's end instead of prefilling the reply again and storing a second copy; the SSD budget counts bytes on the disk (shared rows once) and evicts the conversation that frees room, after dropping restore points no later turn can use; a DeepSeek-V4.1 or Hy4-Flash prefill writes restore points only on the 8192-token grid; Qwen keeps two restore points in memory for each request it serves at once; and `reasoning_tokens` counts the tokens the model generated.
+- **Rewound turns and cached speculative replies keep only what they use**: a Hy4-Flash turn that rewinds its conversation (an edit, a regenerate) after a reply that reserved more room than it used reuses its live state again, and a Qwen3.8-Flash-Next reply cached with speculative decoding no longer holds the memory its `max_tokens` reserved.
+- **Concurrent Qwen requests speculate again and keep their reply's cache point**: Qwen3.8-Flash-Next requests decoding at once no longer lose speculative decoding for the rest of the server's run after another request's prefill; a turn that ends while it decodes beside others leaves its restore point at the end of its reply, so the next turn re-reads none of it; and on Sushi Cooler a turn that ended on a speculative round resumes its MTP head there.
+- **Cleaner tool-call, stop-sequence and multi-thought handling**: a `<tool_call|>` closer a model quotes no longer hides a later tool call, client `stop` sequences match across structural tags in both streamed and whole replies, stored history, continued thoughts, reasoning budgets and reasoning token counts carry no internal markers or split UTF-8 bytes, a stray closer before `<|channel>` or `<think` no longer routes visible text into reasoning, and streamed replies match whole replies across multi-thought turns and unfinished tool calls inside closed thoughts.
+- **Logs and metrics that add up under concurrent requests**: the log file stamps each line with the time since the server started, and every line about a request ends with its `req=N`; `/v1/responses` logs its prompt and reply lines like chat; `/metrics` separates waiting, prefilling and decoding requests, counts held-restore-point hits apart, and its histograms reach 300 s and 1M tokens; `/props` reports the model's `max_concurrent` as `total_slots`, the ledger's own memory peak, and the drafter that really drafts; `timings.prompt_ms` no longer includes the prefix-cache restore.
+- **A conversation's next turn starts without reading its cache back**: a DeepSeek-V4.1 load that batches requests and a Hy4-Flash load now keep each conversation's state in memory between turns, one for each request the load runs at once and given back oldest first when a request needs the room, and with `--prefix-cache-mem` set the RAM tier keeps one conversation per concurrent request the same way, protecting entries held live by active requests and asking concurrent callers to wait and retry instead of refusing them as too large while those entries stay pinned.
+- **Requests no longer queue behind a long prompt**: while one request reads a long prompt, a request that arrives starts between two chunks of it where memory and the model's request limit allow, a short one answers first, and a reply that finishes frees its slot immediately instead of waiting for the other prompt to be read.
+- **Think penalty and logit bias removed**: `--think-penalty`, per-model `think_penalty` / `logit_bias_file`, the Shorter thinking WebUI control, and vocab logit biasing are removed; saved `model-settings.json` files holding those keys load with a warning, non-zero `think_penalty` or non-empty `logit_bias` request fields return 400, and `tool_choice: "none"` ends the turn at the call opener across all models.
+- **Long image conversations keep their cache**: a DeepSeek-V4.1 conversation with many images no longer fails its prefill over the memory cap after restoring from the SSD, and a follow-up turn that adds an image reuses the cached rows past the earlier images instead of prefilling half the context again, and Hy4-Flash reuses them the same way (thanks @InfernalDread for the report and @lin16303 for the log, #135).
+- **Faster model loads with no kernel compiles**: every Sushi Cooler kernel ships precompiled in `sushi.metallib`, and a repeat load of a pack makes its GPU pipelines from a cache on disk instead of compiling them, so Hy4-Flash STQ 2.25bpw is ready in 53 s on a first load (84 s before) and a repeat load compiles nothing; a repeat Hy4-Flash load also reads back its memory plans instead of recording them, so it is ready in seconds. The download grows by about 84 MB.
+- **The models folder picker says why a folder will not open**: a folder on an external drive that macOS privacy settings keep from sushi is no longer called "Not a folder"; the picker names the permission and where to allow it in System Settings, and a saved folder it cannot read is no longer swapped for a parent folder.
+- **DeepSeek-V4.1-Flash STQ 2.7bpw on 64 GB Macs**: `sushi pull` and `sushi list` count it as fitting from 64 GB, where its experts stream with `--expert-cache-bias` as Samuel Reed's guide shows; it is still recommended from 256 GB, where every expert stays resident.
+
+---
+
+## v1.8.1 — Hy4-Flash on 64 GB Macs
+
+- **Hy4-Flash 2.25bpw runs on 64 GB Macs with no extra flags**: a 48 or 64 GB Mac now picks its own SSD budget for a streamed
+  DeepSeek-V4.1 or Hy4-Flash pack, fully resident where free memory holds it, else the largest streamed budget that fits,
+  and the log names the budget it chose. On an idle 64 GB Mac, `--no-vision --no-mtp` loads Hy4-Flash 2.25bpw fully resident.
+- **Loads that just fit now load**: a model load no longer asks for 1 GiB of free memory beyond what it holds.
+- **Reasoning stays in the thought**: a think tag a model quotes in plain text while reasoning no longer ends its thought
+  early or leaks the rest of the reasoning into the answer, and streamed and whole replies split the same.
+- **Faster streamed DeepSeek-V4.1 prefetch**: `--ssd-prefetch` engages under a small read budget, measures the SSD's read
+  rate without first-touch page faults, and prefetches the experts `--expert-cache-bias` would pick. Thanks @STRML.
+- **Steadier memory across reloads**: a model that unloads and loads again, as idle eviction does, no longer grows host
+  memory per reload.
+- **Clearer `kv_quant` refusal**: a request that names another `kv_quant` than a Hy4-Flash load serves is refused with one
+  text that names the width the load serves.
+
+---
+
+## v1.8.0 — Hy4-Flash support
+
+- **Hy4-Flash is here**: `sushi pull hy4-flash` downloads its Sushi STQ packs, 4bpw for a 96 GB Mac and 2.25bpw for a
+  64 GB Mac or a 48 GB Mac streaming its experts, with a recommended launch for each. It runs on Sushi Cooler, sushi's
+  own engine: its kernels are made at load, so no request waits on a compile, and its memory bill counts exactly what
+  it holds, so a request that would run out of memory is refused by name. DFly2 speculation is on by default, about
+  5.5% faster than plain decode; it reads images, calls tools (`tool_choice` none and a forced tool are honoured), ends
+  a thought early at its reasoning budget, and loads on M1 and M2 Macs too.
+- **Hy4-Flash serves several requests at once, each with its own text**: up to 16 requests decode together in joined
+  rows, every row the same bytes it would get alone, and a row whose partner ends first carries on alone. Two requests
+  that draft with DFly2 run as a pair about 24% faster. Switching between two Hy4-Flash packs unloads the first
+  instead of refusing.
+- **Each model sets how many requests run at once and how many tokens they may hold**: `max_concurrent` (1 by default;
+  a server-wide value sets every model's default, a model's own outranks it, `--max-concurrent` outranks both) and
+  `max_kv_tokens`, both in the web UI. A request that does not fit waits; one that never could is refused with the
+  numbers. The cap holds the context: a context above it is refused at launch naming the cap, lowered on a settings save (never one a
+  `--ctx-size` flag holds) and held under a lowered cap on reload. The RAM prompt cache keeps `max_concurrent`
+  conversations, and `--prefix-cache-entries` is removed.
+- **You bound the prefill chunk**: every model takes `--prefill-chunk-max` and `--prefill-chunk-min` (512 to 8192 rows)
+  and their settings keys; `--prefill-chunk` is removed and refused with the two flags named. A min the model cannot
+  run is refused on a settings save, and a launch whose memory cannot hold the min is refused at start with how to
+  lower it. Hy4-Flash's chunk defaults to 4096 rows, leaving more memory for the context.
+- **See a prompt being read**: `"return_progress": true` streams llama.cpp's `prompt_progress` chunks, and sushibar and
+  the web UI show the read as a measured percentage, the web UI with its time estimate (`4% (est. 26 s)`); sushibar's
+  icon also shows a model loading and a reply generating, and a reply continued after its thought counts as one request in
+  `/metrics` and the web UI's decode tile, whose speed chart no longer spikes when a reply ends. Thanks @eliaskg for `return_progress`.
+- **Clearer memory facts**: a pack's in-memory size leaves out the Engram tables that stay on the SSD
+  (`76.1 GiB in memory · 194 GiB total`), every load refusal names its numbers rounded so a need never reads as
+  fitting, `--wired-margin-gib 0` plans to the wired limit itself, a streamed `--vision` load reserves the memory of
+  the tallest image Hy4-Flash admits, and a cache folder linked to another volume works.
+- **Packs and tools**: `sushi convert exl3` writes DeepSeek-V4.1 and Hy4-Flash packs pair-major directly and refuses a
+  flag its source's writer does not read, `sushi repack` migrates Hy4-Flash STQ packs, `sushi kld` refuses what the
+  server refuses before it loads, every routed shard's stamp is checked before a weight loads, and a fully resident
+  DeepSeek load decodes several requests at once up to 8% faster with the same text. A tool call's arguments keep
+  every byte the model wrote, and a call that lost its close never swallows the finished call after it. A stopped
+  `sushi pull` or Downloads update resumes in the folder it began in, and two Sushi binaries sharing one cache keep
+  each their kernel manifest.
+
+---
+
+## v1.7.4 — DeepSeek 2.7bpw for 256 GB Macs, and a faster DeepSeek
+
+- **DeepSeek-V4.1-Flash STQ 2.7bpw for 256 GB Macs**: `sushi pull deepseek-v4.1-flash:2.7bpw` fetches the 400 GB pack
+  (KLD 0.0607 against the 1.75bpw pack's 0.1525), which keeps every expert resident; `sushi list` and the web page list
+  it and recommend it on 256 GB Macs, and the bare name still pulls 1.75bpw. On an M5 Ultra it decodes 13-20% faster
+  than on 1.7.3.
+- **DeepSeek decodes faster with the same text**: DSpark picks its draft rounds better (a low-confidence draft no longer
+  buys a verify row, drafts shorten while they miss) and a verify reads each shared-expert weight once for all its rows:
+  up to 14% and 8% faster on the M5 Ultra; the release bench on an M5 Max reads 104.9 tok/s code decode at 4k on the
+  1.75bpw pack, against 95.3 on 1.7.3.
+- **DeepSeek prefills faster**: prose prompts 17-22% faster and the first prompt after a load up to twice as fast (Engram
+  reads use 25x less CPU, and the GPU warms when a model loads: a cold 4k code prompt 1,135 to 1,517 tok/s on an M5 Max),
+  and attention 3.4-6.5% faster on both STQ packs.
+- **Several DeepSeek requests at once, each with its own text**: a fully resident load serves them up to 14% faster
+  (2.7bpw on an M5 Ultra: 108 to 124 tok/s at 8 requests, 117 to 134 at 16), and 9 to 16 joined requests, or a long
+  DSpark reply, now get exactly the tokens they would alone.
+- **Current Codex runs on sushi again, and tool calls split the same everywhere**: `/v1/responses` serves Codex's
+  `namespace` tool and refuses a hosted `web_search` by name, and `sushi launch codex` turns that search off; a thought
+  holding call markup, a mangled quote, braces in a string or a stray backtick now reads the same on a stream as on the
+  whole reply.
+- **Memory bills match what runs**: on Sushi Cooler a request reserves its whole reply up front and the prompt cache
+  keeps only the rows it used (a short chat that asked for a long reply no longer holds gigabytes there); a request is
+  billed for its larger phase, not both (up to 0.5 GB less), and a decode step's KV rebuild (up to 2.0 GB) and a failed
+  DeepSeek row-store grow are billed where they happen.
+- **Smaller changes**: sushibar's menu bar icon shows whether a model is absent, loading or ready; a server asked to stop
+  closes its connections at once; logprobs are no longer served, and a request for them is a 400 naming
+  the field; `sushi launch aider` is gone.
+
+---
+
+## v1.7.3 — Claude Code and tool calls that hold, requests checked end to end
+
+Bugs fixed in this release, by severity and area:
+
+| Severity | Memory & admission | Server & API | Models & loads | Engine & tests | Total |
+|---|---|---|---|---|---|
+| High | 3 | 4 | 5 | 1 | 13 |
+| Medium | 9 | 12 | 5 | 7 | 33 |
+| Low | 7 | 9 | 3 | 9 | 28 |
+| Total | 19 | 25 | 13 | 17 | 74 |
+
+- **Claude Code sessions run again, and long tool calls keep streams alive**: `/v1/messages` takes a `system`
+  message inside `messages` again and reads it into the prompt where it sits, as 1.7.1 did
+  ([#115](https://github.com/beamivalice/sushi/issues/115)). While the model writes a long tool call, every surface
+  now sends the call's opening and an empty arguments event every 5 s, so clients whose idle watchdog counts events
+  (not keepalive comments) no longer give up and retry mid-call.
+- **Every request field is checked and read from one table, per surface**: a field a surface would have dropped, or
+  one of the wrong shape, is a 400 naming it, where it was silently ignored (a `top_k` of 2.5 is refused, not served
+  as 2; a Responses `stop` is read). Newly refused: OpenAI's legacy `functions` and `function_call`, the `grammar`
+  and `guided_*` constraint fields, and Messages tools of any type but `custom`. Responses now serves
+  `stream_options`; Codex's `store`, `service_tier`, `safety_identifier` and `metadata` stay accepted.
+- **Tool calls come out right in a dozen more shapes**: calls cut short or left open by the model's own end,
+  backticked, spelling their own closer or `</think>` in a value, bare JSON after prose, and MiniCPM5, `<invoke>`,
+  `<tool>` and DSML markup are each shipped as written or declined by name, never sent half-made or leaked into the
+  reply's text; a reply of hundreds of calls settles in milliseconds again.
+- **Memory bills match what runs**: cache regrows, KV rebuild copies, MiMo's ring compaction and DeepSeek's row
+  stores are billed where they happen, so a request never holds more than it was admitted for. A resident DeepSeek
+  STQ 8,192-row chunk bills 9.30 GB, not 10.78; a DeepSeek request makes its row stores at its last row (a 1M-token
+  request bills 2.51 GB of state, not 2.91); with the prefix cache off no SSM checkpoints are billed; a Sushi Cooler
+  refusal names a context that is then admitted.
+- **Concurrent speculation holds up**: Qwen3.8-Flash-Next streams keep their grouped MTP speculation beside a
+  DeepSeek-V4.1 request or a row that cannot join them, and concurrent speculative requests on Sushi Cooler no longer
+  fail with `PoolOverBudget`.
+- **The model list, downloads and web UI stay current**: Rescan drops a deleted or unservable model and refreshes a
+  replaced one ([#114](https://github.com/beamivalice/sushi/issues/114)); a finished download shows within seconds,
+  and Stop or shutdown during its last step no longer misreports or crashes; the web UI never shows an older answer
+  over a newer one. `--expert-cache-bias` (0 to 2) now serves streamed Qwen STQ packs, and `sushi kld capture` always
+  captures with exact routing.
+- **Thanks** @catalinb13 for the debug line that names every term of a prefill's memory bill (`--log-level debug`).
+
+---
+
+## v1.7.2 — Memory you can count on, faster concurrent Qwen
+
+Bugs fixed in this release, by severity and area:
+
+| Severity | Memory & admission | Server & API | Models & loads | Engine & tests | Total |
+|---|---|---|---|---|---|
+| High | 21 | 10 | 2 | 2 | 35 |
+| Medium | 21 | 16 | 8 | 4 | 49 |
+| Low | 17 | 21 | 7 | 6 | 51 |
+| Total | 59 | 47 | 17 | 12 | 135 |
+
+- **The context sushi names is the context it admits**: requests are checked against the GPU limit macOS declares
+  (`iogpu.wired_limit_mb`) less one safety margin, as in 1.6.0, not against free RAM that other apps move. A 64 GB Mac
+  at the recommended limit serves Qwen3.8-Flash-Next STQ 2.75bpw at a 262K context with kv8 and images. A request that
+  fits once the running ones finish now waits its turn instead of being refused, and the margin is a setting
+  (`--wired-margin-gib`, Settings › GPU memory).
+- **Concurrent Qwen requests are faster on Sushi Cooler**: sampled requests draft with MTP again (up to 28% more
+  throughput at two rows), four joined requests read their hyper-connections in one pass (11% faster), and prefill no
+  longer waits between chunks. DeepSeek-V4.1 prefills 8,192 tokens a chunk by default.
+- **A thinking model never ends on an empty turn**: when a model stops inside its thought with no answer or tool call,
+  sushi closes the thought and lets it continue once, on chat completions, `/v1/messages` and Responses, and says so in
+  `finish_details`. On by default; turn it off in Settings › Replies or with `--no-continue-after-thought`. A client can
+  also continue a reply that holds only its thought.
+- **Exact memory bills**: every request reserves its cache at its last row before anything writes, the prefill's last
+  forward is billed at its full width, and a DeepSeek-V4.1 prompt of a million tokens is admitted and runs. Cached
+  conversations restored on the MLX engine no longer copy their cache every token.
+- **Stricter, clearer APIs**: logprobs list exactly the text a reply returns; a field of the wrong type is refused by
+  name; a reply cut inside a tool call never returns half a call; HTTP heads, chunked bodies and WebSocket frames follow
+  the protocol to the byte; every request after a shutdown gets the shutdown error.
+- **Model management you can trust**: one folder is one model however its path is spelled, `--max-resident-models` holds
+  while two models load, a failed load names its own failure, and `sushi kld` without `--ssd-budget-gb` takes serve's
+  memory default (fully resident on a 192 or 256 GB Mac).
+- **Thanks** to @balr0g and @NikolaKrstic94 for the logs that found both memory causes, and to @yanun0323 for the
+  thinking-turn report and the Strata numbers behind it.
+
+---
+
+## v1.7.1 — Sushi Cooler, made right: memory, refusals, long conversations
+
+Bugs fixed in this release, by severity and area:
+
+| Severity | Memory & admission | Refusals & UI | Server & API | Engine & tests | Total |
+|---|---|---|---|---|---|
+| High | 14 | 13 | 5 | 4 | 36 |
+| Medium | 10 | 8 | 1 | 8 | 27 |
+| Low | 7 | 2 | 2 | 8 | 19 |
+| Total | 31 | 23 | 8 | 20 | 82 |
+
+- **Every request stays inside the memory it was admitted with**: Qwen3.8's speculative requests are now billed for what
+  their draft rounds hold (a short one needs up to about 560 MB more free; the advertised context does not move),
+  DeepSeek counts its memory margin once, and a raised `--wired-margin-gib` applies once again, under the wired limit,
+  as on 1.6.0. Leaks after a failed speculative request, after joined requests with a logit bias, and after every reload
+  of an EXL3 or STQ pack are closed; concurrent and sampled requests decode together on Sushi Cooler again, and a
+  failure fails only the requests it touched. Where free RAM rather than the GPU limit binds, the advertised context is
+  now the one a request at that length is admitted at, so it can come out smaller.
+- **Long Qwen3.8 conversations keep going**: when a turn shares the last turn's cached entry and nothing else frees
+  enough room, the turn takes that entry over instead of being refused, whether it adds to the conversation, is shorter
+  or regenerates the last reply (on a 32 GB Mac, a 131k-token turn that was refused is now served); turns that share
+  part of an entry keep their restore points and prefill less.
+- **DeepSeek-V4.1 is steadier**: a long prompt no longer re-reads decoder layers from the SSD while other requests
+  decode or after a failed memory borrow, regenerating a reply reuses the conversation, a cancelled turn no longer
+  costs its retry the cache (or hands it another conversation's), and an image request is no longer refused for memory
+  a prompt of the same size gets. A greedy or seeded DSpark request on the release checkpoint repeats its text: on an
+  M5 Ultra 256 GB with its experts streamed at `--ssd-budget-gb 200`, 26.6 tok/s decode cold and 38.6 tok/s repeated.
+- **Refusals say what to do**: a request or load refused for memory names the `max_tokens`, context and SSD streaming
+  memory that fit, offers streaming when a pack only fits streamed, names the Settings label beside each flag, prints
+  one unit with the need rounded up and what is available rounded down, and never suggests a wired limit past the Mac's
+  RAM. Sushibar shows the whole reason, the web page keeps it on screen until dismissed, every request to a refused
+  model gets it, and a load the GPU limit refuses answers at once.
+- **APIs and server**: errors on `/v1/messages` come in Anthropic's shape; a Responses WebSocket turn refused before it
+  runs ends with an error frame, and `store: false` is echoed as sent; a client that stops reading no longer blocks an
+  unload (a busy unload answers 409 within 30 s); a large SSD prompt cache
+  no longer stops new connections; the web page's Thinking panel stays where you scroll it. The HTTP request-size limit
+  is a setting, `server.max_request_mb` (Settings > Server, 1-1,024 MiB, 128 by default): thanks @Cianidos.
+- **On the MLX route** (`--qwen-mlx-engine`, GLM-5.3-Flash, MiMo): a kv8, kv6 or kv4 cache grows on MLX's page grid, so
+  its appends are never copied past the bill; a bill moves by a few MB, and on a tight Mac the advertised context can
+  drop by a few hundred tokens. Sushi Cooler is unchanged by this.
+- **Known issue**: DeepSeek-V4.1-Flash's FP8 release checkpoint does not load at its default SSD streaming memory on a
+  256 GB Mac; set `--ssd-budget-gb 215` (the refusal names it). Thanks @nikolay-bratanov, @younesehb, @NikolaKrstic94
+  and @cyrilmhansen for the reports behind this release.
+
+---
+
+## v1.7.0 — Sushi Cooler by default, faster DeepSeek, a lighter prompt cache
+
+- **Qwen3.8 and DeepSeek-V4.1 run on Sushi Cooler, sushi's own Metal engine, by default**: every Qwen3.8 STQ pack and
+  its BF16 checkpoint, and every DeepSeek-V4.1-Flash pack including its own release checkpoint, prefill, decode, batch
+  concurrent requests and read images on it, on M1 through M5 Macs, with the tokens MLX gives. A repeat start skips the
+  engine's warm-up, and nothing compiles mid-request. `--qwen-mlx-engine`, `--ds41-mlx-engine` or the model's Cooler
+  checkbox keeps a model on MLX.
+- **DeepSeek-V4.1-Flash is faster and steadier**: about 3% faster decode, faster long-prompt prefill, about a third less
+  CPU while generating, cached turns that answer about 120 ms sooner, and agent turns that no longer re-read their
+  previous reply. Sampled replies no longer slip in a random token (1.6.1-dev2 and 1.7.0-dev1), and greedy answers no
+  longer depend on drafting or chunk size. On a Mac that streams its experts from the SSD, a new opt-in setting, "Faster
+  SSD streaming (not exact)" in the web UI or `--expert-cache-bias`, trades a little answer quality for speed: the
+  router favours an expert already in memory over a slightly better one it would read from the SSD (about 2x faster
+  decode at 0.2 on a 64 GB Mac, about 30% at 0.5 on a 32 GB Mac whose cache holds far fewer experts; off by default, so
+  answers stay exact). Thanks @odokododok for it.
+- **A lighter prompt cache**: a Qwen3.8 conversation writes about three quarters less to the SSD (six turns on the STQ
+  4bpw pack: 370 MB instead of 1,409 MB, same replies), holding its newest restore points in up to 250 MB of RAM so a
+  regenerated answer restores at once, even after a restart. The SSD cache is back to full speed when saving and
+  restoring, and stays within its budget on disk.
+- **Less CPU, sooner answers**: about 20% less CPU over a full benchmark on Qwen3.8-Flash-Next with decode about 5%
+  faster, and a 400-turn tool-calling conversation builds its prompt in 2 to 4 ms instead of up to 0.6 s.
+- **Every request runs inside its memory budget**: a wide prefill no longer runs a 32 GB Mac out of memory, a 1536²
+  image on Qwen3.8 takes 1.9 GB instead of 22.8 GB, and what does not fit is refused by name instead of crashing.
+- **Exact prompts and tool calls on every API**: chat, Anthropic Messages and Responses render one prompt and say one
+  reply; tool arguments arrive spelled as the model wrote them; GLM's forced tool calls are enforced as Qwen's are; a
+  strict JSON schema is enforced as written or refused with a reason; `min_p` sampling joins every API and the chat
+  page.
+- **Removed: `--mtp-typical`, `--mtp-tokenv3` and `--mtp-greedy-tail`**, with their settings: speculative decoding
+  accepts drafts by the exact rule only, so a seeded request repeats its text. A settings file that still names them
+  loads with a warning.
+
+---
 
 ## v1.6.0 — Stability, UI and Architecture Refactor
 

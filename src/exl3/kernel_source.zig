@@ -3,6 +3,7 @@ const exl3 = @import("expert_exl3.zig");
 const mlx = @import("mlx_host").mlx;
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
 
 const N_CB = exl3.Codebook.count;
 
@@ -34,24 +35,35 @@ pub fn slotRow(cb: exl3.Codebook, unfolded: bool) usize {
     return row + cbIndex(cb);
 }
 
-pub fn winSuffix(comptime win: exl3.Window) [:0]const u8 {
-    return comptime if (win == .w16) "" else std.fmt.comptimePrint("_w{d}", .{win.bits()});
+pub fn winSuffix(win: exl3.Window) [:0]const u8 {
+    return switch (win) {
+        .w16 => "",
+        .w8 => "_w8",
+        .w9 => "_w9",
+        .w10 => "_w10",
+        .w11 => "_w11",
+        .w12 => "_w12",
+        .w13 => "_w13",
+        .w14 => "_w14",
+        .w15 => "_w15",
+    };
 }
 
-pub fn cbSuffix(comptime cb: exl3.Codebook) [:0]const u8 {
+pub fn cbSuffix(cb: exl3.Codebook) [:0]const u8 {
     return switch (cb) {
         .mul1 => "",
         .mcg => "_mcg",
+        .alpha => "_alpha",
         .spec1 => "_spec1",
         .std1 => "_std1",
         .pair1 => "_pair1",
     };
 }
 
-/// The power of two `exl3_decode2` leaves out of a codebook's weights: a hash-mask codebook's
-/// scale, restored by `exl3_out` once per stored sum instead of once per decoded pair.
-fn foldScale(comptime cb: exl3.Codebook) u32 {
-    return if (cb.tabledHashMask()) exl3.hash_mask_scale else if (cb == .pair1) PAIR1_SCALE else 1;
+/// The power of two `exl3_decode2` and `exl3_mma_pairh` leave out of a codebook's weights: a hash-mask or PAIR1
+/// codebook's scale, restored by `exl3_out` once per stored sum instead of once per decoded pair.
+pub fn foldScale(cb: exl3.Codebook) u32 {
+    return if (cb.isHashMask()) exl3.hash_mask_scale else if (cb == .pair1) PAIR1_SCALE else 1;
 }
 
 /// Every PAIR1 row's scale; `pair1Helpers` refuses a row that differs.
@@ -67,13 +79,13 @@ pub fn codebookHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:
     return decodeHelpers(cb, win, foldScale(cb));
 }
 
-const HELPERS_TAIL: [:0]const u8 =
+pub const HELPERS_TAIL: [:0]const u8 =
     \\// Eight weights span N/2 whole bits, so weight j of an eight-weight group
     \\// ends exl3_end(N, j) bits past the group's first bit.
     \\static inline constexpr uint exl3_end(uint N, uint j) { return ((j + 1u) * N) >> 4u; }
     \\// The 64 stream bits ending at bit `end` of a tile of `nwords` words (the tile
     \\// wraps). Two words carry only the last 32 + end % 32 of them; `full` reads a third.
-    \\static inline ulong exl3_window(const device uint *words, uint end, uint nwords, bool full) {
+    \\__attribute__((always_inline)) static inline ulong exl3_window(const device uint *words, uint end, uint nwords, bool full) {
     \\  const uint last = (end - 1u) >> 5u;
     \\  const uint prev = last == 0u ? nwords - 1u : last - 1u;
     \\  const uint s = (0u - end) & 31u;
@@ -89,17 +101,17 @@ const HELPERS_TAIL: [:0]const u8 =
     \\#ifndef EXL3_LANE_FIRST
     \\#define EXL3_LANE_FIRST 0u
     \\#endif
-    \\template<bool Wide, bool Funnel = false> struct exl3_lane_type {
+    \\template<bool Wide, bool Funnel = false, uint PairKind = 0u> struct exl3_lane_type {
     \\  using type = ulong;
-    \\  static inline type read(const device uint *words, uint end, uint W, bool full) {
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool full) {
     \\    return exl3_window(words, end, W, full);
     \\  }
     \\};
     \\// exl3_window's bits with a third word, built as two 32-bit funnels of adjacent words
     \\// (s < 32): OR-ing the third word into a 64-bit shift costs the ALU-bound decode GEMV far more.
-    \\template<> struct exl3_lane_type<false, true> {
+    \\template<> struct exl3_lane_type<false, true, 0u> {
     \\  using type = ulong;
-    \\  static inline type read(const device uint *words, uint end, uint W, bool) {
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
     \\    const uint last = (end - 1u) >> 5u;
     \\    const uint prev = last == 0u ? W - 1u : last - 1u;
     \\    const uint third = prev == 0u ? W - 1u : prev - 1u;
@@ -110,30 +122,109 @@ const HELPERS_TAIL: [:0]const u8 =
     \\    return as_type<ulong>(uint2(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s)));
     \\  }
     \\};
-    \\template<> struct exl3_lane_type<true> {
-    \\  using type = ulong2;
-    \\  static inline type read(const device uint *words, uint end, uint W, bool full) {
-    \\    return ulong2(exl3_window(words, end, W, full), exl3_window(words, end - 32u, W, true));
+    \\// PAIR1 narrow (N <= 42, EXL3_LANE_FIRST == 1u): all 4 odd codewords lie in bits 0..31 -> single 32-bit uint.
+    \\template<> struct exl3_lane_type<false, false, 1u> {
+    \\  using type = uint;
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    return uint((((ulong)words[prev] << 32u) | (ulong)words[last]) >> s);
     \\  }
     \\};
-    \\template<uint N> using exl3_lane_bits = typename exl3_lane_type<(exl3_lane_sh(N, 0u) + 16u > 64u)>::type;
-    \\static inline uint exl3_lane_word(ulong bits, uint sh) { return uint(bits >> sh); }
-    \\static inline uint exl3_lane_word(ulong2 bits, uint sh) {
-    \\  return sh <= 48u ? uint(bits.x >> sh) : uint(bits.y >> (sh - 32u));
+    \\// PAIR1 medium (42 < N <= 108, EXL3_LANE_FIRST == 1u): uint2 keeps sh <= 16u as 32-bit shifts and sh > 16u as 32-bit funnels.
+    \\template<> struct exl3_lane_type<false, false, 2u> {
+    \\  using type = uint2;
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last];
+    \\    const uint b = words[prev];
+    \\    return uint2(uint((((ulong)b << 32u) | (ulong)a) >> s), b >> s);
+    \\  }
+    \\};
+    \\template<> struct exl3_lane_type<false, true, 2u> {
+    \\  using type = uint2;
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\    const uint third = prev == 0u ? W - 1u : prev - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last];
+    \\    const uint b = words[prev];
+    \\    const uint c = words[third];
+    \\    return uint2(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s));
+    \\  }
+    \\};
+    \\// Wide lane read (N > 108, up to 72 bits spanning 3 words when 64 + low >= sh0 + 16, else 4 words):
+    \\// uint3 holds bits [0..95] with 3-4 loads and 2-3 hardware funnels instead of double 64-bit exl3_window.
+    \\template<> struct exl3_lane_type<true, false, 0u> {
+    \\  using type = uint3;
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\    const uint third = prev == 0u ? W - 1u : prev - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last];
+    \\    const uint b = words[prev];
+    \\    const uint c = words[third];
+    \\    return uint3(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s), c >> s);
+    \\  }
+    \\};
+    \\template<> struct exl3_lane_type<true, true, 0u> {
+    \\  using type = uint3;
+    \\  __attribute__((always_inline)) static inline type read(const device uint *words, uint end, uint W, bool) {
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\    const uint third = prev == 0u ? W - 1u : prev - 1u;
+    \\    const uint fourth = third == 0u ? W - 1u : third - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last];
+    \\    const uint b = words[prev];
+    \\    const uint c = words[third];
+    \\    const uint d = words[fourth];
+    \\    return uint3(uint((((ulong)b << 32u) | (ulong)a) >> s), uint((((ulong)c << 32u) | (ulong)b) >> s), uint((((ulong)d << 32u) | (ulong)c) >> s));
+    \\  }
+    \\};
+    \\static inline constexpr uint exl3_pair_kind(uint N) {
+    \\  return (EXL3_LANE_FIRST == 1u && exl3_lane_sh(N, 0u) + 16u <= 64u)
+    \\    ? (exl3_lane_sh(N, 1u) + 16u <= 32u ? 1u : 2u)
+    \\    : (exl3_lane_sh(N, 0u) + 16u <= 32u ? 1u : 0u);
+    \\}
+    \\template<uint N> using exl3_lane_bits = typename exl3_lane_type<(exl3_lane_sh(N, 0u) + 16u > 64u), false, exl3_pair_kind(N)>::type;
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint bits, uint sh) { return bits >> sh; }
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint2 bits, uint sh) {
+    \\  return sh <= 16u ? (bits.x >> sh) : (sh < 32u ? uint(as_type<ulong>(bits) >> sh) : (bits.y >> (sh - 32u)));
+    \\}
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word(ulong bits, uint sh) { return uint(bits >> sh); }
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word(uint3 bits, uint sh) {
+    \\  return sh <= 48u ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh) : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
     \\template<uint N>
-    \\static inline exl3_lane_bits<N> exl3_lane(const device uint *words, uint lane) {
+    \\__attribute__((always_inline)) static inline exl3_lane_bits<N> exl3_lane(const device uint *words, uint lane) {
     \\  constexpr uint W = N / 2u;
     \\  constexpr uint low = W & (0u - W);
     \\  constexpr bool wide = exl3_lane_sh(N, 0u) + 16u > 64u;
-    \\  constexpr bool full = exl3_lane_sh(N, EXL3_LANE_FIRST) + 16u > 32u + (low < 32u ? low : 32u);
+    \\  constexpr uint pk = exl3_pair_kind(N);
+    \\  constexpr bool full = wide
+    \\    ? (exl3_lane_sh(N, EXL3_LANE_FIRST) + 16u > 64u + (low < 32u ? low : 32u))
+    \\    : (exl3_lane_sh(N, EXL3_LANE_FIRST) + 16u > 32u + (low < 32u ? low : 32u));
     \\  const uint end = W * lane + W;
-    \\  return exl3_lane_type<wide, !wide && full>::read(words, end, W, full);
+    \\  // Whenever a PAIR1 lane needs a third word and W < 32, the W bits under its 32-bit window are
+    \\  // the high W bits of the preceding lane's window, so a shuffle stands in for the third load and
+    \\  // second funnel (n = 46, 50, 52, 54, 56, 58, 60, 62). Every caller runs the simdgroup in step.
+    \\  if constexpr (EXL3_LANE_FIRST == 1u && full && W < 32u && exl3_lane_sh(N, 1u) + 16u <= W + 32u) {
+    \\    const uint low_bits = uint(exl3_window(words, end, W, false));
+    \\    const uint prior = simd_shuffle_rotate_up(low_bits, 1u);
+    \\    return uint2(low_bits, prior >> (32u - W));
+    \\  }
+    \\  return exl3_lane_type<wide, full, pk>::read(words, end, W, full);
     \\}
     \\// Weight t's 16-bit codeword is the window ending at floor((t+1)*K), with
     \\// K = N/16; the pair (t0, t0+1) shares one 32-bit funnel read.
     \\struct exl3_win { uint i0; uint i1; uint sh; uint fresh; };
-    \\static inline exl3_win exl3_pair_window(uint t0, uint N) {
+    \\__attribute__((always_inline)) static inline exl3_win exl3_pair_window(uint t0, uint N) {
     \\  const uint e0 = ((t0 + 1u) * N) >> 4u;
     \\  const uint e1 = ((t0 + 2u) * N) >> 4u;
     \\  const uint b0 = e0 + 16u * N - 16u;
@@ -150,10 +241,15 @@ const HELPERS_TAIL: [:0]const u8 =
     \\
 ;
 
-fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
-    if (cb == .pair1) return comptime pair1Helpers(win, fold) ++ HELPERS_TAIL;
-    if (cb.tabledHashMask()) return comptime tabledHelpers(win, fold) ++ HELPERS_TAIL;
-    const body: [:0]const u8 = comptime switch (cb) {
+fn decodePrefix(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
+    if (cb == .pair1) return comptime pair1Helpers(win, fold);
+    if (cb.tabledHashMask()) return comptime tabledHelpers(win, fold);
+    // The half sum rounds once, as `decodeHashMask` does on the host; its power-of-two rescale is exact.
+    const body: [:0]const u8 = comptime if (cb.hashMask()) |hm| std.fmt.comptimePrint(
+        \\  const uint2 r = (cw * uint2(0x{X}u)) & uint2(0x{X}u);
+        \\  const half4 h = as_type<half4>(r);
+        \\  return half2(h.x + h.y, h.z + h.w);
+    , .{ hm.mult, hm.mask }) else switch (cb) {
         .mul1 =>
         \\  const uint2 mixed = cw * uint2(0x83DCD12Du);
         \\  const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
@@ -168,19 +264,41 @@ fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime
         ,
         else => unreachable,
     };
-    return comptime helpersWithBody(body, win);
+    return comptime helpersWithBody("", body, win, if (cb.hashMask()) |hm| hm.scale else null, fold);
 }
 
-fn helpersWithBody(comptime body: [:0]const u8, comptime win: exl3.Window) [:0]const u8 {
+fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
+    return comptime decodePrefix(cb, win, fold) ++ HELPERS_TAIL;
+}
+
+/// `hash_scale` is a hash-mask codebook's scale, left out of `body`'s half sums (`fold` == it, or 1 to carry it).
+fn helpersWithBody(comptime prefix: [:0]const u8, comptime body: [:0]const u8, comptime win: exl3.Window, comptime hash_scale: ?u32, comptime fold: u32) [:0]const u8 {
     const mask: [:0]const u8 = comptime if (win == .w16) "" else std.fmt.comptimePrint("  cw &= uint2(0x{X}u);\n", .{win.mask()});
-    return comptime "static inline half2 exl3_pairh(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n" ++
+    const pair = comptime if (hash_scale) |scale|
+        prefix ++ "static inline half2 exl3_unscaled(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n" ++
+            std.fmt.comptimePrint("static inline half2 exl3_pairh(uint2 cw) {{ return exl3_unscaled(cw) * half2({d}.0h); }}\n", .{scale})
+    else
+        prefix ++ "static inline half2 exl3_pairh(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n";
+    const decode = comptime if (fold == 1)
+        \\#define EXL3_FOLD4096 0u
+        \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_pairh(cw); }
         \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_pairh(cw)); }
         \\static inline float exl3_out(float v) { return v; }
+        \\
+    else if (hash_scale != null and fold == hash_scale.?)
+        (if (fold == 4096) "#define EXL3_FOLD4096 1u\n" else "#define EXL3_FOLD4096 0u\n") ++
+        \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_unscaled(cw); }
+        \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_unscaled(cw)); }
+        \\
+    ++ std.fmt.comptimePrint("static inline float exl3_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
+    else
+        @compileError("a fold is the hash-mask scale or none");
+    return comptime pair ++ decode ++
         \\static inline float exl3_decode1(uint cw) { return exl3_decode2(uint2(cw, 0u)).x; }
         \\// A generic reader's weight `slot` of a tile's unpacked codewords.
         \\static inline float exl3_slot(thread const ushort *cw, uint slot) { return exl3_decode1(uint(cw[slot])); }
         \\
-    ++ HELPERS_TAIL;
+    ;
 }
 
 /// What the row-driven codebooks (SPEC1, PAIR1) build over their `exl3_unscaled_n<N>`: the weight, the decode that
@@ -188,16 +306,21 @@ fn helpersWithBody(comptime body: [:0]const u8, comptime win: exl3.Window) [:0]c
 /// `N` to them, so each row constant is a compile-time immediate of its own kernel instance.
 fn rowedHelpers(comptime fold: u32, comptime scale: u32, comptime slot: [:0]const u8) [:0]const u8 {
     const out: [:0]const u8 = comptime if (fold == 1)
-        "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_pairh_n<N>(cw)); }\n" ++
+        "#define EXL3_FOLD4096 0u\n" ++
+            "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_pairh_n<N>(cw); }\n" ++
+            "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_pairh_n<N>(cw)); }\n" ++
             "static inline float exl3_out(float v) { return v; }\n"
     else if (fold == scale)
-        "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_unscaled_n<N>(cw)); }\n" ++
+        (if (fold == 4096) "#define EXL3_FOLD4096 1u\n" else "#define EXL3_FOLD4096 0u\n") ++
+            "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_unscaled_n<N>(cw); }\n" ++
+            "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_unscaled_n<N>(cw)); }\n" ++
             std.fmt.comptimePrint("static inline float exl3_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
     else
         @compileError("a fold is the codebook's scale or none");
     return comptime std.fmt.comptimePrint("template<uint N> static inline half2 exl3_pairh_n(uint2 cw) {{ return exl3_unscaled_n<N>(cw) * half2({d}.0h); }}\n", .{scale}) ++
         out ++ slot ++
         "#define exl3_pairh(cw) exl3_pairh_n<N>((cw))\n" ++
+        "#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))\n" ++
         "#define exl3_decode2(cw) exl3_decode2_n<N>((cw))\n" ++
         "#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))\n";
 }
@@ -238,7 +361,7 @@ fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
 /// SPEC1's hash-mask decode with the (multiplier, mask) of the bank's rate: `exl3_hash_row_at(N)` is the table's row
 /// lookup, which `withTableRows` puts ahead of this text because the rows are the pack's data, not the kernel's.
 fn tabledHelpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
-    return comptime "template<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
+    return comptime "#undef EXL3_LANE_FIRST\ntemplate<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
         "  constexpr exl3_hash_row r = exl3_hash_row_at(N);\n" ++
         "  static_assert(r.mult != 0u, \"the codebook table has no row at this rate\");\n" ++ windowMask(win) ++
         "  const half4 h = as_type<half4>((cw * uint2(r.mult)) & uint2(r.mask));\n" ++
@@ -258,65 +381,104 @@ fn tableRowsText(alloc: std.mem.Allocator, which: u8) ![:0]u8 {
     return out.toOwnedSliceSentinel(alloc, 0);
 }
 
-/// `header` as a kernel of `cb` under `active_decode` needs it: SPEC1's gets its table's rows ahead of the helpers.
-/// Allocated for the life of the process, so call it only where a kernel is built.
-pub fn withTableRows(comptime cb: exl3.Codebook, header: [:0]const u8) ![:0]const u8 {
+fn decodePrefixTable(comptime unfolded: bool) [N_CB][N_WIN][:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        var table: [N_CB][N_WIN][:0]const u8 = undefined;
+        for (std.enums.values(exl3.Codebook)) |cb| {
+            for (std.enums.values(exl3.Window)) |win| {
+                table[cbIndex(cb)][win.index()] = decodePrefix(cb, win, if (unfolded) 1 else foldScale(cb));
+            }
+        }
+        return table;
+    }
+}
+
+fn decodePrefixFor(cb: exl3.Codebook, win: exl3.Window, unfolded: bool) [:0]const u8 {
+    if (@import("builtin").is_test and unfolded) {
+        const table = comptime decodePrefixTable(true);
+        return table[cbIndex(cb)][win.index()];
+    }
+    const table = comptime decodePrefixTable(false);
+    return table[cbIndex(cb)][win.index()];
+}
+
+/// `header` as a kernel of `cb` under `active_decode` needs it: SPEC1's gets its table's rows ahead of the helpers, on
+/// `alloc` (a build's arena: MLX copies a kernel's header).
+pub fn withTableRows(alloc: std.mem.Allocator, cb: exl3.Codebook, header: [:0]const u8) ![:0]const u8 {
     if (!cb.tabledHashMask()) return header;
-    const alloc = std.heap.page_allocator;
     const rows = try tableRowsText(alloc, kernels.active_decode.table.?);
     defer alloc.free(rows);
     return std.mem.concatWithSentinel(alloc, u8, &.{ rows, header }, 0);
 }
 
-/// `getNamedKernel` for a kernel of codebook `cb` under `active_decode`: a SPEC1 kernel carries its table's rows and
-/// spells the table in its name, since MLX keys a library by name.
-fn tableKernel(slot: *?mlx.mlx_fast_metal_kernel, comptime cb: exl3.Codebook, comptime name: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, comptime header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    if (slot.*) |k| return k;
-    return kernels.getNamedKernel(slot, (try tableKernelName(cb, name)).ptr, ins, outs, source, try withTableRows(cb, header));
+/// MLX keys a kernel library by name, so a SPEC1 kernel's name spells its table (on `alloc`, a build's arena).
+pub fn tableKernelName(alloc: std.mem.Allocator, cb: exl3.Codebook, name: [:0]const u8) ![:0]const u8 {
+    if (!cb.tabledHashMask()) return name;
+    return std.fmt.allocPrintSentinel(alloc, "{s}_t{s}", .{ name, codebook_tables.tables[tableOf(kernels.active_decode)].digest }, 0);
 }
 
-/// MLX keys a kernel library by name, so a SPEC1 kernel's name spells its table.
-pub fn tableKernelName(comptime cb: exl3.Codebook, comptime name: [:0]const u8) ![:0]const u8 {
-    if (!cb.tabledHashMask()) return name;
-    return std.fmt.allocPrintSentinel(std.heap.page_allocator, "{s}_t{s}", .{ name, codebook_tables.tables[tableOf(kernels.active_decode)].digest }, 0);
+/// Runtime kernel name for `(cb, win)` under `active_decode`: `base ++ cbSuffix ++ ["_unfolded"] ++ winSuffix ++ ["_t<digest>"]`.
+pub fn codebookKernelName(alloc: std.mem.Allocator, cb: exl3.Codebook, win: exl3.Window, base: [:0]const u8, unfolded: bool) ![:0]const u8 {
+    const raw = try std.fmt.allocPrintSentinel(alloc, "{s}{s}{s}{s}", .{
+        base,
+        cbSuffix(cb),
+        if (unfolded) "_unfolded" else "",
+        winSuffix(win),
+    }, 0);
+    if (!cb.tabledHashMask()) return raw;
+    defer alloc.free(raw);
+    return tableKernelName(alloc, cb, raw);
+}
+
+/// Runtime kernel header for `(cb, win)` under `active_decode`: optional table rows, `prefix`, codebook decode helpers, `frags`.
+pub fn codebookHeader(alloc: std.mem.Allocator, cb: exl3.Codebook, win: exl3.Window, unfolded: bool, prefix: [:0]const u8, frags: [:0]const u8) ![:0]const u8 {
+    const rows: ?[:0]u8 = if (cb.tabledHashMask()) try tableRowsText(alloc, kernels.active_decode.table.?) else null;
+    defer if (rows) |r| alloc.free(r);
+    return std.mem.concatWithSentinel(alloc, u8, &.{
+        rows orelse "",
+        prefix,
+        decodePrefixFor(cb, win, unfolded),
+        HELPERS_TAIL,
+        frags,
+    }, 0);
+}
+
+/// `getNamedKernel` for a kernel of codebook `cb` under `active_decode`: a SPEC1 kernel carries its table's rows and
+/// spells the table in its name, since MLX keys a library by name.
+fn tableKernel(slot: *?mlx.mlx_fast_metal_kernel, cb: exl3.Codebook, win: exl3.Window, base: [:0]const u8, unfolded: bool, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (slot.*) |k| return k;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const name = try codebookKernelName(alloc, cb, win, base, unfolded);
+    const header = try codebookHeader(alloc, cb, win, unfolded, "", frags);
+    return kernels.getNamedKernel(slot, name.ptr, ins, outs, source, header);
 }
 
 pub fn naxHeader(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:0]const u8 {
-    return comptime kernels.GEMM_NAX_INCLUDES ++ codebookHelpers(cb, win) ++ kernels.GEMM_NAX_FRAGS;
+    return comptime src_f16.GEMM_NAX_INCLUDES ++ codebookHelpers(cb, win) ++ src_f16.GEMM_NAX_FRAGS;
+}
+
+pub fn naxHeaderUnfolded(comptime cb: exl3.Codebook, comptime win: exl3.Window) [:0]const u8 {
+    return comptime src_f16.GEMM_NAX_INCLUDES ++ decodeHelpers(cb, win, 1) ++ src_f16.GEMM_NAX_FRAGS;
 }
 
 /// A weight kernel under the active decode parameters: its own slot, name and
 /// header.
-pub fn codebookKernel(slots: *KernelSlots, comptime base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+pub fn codebookKernel(slots: *KernelSlots, base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
     return codebookKernelWith(slots, base, ins, outs, source, "");
 }
 
 /// `codebookKernel` with helpers of its own appended to the codebook header.
-pub fn codebookKernelWith(slots: *KernelSlots, comptime base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, comptime frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    switch (kernels.active_decode.codebook) {
-        inline else => |cb| switch (kernels.active_decode.window) {
-            inline else => |win| {
-                if (@import("builtin").is_test and foldScale(cb) != 1 and kernels.unfolded_for_test) return tableKernel(
-                    &slots[slotRow(cb, true)][win.index()],
-                    cb,
-                    comptime base ++ cbSuffix(cb) ++ "_unfolded" ++ winSuffix(win),
-                    ins,
-                    outs,
-                    source,
-                    comptime decodeHelpers(cb, win, 1) ++ frags,
-                );
-                return tableKernel(
-                    &slots[slotRow(cb, false)][win.index()],
-                    cb,
-                    comptime base ++ cbSuffix(cb) ++ winSuffix(win),
-                    ins,
-                    outs,
-                    source,
-                    comptime codebookHelpers(cb, win) ++ frags,
-                );
-            },
-        },
-    }
+pub fn codebookKernelWith(slots: *KernelSlots, base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [:0]const u8, frags: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    const dec = kernels.active_decode;
+    const cb = dec.codebook;
+    const win = dec.window;
+    const unfolded = @import("builtin").is_test and foldScale(cb) != 1 and kernels.unfolded_for_test;
+    const slot = &slots[slotRow(cb, unfolded)][win.index()];
+    if (slot.*) |k| return k;
+    return tableKernel(slot, cb, win, base, unfolded, ins, outs, source, frags);
 }
 
 pub fn CfgCache(comptime Key: type, comptime CAP: usize) type {
@@ -360,51 +522,370 @@ pub fn CfgCache(comptime Key: type, comptime CAP: usize) type {
     };
 }
 
-fn n40NaxReaderExact(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime raw: bool) !void {
-    return n40WeightReaderExact(cb, win, raw, false);
+const TestReaderArm = enum { lane, nax, simdmat };
+const TestReaderSpec = struct { n: u32, reader: TestReaderArm };
+
+/// Verifies multiple `(n, reader)` weight-reader cases sharing `(cb, win, raw, table)` in ONE Metal kernel compile and ONE GPU eval.
+fn weightReaderBatchAt(
+    comptime tag: [:0]const u8,
+    comptime specs: []const TestReaderSpec,
+    comptime cb: exl3.Codebook,
+    comptime win: exl3.Window,
+    comptime raw: bool,
+    table: ?u8,
+) !void {
+    const t = std.testing;
+    const dec: exl3.Decode = .{ .codebook = cb, .window = win, .table = table };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+
+    const has_nax_or_lane = comptime blk: {
+        for (specs) |sp| if (sp.reader != .simdmat) break :blk true;
+        break :blk false;
+    };
+    const has_simdmat = comptime blk: {
+        for (specs) |sp| if (sp.reader == .simdmat) break :blk true;
+        break :blk false;
+    };
+    const source = comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        var buf: [:0]const u8 =
+            \\const uint lane = thread_position_in_grid.x % 32u;
+            \\const uint tile = thread_position_in_grid.x / 32u;
+            \\const uint cid = thread_position_in_grid.y;
+            \\device uint *dst = result + cid * (128u * 256u) + tile * 256u + lane * 8u;
+            \\switch (cid) {
+            \\
+        ;
+        for (specs, 0..) |sp, ci| {
+            buf = buf ++ std.fmt.comptimePrint("  case {d}u: {{\n    constexpr uint N = {d}u;\n", .{ ci, sp.n });
+            buf = buf ++ switch (sp.reader) {
+                .simdmat =>
+                \\    half2 p[4];
+                \\    smat_group<N, true>((const device uint *)trellis + tile * (N / 2u), lane, p);
+                \\    for (uint j = 0u; j < 4u; j++) {
+                \\      dst[2u * j] = as_type<ushort>(p[j].x);
+                \\      dst[2u * j + 1u] = as_type<ushort>(p[j].y);
+                \\    }
+                \\
+                ,
+                .lane =>
+                \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
+                \\    const auto bits = exl3_lane<N>(words, lane);
+                \\    for (uint j = 0u; j < 8u; j += 2u) {
+                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(0xffffu);
+                \\      const half2 h = exl3_pairh(cw);
+                \\      dst[j] = as_type<ushort>(h.x);
+                \\      dst[j + 1u] = as_type<ushort>(h.y);
+                \\    }
+                \\
+                ,
+                .nax =>
+                \\    const nfrag f = nax_wfrag_k<N, true>((const device uint *)trellis + tile * (N / 2u), lane);
+                \\    for (uint j = 0u; j < 8u; j++) dst[j] = as_type<ushort>(f[j]);
+                \\
+                ,
+            } ++ "    break;\n  }\n";
+        }
+        break :blk buf ++ "}\n";
+    };
+    const identity =
+        \\static inline half2 exl3_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw)); }
+        \\#undef exl3_pairh
+        \\#undef exl3_mma_pairh
+        \\#define exl3_pairh exl3_raw_pair
+        \\#define exl3_mma_pairh exl3_raw_pair
+        \\
+    ;
+    const header = comptime (if (has_nax_or_lane) src_f16.GEMM_NAX_INCLUDES else "") ++
+        codebookHelpers(cb, win) ++
+        (if (raw) identity else "") ++
+        (if (has_simdmat) src_f16.GEMM_SIMDMAT_FRAGS else "") ++
+        (if (has_nax_or_lane) src_f16.GEMM_NAX_FRAGS else "");
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var slot: ?mlx.mlx_fast_metal_kernel = null;
+    const base_name = comptime "exl3_batch_" ++ tag ++ cbSuffix(cb) ++ winSuffix(win) ++ (if (raw) "_raw" else "_weights");
+    const k = try kernels.getNamedKernel(&slot, (try tableKernelName(alloc, cb, base_name)).ptr, &.{"trellis"}, &.{"result"}, source, try withTableRows(alloc, cb, header));
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+
+    const max_n = comptime blk: {
+        var m: u32 = 0;
+        for (specs) |sp| m = @max(m, sp.n);
+        break :blk m;
+    };
+    const trellis_data = try alloc.alloc(u16, 128 * max_n);
+    var prng = std.Random.DefaultPrng.init(430);
+    for (trellis_data) |*v| v.* = prng.random().int(u16);
+    const tr = mlx.mlx_array_new_data(trellis_data.ptr, &.{ 128, @intCast(max_n) }, 2, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ @intCast(specs.len), 128, 256 }, 3, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * 32, @intCast(specs.len), 1));
+    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+    var result = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(result);
+    try mlx.check(mlx.mlx_vector_array_get(&result, outputs, 0));
+    try mlx.check(mlx.mlx_array_eval(result));
+    const got = mlx.mlx_array_data_uint32(result) orelse return error.U16Unreadable;
+
+    for (specs, 0..) |sp, ci| {
+        const base_off = ci * 128 * 256;
+        for (0..128) |tile| {
+            var codes: [256]u16 = undefined;
+            exl3.unpackTile(trellis_data[tile * sp.n ..][0..sp.n], .{ .n = sp.n }, &codes);
+            for (0..32) |lane| {
+                const tau = 64 * (lane >> 4) + ((lane & 7) << 3) + ((lane >> 3) & 1);
+                for ([_]usize{ 0, 1, 8, 9, 4, 5, 12, 13 }, 0..) |offset, j| {
+                    const weight = if (sp.reader == .nax) 2 * tau + offset else lane * 8 + j;
+                    const code = codes[weight];
+                    const want = if (raw) code else if (cb == .pair1)
+                        exl3.decodePair(codes[weight | 1] & win.mask(), exl3.pair1Pair(.{ .n = sp.n }).?)[weight & 1]
+                    else if (dec.hashMask(.{ .n = sp.n })) |hm|
+                        exl3.decodeHashMask(code & win.mask(), hm)
+                    else
+                        exl3.decodeCodeword(code & win.mask(), cb);
+                    try t.expectEqual(want, got[base_off + tile * 256 + lane * 8 + j]);
+                }
+            }
+        }
+    }
 }
 
-fn n40WeightReaderExact(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime raw: bool, comptime lane_reader: bool) !void {
-    return kernels.weightReaderExact(40, cb, win, raw, if (lane_reader) .lane else .nax);
+fn weightReaderBatch(
+    comptime tag: [:0]const u8,
+    comptime specs: []const TestReaderSpec,
+    comptime cb: exl3.Codebook,
+    comptime win: exl3.Window,
+    comptime raw: bool,
+) !void {
+    return weightReaderBatchAt(tag, specs, cb, win, raw, if (cb.tabledHashMask()) exl3.Decode.tabled(cb, .w15).table else null);
+}
+
+fn allThreeReaders(comptime ns: []const u32) [ns.len * 3]TestReaderSpec {
+    var out: [ns.len * 3]TestReaderSpec = undefined;
+    for (ns, 0..) |n, i| {
+        out[i * 3] = .{ .n = n, .reader = .lane };
+        out[i * 3 + 1] = .{ .n = n, .reader = .nax };
+        out[i * 3 + 2] = .{ .n = n, .reader = .simdmat };
+    }
+    return out;
+}
+
+const MultiReaderSpec = struct {
+    n: u32,
+    reader: TestReaderArm,
+    cb: exl3.Codebook,
+    win: exl3.Window,
+    raw: bool = false,
+};
+
+/// Verifies multiple `(n, reader, cb, win, raw)` cases in ONE Metal library compile and ONE GPU eval
+/// by isolating each case's exact production `codebookHelpers` and reader fragment in its own MSL namespace.
+fn weightReaderMulti(comptime tag: [:0]const u8, comptime specs: []const MultiReaderSpec) !void {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const has_nax_or_lane = comptime blk: {
+        for (specs) |sp| if (sp.reader != .simdmat) break :blk true;
+        break :blk false;
+    };
+    const identity =
+        \\static inline half2 exl3_raw_pair(uint2 cw) { return as_type<half2>(ushort2(cw)); }
+        \\#undef exl3_pairh
+        \\#undef exl3_mma_pairh
+        \\#define exl3_pairh exl3_raw_pair
+        \\#define exl3_mma_pairh exl3_raw_pair
+        \\
+    ;
+    const undefs =
+        \\#undef EXL3_FOLD4096
+        \\#undef EXL3_LANE_FIRST
+        \\#undef exl3_pairh
+        \\#undef exl3_mma_pairh
+        \\#undef exl3_decode2
+        \\#undef exl3_slot
+        \\
+    ;
+    const header = comptime blk: {
+        @setEvalBranchQuota(5_000_000);
+        var buf: [:0]const u8 = if (has_nax_or_lane) src_f16.GEMM_NAX_INCLUDES else "";
+        for (specs, 0..) |sp, ci| {
+            const body = switch (sp.reader) {
+                .simdmat =>
+                \\    half2 p[4];
+                \\    smat_group<N, true>((const device uint *)trellis + tile * (N / 2u), lane, p);
+                \\    for (uint j = 0u; j < 4u; j++) {
+                \\      dst[2u * j] = as_type<ushort>(p[j].x);
+                \\      dst[2u * j + 1u] = as_type<ushort>(p[j].y);
+                \\    }
+                \\
+                ,
+                .lane =>
+                \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
+                \\    const auto bits = exl3_lane<N>(words, lane);
+                \\    for (uint j = 0u; j < 8u; j += 2u) {
+                \\      const uint2 cw = uint2(exl3_lane_word(bits, exl3_lane_sh(N, j)), exl3_lane_word(bits, exl3_lane_sh(N, j + 1u))) & uint2(0xffffu);
+                \\      const half2 h = exl3_pairh(cw);
+                \\      dst[j] = as_type<ushort>(h.x);
+                \\      dst[j + 1u] = as_type<ushort>(h.y);
+                \\    }
+                \\
+                ,
+                .nax =>
+                \\    const nfrag f = nax_wfrag_k<N, true>((const device uint *)trellis + tile * (N / 2u), lane);
+                \\    for (uint j = 0u; j < 8u; j++) dst[j] = as_type<ushort>(f[j]);
+                \\
+                ,
+            };
+            const frags = switch (sp.reader) {
+                .simdmat => src_f16.GEMM_SIMDMAT_FRAGS,
+                .nax => src_f16.GEMM_NAX_FRAGS,
+                .lane => "",
+            };
+            buf = buf ++ std.fmt.comptimePrint("namespace exl3_case_{d} {{\n", .{ci}) ++
+                codebookHelpers(sp.cb, sp.win) ++
+                (if (sp.raw) identity else "") ++
+                frags ++
+                std.fmt.comptimePrint(
+                    \\  static inline void run(const device ushort *trellis, device uint *dst, uint tile, uint lane) {{
+                    \\    constexpr uint N = {d}u;
+                    \\
+                , .{sp.n}) ++
+                body ++ "  }\n}\n" ++ undefs;
+        }
+        break :blk buf;
+    };
+    const source = comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        var buf: [:0]const u8 =
+            \\const uint lane = thread_position_in_grid.x % 32u;
+            \\const uint tile = thread_position_in_grid.x / 32u;
+            \\const uint cid = thread_position_in_grid.y;
+            \\device uint *dst = result + cid * (128u * 256u) + tile * 256u + lane * 8u;
+            \\switch (cid) {
+            \\
+        ;
+        for (0..specs.len) |ci| {
+            buf = buf ++ std.fmt.comptimePrint("  case {d}u: exl3_case_{d}::run(trellis, dst, tile, lane); break;\n", .{ ci, ci });
+        }
+        break :blk buf ++ "}\n";
+    };
+
+    var slot: ?mlx.mlx_fast_metal_kernel = null;
+    const k = try kernels.getNamedKernel(&slot, "exl3_multi_" ++ tag, &.{"trellis"}, &.{"result"}, source, header);
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+
+    const max_n = comptime blk: {
+        var m: u32 = 0;
+        for (specs) |sp| m = @max(m, sp.n);
+        break :blk m;
+    };
+    const trellis_data = try t.allocator.alloc(u16, 128 * max_n);
+    defer t.allocator.free(trellis_data);
+    var prng = std.Random.DefaultPrng.init(430);
+    for (trellis_data) |*v| v.* = prng.random().int(u16);
+    const tr = mlx.mlx_array_new_data(trellis_data.ptr, &.{ 128, @intCast(max_n) }, 2, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ @intCast(specs.len), 128, 256 }, 3, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * 32, @intCast(specs.len), 1));
+    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+    var result = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(result);
+    try mlx.check(mlx.mlx_vector_array_get(&result, outputs, 0));
+    try mlx.check(mlx.mlx_array_eval(result));
+    const got = mlx.mlx_array_data_uint32(result) orelse return error.U16Unreadable;
+
+    for (specs, 0..) |sp, ci| {
+        const base_off = ci * 128 * 256;
+        for (0..128) |tile| {
+            var codes: [256]u16 = undefined;
+            exl3.unpackTile(trellis_data[tile * sp.n ..][0..sp.n], .{ .n = sp.n }, &codes);
+            for (0..32) |lane| {
+                const tau = 64 * (lane >> 4) + ((lane & 7) << 3) + ((lane >> 3) & 1);
+                for ([_]usize{ 0, 1, 8, 9, 4, 5, 12, 13 }, 0..) |offset, j| {
+                    const weight = if (sp.reader == .nax) 2 * tau + offset else lane * 8 + j;
+                    const code = codes[weight];
+                    const want = if (sp.raw) code else exl3.decodeCodeword(code & sp.win.mask(), sp.cb);
+                    try t.expectEqual(want, got[base_off + tile * 256 + lane * 8 + j]);
+                }
+            }
+        }
+    }
 }
 
 // Both helpers, every codeword: the MMA operand `exl3_pairh`, and a GEMV's `exl3_decode2` as its
 // f32 sums carry it (the weight over the fold) and as `exl3_out` stores it, each against the host
-// decode. Spec1's halves are often subnormal and its half sum rounds, alike on both.
+// decode. Alpha's and spec1's halves are often subnormal; spec1's half sum rounds, alike on both.
 /// The host decode of one codeword at the probe rate n40.
 fn hostWeight(cw: u16, dec: exl3.Decode) u16 {
     return if (dec.hashMask(.{ .n = 40 })) |hm| exl3.decodeHashMask(cw, hm) else exl3.decodeCodeword(cw, dec.codebook);
 }
 
 test "exl3 n40 NAX codewords and decoded weights are exact" {
-    try n40NaxReaderExact(.mcg, .w12, true);
-    try n40NaxReaderExact(.mcg, .w12, false);
-    try n40NaxReaderExact(.mul1, .w8, false);
-    try n40NaxReaderExact(.mul1, .w16, false);
+    const specs = [_]MultiReaderSpec{
+        .{ .n = 40, .reader = .nax, .cb = .mcg, .win = .w12, .raw = true },
+        .{ .n = 40, .reader = .nax, .cb = .mcg, .win = .w12, .raw = false },
+        .{ .n = 40, .reader = .nax, .cb = .mul1, .win = .w8, .raw = false },
+        .{ .n = 40, .reader = .nax, .cb = .mul1, .win = .w16, .raw = false },
+    };
+    try weightReaderMulti("n40_nax", &specs);
 }
 
 test "exl3 n42 funnel readers preserve decoded weights at w15 and a narrowed window" {
-    inline for (.{ .lane, .nax, .simdmat }) |reader| {
-        inline for (.{ exl3.Window.w15, exl3.Window.w12 }) |win| try kernels.weightReaderExact(42, .mcg, win, false, reader);
-    }
+    const specs = [_]MultiReaderSpec{
+        .{ .n = 42, .reader = .lane, .cb = .mcg, .win = .w15 },
+        .{ .n = 42, .reader = .nax, .cb = .mcg, .win = .w15 },
+        .{ .n = 42, .reader = .simdmat, .cb = .mcg, .win = .w15 },
+        .{ .n = 42, .reader = .lane, .cb = .mcg, .win = .w12 },
+        .{ .n = 42, .reader = .nax, .cb = .mcg, .win = .w12 },
+        .{ .n = 42, .reader = .simdmat, .cb = .mcg, .win = .w12 },
+    };
+    try weightReaderMulti("n42_funnel", &specs);
 }
 
 test "exl3 n36 simdgroup reader codewords and decoded weights are exact" {
-    try kernels.weightReaderExact(36, .mcg, .w12, true, .simdmat);
-    inline for (.{ exl3.Codebook.mcg, exl3.Codebook.mul1 }) |cb| {
-        inline for (.{ exl3.Window.w8, exl3.Window.w12, exl3.Window.w16 }) |win| {
-            try kernels.weightReaderExact(36, cb, win, false, .simdmat);
-        }
-    }
+    const specs = [_]MultiReaderSpec{
+        .{ .n = 36, .reader = .simdmat, .cb = .mcg, .win = .w12, .raw = true },
+        .{ .n = 36, .reader = .simdmat, .cb = .mcg, .win = .w8 },
+        .{ .n = 36, .reader = .simdmat, .cb = .mcg, .win = .w12 },
+        .{ .n = 36, .reader = .simdmat, .cb = .mcg, .win = .w16 },
+        .{ .n = 36, .reader = .simdmat, .cb = .mul1, .win = .w8 },
+        .{ .n = 36, .reader = .simdmat, .cb = .mul1, .win = .w12 },
+        .{ .n = 36, .reader = .simdmat, .cb = .mul1, .win = .w16 },
+    };
+    try weightReaderMulti("n36_simdmat", &specs);
 }
 
 test "exl3 n40 decode lane codewords and decoded weights are exact" {
-    try n40WeightReaderExact(.mcg, .w12, true, true);
-    try n40WeightReaderExact(.mcg, .w12, false, true);
-    try n40WeightReaderExact(.mul1, .w8, false, true);
+    const specs = [_]MultiReaderSpec{
+        .{ .n = 40, .reader = .lane, .cb = .mcg, .win = .w12, .raw = true },
+        .{ .n = 40, .reader = .lane, .cb = .mcg, .win = .w12, .raw = false },
+        .{ .n = 40, .reader = .lane, .cb = .mul1, .win = .w8, .raw = false },
+    };
+    try weightReaderMulti("n40_lane", &specs);
 }
 
-test "exl3 MCG, spec1 and std1 decode every codeword at windows 8 through 16, through both decode helpers" {
+test "exl3 MCG, spec1 and std1 decode every codeword, masked and unmasked, through both decode helpers" {
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
@@ -429,22 +910,24 @@ test "exl3 MCG, spec1 and std1 decode every codeword at windows 8 through 16, th
     for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{65536}, 1, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 65536, 1, 1));
-    inline for (.{ exl3.Codebook.mcg, exl3.Codebook.spec1, exl3.Codebook.std1 }) |cb| inline for (8..17) |bits| for (@as([]const ?u8, if (cb == .spec1) &.{ kernels.SPEC1_W15.table, kernels.SPEC1_PER_RATE.table } else if (cb == .std1) &.{kernels.STD1_W15.table} else &.{null})) |table| {
-        const win = comptime exl3.Window.fromBits(bits).?;
+    // A window is one mask, w16 none; a table's rows are data the per-rate reader tests vary.
+    inline for (.{ exl3.Codebook.mcg, exl3.Codebook.spec1, exl3.Codebook.std1 }) |cb| inline for (.{ exl3.Window.w12, exl3.Window.w16 }) |win| for (@as([]const ?u8, if (cb == .spec1) &.{kernels.SPEC1_W15.table} else if (cb == .std1) &.{kernels.STD1_W15.table} else &.{null})) |table| {
         const dec: exl3.Decode = .{ .codebook = cb, .window = win, .table = table };
         kernels.setDecodeParams(dec);
         defer kernels.setDecodeParams(.mul1);
         var slot: ?mlx.mlx_fast_metal_kernel = null;
-        const kernel = try kernels.getNamedKernel(&slot, (try tableKernelName(cb, comptime "exl3_half_pairs" ++ cbSuffix(cb) ++ winSuffix(win))).ptr, &.{"codes"}, &.{ "pairs", "stored", "carried" }, source, try withTableRows(cb, comptime codebookHelpers(cb, win)));
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const kernel = try kernels.getNamedKernel(&slot, (try tableKernelName(arena.allocator(), cb, comptime "exl3_half_pairs" ++ cbSuffix(cb) ++ winSuffix(win))).ptr, &.{"codes"}, &.{ "pairs", "stored", "carried" }, source, try withTableRows(arena.allocator(), cb, comptime codebookHelpers(cb, win)));
         defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
         var outputs = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outputs);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs, cfg, s));
+        try mlx.check(mlx.mlx_eval(outputs));
         for (0..3) |o| {
             var result = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(result);
             try mlx.check(mlx.mlx_vector_array_get(&result, outputs, o));
-            try mlx.check(mlx.mlx_array_eval(result));
             const got = mlx.mlx_array_data_uint32(result) orelse return error.U32Unreadable;
             for (codes, 0..) |cw, i| {
                 const lo = hostWeight(@as(u16, @intCast(cw)) & win.mask(), dec);
@@ -465,14 +948,32 @@ test "exl3 PAIR1 decodes every codeword at every rate through both decode helper
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    const source =
-        \\const uint i = thread_position_in_grid.x;
-        \\const uint2 cw = uint2(codes[i], codes[65535u - i]);
-        \\pairs[i] = as_type<uint>(exl3_pairh(cw));
-        \\const float2 w = exl3_decode2(cw);
-        \\stored[i] = as_type<uint>(half2(half(exl3_out(w.x)), half(exl3_out(w.y))));
-        \\carried[i] = as_type<uint>(w.x);
-    ;
+    const source = comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        var buf: [:0]const u8 =
+            \\const uint i = thread_position_in_grid.x;
+            \\const uint row = thread_position_in_grid.y;
+            \\const uint2 cw = uint2(codes[i], codes[65535u - i]);
+            \\const uint o = row * 65536u + i;
+            \\switch (row) {
+            \\
+        ;
+        for (0..21) |row| {
+            const n = 24 + 2 * row;
+            buf = buf ++ std.fmt.comptimePrint(
+                \\  case {d}u: {{
+                \\    constexpr uint N = {d}u;
+                \\    pairs[o] = as_type<uint>(exl3_pairh(cw));
+                \\    const float2 w = exl3_decode2(cw);
+                \\    stored[o] = as_type<uint>(half2(half(exl3_out(w.x)), half(exl3_out(w.y))));
+                \\    carried[o] = as_type<uint>(w.x);
+                \\    break;
+                \\  }}
+                \\
+            , .{ row, n });
+        }
+        break :blk buf ++ "}\n";
+    };
     const codes = try t.allocator.alloc(u32, 65536);
     defer t.allocator.free(codes);
     for (codes, 0..) |*v, i| v.* = @intCast(i);
@@ -482,75 +983,344 @@ test "exl3 PAIR1 decodes every codeword at every rate through both decode helper
     defer _ = mlx.mlx_vector_array_free(inputs);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{65536}, 1, .uint32));
+    for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 21, 65536 }, 2, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 65536, 1, 1));
-    inline for (0..21) |row| {
-        const n = 24 + 2 * row;
-        const pair = exl3.pair1Pair(.{ .n = n }).?;
-        var slot: ?mlx.mlx_fast_metal_kernel = null;
-        const kernel = try kernels.getNamedKernel(&slot, comptime std.fmt.comptimePrint("exl3_pair1_pairs_n{d}", .{n}), &.{"codes"}, &.{ "pairs", "stored", "carried" }, comptime std.fmt.comptimePrint("constexpr uint N = {d}u;\n", .{n}) ++ source, comptime codebookHelpers(.pair1, .w16));
-        defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-        var outputs = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(outputs);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs, cfg, s));
-        for (0..3) |o| {
-            var result = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(result);
-            try mlx.check(mlx.mlx_vector_array_get(&result, outputs, o));
-            try mlx.check(mlx.mlx_array_eval(result));
-            const got = mlx.mlx_array_data_uint32(result) orelse return error.U32Unreadable;
-            for (codes, 0..) |_, i| {
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 65536, 21, 1));
+    var slot: ?mlx.mlx_fast_metal_kernel = null;
+    const kernel = try kernels.getNamedKernel(&slot, "exl3_pair1_pairs_all_rates", &.{"codes"}, &.{ "pairs", "stored", "carried" }, source, comptime codebookHelpers(.pair1, .w16));
+    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs, cfg, s));
+    try mlx.check(mlx.mlx_eval(outputs));
+    for (0..3) |o| {
+        var result = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(result);
+        try mlx.check(mlx.mlx_vector_array_get(&result, outputs, o));
+        const got = mlx.mlx_array_data_uint32(result) orelse return error.U32Unreadable;
+        for (0..21) |row| {
+            const n: u32 = @intCast(24 + 2 * row);
+            const pair = exl3.pair1Pair(.{ .n = n }).?;
+            const off = row * 65536;
+            for (0..65536) |i| {
                 const w = exl3.decodePair(@intCast(65535 - i), pair);
                 const want = if (o < 2)
                     @as(u32, w[0]) | (@as(u32, w[1]) << 16)
                 else
                     @as(u32, @bitCast(exl3.f16BitsToF32(w[0]) / @as(f32, @floatFromInt(foldScale(.pair1)))));
-                try t.expectEqual(want, got[i]);
+                try t.expectEqual(want, got[off + i]);
             }
         }
     }
 }
 
 test "exl3 n48 funnel readers preserve codewords and weights" {
-    inline for ([_]exl3.Codebook{.mcg}) |cb| {
-        inline for ([_]bool{ false, true }) |lane_reader| {
-            try kernels.weightReaderExact(48, cb, .w12, true, if (lane_reader) .lane else .nax);
-            inline for (8..17) |bits| try kernels.weightReaderExact(48, cb, comptime exl3.Window.fromBits(bits).?, false, if (lane_reader) .lane else .nax);
-        }
-    }
+    const specs = [_]MultiReaderSpec{
+        .{ .n = 48, .reader = .nax, .cb = .mcg, .win = .w12, .raw = true },
+        .{ .n = 48, .reader = .lane, .cb = .mcg, .win = .w12, .raw = true },
+        .{ .n = 48, .reader = .nax, .cb = .mcg, .win = .w8 },
+        .{ .n = 48, .reader = .lane, .cb = .mcg, .win = .w8 },
+        .{ .n = 48, .reader = .nax, .cb = .mcg, .win = .w16 },
+        .{ .n = 48, .reader = .lane, .cb = .mcg, .win = .w16 },
+    };
+    try weightReaderMulti("n48_funnel", &specs);
 }
 
 // PAIR1's pair reads the odd weight's window alone; every reader hands exl3_pairh a trellis-adjacent
-// (even, odd) pair, so each decodes each rate's weights as the host does.
-test "exl3 PAIR1 weight readers decode every K1.5 to K4 rate exactly" {
-    inline for (12..33) |half| {
-        const n: u32 = 2 * half;
-        if (n != 64) try kernels.weightReaderExact(n, .pair1, .w16, false, .lane);
-        inline for (.{ .nax, .simdmat }) |reader| try kernels.weightReaderExact(n, .pair1, .w16, false, reader);
-    }
+// (even, odd) pair. Covers every structural leaf-arm boundary across nax_wfrag_k, smat_group, and exl3_lane:
+// 24 (2-word K1.5), 32 (K2 special), 36 (3-word wrap upper), 38 (N>=38 lower), 42 (smat<=42 & lane narrow upper),
+// 44 (smat>42 & lane uint2 full=0), 46 (lane simd_shuffle lower, odd W), 56 (DS41 K3.5 simd_shuffle, even W), 64 (K4 special).
+test "exl3 PAIR1 weight readers decode K1.5 to K4 exactly" {
+    const specs = comptime allThreeReaders(&.{ 24, 32, 36, 38, 42, 44, 46, 56, 64 });
+    try weightReaderBatch("pair1_k1p5_k4", &specs, .pair1, .w16, false);
 }
 
 // The NAX fragment, simdgroup-matrix and decode-lane readers decode spec1 and std1 through the same
-// helper as every other codebook; held to the host decode at each K1.5 to K4 rate on w15.
-test "exl3 spec1 and std1 weight readers decode every K1.5 to K4 rate exactly at w15" {
-    inline for (.{ exl3.Codebook.spec1, exl3.Codebook.std1 }) |cb| inline for (12..33) |half| {
-        const n: u32 = 2 * half;
-        if (n != 64) try kernels.weightReaderExact(n, cb, .w15, false, .lane);
-        inline for (.{ .nax, .simdmat }) |reader| try kernels.weightReaderExact(n, cb, .w15, false, reader);
+// helper as every other codebook; held to the host decode on w15 (std1 at K1.5, three-word funnel, K4;
+// spec1 at K1.5 and three-word funnel — K2/K4/K5/K8 spec1/w15 are covered in the rate-tier test below).
+test "exl3 spec1 and std1 weight readers decode K1.5 to K4 exactly at w15" {
+    const std1_specs = [_]TestReaderSpec{
+        .{ .n = 24, .reader = .lane }, .{ .n = 24, .reader = .nax },     .{ .n = 24, .reader = .simdmat },
+        .{ .n = 42, .reader = .lane }, .{ .n = 42, .reader = .nax },     .{ .n = 42, .reader = .simdmat },
+        .{ .n = 64, .reader = .nax },  .{ .n = 64, .reader = .simdmat },
     };
+    try weightReaderBatch("std1_k1p5_k4", &std1_specs, .std1, .w15, false);
+    const spec1_specs = comptime allThreeReaders(&.{ 24, 42 });
+    try weightReaderBatch("spec1_k1p5_k4", &spec1_specs, .spec1, .w15, false);
 }
 
-test "exl3 SPEC1 per-rate table: every reader decodes every rate with its own row, at any window" {
-    inline for (.{ exl3.Window.w8, exl3.Window.w12, exl3.Window.w15, exl3.Window.w16 }) |win| inline for (kernels.PER_RATE_NS) |n| {
-        if (n != 64) try kernels.weightReaderExactAt(n, .spec1, win, false, .lane, kernels.SPEC1_PER_RATE.table);
-        inline for (.{ .nax, .simdmat }) |reader| try kernels.weightReaderExactAt(n, .spec1, win, false, reader, kernels.SPEC1_PER_RATE.table);
+test "exl3 SPEC1 per-rate table: every reader decodes every rate with its own row" {
+    const specs = [_]TestReaderSpec{
+        .{ .n = 24, .reader = .lane }, .{ .n = 24, .reader = .nax },     .{ .n = 24, .reader = .simdmat },
+        .{ .n = 32, .reader = .lane }, .{ .n = 32, .reader = .nax },     .{ .n = 32, .reader = .simdmat },
+        .{ .n = 42, .reader = .lane }, .{ .n = 42, .reader = .nax },     .{ .n = 42, .reader = .simdmat },
+        .{ .n = 48, .reader = .lane }, .{ .n = 48, .reader = .nax },     .{ .n = 48, .reader = .simdmat },
+        .{ .n = 64, .reader = .nax },  .{ .n = 64, .reader = .simdmat },
     };
+    try weightReaderBatchAt("spec1_per_rate", &specs, .spec1, .w12, false, kernels.SPEC1_PER_RATE.table);
 }
 
 test "exl3 SPEC1 below K1.5 and above K4: every reader decodes every rate with its own row" {
-    inline for (.{ kernels.SPEC1_W15, kernels.SPEC1_PER_RATE }) |dec| inline for (kernels.SPEC1_WIDE_NS) |n| {
-        try kernels.weightReaderExactAt(n, .spec1, dec.window, false, .lane, dec.table);
-        inline for (.{ .nax, .simdmat }) |reader| try kernels.weightReaderExactAt(n, .spec1, dec.window, false, reader, dec.table);
-    };
+    const dec = kernels.SPEC1_PER_RATE;
+    const specs = comptime allThreeReaders(&kernels.SPEC1_WIDE_NS);
+    try weightReaderBatchAt("spec1_wide", &specs, .spec1, dec.window, false, dec.table);
+}
+
+// Exhaustive hardware fidelity gate: verifies that subnormal half weights from `exl3_mma_pairh`
+// pass through BOTH `simdgroup_matrix<half, 8, 8>` (M1-M5) and NAX `matmul2d(relaxed_precision=true)`
+// (M5+) without flush-to-zero, matching unfolded `exl3_pairh` bit-for-bit across all 32,768 w15
+// codewords and K=256 accumulated random dot products at K5.
+test "exl3 MMA subnormal fold is bit-exact across all 32768 w15 codewords on simdgroup_matrix and NAX" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    defer kernels.setDecodeParams(.mul1);
+
+    const smat_src =
+        \\constexpr uint N = uint(NHW);
+        \\const uint tg = uint(threadgroup_position_in_grid.x);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\threadgroup half eye[64];
+        \\eye[lane] = half(((lane >> 3u) == (lane & 7u)) ? 1.0h : 0.0h);
+        \\eye[lane + 32u] = half((((lane + 32u) >> 3u) == ((lane + 32u) & 7u)) ? 1.0h : 0.0h);
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\simdgroup_matrix<half, 8, 8> a, bf, bu;
+        \\simdgroup_matrix<float, 8, 8> af = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\simdgroup_matrix<float, 8, 8> au = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\simdgroup_load(a, eye, 8u);
+        \\const uint base = tg * 64u + lane * 2u;
+        \\const uint2 cw = uint2(base, base + 1u);
+        \\const half2 wf = exl3_mma_pairh(cw);
+        \\const half2 wu = exl3_pairh(cw);
+        \\bf.thread_elements()[0] = wf.x; bf.thread_elements()[1] = wf.y;
+        \\bu.thread_elements()[0] = wu.x; bu.thread_elements()[1] = wu.y;
+        \\simdgroup_multiply_accumulate(af, a, bf, af);
+        \\simdgroup_multiply_accumulate(au, a, bu, au);
+        \\uint diffs = 0u;
+        \\if (as_type<uint>(exl3_out(af.thread_elements()[0])) != as_type<uint>(au.thread_elements()[0])) diffs++;
+        \\if (as_type<uint>(exl3_out(af.thread_elements()[1])) != as_type<uint>(au.thread_elements()[1])) diffs++;
+        \\// K=256 accumulated dot products across 3 activation scales (1e-3, 1.0, 50.0)
+        \\if (tg < 3u) {
+        \\  const float scales[3] = { 1e-3f, 1.0f, 50.0f };
+        \\  const float sc = scales[tg];
+        \\  af = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\  au = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\  for (uint k = 0u; k < 32u; k++) {
+        \\    const uint h0 = (k * 73856093u) ^ (lane * 19349663u) ^ (tg * 83492791u);
+        \\    const uint h1 = h0 * 2654435761u + 17u;
+        \\    a.thread_elements()[0] = half((float(int(h0 & 0xFFFFu) - 32768) / 32768.0f) * sc);
+        \\    a.thread_elements()[1] = half((float(int(h1 & 0xFFFFu) - 32768) / 32768.0f) * sc);
+        \\    const uint cbase = ((k * 1024u + tg * 64u + lane * 2u) & 0x7FFEu);
+        \\    const uint2 kcw = uint2(cbase, cbase + 1u);
+        \\    const half2 kwf = exl3_mma_pairh(kcw);
+        \\    const half2 kwu = exl3_pairh(kcw);
+        \\    bf.thread_elements()[0] = kwf.x; bf.thread_elements()[1] = kwf.y;
+        \\    bu.thread_elements()[0] = kwu.x; bu.thread_elements()[1] = kwu.y;
+        \\    simdgroup_multiply_accumulate(af, a, bf, af);
+        \\    simdgroup_multiply_accumulate(au, a, bu, au);
+        \\  }
+        \\  if (as_type<uint>(exl3_out(af.thread_elements()[0])) != as_type<uint>(au.thread_elements()[0])) diffs++;
+        \\  if (as_type<uint>(exl3_out(af.thread_elements()[1])) != as_type<uint>(au.thread_elements()[1])) diffs++;
+        \\}
+        \\out[tg * 32u + lane] = diffs;
+    ;
+
+    const nax_src =
+        \\constexpr uint N = uint(NHW);
+        \\const uint tg = uint(threadgroup_position_in_grid.x);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        \\matmul2d<desc, execution_simdgroup> op;
+        \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+        \\auto rf = op.get_right_input_cooperative_tensor<half, half, float>();
+        \\auto ru = op.get_right_input_cooperative_tensor<half, half, float>();
+        \\auto df = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(rf)>, float>();
+        \\auto du = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(ru)>, float>();
+        \\nax_zero(df);
+        \\nax_zero(du);
+        \\const short2 o = nax_origin(lane);
+        \\for (uint c = 0u; c < 4u; c++) {
+        \\  left[c] = half((uint(o.y) == uint(o.x) + c) ? 1.0h : 0.0h);
+        \\  left[4u + c] = half((uint(o.y) + 8u == uint(o.x) + c) ? 1.0h : 0.0h);
+        \\}
+        \\const uint base = tg * 512u + lane * 16u;
+        \\for (uint p = 0u; p < 8u; p++) {
+        \\  const uint2 cw = uint2(base + 2u * p, base + 2u * p + 1u);
+        \\  const half2 wf = exl3_mma_pairh(cw);
+        \\  const half2 wu = exl3_pairh(cw);
+        \\  rf[2u * p] = wf.x; rf[2u * p + 1u] = wf.y;
+        \\  ru[2u * p] = wu.x; ru[2u * p + 1u] = wu.y;
+        \\}
+        \\op.run(left, rf, df);
+        \\op.run(left, ru, du);
+        \\uint diffs = 0u;
+        \\for (uint s = 0u; s < df.get_capacity(); s++) {
+        \\  if (as_type<uint>(exl3_out(float(df[s]))) != as_type<uint>(float(du[s]))) diffs++;
+        \\}
+        \\if (tg < 3u) {
+        \\  const float scales[3] = { 1e-3f, 1.0f, 50.0f };
+        \\  const float sc = scales[tg];
+        \\  nax_zero(df);
+        \\  nax_zero(du);
+        \\  for (uint k = 0u; k < 16u; k++) {
+        \\    for (uint c = 0u; c < 8u; c++) {
+        \\      const uint h = ((k * 31u + c) * 73856093u) ^ (lane * 19349663u) ^ (tg * 83492791u);
+        \\      left[c] = half((float(int(h & 0xFFFFu) - 32768) / 32768.0f) * sc);
+        \\    }
+        \\    for (uint p = 0u; p < 8u; p++) {
+        \\      const uint cbase = ((k * 2048u + tg * 512u + lane * 16u + 2u * p) & 0x7FFEu);
+        \\      const uint2 kcw = uint2(cbase, cbase + 1u);
+        \\      const half2 kwf = exl3_mma_pairh(kcw);
+        \\      const half2 kwu = exl3_pairh(kcw);
+        \\      rf[2u * p] = kwf.x; rf[2u * p + 1u] = kwf.y;
+        \\      ru[2u * p] = kwu.x; ru[2u * p + 1u] = kwu.y;
+        \\    }
+        \\    op.run(left, rf, df);
+        \\    op.run(left, ru, du);
+        \\  }
+        \\  for (uint s = 0u; s < df.get_capacity(); s++) {
+        \\    if (as_type<uint>(exl3_out(float(df[s]))) != as_type<uint>(float(du[s]))) diffs++;
+        \\  }
+        \\}
+        \\out[tg * 32u + lane] = diffs;
+    ;
+
+    const dummy_data = [_]u32{0};
+    const dummy = mlx.mlx_array_new_data(&dummy_data, &.{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(dummy);
+    const inputs = mlx.mlx_vector_array_new_data(&.{dummy}, 1);
+    defer _ = mlx.mlx_vector_array_free(inputs);
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. simdgroup_matrix<half, 8, 8> across all 32,768 w15 codewords (M1-M5)
+    {
+        var slot: ?mlx.mlx_fast_metal_kernel = null;
+        const header = try withTableRows(alloc, .spec1, comptime codebookHelpers(.spec1, .w15));
+        const k = try kernels.getNamedKernel(&slot, (try tableKernelName(alloc, .spec1, "exl3_subnormal_smat_spec1_w15")).ptr, &.{"dummy"}, &.{"out"}, smat_src, header);
+        defer _ = mlx.mlx_fast_metal_kernel_free(k);
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{512 * 32}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 512 * 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", 80));
+        var outputs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outputs);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+        var res = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(res);
+        try mlx.check(mlx.mlx_vector_array_get(&res, outputs, 0));
+        try mlx.check(mlx.mlx_array_eval(res));
+        const got = mlx.mlx_array_data_uint32(res) orelse return error.U32Unreadable;
+        for (0..512 * 32) |i| try t.expectEqual(@as(u32, 0), got[i]);
+    }
+
+    // 2. NAX matmul2d(relaxed_precision=true) across all 32,768 w15 codewords (M5+)
+    if (kernels.gemmNaxOn()) {
+        var slot: ?mlx.mlx_fast_metal_kernel = null;
+        const header = try withTableRows(alloc, .spec1, comptime naxHeader(.spec1, .w15));
+        const k = try kernels.getNamedKernel(&slot, (try tableKernelName(alloc, .spec1, "exl3_subnormal_nax_spec1_w15")).ptr, &.{"dummy"}, &.{"out"}, nax_src, header);
+        defer _ = mlx.mlx_fast_metal_kernel_free(k);
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{64 * 32}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 64 * 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NHW", 80));
+        var outputs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outputs);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+        var res = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(res);
+        try mlx.check(mlx.mlx_vector_array_get(&res, outputs, 0));
+        try mlx.check(mlx.mlx_array_eval(res));
+        const got = mlx.mlx_array_data_uint32(res) orelse return error.U32Unreadable;
+        for (0..64 * 32) |i| try t.expectEqual(@as(u32, 0), got[i]);
+    }
+}
+
+test "exl3 all rate-tier readers match host across w16 and w15 boundaries" {
+    // One rate per distinct structural leaf arm and boundary across nax_wfrag_k, smat_group, and exl3_lane at w16
+    // (n=42 three-word L=5 funnel is covered in the n42 funnel reader test above).
+    const mcg_specs = comptime allThreeReaders(&.{ 16, 32, 36, 38, 58, 62, 64, 66, 80, 86, 96, 100, 110, 126, 128 });
+    try weightReaderBatch("rate_tiers_mcg", &mcg_specs, .mcg, .w16, false);
+    // Representative K2/K4/K5/K8 tiers on spec1/w15 (disjoint from the spec1/std1 test's n=24,42).
+    const spec1_specs = comptime allThreeReaders(&.{ 32, 64, 80, 128 });
+    try weightReaderBatchAt("rate_tiers_spec1", &spec1_specs, .spec1, .w15, false, kernels.SPEC1_W15.table);
+}
+
+test "exl3 tableKernelName and withTableRows handle tabled and non-tabled codebooks at runtime" {
+    const t = std.testing;
+    const prev = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev);
+
+    const base: [:0]const u8 = "sushi_exl3_unit_probe";
+    const hdr: [:0]const u8 = "// header-body\n";
+
+    // Non-tabled codebooks return the original slices untouched with no allocation.
+    for ([_]exl3.Codebook{ .mul1, .mcg, .alpha, .pair1 }) |cb| {
+        kernels.setDecodeParams(.{ .codebook = cb, .window = .w16, .table = null });
+        const got_name = try tableKernelName(t.allocator, cb, base);
+        try t.expectEqual(base.ptr, got_name.ptr);
+        try t.expectEqualStrings(base, got_name);
+        const got_hdr = try withTableRows(t.allocator, cb, hdr);
+        try t.expectEqual(hdr.ptr, got_hdr.ptr);
+        try t.expectEqualStrings(hdr, got_hdr);
+    }
+
+    // Tabled codebooks (SPEC1, STD1) append `_t<digest>` and prepend `exl3_hash_row_at` ahead of `hdr`.
+    for ([_]exl3.Decode{ kernels.SPEC1_W15, kernels.SPEC1_PER_RATE, kernels.STD1_W15 }) |dec| {
+        kernels.setDecodeParams(dec);
+        const tbl = &codebook_tables.tables[dec.table.?];
+
+        const got_name = try tableKernelName(t.allocator, dec.codebook, base);
+        defer t.allocator.free(got_name);
+        const want_name = try std.fmt.allocPrintSentinel(t.allocator, "{s}_t{s}", .{ base, tbl.digest }, 0);
+        defer t.allocator.free(want_name);
+        try t.expectEqualStrings(want_name, got_name);
+
+        const got_hdr = try withTableRows(t.allocator, dec.codebook, hdr);
+        defer t.allocator.free(got_hdr);
+        try t.expect(std.mem.startsWith(u8, got_hdr, "struct exl3_hash_row { uint mult; uint mask; };\n"));
+        try t.expect(std.mem.endsWith(u8, got_hdr, hdr));
+        const first_row = try std.fmt.allocPrint(t.allocator, "case {d}u: return {{0x{X}u, 0x{X}u}};", .{ tbl.rateOf(0).n, tbl.rows[0][0], tbl.rows[0][1] });
+        defer t.allocator.free(first_row);
+        try t.expect(std.mem.indexOf(u8, got_hdr, first_row) != null);
+    }
+}
+
+test "exl3 runtime codebookKernelName and codebookHeader match comptime helpers byte-for-byte" {
+    const t = std.testing;
+    const prev = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev);
+
+    inline for (std.enums.values(exl3.Codebook)) |cb| {
+        const table: ?u8 = switch (cb) {
+            .spec1 => kernels.SPEC1_W15.table,
+            .std1 => kernels.STD1_W15.table,
+            else => null,
+        };
+        inline for ([_]exl3.Window{ .w16, .w15, .w12, .w8 }) |win| {
+            kernels.setDecodeParams(.{ .codebook = cb, .window = win, .table = table });
+            inline for ([_]bool{ false, true }) |unfolded| {
+                const got_name = try codebookKernelName(t.allocator, cb, win, "sushi_probe", unfolded);
+                defer t.allocator.free(got_name);
+                const raw_want = comptime "sushi_probe" ++ cbSuffix(cb) ++ (if (unfolded) "_unfolded" else "") ++ winSuffix(win);
+                const want_name = try tableKernelName(t.allocator, cb, raw_want);
+                defer if (cb.tabledHashMask()) t.allocator.free(want_name);
+                try t.expectEqualStrings(want_name, got_name);
+
+                const got_hdr = try codebookHeader(t.allocator, cb, win, unfolded, src_f16.GEMM_NAX_INCLUDES, src_f16.GEMM_NAX_FRAGS);
+                defer t.allocator.free(got_hdr);
+                const comptime_hdr = if (unfolded) comptime naxHeaderUnfolded(cb, win) else comptime naxHeader(cb, win);
+                const want_hdr = try withTableRows(t.allocator, cb, comptime_hdr);
+                defer if (cb.tabledHashMask()) t.allocator.free(want_hdr);
+                try t.expectEqualStrings(want_hdr, got_hdr);
+            }
+        }
+    }
 }

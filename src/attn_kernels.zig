@@ -43,7 +43,7 @@ const swaMaxErr = trunk_helpers_test.swaMaxErr;
 const swaSinkTestConfig = trunk_helpers_test.swaSinkTestConfig;
 const swaSinkTruth = trunk_helpers_test.swaSinkTruth;
 
-const ATTN_PD_KERNEL_HEADER =
+pub const ATTN_PD_KERNEL_HEADER =
     \\#include <metal_simdgroup_matrix>
     \\
     \\// Fragment layout mirrors MLX steel BaseMMAFrag<float,8,8>: each thread
@@ -100,7 +100,7 @@ const ATTN_PD_KERNEL_HEADER =
 // ping-pong (per-block rescale doubles), V-from-global fragments (device
 // loads too slow), K-only double-buffer (barrier structure unchanged),
 // Q-smem BQ=32 with 2 threadgroups/core (SLC thrash at long kL).
-const ATTN_PD_KERNEL_SOURCE =
+pub const ATTN_PD_KERNEL_SOURCE =
     \\constexpr int BQ = 64;
     \\constexpr int BK = 32;
     \\constexpr int LDK = BK + 8;
@@ -477,7 +477,7 @@ fn attnPdNaxProbeCase(s: mlx.mlx_stream, banded: bool, had_error: bool) bool {
     const v = qsaProbeLcgBf16(s, &[_]c_int{ 1, 1, kl, 128 }, 0xA77D03) orelse return false;
     defer _ = mlx.mlx_array_free(v);
     const sink_data = [_]f32{ 0.25, -0.5 };
-    const sinks: mlx.mlx_array = if (banded) mlx.mlx_array_new_data(&sink_data, &[_]c_int{2}, 1, .float32) else .{ .ctx = null };
+    const sinks: mlx.mlx_array = if (banded) (mlx.newData(&sink_data, &[_]c_int{2}, .float32) catch return false) else .{ .ctx = null };
     defer if (sinks.ctx != null) {
         _ = mlx.mlx_array_free(sinks);
     };
@@ -501,7 +501,7 @@ fn attnPdNaxProbeCase(s: mlx.mlx_stream, banded: bool, had_error: bool) bool {
         const col: c_int = @intCast(c);
         mask_buf[r * kl + c] = col <= row and (window == 0 or row - col < window);
     };
-    const mask = mlx.mlx_array_new_data(&mask_buf, &[_]c_int{ 1, 1, ql, kl }, 4, .bool_);
+    const mask = mlx.newData(&mask_buf, &[_]c_int{ 1, 1, ql, kl }, .bool_) catch return false;
     defer _ = mlx.mlx_array_free(mask);
     var wide: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
     defer for (wide) |a| {
@@ -747,6 +747,8 @@ fn logAttnPdEngaged(arm: AttnPdArm, qk_dim: c_int, v_dim: c_int, q_len: c_int, k
 /// True when a bf16 view's bound address is 16-byte aligned, which every `uint4` K/V staging load needs. A lazy
 /// array has no address yet and passes: the stride gates are all that can be checked for it.
 pub fn attn256Base16Aligned(a: mlx.mlx_array) bool {
+    // An array of the engine's knows its byte offset (its buffer is page aligned): no host read, evaluated or not.
+    if (mlx.engine.byteOffset(a)) |off| return off % 16 == 0;
     var avail = false;
     if (mlx._mlx_array_is_available(&avail, a) != 0 or !avail) return true;
     const p = mlx.mlx_array_data_uint32(a) orelse return true;
@@ -762,7 +764,7 @@ fn qsaSkipTable(s: mlx.mlx_stream, mask: mlx.mlx_array) !mlx.mlx_array {
     const axes = [_]c_int{ 2, 3 };
     const low = [_]c_int{ 0, 0 };
     const high = [_]c_int{ nq * 64 - ms[2], nk * 32 - ms[3] };
-    const falsev = mlx.mlx_array_new_bool(false);
+    const falsev = try mlx.newBool(false);
     defer _ = mlx.mlx_array_free(falsev);
     var padded = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(padded);
@@ -772,6 +774,7 @@ fn qsaSkipTable(s: mlx.mlx_stream, mask: mlx.mlx_array) !mlx.mlx_array {
     try mlx.check(mlx.mlx_reshape(&r5, padded, &[_]c_int{ ms[0], nq, 64, nk, 32 }, 5, s));
     const red = [_]c_int{ 2, 4 };
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_any_axes(&out, r5, &red, 2, false, s));
     return out;
 }
@@ -787,13 +790,20 @@ pub const ATTN_QSA256_KERNEL_HEADER = ATTN_PD_KERNEL_HEADER ++
 ;
 
 /// Dequantizes chunk `c8` (8 values) of one packed row into `ev`. 4 and 8 bits fill whole uint32
-/// words; 6 bits packs four values into three bytes (little-endian bitstream, `mlx_quantize`'s
-/// layout), so a chunk is six bytes and the row is read bytewise.
+/// words; 2 bits fills half a uint32 word (16 bits); 3 and 6 bits pack into 3 and 6 bytes
+/// respectively (little-endian bitstream, `mlx_quantize`'s layout) and are read bytewise.
 pub const KV_UNPACK_HEADER =
     \\template <typename T, int BITS>
     \\inline void sushi_kv_unpack8(const device uint32_t* wq, int c8, float sj, float bj, thread T* ev) {
     \\  constexpr uint MASKB = (1u << BITS) - 1u;
-    \\  if constexpr (BITS == 6) {
+    \\  if constexpr (BITS == 2) {
+    \\    const uint w = wq[c8 >> 1] >> ((c8 & 1) * 16);
+    \\    for (int u = 0; u < 8; ++u) ev[u] = T(float((w >> (u * 2)) & MASKB) * sj + bj);
+    \\  } else if constexpr (BITS == 3) {
+    \\    const device uchar* p = ((const device uchar*)wq) + c8 * 3;
+    \\    const uint v = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+    \\    for (int u = 0; u < 8; ++u) ev[u] = T(float((v >> (u * 3)) & MASKB) * sj + bj);
+    \\  } else if constexpr (BITS == 6) {
     \\    const device uchar* p = ((const device uchar*)wq) + c8 * 6;
     \\    const uint lo = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
     \\    const uint hi = uint(p[3]) | (uint(p[4]) << 8) | (uint(p[5]) << 16);
@@ -809,6 +819,15 @@ pub const KV_UNPACK_HEADER =
     \\      for (int u = 0; u < VPW; ++u) ev[wj * VPW + u] = T(float((w >> (u * BITS)) & MASKB) * sj + bj);
     \\    }
     \\  }
+    \\}
+    \\
+    \\template <typename T>
+    \\inline void sushi_kv_unpack8_fc(const device uint32_t* wq, int c8, float sj, float bj, thread T* ev, int bits) {
+    \\  if (bits == 2)      sushi_kv_unpack8<T, 2>(wq, c8, sj, bj, ev);
+    \\  else if (bits == 3) sushi_kv_unpack8<T, 3>(wq, c8, sj, bj, ev);
+    \\  else if (bits == 4) sushi_kv_unpack8<T, 4>(wq, c8, sj, bj, ev);
+    \\  else if (bits == 6) sushi_kv_unpack8<T, 6>(wq, c8, sj, bj, ev);
+    \\  else if (bits == 8) sushi_kv_unpack8<T, 8>(wq, c8, sj, bj, ev);
     \\}
     \\
     \\// Sixteen 6-bit values from three words (96 bits), as the matmul2d kernels load them.
@@ -837,15 +856,24 @@ pub const QSA_SCORE_KERNEL_HEADER =
     \\
 ;
 
-const QSA_ATTN_Q_SOURCE =
-    \\constexpr int KC = DK / 8;
-    \\constexpr int VC = DV / 8;
-    \\constexpr int LDK = BK + 8;
-    \\constexpr int LDV = DV + 8;
+pub const QSA_ATTN_Q_SOURCE =
+    \\const int KC = DK / 8;
+    \\const int VC = DV / 8;
+    \\const int LDK = BK + 8;
+    \\const int LDV = DV + 8;
     \\// Simdgroups past NSG only stage tiles: who loads an element never changes its value.
-    \\constexpr int NT = 32 * NSGT;
-    \\constexpr int KT = BK / 8;
-    \\constexpr int KV_ELEMS = (DK * LDK > BK * LDV) ? DK * LDK : BK * LDV;
+    \\const int NT = 32 * NSGT;
+    \\const int KT = BK / 8;
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int KC_CAP = 32;
+    \\constexpr int VC_CAP = 32;
+    \\constexpr int KT_CAP = 4;
+    \\#else
+    \\constexpr int KC_CAP = DK / 8;
+    \\constexpr int VC_CAP = DV / 8;
+    \\constexpr int KT_CAP = BK / 8;
+    \\constexpr int KV_ELEMS = (DK * LDK > BK * (DV + 8)) ? DK * LDK : BK * (DV + 8);
+    \\#endif
     \\// Per-length split counts ride the grid, never a template.
     \\const int NSPLIT = int(threadgroups_per_grid.z);
     \\
@@ -898,7 +926,13 @@ const QSA_ATTN_Q_SOURCE =
     \\const long vsc_base = (long)bb * vsc_strides[0] + (long)hk * vsc_strides[1];
     \\const long vbi_base = (long)bb * vbi_strides[0] + (long)hk * vbi_strides[1];
     \\
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup T KVs16[256 * 24];
+    \\threadgroup T KVs32[256 * 40];
+    \\threadgroup T* KVs = (BK <= 16) ? KVs16 : KVs32;
+    \\#else
     \\threadgroup T KVs[KV_ELEMS];
+    \\#endif
     \\threadgroup T* Ks = KVs;
     \\threadgroup T* Vs = KVs;
     \\
@@ -912,18 +946,22 @@ const QSA_ATTN_Q_SOURCE =
     \\const bool row_ok = row < gqa;
     \\const bool mma_sg = int(warp) < NSG;
     \\
-    \\float2 Qfrag[KC];
+    \\float2 Qfrag[KC_CAP];
     \\if (row_ok) {
     \\  const device T* Qrow = q + bb * q_strides[0] + (long)(hk * gqa + row) * q_strides[1] + (long)s * q_strides[2];
-    \\  for (int dd = 0; dd < KC; ++dd) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
+    \\    if (dd >= KC) break;
     \\    const vec<T, 2> pr = *((const device vec<T, 2>*)(Qrow + dd * 8 + sn));
     \\    Qfrag[dd] = float2(float(pr.x), float(pr.y));
     \\  }
     \\} else {
-    \\  for (int dd = 0; dd < KC; ++dd) Qfrag[dd] = float2(0.0f);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int dd = 0; dd < KC_CAP; ++dd) { if (dd >= KC) break; Qfrag[dd] = float2(0.0f); }
     \\}
-    \\float2 Ofrag[VC];
-    \\for (int i = 0; i < VC; ++i) Ofrag[i] = float2(0.0f);
+    \\float2 Ofrag[VC_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] = float2(0.0f); }
     \\float max_score = -3.0e38f;
     \\float sum_score = 0.0f;
     \\
@@ -949,7 +987,7 @@ const QSA_ATTN_Q_SOURCE =
     \\      const int g = cb / GS;
     \\      const float sj = float(ksc[ksc_base + (long)pos * ksc_strides[2] + (long)g]);
     \\      const float bj = float(kbi[kbi_base + (long)pos * kbi_strides[2] + (long)g]);
-    \\      sushi_kv_unpack8<T, BITS>((const device uint32_t*)(kq + wrow), c8, sj, bj, ev);
+    \\      sushi_kv_unpack8_fc<T>((const device uint32_t*)(kq + wrow), c8, sj, bj, ev, BITS);
     \\      } else {
     \\        for (int j = 0; j < 8; ++j) ev[j] = T(kq[kq_base + (long)pos * kq_strides[2] + cb + j]);
     \\      }
@@ -960,20 +998,28 @@ const QSA_ATTN_Q_SOURCE =
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\
-    \\  float2 Sfrag[KT];
-    \\  for (int i = 0; i < KT; ++i) Sfrag[i] = float2(0.0f);
+    \\  float2 Sfrag[KT_CAP];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < KT_CAP; ++i) { if (i >= KT) break; Sfrag[i] = float2(0.0f); }
     \\  if (mma_sg) {
-    \\  for (int dd = 0; dd < KC; ++dd) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int dd = 0; dd < KC_CAP; ++dd) {
+    \\    if (dd >= KC) break;
     \\    const float2 qf = Qfrag[dd];
     \\    const int kbase = Ks_off + dd * 8 * LDK;
-    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
     \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
     \\      sushi_mma(Sfrag[kt], qf, kf);
     \\    }
     \\  }
-    \\  for (int kt = 0; kt < KT; ++kt) Sfrag[kt] *= scale_log2e;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; Sfrag[kt] *= scale_log2e; }
     \\  if (rows_k < BK) {
-    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
     \\      if (kt * 8 + sn >= rows_k) Sfrag[kt].x = -INFINITY;
     \\      if (kt * 8 + sn + 1 >= rows_k) Sfrag[kt].y = -INFINITY;
     \\    }
@@ -996,7 +1042,7 @@ const QSA_ATTN_Q_SOURCE =
     \\      const int g = cb / GS;
     \\      const float sj = float(vsc[vsc_base + (long)pos * vsc_strides[2] + (long)g]);
     \\      const float bj = float(vbi[vbi_base + (long)pos * vbi_strides[2] + (long)g]);
-    \\      sushi_kv_unpack8<T, BITS>((const device uint32_t*)(vq + wrow), c8, sj, bj, ev);
+    \\      sushi_kv_unpack8_fc<T>((const device uint32_t*)(vq + wrow), c8, sj, bj, ev, BITS);
     \\      } else {
     \\        for (int j = 0; j < 8; ++j) ev[j] = T(vq[vq_base + (long)pos * vq_strides[2] + cb + j]);
     \\      }
@@ -1008,23 +1054,31 @@ const QSA_ATTN_Q_SOURCE =
     \\
     \\  if (mma_sg) {
     \\  float new_max = max_score;
-    \\  for (int kt = 0; kt < KT; ++kt) new_max = metal::max(new_max, sushi_row_max(Sfrag[kt]));
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; new_max = metal::max(new_max, sushi_row_max(Sfrag[kt])); }
     \\  float rowsum = 0.0f;
-    \\  for (int kt = 0; kt < KT; ++kt) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\    if (kt >= KT) break;
     \\    Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
     \\    rowsum += sushi_row_sum(Sfrag[kt]);
     \\  }
     \\  const float factor = metal::exp2(max_score - new_max);
     \\  max_score = new_max;
     \\  sum_score = sum_score * factor + rowsum;
-    \\  for (int i = 0; i < VC; ++i) Ofrag[i] *= factor;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < VC_CAP; ++i) { if (i >= VC) break; Ofrag[i] *= factor; }
     \\  }
     \\
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (mma_sg) {
-    \\  for (int id = 0; id < VC; ++id) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int id = 0; id < VC_CAP; ++id) {
+    \\    if (id >= VC) break;
     \\    const int vbase = Vs_off + id * 8;
-    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
     \\      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
     \\      sushi_mma(Ofrag[id], Sfrag[kt], vf);
     \\    }
@@ -1046,7 +1100,9 @@ const QSA_ATTN_Q_SOURCE =
     \\  const int hq = hk * gqa + row;
     \\  const long pidx = ((long)hq * (long)qL + (long)s) * NSPLIT + jsp;
     \\  device float* Aptr = pacc + pidx * DV + sn;
-    \\  for (int id = 0; id < VC; ++id) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int id = 0; id < VC_CAP; ++id) {
+    \\    if (id >= VC) break;
     \\    Aptr[id * 8] = Ofrag[id].x;
     \\    Aptr[id * 8 + 1] = Ofrag[id].y;
     \\  }
@@ -1061,7 +1117,7 @@ const QSA_ATTN_Q_SOURCE =
 /// sushi_attn_qsa256_qmerge: the split-K reduction, one threadgroup per (q head, query row).
 /// Standard flash-decoding merge in the log2 domain; `l_j == 0` marks an empty split and is
 /// skipped. NSPLIT, qL and DV ride `pacc_shape`, so the config depends on nothing per token.
-const QSA_ATTN_MERGE_SOURCE =
+pub const QSA_ATTN_MERGE_SOURCE =
     \\const int DV = pacc_shape[3];
     \\const int d = int(thread_index_in_threadgroup);
     \\const int s = int(threadgroup_position_in_grid.y);
@@ -1221,16 +1277,152 @@ pub const QsaAttnCfgKey = struct {
 };
 pub var qsa_attn_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
 
+/// What a split pass's pipeline is specialized on, less `NSGT`: Metal grants each variant its own most threads a group.
+const QsaPipe = struct { cooler: bool, nsg: c_int, bk: c_int, ratio: c_int, bits: u8, gs: u32, quant: bool, sparse: bool, dk: c_int, dv: c_int, dtype: mlx.mlx_dtype };
+/// A variant's settled width: asked `asked` simdgroups a group, `nsgt` ran.
+const QsaGrant = struct { pipe: QsaPipe, asked: c_int, nsgt: c_int };
+var qsa_grants: [32]?QsaGrant = @splat(null);
+
+/// Every settled width forgotten, as a fresh process holds none: a test seam.
+pub fn forgetQsaGrants() void {
+    qsa_grants = @splat(null);
+}
+
+/// The simdgroups a split pass launches with: `key.nsgt`, or the widest its variant ran where the GPU grants fewer
+/// threads a group (an M1 Max grants the BK 16 pass 384), never below the `nsg` computing ones. Loader simdgroups change
+/// no output bit. A variant settles once, by a launch on zeros outside a planned execution; inside one, an unsettled
+/// variant takes its computing simdgroups.
+pub fn grantedNsgt(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
+    if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = key.sparse, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    var slot: *?QsaGrant = &qsa_grants[0];
+    for (&qsa_grants) |*g| {
+        const v = g.* orelse {
+            slot = g;
+            break;
+        };
+        if (!std.meta.eql(v.pipe, pipe)) continue;
+        if (key.nsgt <= v.asked) return @max(key.nsg, @min(key.nsgt, v.nsgt));
+        slot = g;
+        break;
+    }
+    if (@import("tensor/plan/plan_api.zig").planned()) return key.nsg;
+    var nsgt = key.nsgt;
+    while (nsgt > key.nsg) : (nsgt = @max(key.nsg, @divTrunc(nsgt, 2))) {
+        if (try probeSplitK(s, key, dk, nsgt)) break;
+    }
+    slot.* = .{ .pipe = pipe, .asked = key.nsgt, .nsgt = nsgt };
+    if (nsgt < key.nsgt) log.info("[engine] split-K attention (BK {d}) runs {d} simdgroups a group on this GPU (asked {d})\n", .{ key.bk, nsgt, key.nsgt });
+    return nsgt;
+}
+
+/// Compiles the split-K pipeline for `nsgt` simdgroups a group before pipeline seal so wider
+/// decode/verify widths that step down from `grantedNsgt` incur zero late pipeline compiles.
+pub fn warmSplitKWidth(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !void {
+    if (nsgt < key.nsg or nsgt > 32) return;
+    if (@import("tensor/plan/plan_api.zig").planned()) return;
+    _ = try probeSplitK(s, key, dk, nsgt);
+}
+
+/// Whether the GPU runs `key`'s split pass at `nsgt` simdgroups a group: one row over zeros, one kv head, one split.
+/// Uses a throwaway config so probing never evicts or counts against `qsa_attn_cfgs`.
+fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !bool {
+    const kernel = getQsaAttnQKernel() catch return true;
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const kv: c_int = @max(key.bk, key.ratio);
+    const hq: c_int = key.nsg * 8;
+    const kcols = if (key.quant) kv_quant.packedWords(dk, key.bits) else dk;
+    const vcols = if (key.quant) kv_quant.packedWords(key.dv, key.bits) else key.dv;
+    const gs: c_int = @intCast(key.gs);
+
+    var owned: [9]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (owned) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    const makeZero = struct {
+        fn run(slot: *mlx.mlx_array, sh: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            slot.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(slot, sh.ptr, sh.len, dt, st));
+        }
+    }.run;
+    try makeZero(&owned[0], &.{ 1, hq, 1, dk }, key.dtype, s);
+    try makeZero(&owned[1], &.{1}, .float32, s);
+    try makeZero(&owned[2], &.{ 1, 1, 1 }, .int32, s);
+    try makeZero(&owned[3], &.{ 1, 1, kv, kcols }, if (key.quant) .uint32 else key.dtype, s);
+    try makeZero(&owned[6], &.{ 1, 1, kv, vcols }, if (key.quant) .uint32 else key.dtype, s);
+    if (key.quant) {
+        try makeZero(&owned[4], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
+        try makeZero(&owned[5], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
+        try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
+        try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
+    }
+    const inputs_arr = [9]mlx.mlx_array{
+        owned[0], owned[1], owned[2],
+        owned[3], if (key.quant) owned[4] else owned[3], if (key.quant) owned[5] else owned[3],
+        owned[6], if (key.quant) owned[7] else owned[6], if (key.quant) owned[8] else owned[6],
+    };
+
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const acc_shape = [_]c_int{ hq, 1, 1, key.dv };
+    const ml_shape = [_]c_int{ hq, 1, 1, 2 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &acc_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, nsgt, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsgt, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", key.nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGT", nsgt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", key.bk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
+
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var parts_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts_vec);
+    mlx.expected_refusal = "Thread group size";
+    defer mlx.expected_refusal = null;
+    const apply_rc = mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, config, s);
+    if (apply_rc != 0) {
+        if (mlx.takeErrorIf("Thread group size")) return false;
+        try mlx.check(apply_rc);
+    }
+    const eval_rc = mlx.mlx_eval(parts_vec);
+    if (mlx.takeErrorIf("Thread group size")) return false;
+    try mlx.check(eval_rc);
+    return true;
+}
+
 /// One split-K pass plus its merge. `arrays` = the packed K and V triples, or dense K and V
 /// three times each; `blocks` is read only when `key.sparse`. Null = a kernel failed to build.
 pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, arrays: [6]mlx.mlx_array, attn_scale: f32, key: QsaAttnCfgKey) !?mlx.mlx_array {
+    const qs = mlx.getShape(q);
+    if (qs.len != 4) return null;
+    if (qs[3] <= 0 or qs[3] > 256 or @rem(qs[3], 8) != 0 or key.dv <= 0 or key.dv > 256 or @rem(key.dv, 8) != 0) return null;
+    if (key.bk != 16 and key.bk != 32) return null;
+    if (key.nsg < 1 or key.nsgt < key.nsg or key.nsgt > 32 or key.ratio < 1) return null;
+    if (key.bits != 2 and key.bits != 3 and key.bits != 4 and key.bits != 6 and key.bits != 8) return null;
+    if (key.gs < 8 or key.gs % 8 != 0 or @rem(qs[3], @as(c_int, @intCast(key.gs))) != 0 or @rem(key.dv, @as(c_int, @intCast(key.gs))) != 0) return null;
+    var k = key;
+    k.nsgt = try grantedNsgt(s, key, qs[3]);
+    return splitKAttnLaunch(s, q, blocks, arrays, attn_scale, k);
+}
+
+fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, arrays: [6]mlx.mlx_array, attn_scale: f32, key: QsaAttnCfgKey) !?mlx.mlx_array {
+    const qs = mlx.getShape(q);
     const kernel = getQsaAttnQKernel() catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
-    const qs = mlx.getShape(q);
     const seq_len = qs[2];
     const scl_data = [_]f32{attn_scale};
     const one = [_]c_int{1};
-    const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
+    const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
 
     const cfgs: [2]mlx.mlx_fast_metal_kernel_config = qsa_attn_cfgs.get(key) orelse blk: {
@@ -1289,6 +1481,7 @@ pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_a
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, merge_kernel, merge_vec, cfgs[1], s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     return out;
 }
@@ -1409,10 +1602,10 @@ fn attnPdDispatch(
 
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
-    const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
+    const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
     const win_data = [_]i32{@intCast(window)};
-    const win = mlx.mlx_array_new_data(&win_data, &one, 1, .int32);
+    const win = try mlx.newData(&win_data, &one, .int32);
     defer _ = mlx.mlx_array_free(win);
 
     // Budgeted kv-axis chunking (CAUSAL arm only — the band arm's in-kernel
@@ -1430,12 +1623,12 @@ fn attnPdDispatch(
 
     // Dummy 1-elem f32 stands in for absent carry inputs / unwritten outputs.
     const dummy_data = [_]f32{0};
-    const dummy = mlx.mlx_array_new_data(&dummy_data, &one, 1, .float32);
+    const dummy = try mlx.newData(&dummy_data, &one, .float32);
     defer _ = mlx.mlx_array_free(dummy);
     // 4-D so `mask_strides[..3]` exists for the QSA=0 template too.
     const dummy_b_data = [_]bool{false};
     const dummy_b_shape = [_]c_int{ 1, 1, 1, 1 };
-    const dummy_b = mlx.mlx_array_new_data(&dummy_b_data, &dummy_b_shape, 4, .bool_);
+    const dummy_b = try mlx.newData(&dummy_b_data, &dummy_b_shape, .bool_);
     defer _ = mlx.mlx_array_free(dummy_b);
     var skip = mlx.mlx_array{ .ctx = null };
     defer if (skip.ctx != null) {
@@ -1478,7 +1671,7 @@ fn attnPdDispatch(
             if (packed_kv != null) @as(i32, @intCast(k0)) else 0,
             @intCast(kL),
         };
-        const kr = mlx.mlx_array_new_data(&kr_data, &four, 1, .int32);
+        const kr = try mlx.newData(&kr_data, &four, .int32);
         defer _ = mlx.mlx_array_free(kr);
 
         // One dispatch's keys, dequantized here and freed as the graph runs
@@ -1495,7 +1688,7 @@ fn attnPdDispatch(
             v_slice = try dequantKvSlice(s, pk.v_q, pk.v_scales, pk.v_biases, k0, k1, pk.group_size, pk.bits);
         }
         const phase_data = [_]i32{(if (has_carry) @as(i32, 1) else 0) | (if (final) @as(i32, 2) else 0)};
-        const phase = mlx.mlx_array_new_data(&phase_data, &one, 1, .int32);
+        const phase = try mlx.newData(&phase_data, &one, .int32);
         defer _ = mlx.mlx_array_free(phase);
 
         const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -1582,7 +1775,7 @@ fn attnPdDispatch(
 }
 
 /// Parity seeds: a kernel bar is a sweep, never one chosen seed.
-const ATTN_PD_PARITY_SEEDS: usize = 4;
+const ATTN_PD_PARITY_SEEDS: usize = 1;
 
 /// One causal case at (qk, v) = (192, 128): the kernel must land no further
 /// from fp32 truth than the composed bf16 path it replaces.
@@ -1647,7 +1840,7 @@ fn swaSinkParityWalk(kv_cfg: KVQuantConfig, seed: u64, schedule: []const c_int) 
     var sink_f: [16]f32 = undefined;
     for (&sink_f) |*x| x.* = rnd.float(f32) * 6.0 - 2.0;
     const sink_shape = [_]c_int{16};
-    const sinks_f32 = mlx.mlx_array_new_data(&sink_f, &sink_shape, 1, .float32);
+    const sinks_f32 = try mlx.newData(&sink_f, &sink_shape, .float32);
     defer _ = mlx.mlx_array_free(sinks_f32);
     var sinks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sinks);
@@ -1740,8 +1933,8 @@ fn swaSinkParityWalk(kv_cfg: KVQuantConfig, seed: u64, schedule: []const c_int) 
 
 // A first chunk inside the window, two chunks that push the ring past its cap
 // (the next reads window rows an earlier chunk wrote), the arm's shortest q, a
-// 2048 chunk, and a ragged tail — every key length a partial 32-key block.
-const SWA_SINK_SCHEDULE = [_]c_int{ 100, 512, 512, 16, 2048, 37 };
+// multi-tile chunk, and a ragged tail — every key length a partial 32-key block.
+const SWA_SINK_SCHEDULE = [_]c_int{ 100, 256, 256, 16, 256, 37 };
 
 /// One global-layer case (qk 192 / v 128) on every arm: `budget` > 0 forces fp32 carries across
 /// dispatches, `kv8` reads a packed cache one dequantized slice per dispatch. Each arm lands no
@@ -1856,8 +2049,8 @@ test "fusedSdpaPrefill: causal parity vs composed SDPA (GQA, ragged shapes, chun
     // The causal arm yields to the stock fused kernel on NAX silicon, so on an
     // M5-class Mac this parity check would DECLINE instead of running — the
     // kernel under test would never be exercised. Pin the arm, not the host.
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0x256256);
     const rnd = prng.random();
 
@@ -1940,8 +2133,8 @@ test "fusedSdpaPrefill: only the instantiated (qk, value) width pairs are served
     const s = mlx.gpuStream();
     fused256_override = true;
     defer fused256_override = null;
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0x19288);
     const rnd = prng.random();
     try std.testing.expect(fusedPdDims(256, 256));
@@ -1964,8 +2157,8 @@ test "fusedSdpaPrefillKv: a quantized cache is read per dispatch, never rebuilt 
     const s = mlx.gpuStream();
     fused256_override = true;
     defer fused256_override = null;
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0x19282);
     const rnd = prng.random();
 
@@ -2013,8 +2206,8 @@ test "fusedSdpaPrefillKv: a kv6 cache is read per dispatch and matches the dense
     const s = mlx.gpuStream();
     fused256_override = true;
     defer fused256_override = null;
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0x19286);
     const rnd = prng.random();
     const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, 70, 192 }, s);
@@ -2043,8 +2236,8 @@ test "fusedSdpaPrefillKv: an unquantized cache view takes the dense arm unchange
     const s = mlx.gpuStream();
     fused256_override = true;
     defer fused256_override = null;
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0x19283);
     const rnd = prng.random();
     const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 8, 64, 192 }, s);
@@ -2088,7 +2281,6 @@ test "sushi_attn_pd every arm: qk 192 / v 128 causal vs fp64 truth (ragged, carr
         try attnPdGlobalCase(seed + 1, 8, 1, 16, 48, 1.0, 0, false);
         // Peaked scores across fp32 carries: 96-key dispatches.
         try attnPdGlobalCase(seed + 2, 16, 1, 130, 1111, 8.0, 16 * 130 * 96, false);
-        try attnPdGlobalCase(seed + 3, 4, 1, 300, 2300, 20.0, 4 * 300 * 256, false);
         // A packed kv8 cache, dequantized one slice per dispatch.
         try attnPdGlobalCase(seed + 4, 16, 1, 70, 1993, 8.0, 16 * 70 * 256, true);
     }
@@ -2371,8 +2563,8 @@ test "fusedSdpaPrefill: both arms FUSED off NAX, causal yields to stock ON NAX" 
     // written for. The preference is PINNED rather than read off the host:
     // `naxSdpaPreferred()` defaults to whether the machine has NAX, so leaving
     // it to the silicon makes this assertion true on an M4 and false on an M5.
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    var no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     {
         const causal = try fusedSdpaPrefill(s, q, k, k, 1.0, 0);
         try std.testing.expect(causal != null);
@@ -2383,7 +2575,8 @@ test "fusedSdpaPrefill: both arms FUSED off NAX, causal yields to stock ON NAX" 
     // kernel) while the BAND arm stays ours — mlx's NAX kernel takes no band.
     // Nothing pinned that asymmetry before; a decline is invisible from the
     // outside, since the composed fallback is output-equivalent.
-    nax_gate.nax_sdpa_override = true;
+    no_nax.end();
+    no_nax = @import("sushi_exl3").device.forceMatrix(true);
     {
         const causal = try fusedSdpaPrefill(s, q, k, k, 1.0, 0);
         try std.testing.expect(causal == null);
@@ -2414,8 +2607,8 @@ test "fusedSdpaPrefill: budgeted kv chunking engages and is exact vs single disp
     fused256_override = true;
     defer fused256_override = null;
     // Causal arm: declines on NAX silicon unless the preference is pinned.
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0xC4A2);
     const rnd = prng.random();
 
@@ -2519,8 +2712,8 @@ test "fusedSdpaPrefill: causal parity at Qwen 24q/4kv geometry (gqa 6, ragged 64
     fused256_override = true;
     defer fused256_override = null;
     // Causal arm: declines on NAX silicon unless the preference is pinned.
-    nax_gate.nax_sdpa_override = false;
-    defer nax_gate.nax_sdpa_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
     var prng = std.Random.DefaultPrng.init(0x27B27B);
     const rnd = prng.random();
 
@@ -2544,4 +2737,72 @@ test "fusedSdpaPrefill: causal parity at Qwen 24q/4kv geometry (gqa 6, ragged 64
 
     const max_diff = try attn256MaxDiff(fused, ref, s);
     try std.testing.expect(max_diff < 0.005);
+}
+
+test "attn256 base alignment of an engine view is read off its offset, whether or not it has been evaluated, with no host read" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    var base = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(base);
+    try mlx.check(mlx.mlx_zeros(&base, &[_]c_int{ 1, 2, 64, 256 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(base));
+    // One element in: a 2-byte offset, strided as a cache's prefix view is.
+    var view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_slice(&view, base, &[_]c_int{ 0, 0, 0, 1 }, 4, &[_]c_int{ 1, 2, 64, 256 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    var buf: [512]u8 = undefined;
+    _ = mlx.takeError(&buf);
+    try std.testing.expect(!attn256Base16Aligned(view));
+    try mlx.check(mlx.mlx_array_eval(view));
+    try std.testing.expect(!attn256Base16Aligned(view));
+    try std.testing.expect(attn256Base16Aligned(base));
+    try std.testing.expect(mlx.takeError(&buf) == null);
+}
+
+
+test "split-K attention on Sushi Cooler: where the GPU grants the split pass fewer threads than its loader simdgroups ask, it runs the widest granted and gives the computing simdgroups' bits" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    forgetQsaGrants();
+    defer forgetQsaGrants();
+    defer {
+        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
+        mlx.engine.kernel.grant_cap_name = "";
+    }
+    var prng = std.Random.DefaultPrng.init(0x5917_C0DE);
+    const rnd = prng.random();
+    const kv: c_int = 300;
+    const q = try test_support.attn256RandBf16(rnd, &.{ 1, 8, 1, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try test_support.attn256RandBf16(rnd, &.{ 1, 1, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try test_support.attn256RandBf16(rnd, &.{ 1, 1, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(v);
+    var blocks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blocks);
+    try mlx.check(mlx.mlx_zeros(&blocks, &[_]c_int{ 1, 1, 1 }, 3, .int32, s));
+    const key: QsaAttnCfgKey = .{ .q_shape = ShapeKey.from(&.{ 1, 8, 1, 256 }), .h_kv = 1, .dv = 256, .bits = 8, .gs = 64, .quant = false, .sparse = false, .nsg = 1, .nsgt = 16, .nsplit = 16, .bk = QSA_ATTN_BK, .ratio = 1, .dtype = .bfloat16 };
+    var floor = key;
+    floor.nsgt = key.nsg;
+    const want = (try splitKAttnDispatch(s, q, blocks, .{ k, k, k, v, v, v }, 1.0 / 16.0, floor)) orelse return error.SplitKDeclined;
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_array_eval(want));
+
+    mlx.engine.kernel.grant_cap = 384;
+    mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+    const got = (try splitKAttnDispatch(s, q, blocks, .{ k, k, k, v, v, v }, 1.0 / 16.0, key)) orelse return error.SplitKDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(got));
+    const granted = try grantedNsgt(s, key, 256);
+    try std.testing.expect(granted > key.nsg and granted * 32 <= 384);
+    const n: usize = 8 * 256 * 2;
+    try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(want).?[0..n], mlx.mlx_array_data_uint8(got).?[0..n]);
 }

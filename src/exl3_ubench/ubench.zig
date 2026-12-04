@@ -38,6 +38,20 @@ pub const LAYOUTS = [_]Layout{
         .{ .n = .{ 24, 24, 24 }, .experts = 148 },
     } },
     .{ .key = "stage", .name = "stage n32 x128 top3", .topk = 3, .groups = &.{.{ .n = .{ 32, 32, 32 }, .experts = 128 }} },
+    // The 2.7bpw pack's layers 5 and 30 (K3.5 / K3 / K2.5) and its DSpark stage (K2.5).
+    .{ .key = "M5", .name = "M5 56:12 48:30 40:342", .topk = 6, .groups = &.{
+        .{ .n = .{ 56, 56, 56 }, .experts = 12 }, .{ .n = .{ 48, 48, 48 }, .experts = 30 }, .{ .n = .{ 40, 40, 40 }, .experts = 342 },
+    } },
+    .{ .key = "M30", .name = "M30 56:136 48:86 40:162", .topk = 6, .groups = &.{
+        .{ .n = .{ 56, 56, 56 }, .experts = 136 }, .{ .n = .{ 48, 48, 48 }, .experts = 86 }, .{ .n = .{ 40, 40, 40 }, .experts = 162 },
+    } },
+    .{ .key = "Mstage", .name = "Mstage n40 x128 top3", .topk = 3, .groups = &.{.{ .n = .{ 40, 40, 40 }, .experts = 128 }} },
+    // One rate over all 384 experts at top-6: a rate's chain per byte, beside the others.
+    .{ .key = "R32", .name = "R32 n32 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 32, 32, 32 }, .experts = 384 }} },
+    .{ .key = "R40", .name = "R40 n40 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 40, 40, 40 }, .experts = 384 }} },
+    .{ .key = "R48", .name = "R48 n48 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 48, 48, 48 }, .experts = 384 }} },
+    .{ .key = "R56", .name = "R56 n56 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 56, 56, 56 }, .experts = 384 }} },
+    .{ .key = "R64", .name = "R64 n64 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 64, 64, 64 }, .experts = 384 }} },
 };
 
 pub const Mode = enum { uniform, highest, lowest, shared };
@@ -93,10 +107,19 @@ pub const Ctx = struct {
     rows: c_int,
     topk: c_int,
     prefill: bool,
+    shared: ?rate_groups.SharedExpert = null,
+    expand: ?rate_groups.StreamExpand = null,
 };
 
 pub fn step(c: Ctx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.mlx_array {
     const slots = c.routes[i % ROUTE_SETS];
+    if (c.shared) |se| {
+        const y = if (c.prefill)
+            try rate_groups.moePrefillClampedSharedFused(s, x, c.rb, slots, c.scores, c.topk, LIMIT, se)
+        else
+            try rate_groups.moeDecodeClampedSharedFusedExpand(s, x, c.rb, slots, c.scores, c.topk, .float32, se, LIMIT, c.expand);
+        return y orelse error.SharedFuseDeclined;
+    }
     return if (c.prefill)
         rate_groups.moePrefillClamped(s, x, c.rb, slots, c.scores, c.topk, LIMIT)
     else
@@ -109,20 +132,40 @@ pub const dsv41_experts: report.Bench = .{
     .what = "384-expert PAIR1 chain at the plan's layers: decode rows, verify widths, prefill, the DSpark bank",
     .unit = .us,
     .axes = &.{
-        .{ .name = "layout", .values = &.{ "L2", "L5", "L23", "stage" }, .numeric = false },
+        .{ .name = "layout", .values = &.{ "L2", "L5", "L23", "stage", "M5", "M30", "Mstage", "R32", "R40", "R48", "R56", "R64" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "1", "2", "3", "4", "5", "6", "16", "256" } },
         .{ .name = "mode", .values = &.{ "uniform", "highest", "lowest", "shared" }, .numeric = false },
     },
-    .arms = &.{"chain"},
+    // chain: as served (prepared, rows paired); ungrouped: prepared, one threadgroup a slot; plain: the unprepared chain.
+    .arms = &.{ "chain", "ungrouped", "plain", "fused", "fused_ungrouped", "shared_per_row" },
     .ref = "chain",
+    .opts = &.{
+        .{ .name = "splits", .help = "the pair GEMV's k splits (2 as served): one value a run" },
+        .{ .name = "group", .help = "member bucket of the fused decode arm (0, 2, 4, 8 or 16)" },
+    },
     .run = runExperts,
 };
 
-const Sample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, c: Ctx, steps: usize };
+const Sample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, c: Ctx, fused: Ctx, group: ?c_int, steps: usize };
 
 /// Nanoseconds of one call: the chain less the link floor measured beside it.
-fn sampleChain(smp: Sample, _: usize) anyerror!f64 {
-    const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, smp.c, step);
+fn sampleChain(smp: Sample, arm: usize) anyerror!f64 {
+    rate_groups.group_force = if (arm == 1 or arm == 4) 0 else if (arm == 3 or arm == 5) smp.group else null;
+    rate_groups.prepared_force = if (arm == 2) false else null;
+    defer {
+        rate_groups.group_force = null;
+        rate_groups.prepared_force = null;
+    }
+    var ctx = if (arm >= 3) smp.fused else smp.c;
+    var lane: rate_groups.SharedLane = undefined;
+    if (arm == 5 and ctx.rows > 1) {
+        const shared = &ctx.shared.?;
+        lane = rate_groups.SharedLane.read(shared.bank, ctx.rb) orelse return error.SharedFuseDeclined;
+        lane.pair_coop = false;
+        lane.down_coop = false;
+        shared.lane = &lane;
+    }
+    const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, ctx, step);
     const floor = try bench.chainNs(smp.s, smp.x0, smp.steps, {}, bench.linkOnly);
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
 }
@@ -137,6 +180,13 @@ fn runExperts(run: *report.Run) anyerror!void {
     var prng = std.Random.DefaultPrng.init(0xd54e);
     const rnd = prng.random();
     kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+    if (run.opt("splits")) |v| kernels.setPairSplitsForTest(std.fmt.parseInt(u32, v, 10) catch return error.BadOpt);
+    defer kernels.setPairSplitsForTest(null);
+    const group: ?c_int = if (run.opt("group")) |v| blk: {
+        const g = std.fmt.parseInt(c_int, v, 10) catch return error.BadOpt;
+        if (!run.hasArm("fused") or (g != 0 and std.mem.indexOfScalar(c_int, &kernels.GROUP_BUCKETS, g) == null)) return error.BadOpt;
+        break :blk g;
+    } else null;
     for (LAYOUTS) |lay| {
         if (!listed(run.axis("layout"), lay.key)) continue;
         var banks: [8]root.Bank = undefined;
@@ -148,13 +198,33 @@ fn runExperts(run: *report.Run) anyerror!void {
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_eval(vec));
         for (banks[0..lay.groups.len]) |*b| bench.freeBank(b);
-        const is_stage = lay.groups.len == 1;
+        const fused = run.hasArm("fused") or run.hasArm("fused_ungrouped") or run.hasArm("shared_per_row");
+        const shared_n: u32 = if (lay.key[0] == 'L' or std.mem.eql(u8, lay.key, "stage")) 64 else 80;
+        var shared_prng = std.Random.DefaultPrng.init(0xd54f);
+        var shared = if (fused) try bench.makeBank(shared_prng.random(), HIDDEN, INTER, @splat(shared_n), 1, 0.02, 0.9) else null;
+        defer if (shared) |*b| bench.freeBank(b);
+        var tiled = if (fused) try rate_groups.tileMajorCopy(s, &rb) else null;
+        defer if (tiled) |*r| r.deinit();
+        const is_stage = std.mem.eql(u8, lay.key, "stage") or std.mem.eql(u8, lay.key, "Mstage");
         for (run.axis("rows")) |rows_text| {
             const rows = try std.fmt.parseInt(usize, rows_text, 10);
             if (rows == 256 and is_stage) continue;
+            var stream = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(stream);
+            var post = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(post);
+            var comb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(comb);
+            const r: c_int = @intCast(rows);
+            const expand: ?rate_groups.StreamExpand = if (fused and !is_stage and rows <= kernels.DECODE_ROWS_MAX) blk: {
+                try mlx.check(mlx.mlx_ones(&stream, &.{ r, 4, HIDDEN }, 3, .bfloat16, s));
+                try mlx.check(mlx.mlx_ones(&post, &.{ r, 4 }, 2, .float32, s));
+                try mlx.check(mlx.mlx_ones(&comb, &.{ r, 4, 4 }, 3, .float32, s));
+                break :blk .{ .x = stream, .post = post, .comb = comb };
+            } else null;
             for (run.axis("mode")) |mode_text| {
                 const mode = modeNamed(mode_text);
-                if (is_stage and mode != .uniform) continue;
+                if (lay.groups.len == 1 and mode != .uniform) continue;
                 if (mode == .shared and (rows > 6 or rows == 1)) continue;
                 if (rows <= 6 and rows != 1 and (mode == .highest or mode == .lowest)) continue;
                 if (rows == 256 and mode != .uniform) continue;
@@ -168,17 +238,30 @@ fn runExperts(run: *report.Run) anyerror!void {
                 for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) * 2 - 1) * 0.5)) >> 16);
                 const x0 = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), @intCast(HIDDEN) }, 2, .bfloat16);
                 defer _ = mlx.mlx_array_free(x0);
-                var scv: [256 * 6]f32 = undefined;
-                for (&scv) |*v| v.* = 0.05 + rnd.float(f32) * 0.2;
-                const scores = mlx.mlx_array_new_data(&scv, &[_]c_int{@intCast(rows * lay.topk)}, 1, .float32);
+                const score_count = rows * lay.topk;
+                const scv = try std.heap.page_allocator.alloc(f32, @max(256 * 6, score_count));
+                defer std.heap.page_allocator.free(scv);
+                for (scv) |*v| v.* = 0.05 + rnd.float(f32) * 0.2;
+                const scores = mlx.mlx_array_new_data(scv.ptr, &[_]c_int{@intCast(score_count)}, 1, .float32);
                 defer _ = mlx.mlx_array_free(scores);
                 const c: Ctx = .{ .rb = &rb, .routes = &routes, .scores = scores, .rows = @intCast(rows), .topk = @intCast(lay.topk), .prefill = rows > kernels.DECODE_ROWS_MAX };
                 const label = try std.fmt.allocPrint(run.a, "{s} rows {d} {s}", .{ lay.key, rows, mode_text });
-                try run.interleave(label, Sample{ .s = s, .x0 = x0, .c = c, .steps = run.steps(if (c.prefill) 4 else 16) }, sampleChain);
-                const us = run.lastMedianNs("chain") / 1e3;
-                try run.metric("chain", "MB read", "MB", bytes / 1e6);
-                try run.metric("chain", "GB/s", "GB/s", bench.gbps(bytes, us));
-                try run.metric("chain", "of roofline", "x", bench.gbps(bytes, us) / bench.ROOFLINE_GBPS);
+                var fc = c;
+                if (shared) |b| {
+                    fc.shared = .{ .bank = b, .dec = kernels.SPEC1_W15 };
+                    fc.rb = &tiled.?;
+                    fc.expand = expand;
+                }
+                try run.interleave(label, Sample{ .s = s, .x0 = x0, .c = c, .fused = fc, .group = group, .steps = run.steps(if (c.prefill) 4 else 16) }, sampleChain);
+                for ([_][]const u8{ "chain", "fused", "fused_ungrouped", "shared_per_row" }) |arm| {
+                    if (!run.hasArm(arm)) continue;
+                    const shared_bytes = HIDDEN * INTER * 3 / 128 * shared_n;
+                    const read = bytes + if (!std.mem.eql(u8, arm, "chain")) @as(f64, @floatFromInt(shared_bytes)) else 0;
+                    const us = run.lastMedianNs(arm) / 1e3;
+                    try run.metric(arm, "MB read", "MB", read / 1e6);
+                    try run.metric(arm, "GB/s", "GB/s", bench.gbps(read, us));
+                    try run.metric(arm, "of M5 Max roofline", "x", bench.gbps(read, us) / bench.ROOFLINE_GBPS);
+                }
             }
         }
     }
@@ -279,10 +362,18 @@ const PREFILL_STEPS: usize = 4;
 const PREFILL_LAYOUTS: usize = 3;
 
 /// A layer layout: each group's (gate, up, down) n, and for routed slot j the groups it draws from.
-const RgLayout = struct { key: []const u8, rates: []const [3]u32, picks: []const []const u8 };
+/// `sizes` is each group's expert count (empty: equal shares); `prefill` runs the layout's prefill rungs too.
+const RgLayout = struct { key: []const u8, rates: []const [3]u32, picks: []const []const u8, sizes: []const u32 = &.{}, prefill: bool = false };
 
 fn rep(comptime n: usize, comptime v: []const u8) [n][]const u8 {
     return @splat(v);
+}
+
+/// A slot's choice list: group 0 `a` times and group 1 `b` times, so a draw takes group 1 with odds b / (a + b).
+fn odds(comptime a: usize, comptime b: usize) [a + b]u8 {
+    var v: [a + b]u8 = undefined;
+    for (&v, 0..) |*x, i| x.* = if (i < a) 0 else 1;
+    return v;
 }
 
 const EVERY_N = blk: {
@@ -318,6 +409,12 @@ const RG_LAYOUTS = [_]RgLayout{
     .{ .key = "every21", .rates = &EVERY_N, .picks = &rep(10, &.{4}) },
     // The switch-free twin of the two above: twenty n32 groups, every slot in group 4.
     .{ .key = "n32x20", .rates = &@as([20][3]u32, @splat(.{ 32, 32, 32 })), .picks = &rep(10, &.{4}) },
+    // K4 and K5 on one layer: the plan's 435 K4 and 77 K5 experts; a slot draws K5 with 15% (k45) or 30% (k45h, hot K5
+    // experts) odds, and k4 / k5 are the single-rate layers beside them.
+    .{ .key = "k4", .rates = &.{.{ 64, 64, 64 }}, .picks = &rep(10, &.{0}), .prefill = true },
+    .{ .key = "k5", .rates = &.{.{ 80, 80, 80 }}, .picks = &rep(10, &.{0}), .prefill = true },
+    .{ .key = "k45", .rates = &.{ .{ 64, 64, 64 }, .{ 80, 80, 80 } }, .sizes = &.{ 435, 77 }, .prefill = true, .picks = &rep(10, &odds(17, 3)) },
+    .{ .key = "k45h", .rates = &.{ .{ 64, 64, 64 }, .{ 80, 80, 80 } }, .sizes = &.{ 435, 77 }, .prefill = true, .picks = &rep(10, &odds(14, 6)) },
 };
 
 const Arm = enum { uniform, masked, grouped };
@@ -462,7 +559,7 @@ pub const exl3_rate_groups: report.Bench = .{
     .unit = .us,
     .steps = DECODE_STEPS,
     .axes = &.{
-        .{ .name = "layout", .values = &.{ "g2", "pairs3", "mix20", "mix20_floor", "mix20_n32", "every21", "n32x20" }, .numeric = false },
+        .{ .name = "layout", .values = &.{ "g2", "pairs3", "mix20", "mix20_floor", "mix20_n32", "every21", "n32x20", "k4", "k5", "k45", "k45h" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "1", "4", "512", "2048" } },
         .{ .name = "codebook", .values = &.{ "spec1", "pair1" }, .numeric = false },
     },
@@ -487,7 +584,7 @@ fn runRateGroups(run: *report.Run) anyerror!void {
         var banks: [group_layout.max_groups]root.Bank = undefined;
         const per: u32 = FLASH_EXPERTS / @as(u32, @intCast(lay.rates.len));
         for (lay.rates, 0..) |r, gi| {
-            const e = if (gi + 1 == lay.rates.len) FLASH_EXPERTS - per * @as(u32, @intCast(gi)) else per;
+            const e = if (lay.sizes.len != 0) lay.sizes[gi] else if (gi + 1 == lay.rates.len) FLASH_EXPERTS - per * @as(u32, @intCast(gi)) else per;
             banks[gi] = try bench.makeBank(rnd, FLASH_HIDDEN, FLASH_INTER, r, e, 0.9, 0.9);
         }
         var rb = try rate_groups.Ragged.init(s, banks[0..lay.rates.len]);
@@ -500,7 +597,7 @@ fn runRateGroups(run: *report.Run) anyerror!void {
         for (run.axis("rows")) |rows_text| {
             const rows = try std.fmt.parseInt(usize, rows_text, 10);
             const prefill = rows > kernels.DECODE_ROWS_MAX;
-            if (prefill and li >= PREFILL_LAYOUTS) continue;
+            if (prefill and li >= PREFILL_LAYOUTS and !lay.prefill) continue;
             const sets: usize = if (prefill) 1 else FLASH_ROUTE_SETS;
             var routes_buf: [FLASH_ROUTE_SETS]mlx.mlx_array = undefined;
             var uroutes_buf: [FLASH_ROUTE_SETS]mlx.mlx_array = undefined;
@@ -795,7 +892,7 @@ pub fn sharedFoldDsv41(run: *report.Run) anyerror!void {
 
 // ---- dsv41.reduce_expand: the decode reduce writing the new hyper-connection stream ----
 
-/// `dsv41_hc_expand`'s arithmetic (one thread an output element), the standalone expand the fold removes.
+/// `sushi_hc_expand`'s arithmetic (one thread an output element), the standalone expand the fold removes.
 const BENCH_EXPAND_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const int d = int(thread_position_in_grid.x), l = int(thread_position_in_grid.y), k = int(thread_position_in_grid.z);
@@ -1401,7 +1498,7 @@ pub const prefill_gemm: report.Bench = .{
     .steps = 4,
     .axes = &.{
         .{ .name = "shape", .values = &.{ "flash_gate_up", "flash_down", "mimo_gate_up", "mimo_down" }, .numeric = false },
-        .{ .name = "rate", .values = &.{ "24", "32", "36", "40", "42", "48", "64", "80", "96", "128" }, .numeric = false },
+        .{ .name = "rate", .values = &.{ "24", "32", "36", "40", "42", "48", "56", "64", "80", "96", "128" }, .numeric = false },
         .{ .name = "slots", .values = &.{ "170", "640", "2050", "5120", "20480" } },
     },
     .arms = &.{ "served", "reference", "n32", "n64" },
@@ -1574,9 +1671,11 @@ fn checkBodies(run: *report.Run, c: GemmCtx) !void {
 }
 
 const TrunkShape = struct { name: []const u8, out: usize, in: usize, n: u32, groups: usize = 1 };
-/// DeepSeek-V4.1-Flash's trunk linears as the STQ pack stores them (`trunk_quant` n64, the head n96).
+/// DeepSeek-V4.1-Flash's trunk linears as the STQ pack stores them (`trunk_quant` n64, the head n96; the three widest
+/// again at n80, a `--trunk-k 5` pack), then Flash-Next's.
 const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "wq_a", .out = 1280, .in = 5120, .n = 64 },
+    .{ .name = "wq_a_wkv", .out = 1792, .in = 5120, .n = 64 },
     .{ .name = "wq_b", .out = 32768, .in = 1280, .n = 64 },
     .{ .name = "wkv", .out = 512, .in = 5120, .n = 64 },
     .{ .name = "wo_a", .out = 1024, .in = 4096, .n = 64, .groups = 8 },
@@ -1587,20 +1686,55 @@ const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "idx_wq_b", .out = 4096, .in = 1280, .n = 64 },
     .{ .name = "idx_wk", .out = 128, .in = 512, .n = 64 },
     .{ .name = "head", .out = 129280, .in = 5120, .n = 96 },
+    .{ .name = "wq_b_k5", .out = 32768, .in = 1280, .n = 80 },
+    .{ .name = "wo_a_k5", .out = 1024, .in = 4096, .n = 80, .groups = 8 },
+    .{ .name = "wo_b_k5", .out = 5120, .in = 8192, .n = 80 },
+    .{ .name = "hy4_head", .out = 120832, .in = 3072, .n = 96 },
+} ++ qwenTrunkShapes();
+
+/// Flash-Next's trunk projections at the K4 (n64) and K6 (n96) a `--trunk stq` pack may hold them at.
+fn qwenTrunkShapes() [14]TrunkShape {
+    const base = [_]struct { []const u8, usize, usize }{
+        .{ "qkv", 10240, 2560 },
+        .{ "z", 6144, 2560 },
+        .{ "out", 2560, 6144 },
+        .{ "q", 12288, 2560 },
+        .{ "kv", 512, 2560 },
+        .{ "sgate", 640, 2560 },
+        .{ "sdown", 2560, 640 },
+    };
+    var out: [14]TrunkShape = undefined;
+    for (base, 0..) |b, i| {
+        out[2 * i] = .{ .name = "qwen_" ++ b[0] ++ "_k4", .out = b[1], .in = b[2], .n = 64 };
+        out[2 * i + 1] = .{ .name = "qwen_" ++ b[0] ++ "_k6", .out = b[1], .in = b[2], .n = 96 };
+    }
+    return out;
+}
+
+const trunk_shape_names = blk: {
+    var names: [TRUNK_SHAPES.len][]const u8 = undefined;
+    for (TRUNK_SHAPES, 0..) |sh, i| names[i] = sh.name;
+    break :blk names;
 };
 
 pub const trunk_rows: report.Bench = .{
     .name = "shared.exl3_trunk_rows",
     .scope = .shared,
-    .what = "DeepSeek-V4.1 trunk linears by width over distinct banks, a forward's cold reads: served, NAX at every width, the indexed GEMV, mxfp8, affine-4 and a streaming floor",
+    .what = "DeepSeek-V4.1 and Flash-Next (K4 and K6) trunk linears by width over distinct banks, a forward's cold reads: served, NAX at every width, the indexed GEMV, mxfp8, affine-4 and a streaming floor",
     .unit = .us,
     .steps = 64,
     .axes = &.{
-        .{ .name = "shape", .values = &.{ "wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shared_w1", "shared_w2", "comp_wkv", "idx_wq_b", "idx_wk", "head" }, .numeric = false },
-        .{ .name = "rows", .values = &.{ "1", "2", "3", "5", "8", "256" } },
+        .{ .name = "shape", .values = &trunk_shape_names, .numeric = false },
+        .{ .name = "rows", .values = &.{ "1", "2", "3", "5", "8", "9", "12", "16", "256" } },
     },
-    .arms = &.{ "served", "exact", "gemv", "mxfp8", "affine4", "floor" },
+    // simd: the SIMD rows arm at every width, the per-shape alternative to exact's NAX that keeps a row's bytes.
+    // nax: forces NAX on every shape (including lm_head at rows <= NAX_ROWS_MAX).
+    .arms = &.{ "served", "exact", "gemv", "mxfp8", "affine4", "floor", "simd", "nax" },
     .ref = "served",
+    .opts = &.{
+        .{ .name = "k", .help = "the trunk's bits a weight (4, the 1.75bpw pack's, by default; 5 the 2.7bpw pack's); the head stays K6" },
+        .{ .name = "geom", .help = "kph:nsplit forced on the NAX arm at every shape (the tuned table by default)" },
+    },
     .run = runTrunkRows,
 };
 
@@ -1660,11 +1794,15 @@ fn trunkStep(t: Trunk, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!m
     const dec = kernels.SPEC1_W15;
     const sh = t.sh;
     switch (t.arm) {
-        0, 1, 2 => {
+        0, 1, 2, 6, 7 => {
             const served = t.rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_MAX));
-            const opts: root.linear.Opts = .{ .rows = .{ .exact = t.arm == 1 } };
-            root.linear.force_arm = if (t.arm == 2 and served) .gemv else null;
-            defer root.linear.force_arm = null;
+            const opts: root.linear.Opts = .{ .rows = .{ .exact = t.arm == 1 or t.arm == 7, .wide = t.arm == 1 or t.arm == 7 } };
+            root.linear.force_arm = if (t.arm == 2 and served) .gemv else if (t.arm == 6 and served) .rows else null;
+            project_rows.nax_force = if (t.arm == 6) false else if (t.arm == 7) true else null;
+            defer {
+                root.linear.force_arm = null;
+                project_rows.nax_force = null;
+            }
             if (sh.groups > 1) return root.linear.linearGroupedWith(s, x, t.stq[c], dec, opts);
             var x2 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x2);
@@ -1715,6 +1853,46 @@ fn bankView(s: mlx.mlx_stream, bank: mlx.mlx_array, c: usize, g: usize) !mlx.mlx
     return v;
 }
 
+/// `copies` random trellis banks of shape `sh`, each a view of one bank so a chain reads cold; `owned` frees them.
+fn stqBanks(a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, sh: TrunkShape, copies: usize, owned: *std.ArrayList(mlx.mlx_array)) ![]root.Proj {
+    const g = sh.groups;
+    const words = try a.alloc(u16, copies * g * (sh.in / 16) * (sh.out / 16) * sh.n);
+    bench.randomWords(rnd, words);
+    const bank = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ @intCast(copies * g), @intCast(sh.in / 16), @intCast(sh.out / 16), @intCast(sh.n) }, 4, .uint16);
+    try owned.append(a, bank);
+    a.free(words);
+    // A chain keeps its magnitude: suh = 1/sqrt(in) cancels the inner sum's growth.
+    const scaled = try a.alloc(u16, g * sh.in);
+    @memset(scaled, exl3.f32ToF16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(sh.in)))));
+    const ones = try a.alloc(u16, g * sh.out);
+    @memset(ones, exl3.f32ToF16Bits(1.0));
+    const suh = mlx.mlx_array_new_data(scaled.ptr, &[_]c_int{ @intCast(g), @intCast(sh.in) }, 2, .float16);
+    const svh = mlx.mlx_array_new_data(ones.ptr, &[_]c_int{ @intCast(g), @intCast(sh.out) }, 2, .float16);
+    try owned.appendSlice(a, &.{ suh, svh });
+    const stq = try a.alloc(root.Proj, copies);
+    for (stq, 0..) |*p, c| {
+        p.* = .{ .trellis = try bankView(s, bank, c, g), .suh = suh, .svh = svh };
+        try owned.append(a, p.trellis);
+    }
+    return stq;
+}
+
+fn parseNaxGeomOpt(v: []const u8) error{BadOpt}!struct { kph: c_int, nsplit: c_int } {
+    var it = std.mem.splitScalar(u8, v, ':');
+    const kph = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
+    const nsplit = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
+    if (it.next() != null) return error.BadOpt;
+    if ((kph != 1 and kph != 2 and kph != 4) or nsplit <= 0) return error.BadOpt;
+    return .{ .kph = kph, .nsplit = nsplit };
+}
+
+fn validateNaxGeomForIn(in_dim: usize, kph: c_int, nsplit: c_int) error{BadOpt}!void {
+    const dim: c_int = @intCast(in_dim);
+    if (@rem(dim, 128) != 0) return error.BadOpt;
+    if (@rem(@divExact(dim, 128), nsplit) != 0) return error.BadOpt;
+    if (@rem(@divExact(dim, nsplit), kph * 16) != 0) return error.BadOpt;
+}
+
 fn runTrunkRows(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
     defer {
@@ -1724,8 +1902,22 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
     var prng = std.Random.DefaultPrng.init(0x7a);
     const rnd = prng.random();
     try kernels.SPEC1_W15.requireTable();
-    for (TRUNK_SHAPES) |sh| {
-        if (!listed(run.axis("shape"), sh.name)) continue;
+    if (run.opt("geom")) |v| {
+        const g = try parseNaxGeomOpt(v);
+        for (TRUNK_SHAPES) |shape| {
+            if (!listed(run.axis("shape"), shape.name)) continue;
+            try validateNaxGeomForIn(shape.in, g.kph, g.nsplit);
+        }
+        project_rows.nax_geom_force = .{ .kph = g.kph, .nsplit = g.nsplit };
+    }
+    defer project_rows.nax_geom_force = null;
+    const trunk_n: ?u32 = if (run.opt("k")) |v| 16 * (std.fmt.parseInt(u32, v, 10) catch return error.BadOpt) else null;
+    for (TRUNK_SHAPES) |shape| {
+        if (!listed(run.axis("shape"), shape.name)) continue;
+        var sh = shape;
+        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head") and !std.mem.eql(u8, sh.name, "hy4_head")) {
+            sh.n = n;
+        };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1735,24 +1927,7 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
         defer for (owned.items) |x| {
             _ = mlx.mlx_array_free(x);
         };
-        const words = try a.alloc(u16, copies * g * (sh.in / 16) * (sh.out / 16) * sh.n);
-        bench.randomWords(rnd, words);
-        const bank = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ @intCast(copies * g), @intCast(sh.in / 16), @intCast(sh.out / 16), @intCast(sh.n) }, 4, .uint16);
-        try owned.append(a, bank);
-        a.free(words);
-        // A chain keeps its magnitude: suh = 1/sqrt(in) cancels the inner sum's growth.
-        const scaled = try a.alloc(u16, g * sh.in);
-        @memset(scaled, exl3.f32ToF16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(sh.in)))));
-        const ones = try a.alloc(u16, g * sh.out);
-        @memset(ones, exl3.f32ToF16Bits(1.0));
-        const suh = mlx.mlx_array_new_data(scaled.ptr, &[_]c_int{ @intCast(g), @intCast(sh.in) }, 2, .float16);
-        const svh = mlx.mlx_array_new_data(ones.ptr, &[_]c_int{ @intCast(g), @intCast(sh.out) }, 2, .float16);
-        try owned.appendSlice(a, &.{ suh, svh });
-        const stq = try a.alloc(root.Proj, copies);
-        for (stq, 0..) |*p, c| {
-            p.* = .{ .trellis = try bankView(s, bank, c, g), .suh = suh, .svh = svh };
-            try owned.append(a, p.trellis);
-        }
+        const stq = try stqBanks(a, s, rnd, sh, copies, &owned);
         const mx_codes = try a.alloc(u32, copies * g * sh.out * sh.in / 4);
         for (mx_codes) |*v| v.* = rnd.int(u32) & 0x3f3f3f3f;
         const mx_exp = try a.alloc(u8, copies * g * sh.out * sh.in / 32);
@@ -1790,10 +1965,81 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
             const label = try std.fmt.allocPrint(run.a, "{s} G{d} [{d}x{d}] n{d} rows {d}", .{ sh.name, g, sh.out, sh.in, sh.n, rows });
             try run.interleave(label, TrunkSample{ .s = s, .x0 = x0, .t = t, .steps = run.steps(64) }, sampleTrunk);
             const bytes: f64 = @floatFromInt(trunkBytes(sh));
-            try run.metric("served", "MB", "MB", bytes / 1e6);
-            const us = run.lastMedianNs("served") / 1e3;
-            try run.metric("served", "GB/s", "GB/s", bench.gbps(bytes, us));
+            for ([_][]const u8{ "served", "exact", "nax", "floor" }) |arm| {
+                if (!run.hasArm(arm)) continue;
+                try run.metric(arm, "MB", "MB", bytes / 1e6);
+                const us = run.lastMedianNs(arm) / 1e3;
+                try run.metric(arm, "GB/s", "GB/s", bench.gbps(bytes, us));
+            }
         }
+    }
+}
+
+pub const wo_pair: report.Bench = .{
+    .name = "dsv41.wo_pair",
+    .scope = .dsv41,
+    .what = "DeepSeek-V4.1's attention output (wo_a G8 4096->1024, then wo_b 8192->5120) as the pair launch, wo_b summing wo_a's partials, against the two launches",
+    .unit = .us,
+    .steps = 64,
+    .axes = &.{.{ .name = "rows", .values = &.{ "1", "2", "3" } }},
+    .arms = &.{ "pair", "separate" },
+    .ref = "separate",
+    .run = runWoPair,
+};
+
+const WoPair = struct { a: []const root.Proj, b: []const root.Proj, rows: usize, pair: bool };
+
+fn woPairStep(t: WoPair, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.mlx_array {
+    const c = i % t.a.len;
+    const dec = kernels.SPEC1_W15;
+    if (t.pair) return (try root.linear.linearPair(s, x, t.a[c], t.b[c], dec, dec, .{}, null)) orelse error.PairNotServed;
+    const oa = try root.linear.linearGroupedWith(s, x, t.a[c], dec, .{});
+    defer _ = mlx.mlx_array_free(oa);
+    var tr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tr);
+    try mlx.check(mlx.mlx_transpose_axes(&tr, oa, &[_]c_int{ 1, 0, 2 }, 3, s));
+    var mid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mid);
+    try mlx.check(mlx.mlx_reshape(&mid, tr, &[_]c_int{ @intCast(t.rows), -1 }, 2, s));
+    return root.linear.linearWith(s, mid, t.b[c], dec, .{});
+}
+
+const WoPairSample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, t: WoPair, steps: usize };
+
+fn sampleWoPair(smp: WoPairSample, arm: usize) anyerror!f64 {
+    var t = smp.t;
+    t.pair = arm == 0;
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, t, woPairStep);
+    const floor = try bench.chainNs(smp.s, smp.x0, smp.steps, {}, bench.linkOnly);
+    return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
+}
+
+fn runWoPair(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    var prng = std.Random.DefaultPrng.init(0x70a);
+    const rnd = prng.random();
+    try kernels.SPEC1_W15.requireTable();
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer for (owned.items) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    const copies = 24;
+    const wa = try stqBanks(a, s, rnd, TRUNK_SHAPES[3], copies, &owned);
+    const wb = try stqBanks(a, s, rnd, TRUNK_SHAPES[4], copies, &owned);
+    for (run.axis("rows")) |rows_text| {
+        const rows = try std.fmt.parseInt(usize, rows_text, 10);
+        const xs = try a.alloc(u16, 8 * rows * 4096);
+        for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) - 0.5)) >> 16);
+        const x0 = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ 8, @intCast(rows), 4096 }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x0);
+        const t: WoPair = .{ .a = wa, .b = wb, .rows = rows, .pair = true };
+        const label = try std.fmt.allocPrint(run.a, "rows {d}", .{rows});
+        try run.interleave(label, WoPairSample{ .s = s, .x0 = x0, .t = t, .steps = run.steps(64) }, sampleWoPair);
     }
 }
 
@@ -1973,11 +2219,36 @@ const FLASH_NEXT_LAUNCHES = [_]TrunkLaunch{
     .{ .name = "head", .parts = &.{248320}, .in = 2560, .group = 128, .k6_only = true },
 };
 
-const flash_next_launch_names = blk: {
-    var names: [FLASH_NEXT_LAUNCHES.len][]const u8 = undefined;
-    for (FLASH_NEXT_LAUNCHES, 0..) |sh, i| names[i] = sh.name;
-    break :blk names;
+fn launchNames(comptime table: []const TrunkLaunch) [table.len][]const u8 {
+    var names: [table.len][]const u8 = undefined;
+    for (table, 0..) |sh, i| names[i] = sh.name;
+    return names;
+}
+
+const flash_next_launch_names = launchNames(&FLASH_NEXT_LAUNCHES);
+
+/// Each decode launch of a Hy4-Flash layer, one linear a launch as `hy4_stq.apply` runs them: a sliding layer's q_a, q_b,
+/// gate and o (64 heads), a sparse layer's q_b, gate and o (32), the latent down and up, the shared expert's gate (its up
+/// is the same shape) and down, the dense layer 0's gate and down, the head.
+const HY4_LAUNCHES = [_]TrunkLaunch{
+    .{ .name = "q_a", .parts = &.{1024}, .in = 3072, .group = 64 },
+    .{ .name = "q_b", .parts = &.{16384}, .in = 1024, .group = 64 },
+    .{ .name = "gate", .parts = &.{16384}, .in = 3072, .group = 64 },
+    .{ .name = "o", .parts = &.{3072}, .in = 16384, .group = 64 },
+    .{ .name = "q_b_sparse", .parts = &.{8192}, .in = 1024, .group = 64 },
+    .{ .name = "gate_sparse", .parts = &.{8192}, .in = 3072, .group = 64 },
+    .{ .name = "o_sparse", .parts = &.{3072}, .in = 8192, .group = 64 },
+    .{ .name = "lat_down", .parts = &.{1536}, .in = 3072, .group = 64 },
+    .{ .name = "lat_up", .parts = &.{3072}, .in = 1536, .group = 64 },
+    .{ .name = "dense_gate", .parts = &.{13824}, .in = 3072, .group = 64 },
+    .{ .name = "dense_down", .parts = &.{3072}, .in = 13824, .group = 64 },
+    .{ .name = "head", .parts = &.{120832}, .in = 3072, .group = 64 },
 };
+
+const hy4_launch_names = launchNames(&HY4_LAUNCHES);
+
+/// `trunkLaunchStep`'s arms, by index: a bench of its steps lists them in this order and adds its own after.
+const trunk_launch_arms = [_][]const u8{ "affine8", "exact", "walk1", "floor", "unr2", "r32", "own" };
 
 pub const trunk_launches: report.Bench = .{
     .name = "shared.exl3_trunk_launches",
@@ -1990,9 +2261,27 @@ pub const trunk_launches: report.Bench = .{
         .{ .name = "k", .values = &.{ "4", "6" } },
         .{ .name = "rows", .values = &.{ "1", "2", "3", "4", "5", "8" } },
     },
-    .arms = &.{ "affine8", "exact", "walk1", "floor", "unr2", "r32", "own" },
+    .arms = &trunk_launch_arms,
     .ref = "affine8",
+    .opts = &.{.{ .name = "geom", .help = "kph:nsplit forced on the NAX arm at every shape (the tuned table by default)" }},
     .run = runTrunkLaunches,
+};
+
+pub const trunk_hy4: report.Bench = .{
+    .name = "shared.exl3_trunk_hy4",
+    .scope = .shared,
+    .what = "Hy4-Flash trellis trunk launches (K6 SPEC1, one linear a launch, exact rows) as `hy4_stq.apply` ran them (`hy4`: f32 rows cast to bf16, the launch, cast to f32) and runs them (`thru`: the rounding inside the launch), each also with the f32 rms norm after it (`hy4_norm`: weight cast and norm; `thru_norm`: the norm in the finish where the output fits one threadgroup), against the bare launch and a streaming floor, over distinct banks",
+    .unit = .us,
+    .steps = 64,
+    .axes = &.{
+        .{ .name = "shape", .values = &hy4_launch_names, .numeric = false },
+        .{ .name = "k", .values = &.{"6"} },
+        .{ .name = "rows", .values = &.{ "1", "2", "4", "8" } },
+    },
+    .arms = &(trunk_launch_arms ++ [_][]const u8{ "hy4", "thru", "hy4_norm", "thru_norm" }),
+    .ref = "exact",
+    .opts = &.{.{ .name = "geom", .help = "kph:nsplit forced on the NAX arm at every shape (the tuned table by default)" }},
+    .run = runTrunkHy4,
 };
 
 const TrunkLaunchCtx = struct {
@@ -2004,6 +2293,9 @@ const TrunkLaunchCtx = struct {
     a8_b: []const []mlx.mlx_array,
     rows: usize,
     n: usize,
+    /// The norm a Hy4 linear's rows take after it (`hy4_norm`, `thru_norm`): a bf16 weight of the output's width.
+    norm_w: mlx.mlx_array = .{ .ctx = null },
+    eps: mlx.mlx_array = .{ .ctx = null },
     arm: usize = 0,
 };
 
@@ -2063,7 +2355,7 @@ fn trunkLaunchStep(c: TrunkLaunchCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_ar
             // The served launch on the one-tile walk and the 64-bit reader (walk1), or with only one of them (unr2, r32).
             const p = c.shared[ci].p;
             const out: c_int = @intCast(totalOut(c.sh));
-            var g = project_rows.rowsGeometry(@intCast(c.sh.in), out, @intCast(c.rows), 1, .{ .exact = true });
+            var g = project_rows.rowsGeometry(@intCast(c.sh.in), out, @intCast(c.rows), 1, mlx.getShape(p.trellis)[3], .{ .exact = true });
             g.sw = false;
             if (c.arm != 4) g.unr = 1;
             if (c.arm != 5) g.r32 = false;
@@ -2080,6 +2372,56 @@ fn trunkLaunchStep(c: TrunkLaunchCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_ar
             ys[0] = try streamFloor(s, c.shared[ci].p.trellis, x, c.sh.in * totalOut(c.sh) * c.n / 128);
             return 1;
         },
+        7 => {
+            // `hy4_stq.apply`: the f32 rows rounded to bf16, the launch, its bf16 rows widened.
+            var xb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xb);
+            try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
+            const y = try root.linear.linearWith(s, xb, c.shared[ci].p, kernels.SPEC1_W15, .{ .rows = .{ .exact = true }, .decoded_billed = true });
+            defer _ = mlx.mlx_array_free(y);
+            ys[0] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&ys[0], y, .float32, s));
+            return 1;
+        },
+        8 => {
+            // The same chain with the rounding inside the launch (`thru_bf16`).
+            ys[0] = try root.linear.linearWith(s, x, c.shared[ci].p, kernels.SPEC1_W15, .{ .rows = .{ .exact = true, .thru_bf16 = true }, .decoded_billed = true });
+            return 1;
+        },
+        9 => {
+            // `hy4` and the f32 norm after it as `fwd.norm` ran it: the weight widened, then MLX's rms norm.
+            const n = try trunkLaunchStep(withArm(c, 7), s, i, x, ys);
+            const plain = ys[0];
+            defer _ = mlx.mlx_array_free(plain);
+            var w32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(w32);
+            try mlx.check(mlx.mlx_astype(&w32, c.norm_w, .float32, s));
+            var y = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_fast_rms_norm(&y, plain, w32, 1e-5, s));
+            ys[0] = y;
+            return n;
+        },
+        10 => {
+            // `fwd.linearNormed`: the finish and the norm in one dispatch where it fits, else `thru` then the norm.
+            const opts: root.linear.Opts = .{ .rows = .{ .exact = true, .thru_bf16 = true }, .decoded_billed = true };
+            var y: [1]mlx.mlx_array = undefined;
+            const out: c_int = @intCast(totalOut(c.sh));
+            const one: root.linear.Shared = .{ .p = c.shared[ci].p, .cols = .{ 0, out, 0, 0, 0 }, .count = 1 };
+            if (try root.linear.linearSharedNormed(s, x, one, kernels.SPEC1_W15, &y, opts, .{ .w = c.norm_w, .eps = c.eps, .cols = out })) {
+                ys[0] = y[0];
+                return 1;
+            }
+            const n = try trunkLaunchStep(withArm(c, 8), s, i, x, ys);
+            const plain = ys[0];
+            defer _ = mlx.mlx_array_free(plain);
+            var w32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(w32);
+            try mlx.check(mlx.mlx_astype(&w32, c.norm_w, .float32, s));
+            var r = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_fast_rms_norm(&r, plain, w32, 1e-5, s));
+            ys[0] = r;
+            return n;
+        },
         else => unreachable,
     }
 }
@@ -2088,6 +2430,17 @@ fn totalOut(sh: TrunkLaunch) usize {
     var t: usize = 0;
     for (sh.parts) |p| t += p;
     return t;
+}
+
+/// Arms whose rows enter as f32, as a Hy4 forward's do.
+fn f32Rows(arm: usize) bool {
+    return arm >= 7;
+}
+
+fn withArm(c: TrunkLaunchCtx, arm: usize) TrunkLaunchCtx {
+    var d = c;
+    d.arm = arm;
+    return d;
 }
 
 fn trunkLaunchChainNs(s: mlx.mlx_stream, x0: mlx.mlx_array, steps: usize, c: TrunkLaunchCtx) !u64 {
@@ -2109,7 +2462,7 @@ fn trunkLaunchChainNs(s: mlx.mlx_stream, x0: mlx.mlx_array, steps: usize, c: Tru
     return sw.read();
 }
 
-const TrunkLaunchSample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, c: TrunkLaunchCtx, steps: usize, link_ns: f64 };
+const TrunkLaunchSample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, x0f: mlx.mlx_array, c: TrunkLaunchCtx, steps: usize, link_ns: f64 };
 
 /// One rung's link cost, the median of seven link-only chains: a per-sample link chain on a contended box adds its own
 /// noise to every sample.
@@ -2123,7 +2476,7 @@ fn sampleTrunkLaunch(smp: TrunkLaunchSample, arm: usize) anyerror!f64 {
     var c = smp.c;
     c.arm = arm;
     kernels.setDecodeParams(kernels.SPEC1_W15);
-    const ns = try trunkLaunchChainNs(smp.s, smp.x0, smp.steps, c);
+    const ns = try trunkLaunchChainNs(smp.s, if (f32Rows(arm)) smp.x0f else smp.x0, smp.steps, c);
     return (@as(f64, @floatFromInt(ns)) - smp.link_ns) / @as(f64, @floatFromInt(smp.steps));
 }
 
@@ -2133,7 +2486,7 @@ fn trunkLaunchBytes(a: std.mem.Allocator, smp: TrunkLaunchSample, arm: usize) ![
     c.arm = arm;
     kernels.setDecodeParams(kernels.SPEC1_W15);
     var ys: [3]mlx.mlx_array = undefined;
-    const n = try trunkLaunchStep(c, smp.s, 0, smp.x0, &ys);
+    const n = try trunkLaunchStep(c, smp.s, 0, if (f32Rows(arm)) smp.x0f else smp.x0, &ys);
     defer for (ys[0..n]) |y| {
         _ = mlx.mlx_array_free(y);
     };
@@ -2150,12 +2503,29 @@ fn trunkLaunchBytes(a: std.mem.Allocator, smp: TrunkLaunchSample, arm: usize) ![
 }
 
 fn runTrunkLaunches(run: *report.Run) anyerror!void {
+    return runLaunchTable(run, &FLASH_NEXT_LAUNCHES);
+}
+
+fn runTrunkHy4(run: *report.Run) anyerror!void {
+    return runLaunchTable(run, &HY4_LAUNCHES);
+}
+
+fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
+    if (run.opt("geom")) |v| {
+        const g = try parseNaxGeomOpt(v);
+        for (table) |sh| {
+            if (!listed(run.axis("shape"), sh.name)) continue;
+            try validateNaxGeomForIn(sh.in, g.kph, g.nsplit);
+        }
+        project_rows.nax_geom_force = .{ .kph = g.kph, .nsplit = g.nsplit };
+    }
+    defer project_rows.nax_geom_force = null;
     var prng = std.Random.DefaultPrng.init(0x51);
     const rnd = prng.random();
     try kernels.SPEC1_W15.requireTable();
-    for (FLASH_NEXT_LAUNCHES) |sh| {
+    for (table) |sh| {
         if (!listed(run.axis("shape"), sh.name)) continue;
         for (run.axis("k")) |k_text| {
             const n: u32 = if (std.mem.eql(u8, k_text, "4")) 64 else if (std.mem.eql(u8, k_text, "6")) 96 else return error.BadK;
@@ -2230,27 +2600,566 @@ fn runTrunkLaunches(run: *report.Run) anyerror!void {
                 for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) - 0.5)) >> 16);
                 const x0 = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ @intCast(rows), @intCast(sh.in) }, 2, .bfloat16);
                 defer _ = mlx.mlx_array_free(x0);
-                const ctx: TrunkLaunchCtx = .{ .sh = sh, .copies = copies, .shared = shared, .a8_w = a8_w, .a8_s = a8_s, .a8_b = a8_b, .rows = rows, .n = n };
+                var x0f = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x0f);
+                try mlx.check(mlx.mlx_astype(&x0f, x0, .float32, s));
+                try mlx.check(mlx.mlx_array_eval(x0f));
+                const nw = try a.alloc(u16, out);
+                for (nw) |*v| v.* = @truncate(@as(u32, @bitCast(0.5 + rnd.float(f32))) >> 16);
+                const norm_w = mlx.mlx_array_new_data(nw.ptr, &[_]c_int{@intCast(out)}, 1, .bfloat16);
+                defer _ = mlx.mlx_array_free(norm_w);
+                const eps_v = [_]f32{1e-5};
+                const eps = mlx.mlx_array_new_data(&eps_v, &[_]c_int{1}, 1, .float32);
+                defer _ = mlx.mlx_array_free(eps);
+                const ctx: TrunkLaunchCtx = .{ .sh = sh, .copies = copies, .shared = shared, .a8_w = a8_w, .a8_s = a8_s, .a8_b = a8_b, .rows = rows, .n = n, .norm_w = norm_w, .eps = eps };
                 const steps = run.steps(64);
                 // The served chain first, so the link floor is timed on clocks the arms run at, not after the bank fill.
                 var warm = ctx;
                 warm.arm = 1;
                 kernels.setDecodeParams(kernels.SPEC1_W15);
                 _ = try trunkLaunchChainNs(s, x0, steps, warm);
-                const smp = TrunkLaunchSample{ .s = s, .x0 = x0, .c = ctx, .steps = steps, .link_ns = try trunkLaunchLinkNs(s, x0, steps) };
+                const smp = TrunkLaunchSample{ .s = s, .x0 = x0, .x0f = x0f, .c = ctx, .steps = steps, .link_ns = try trunkLaunchLinkNs(s, x0, steps) };
                 if (run.hasArm("exact")) {
                     const want = try trunkLaunchBytes(a, smp, 1);
-                    for ([_][]const u8{ "walk1", "unr2", "r32", "own" }, [_]usize{ 2, 4, 5, 6 }) |name, arm| {
+                    for ([_][]const u8{ "walk1", "unr2", "r32", "own", "hy4", "thru" }, [_]usize{ 2, 4, 5, 6, 7, 8 }) |name, arm| {
                         if (run.hasArm(name) and !std.mem.eql(u32, want, try trunkLaunchBytes(a, smp, arm)))
                             run.invalid("a walk arm wrote other bytes than the served launch");
                     }
                 }
+                if (run.hasArm("hy4_norm") and run.hasArm("thru_norm") and !std.mem.eql(u32, try trunkLaunchBytes(a, smp, 9), try trunkLaunchBytes(a, smp, 10)))
+                    run.invalid("the normed arms wrote other bytes");
                 const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] K{s} rows {d}", .{ sh.name, out, sh.in, k_text, rows });
                 try run.interleave(label, smp, sampleTrunkLaunch);
                 if (!run.hasArm("exact")) continue;
                 const bytes: f64 = @floatFromInt(sh.in * out * n / 128);
                 try run.metric("exact", "MB", "MB", bytes / 1e6);
                 try run.metric("exact", "GB/s", "GB/s", bench.gbps(bytes, run.lastMedianNs("exact") / 1e3));
+            }
+        }
+    }
+}
+
+pub const dense_i8_prefill: report.Bench = .{
+    .name = "shared.exl3_dense_i8_prefill",
+    .scope = .shared,
+    .what = "dense prefill linear (prepare + inner + finish): f16 decoded+matmul, f16 NAX, and zero-middleman int8 NAX",
+    .unit = .us,
+    .steps = 4,
+    .axes = &.{
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "256", "512", "1024", "2048", "4096", "8192" } },
+    },
+    .arms = &.{ "decoded_mm", "f16_nax", "i8_nax" },
+    .ref = "decoded_mm",
+    .run = runDenseI8Prefill,
+};
+
+const DenseI8Shape = struct { name: []const u8, in: c_int, out: c_int, n: u32 };
+const DENSE_I8_SHAPES = [_]DenseI8Shape{
+    .{ .name = "dsv41_wo_b", .in = 8192, .out = 5120, .n = 96 },
+    .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768, .n = 96 },
+    .{ .name = "dsv41_shared", .in = 5120, .out = 2304, .n = 96 },
+    .{ .name = "qwen_qkv", .in = 2560, .out = 10240, .n = 96 },
+    .{ .name = "hy4_ffn", .in = 2560, .out = 640, .n = 96 },
+};
+
+const DenseI8Ctx = struct {
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    tab: kernels.WindowTable,
+    calls: usize,
+};
+
+fn denseI8Call(c: DenseI8Ctx, arm: usize) !mlx.mlx_array {
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    if (arm <= 1) {
+        const prep = try kernels.prepareIndexed(c.s, c.x, c.suh, c.slots);
+        defer _ = mlx.mlx_array_free(prep);
+        const inner = if (arm == 0)
+            try root.trunk_gemm.innerDense(c.s, prep, c.trellis)
+        else
+            try kernels.innerGemmSortedTable(c.s, prep, c.trellis, c.slots, 32, true, c.tab);
+        defer _ = mlx.mlx_array_free(inner);
+        return kernels.finishIndexedAs(c.s, inner, c.svh, c.slots, .bfloat16);
+    }
+    var prep = try kernels.prepareIndexedI8(c.s, c.x, c.suh, c.slots);
+    defer prep.deinit();
+    const inner = try kernels.innerDenseNaxI8(c.s, prep, c.trellis);
+    defer _ = mlx.mlx_array_free(inner);
+    return kernels.finishIndexedAs(c.s, inner, c.svh, c.slots, .bfloat16);
+}
+
+fn sampleDenseI8(c: DenseI8Ctx, arm: usize) anyerror!f64 {
+    const outs = try std.heap.page_allocator.alloc(mlx.mlx_array, c.calls);
+    defer std.heap.page_allocator.free(outs);
+    var made: usize = 0;
+    defer for (outs[0..made]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (outs) |*o| {
+        o.* = try denseI8Call(c, arm);
+        made += 1;
+        _ = mlx.mlx_vector_array_append_value(vec, o.*);
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sw = io_util.Stopwatch.init(io);
+    try mlx.check(mlx.mlx_eval(vec));
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.calls));
+}
+
+fn checkDenseI8Parity(run: *report.Run, c: DenseI8Ctx) !void {
+    const ref_arr = try denseI8Call(c, 1);
+    defer _ = mlx.mlx_array_free(ref_arr);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref_arr, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    const n_el = mlx.mlx_array_size(ref_f);
+    const rp = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..n_el];
+    for ([_]usize{2}) |arm| {
+        if (!run.hasArm(dense_i8_prefill.arms[arm])) continue;
+        const got = try denseI8Call(c, arm);
+        defer _ = mlx.mlx_array_free(got);
+        var gf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gf);
+        try mlx.check(mlx.mlx_astype(&gf, got, .float32, c.s));
+        try mlx.check(mlx.mlx_array_eval(gf));
+        const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..n_el];
+        var se: f64 = 0;
+        var sr: f64 = 0;
+        for (rp, gp) |rv, gv| {
+            const d = @as(f64, gv) - @as(f64, rv);
+            se += d * d;
+            sr += @as(f64, rv) * @as(f64, rv);
+        }
+        if (!(@sqrt(se / @max(sr, 1e-12)) < 0.02)) run.invalid("dense i8 variant exceeded 2% rel_rmse");
+    }
+}
+
+fn runDenseI8Prefill(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    try kernels.SPEC1_W15.requireTable();
+    var prng = std.Random.DefaultPrng.init(0x1818);
+    const rnd = prng.random();
+    for (DENSE_I8_SHAPES) |sh| {
+        if (!listed(run.axis("shape"), sh.name)) continue;
+        const trellis = try randomTrellis(rnd, 1, sh.in, sh.out, sh.n);
+        defer _ = mlx.mlx_array_free(trellis);
+        const suh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.in));
+        defer std.heap.page_allocator.free(suh_h);
+        @memset(suh_h, exl3.f32ToF16Bits(1.0));
+        const svh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.out));
+        defer std.heap.page_allocator.free(svh_h);
+        @memset(svh_h, exl3.f32ToF16Bits(1.0));
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, sh.in }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ 1, sh.out }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+        for (run.axis("rows")) |rows_text| {
+            const rows = try std.fmt.parseInt(c_int, rows_text, 10);
+            const xs = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(sh.in)));
+            defer std.heap.page_allocator.free(xs);
+            for (xs) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 0.5)) >> 16);
+            const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, sh.in }, 2, .bfloat16);
+            defer _ = mlx.mlx_array_free(x);
+            const inputs = try root.linear.gemmInputs(1, @intCast(rows), 32);
+            const ctx: DenseI8Ctx = .{ .s = s, .x = x, .trellis = trellis, .suh = suh, .svh = svh, .slots = inputs.slots, .tab = inputs.tab, .calls = run.steps(4) };
+            try checkDenseI8Parity(run, ctx);
+            const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] M={d}", .{ sh.name, sh.out, sh.in, rows });
+            try run.interleave(label, ctx, sampleDenseI8);
+        }
+    }
+}
+
+pub const moe_i8_prefill: report.Bench = .{
+    .name = "shared.exl3_moe_i8_prefill",
+    .scope = .shared,
+    .what = "sorted MoE prefill linear (prepare + inner + finish): f16 NAX vs zero-middleman int8 NAX",
+    .unit = .us,
+    .steps = 4,
+    .axes = &.{
+        .{ .name = "shape", .values = &.{ "dsv41_gate_up", "dsv41_down", "qwen_gate_up", "qwen_down" }, .numeric = false },
+        .{ .name = "slots", .values = &.{ "1024", "4096", "8192", "16384", "32768" } },
+    },
+    .arms = &.{ "f16_nax", "i8_nax" },
+    .ref = "f16_nax",
+    .run = runMoeI8Prefill,
+};
+
+const MoeI8Shape = struct { name: []const u8, experts: c_int, in: c_int, out: c_int, n: u32, dec: exl3.Decode };
+const MOE_I8_SHAPES = [_]MoeI8Shape{
+    .{ .name = "dsv41_gate_up", .experts = 384, .in = 5120, .out = 2304, .n = 56, .dec = .{ .codebook = .pair1, .window = .w16 } },
+    .{ .name = "dsv41_down", .experts = 384, .in = 2304, .out = 5120, .n = 56, .dec = .{ .codebook = .pair1, .window = .w16 } },
+    .{ .name = "qwen_gate_up", .experts = 512, .in = 2560, .out = 1024, .n = 80, .dec = kernels.SPEC1_W15 },
+    .{ .name = "qwen_down", .experts = 512, .in = 1024, .out = 2560, .n = 80, .dec = kernels.SPEC1_W15 },
+};
+
+const MoeI8Ctx = struct {
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    tab_f16: kernels.WindowTable,
+    tab_i8: kernels.WindowTable,
+    dec: exl3.Decode,
+    calls: usize,
+};
+
+fn moeI8Call(c: MoeI8Ctx, arm: usize) !mlx.mlx_array {
+    kernels.setDecodeParams(c.dec);
+    if (arm == 0) {
+        const prep = try kernels.prepareIndexed(c.s, c.x, c.suh, c.eids);
+        defer _ = mlx.mlx_array_free(prep);
+        const inner = try kernels.innerGemmSortedTable(c.s, prep, c.trellis, c.eids, 32, true, c.tab_f16);
+        defer _ = mlx.mlx_array_free(inner);
+        return kernels.finishIndexedAs(c.s, inner, c.svh, c.eids, .bfloat16);
+    }
+    var prep = try kernels.prepareIndexedI8(c.s, c.x, c.suh, c.eids);
+    defer prep.deinit();
+    const inner = try kernels.innerGemmSortedTableOrderedI8(c.s, prep, c.trellis, c.eids, kernels.GEMM_I8_WINDOW_MAX_ROWS, true, c.tab_i8, .pack);
+    defer _ = mlx.mlx_array_free(inner);
+    return kernels.finishIndexedAs(c.s, inner, c.svh, c.eids, .bfloat16);
+}
+
+fn sampleMoeI8(c: MoeI8Ctx, arm: usize) anyerror!f64 {
+    const outs = try std.heap.page_allocator.alloc(mlx.mlx_array, c.calls);
+    defer std.heap.page_allocator.free(outs);
+    var made: usize = 0;
+    defer for (outs[0..made]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (outs) |*o| {
+        o.* = try moeI8Call(c, arm);
+        made += 1;
+        _ = mlx.mlx_vector_array_append_value(vec, o.*);
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sw = io_util.Stopwatch.init(io);
+    try mlx.check(mlx.mlx_eval(vec));
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.calls));
+}
+
+fn checkMoeI8Parity(run: *report.Run, c: MoeI8Ctx) !void {
+    if (!run.hasArm(moe_i8_prefill.arms[1])) return;
+    const ref_arr = try moeI8Call(c, 0);
+    defer _ = mlx.mlx_array_free(ref_arr);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref_arr, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    const n_el = mlx.mlx_array_size(ref_f);
+    const rp = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..n_el];
+    const got = try moeI8Call(c, 1);
+    defer _ = mlx.mlx_array_free(got);
+    var gf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gf);
+    try mlx.check(mlx.mlx_astype(&gf, got, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(gf));
+    const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..n_el];
+    var se: f64 = 0;
+    var sr: f64 = 0;
+    for (rp, gp) |rv, gv| {
+        if (!std.math.isFinite(gv)) {
+            run.invalid("moe i8 variant produced non-finite output");
+            return;
+        }
+        const d = @as(f64, gv) - @as(f64, rv);
+        se += d * d;
+        sr += @as(f64, rv) * @as(f64, rv);
+    }
+    if (!(@sqrt(se / @max(sr, 1e-12)) < 0.02)) run.invalid("moe i8 variant exceeded 2% rel_rmse");
+}
+
+fn runMoeI8Prefill(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    var prng = std.Random.DefaultPrng.init(0x2020);
+    const rnd = prng.random();
+    for (MOE_I8_SHAPES) |sh| {
+        if (!listed(run.axis("shape"), sh.name)) continue;
+        try sh.dec.requireTable();
+        const trellis = try randomTrellis(rnd, sh.experts, sh.in, sh.out, sh.n);
+        defer _ = mlx.mlx_array_free(trellis);
+        const suh_h = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(sh.experts)) * @as(usize, @intCast(sh.in)));
+        defer std.heap.page_allocator.free(suh_h);
+        @memset(suh_h, exl3.f32ToF16Bits(1.0));
+        const svh_h = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(sh.experts)) * @as(usize, @intCast(sh.out)));
+        defer std.heap.page_allocator.free(svh_h);
+        @memset(svh_h, exl3.f32ToF16Bits(1.0));
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ sh.experts, sh.in }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ sh.experts, sh.out }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+        for (run.axis("slots")) |slots_text| {
+            const nslots = try std.fmt.parseInt(c_int, slots_text, 10);
+            const ids = try std.heap.page_allocator.alloc(u32, @intCast(nslots));
+            defer std.heap.page_allocator.free(ids);
+            for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(sh.experts));
+            std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+            const eids = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{nslots}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(eids);
+            const tab_f16 = try kernels.gemmWindowTable(s, eids, nslots, 32, true);
+            defer _ = mlx.mlx_array_free(tab_f16.starts);
+            defer _ = mlx.mlx_array_free(tab_f16.nlives);
+            const tab_i8 = try kernels.gemmWindowTable(s, eids, nslots, kernels.GEMM_I8_WINDOW_MAX_ROWS, true);
+            defer _ = mlx.mlx_array_free(tab_i8.starts);
+            defer _ = mlx.mlx_array_free(tab_i8.nlives);
+            const xs = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(nslots)) * @as(usize, @intCast(sh.in)));
+            defer std.heap.page_allocator.free(xs);
+            for (xs) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 0.5)) >> 16);
+            const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ nslots, sh.in }, 2, .bfloat16);
+            defer _ = mlx.mlx_array_free(x);
+            const ctx: MoeI8Ctx = .{ .s = s, .x = x, .trellis = trellis, .suh = suh, .svh = svh, .eids = eids, .tab_f16 = tab_f16, .tab_i8 = tab_i8, .dec = sh.dec, .calls = run.steps(4) };
+            try checkMoeI8Parity(run, ctx);
+            const label = try std.fmt.allocPrint(run.a, "{s} n{d} slots={d}", .{ sh.name, sh.n, nslots });
+            try run.interleave(label, ctx, sampleMoeI8);
+        }
+    }
+}
+
+pub const exl3_row32_i8_bench: report.Bench = .{
+    .name = "shared.exl3_row32_i8_bench",
+    .scope = .shared,
+    .what = "row-16..32 dense STQ projection: 2xM=16 BF16 vs 1xM=32 BF16 (fused & pre-prep) vs 3-pass i8 vs fused 1-pass i8 vs L2-prequant fused-epilogue row32 i8",
+    .unit = .us,
+    .steps = 10,
+    .axes = &.{
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn", "lm_head_qwen", "lm_head_dsv41" }, .numeric = false },
+        .{ .name = "rate", .values = &.{ "n24", "n32", "n36", "n40", "n48", "n56", "n64" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "16", "20", "24", "32" } },
+    },
+    .arms = &.{ "bf16_2x16", "bf16_1x32", "bf16_pq32", "i8_3pass", "i8_1pass", "i8_row32" },
+    .ref = "bf16_2x16",
+    .run = runRow32I8Bench,
+};
+
+const Row32Shape = struct { name: []const u8, in: c_int, out: c_int };
+const ROW32_SHAPES = [_]Row32Shape{
+    .{ .name = "dsv41_wo_b", .in = 8192, .out = 5120 },
+    .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768 },
+    .{ .name = "dsv41_shared", .in = 5120, .out = 2304 },
+    .{ .name = "qwen_qkv", .in = 2560, .out = 10240 },
+    .{ .name = "hy4_ffn", .in = 2560, .out = 640 },
+    .{ .name = "lm_head_qwen", .in = 2560, .out = 151936 },
+    .{ .name = "lm_head_dsv41", .in = 5120, .out = 129280 },
+};
+
+const Row32Rate = struct { name: []const u8, n: u32 };
+const ROW32_RATES = [_]Row32Rate{
+    .{ .name = "n24", .n = 24 },
+    .{ .name = "n32", .n = 32 },
+    .{ .name = "n36", .n = 36 },
+    .{ .name = "n40", .n = 40 },
+    .{ .name = "n48", .n = 48 },
+    .{ .name = "n56", .n = 56 },
+    .{ .name = "n64", .n = 64 },
+};
+
+const Row32I8Ctx = struct {
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    x0: mlx.mlx_array,
+    x1: ?mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    rows: c_int,
+    calls: usize,
+};
+
+fn row32Call(c: Row32I8Ctx, arm: usize) !mlx.mlx_array {
+    kernels.setDecodeParams(kernels.SPEC1_W15);
+    return switch (arm) {
+        0 => {
+            const mode: project_rows.Mode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+            const y0 = try project_rows.projectRows(c.s, c.x0, c.trellis, c.suh, c.svh, mode);
+            if (c.x1) |x1| {
+                defer _ = mlx.mlx_array_free(y0);
+                const y1 = try project_rows.projectRows(c.s, x1, c.trellis, c.suh, c.svh, mode);
+                defer _ = mlx.mlx_array_free(y1);
+                var parts = [_]mlx.mlx_array{ y0, y1 };
+                const v = mlx.mlx_vector_array_new_data(&parts, parts.len);
+                defer _ = mlx.mlx_vector_array_free(v);
+                var y = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_concatenate_axis(&y, v, 0, c.s));
+                return y;
+            }
+            return y0;
+        },
+        1 => project_rows.projectRowsNax32(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        2 => project_rows.projectRowsNax32Prepared(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        3 => {
+            var prep = try kernels.prepareIndexedI8(c.s, c.x, c.suh, c.slots);
+            defer prep.deinit();
+            const inner = try kernels.innerDenseNaxI8(c.s, prep, c.trellis);
+            defer _ = mlx.mlx_array_free(inner);
+            return kernels.finishIndexedAs(c.s, inner, c.svh, c.slots, .bfloat16);
+        },
+        4 => project_rows.projectRowsI8SinglePass(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        5 => project_rows.projectRowsI8(c.s, c.x, c.trellis, c.suh, c.svh, null),
+        else => unreachable,
+    };
+}
+
+fn sampleRow32I8(c: Row32I8Ctx, arm: usize) anyerror!f64 {
+    const cap = c.calls * 2;
+    const outs = try std.heap.page_allocator.alloc(mlx.mlx_array, cap);
+    defer std.heap.page_allocator.free(outs);
+    var made: usize = 0;
+    defer for (outs[0..made]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    if (arm == 0 and c.x1 != null) {
+        // Time pure 2xM=16 projectRows without concat overhead so the baseline is strictly conservative.
+        kernels.setDecodeParams(kernels.SPEC1_W15);
+        const mode: project_rows.Mode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+        for (0..c.calls) |_| {
+            const y0 = try project_rows.projectRows(c.s, c.x0, c.trellis, c.suh, c.svh, mode);
+            outs[made] = y0;
+            made += 1;
+            _ = mlx.mlx_vector_array_append_value(vec, y0);
+            const y1 = try project_rows.projectRows(c.s, c.x1.?, c.trellis, c.suh, c.svh, mode);
+            outs[made] = y1;
+            made += 1;
+            _ = mlx.mlx_vector_array_append_value(vec, y1);
+        }
+    } else {
+        for (0..c.calls) |_| {
+            const o = try row32Call(c, arm);
+            outs[made] = o;
+            made += 1;
+            _ = mlx.mlx_vector_array_append_value(vec, o);
+        }
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sw = io_util.Stopwatch.init(io);
+    try mlx.check(mlx.mlx_eval(vec));
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.calls));
+}
+
+fn checkRow32Parity(run: *report.Run, c: Row32I8Ctx) !void {
+    const ref_arr = try row32Call(c, 0);
+    defer _ = mlx.mlx_array_free(ref_arr);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref_arr, .float32, c.s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    const n_el = mlx.mlx_array_size(ref_f);
+    const rp = (mlx.mlx_array_data_float32(ref_f) orelse return error.Unreadable)[0..n_el];
+    for (1..exl3_row32_i8_bench.arms.len) |arm| {
+        if (!run.hasArm(exl3_row32_i8_bench.arms[arm])) continue;
+        const got = try row32Call(c, arm);
+        defer _ = mlx.mlx_array_free(got);
+        var gf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gf);
+        try mlx.check(mlx.mlx_astype(&gf, got, .float32, c.s));
+        try mlx.check(mlx.mlx_array_eval(gf));
+        const gp = (mlx.mlx_array_data_float32(gf) orelse return error.Unreadable)[0..n_el];
+        var se: f64 = 0;
+        var sr: f64 = 0;
+        for (rp, gp) |rv, gv| {
+            if (!std.math.isFinite(gv)) {
+                run.invalid("row32 arm produced non-finite output");
+                return;
+            }
+            const d = @as(f64, gv) - @as(f64, rv);
+            se += d * d;
+            sr += @as(f64, rv) * @as(f64, rv);
+        }
+        const tol: f64 = if (arm <= 2) 0.005 else 0.02;
+        if (!(@sqrt(se / @max(sr, 1e-12)) < tol)) run.invalid("row32 arm exceeded parity tolerance");
+    }
+}
+
+fn runRow32I8Bench(run: *report.Run) anyerror!void {
+    const s = mlx.gpuStream();
+    defer kernels.setDecodeParams(.mul1);
+    try kernels.SPEC1_W15.requireTable();
+    var prng = std.Random.DefaultPrng.init(0x3208_7711);
+    const rnd = prng.random();
+    for (ROW32_SHAPES) |sh| {
+        if (!listed(run.axis("shape"), sh.name)) continue;
+        const suh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.in));
+        defer std.heap.page_allocator.free(suh_h);
+        @memset(suh_h, exl3.f32ToF16Bits(1.0));
+        const svh_h = try std.heap.page_allocator.alloc(u16, @intCast(sh.out));
+        defer std.heap.page_allocator.free(svh_h);
+        @memset(svh_h, exl3.f32ToF16Bits(1.0));
+        const suh = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, sh.in }, 2, .float16);
+        defer _ = mlx.mlx_array_free(suh);
+        const svh = mlx.mlx_array_new_data(svh_h.ptr, &[_]c_int{ 1, sh.out }, 2, .float16);
+        defer _ = mlx.mlx_array_free(svh);
+        for (ROW32_RATES) |rt| {
+            if (!listed(run.axis("rate"), rt.name)) continue;
+            const trellis = try randomTrellis(rnd, 1, sh.in, sh.out, rt.n);
+            defer _ = mlx.mlx_array_free(trellis);
+            for (run.axis("rows")) |rows_text| {
+                const rows = try std.fmt.parseInt(c_int, rows_text, 10);
+                const xs = try std.heap.page_allocator.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(sh.in)));
+                defer std.heap.page_allocator.free(xs);
+                for (xs) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 0.5)) >> 16);
+                const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, sh.in }, 2, .bfloat16);
+                defer _ = mlx.mlx_array_free(x);
+                var x0 = mlx.mlx_array_new();
+                var x0_owned = false;
+                defer if (x0_owned) {
+                    _ = mlx.mlx_array_free(x0);
+                };
+                var x1: ?mlx.mlx_array = null;
+                defer if (x1) |a| {
+                    _ = mlx.mlx_array_free(a);
+                };
+                if (rows > project_rows.ROWS_NAX_BF16_MAX) {
+                    try mlx.check(mlx.mlx_slice(&x0, x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ project_rows.ROWS_NAX_BF16_MAX, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                    x0_owned = true;
+                    try mlx.check(mlx.mlx_array_eval(x0));
+                    var h1 = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&h1, x, &[_]c_int{ project_rows.ROWS_NAX_BF16_MAX, 0 }, 2, &[_]c_int{ rows, sh.in }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                    x1 = h1;
+                    try mlx.check(mlx.mlx_array_eval(h1));
+                } else {
+                    x0 = x;
+                }
+                const inputs = try root.linear.gemmInputs(1, @intCast(rows), 32);
+                const ctx: Row32I8Ctx = .{
+                    .s = s,
+                    .x = x,
+                    .x0 = x0,
+                    .x1 = x1,
+                    .trellis = trellis,
+                    .suh = suh,
+                    .svh = svh,
+                    .slots = inputs.slots,
+                    .rows = rows,
+                    .calls = run.steps(10),
+                };
+                try checkRow32Parity(run, ctx);
+                const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] {s} M={d}", .{ sh.name, sh.out, sh.in, rt.name, rows });
+                try run.interleave(label, ctx, sampleRow32I8);
+                const ops: f64 = 2.0 * @as(f64, @floatFromInt(rows)) * @as(f64, @floatFromInt(sh.in)) * @as(f64, @floatFromInt(sh.out));
+                const bytes: f64 = @as(f64, @floatFromInt(sh.in)) * @as(f64, @floatFromInt(sh.out)) * @as(f64, @floatFromInt(rt.n)) / 128.0;
+                if (run.hasArm("i8_row32")) {
+                    const ns = run.lastMedianNs("i8_row32");
+                    if (ns > 0) {
+                        try run.metric("i8_row32", "TOPS", "TOPS", ops / (ns * 1e3));
+                        try run.metric("i8_row32", "GB/s", "GB/s", bench.gbps(bytes, ns / 1e3));
+                    }
+                }
             }
         }
     }

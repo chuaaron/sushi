@@ -8,11 +8,15 @@
 //! test needs only its config.
 const std = @import("std");
 const arch_handle = @import("handle.zig");
+const arch_prefix = @import("prefix.zig");
+const cooler_side = @import("../cooler_side.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
+const arch_state = @import("arch_state.zig");
 const pc = @import("../prefix_cache.zig");
+const kv_disk_cache = @import("../kv_disk_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
 const model_handle = @import("../model_handle.zig");
 const trunk = @import("../trunk.zig");
@@ -29,33 +33,12 @@ const ForwardCtx = model_handle.ForwardCtx;
 const ModelConfig = model.ModelConfig;
 
 /// The request state a slot owns beside its KV cache (`arch_state.SlotRequest`).
-pub const NativeRequest = @import("arch_state.zig").SlotRequest;
+pub const NativeRequest = arch_state.SlotRequest;
 
-pub const ThoughtPoint = enum {
-    off,
-    always,
-    /// Only a request that runs the arch's MTP head.
-    with_mtp,
-};
+pub const ThoughtPoint = @import("../scheduler/slot.zig").ThoughtPoint;
 
 /// Per-config facts the scheduler reads on every tick, so a slot holds them from admission (`Slot.facts`).
-pub const Facts = struct {
-    /// Batched rows pad to the attention layers' true kv length, and the pad-waste cap sorts by it.
-    long_ctx: bool = false,
-    /// With an SSD tier behind the cache, a request lists at most `SSM_RESIDENT_MAX` checkpoints.
-    caps_ssm_checkpoints: bool = false,
-    thought_point: ThoughtPoint = .off,
-    /// Admission bills the request's recurrent checkpoints, and fewer where they do not fit.
-    bills_checkpoints: bool = false,
-    /// A write-through prefill moves each checkpoint to SSD and drops its RAM copy.
-    releases_checkpoints: bool = false,
-    /// A restore point is a full copy of the state, so it goes to SSD however short the new span.
-    always_write_through: bool = false,
-    /// The rows one batched forward carries, when the arch bounds it (`rowCap`).
-    row_cap: ?usize = null,
-    /// A batched group's forward pads every slot to the longest (`padsBatch`).
-    pads_batch: bool = true,
-};
+pub const Facts = @import("../scheduler/slot.zig").Facts;
 
 pub const TickClass = @import("../sched_policy.zig").TickClass;
 
@@ -69,15 +52,7 @@ pub const BatchArm = struct {
 };
 
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
-pub const RestoreTarget = struct {
-    rec: pc.Recurrent,
-    /// The restore carries the assistant context.
-    takes_dflash: bool = false,
-    /// The restore carries the MTP head's history.
-    takes_mtp: bool = false,
-    /// The restore log line's prefix.
-    log_tag: []const u8 = "[prefix]",
-};
+pub const RestoreTarget = @import("../scheduler/prefill_driver.zig").RestoreTarget;
 
 /// What a loaded model's cold-load bill needs from the loader.
 pub const ColdLoad = struct {
@@ -89,14 +64,11 @@ pub const ColdLoad = struct {
     mtp_on: bool,
     no_drafter: bool,
     drafter_dir: []const u8,
+    load_serving_bill: ?@import("../scheduler/services.zig").LoadServingBillFn = null,
 };
 
 /// The committed MTP head of an arch whose head rides the trunk's own cache.
-pub const HeadParts = struct {
-    entry: ?*const trunk.SSMCacheEntry = null,
-    pos_base: c_int = 0,
-    marks: []const trunk.QsaHeadMark = &.{},
-};
+pub const HeadParts = @import("../scheduler/prefix_ops.zig").HeadParts;
 
 fn S(comptime t: Tag) type {
     return registry.Mod(t).sched;
@@ -129,28 +101,159 @@ pub fn facts(config: *const ModelConfig) Facts {
     return f;
 }
 
-/// Does this config decode concurrent slots as one batch?
-pub fn batches(config: *const ModelConfig) bool {
-    const tag = tagOfConfig(config) orelse return false;
-    return switch (tag) {
-        inline else => |t| if (comptime has(t, "batches")) S(t).batches(config) else false,
+/// What one forward of a Sushi Cooler load carries: its rows, and at one, why.
+pub const CoolerRows = struct {
+    rows: usize,
+    /// Why the load serves one row; null when it serves more.
+    why: ?[]const u8 = null,
+    /// What serving more rows costs or changes, for the load line; null when nothing.
+    note: ?[]const u8 = null,
+};
+
+/// An arch-explicit decode row cap below the hardware joined-row ceiling (`hwJoinedRowsMax`), with the reason.
+pub const RowCapOverride = struct {
+    rows: usize,
+    why: []const u8,
+};
+
+/// Hardware ceiling on joined decode rows:
+/// 32 with matrix units (NAX), 8 without (SIMD).
+pub fn hwJoinedRowsMax() usize {
+    return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+}
+
+/// Maximum joined decode rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
+/// requires at least `2 * top_k` slots so >= 2 concurrent rows fit in one cache working set without intra-tick
+/// eviction, capped at `min(hw_max, slots / top_k)`. Tighter caches (`slots < 2 * top_k` or unset) stay exclusive (1 row).
+pub fn streamedRowsCap(experts: usize, top_k: usize, slots: usize, hw_max: usize) usize {
+    if (experts == 0 or top_k == 0 or hw_max <= 1) return 1;
+    const by_slots = slots / top_k;
+    if (by_slots < 2) return 1;
+    return @min(hw_max, by_slots);
+}
+
+/// Inputs to `joinedCoolerRows`: the single row-width & streamed-cap policy for Cooler loads that join decode rows.
+pub const JoinedRowsSpec = struct {
+    expert_resident: bool,
+    experts: usize,
+    top_k: usize,
+    cache_slots: usize,
+    on_engine: bool,
+    width_exact: bool = true,
+    width_exact_why: []const u8 = "",
+    override: ?RowCapOverride = null,
+    resident_note: ?[]const u8 = null,
+    streamed_note: ?[]const u8 = null,
+    streamed_why: []const u8,
+    mlx_why: []const u8,
+};
+
+/// Shared row-width & streamed-cap policy for Cooler loads that join concurrent decode rows.
+pub fn joinedCoolerRows(spec: JoinedRowsSpec) CoolerRows {
+    const hw_max = hwJoinedRowsMax();
+    const hw = if (spec.override) |ov| @min(hw_max, ov.rows) else hw_max;
+    const stream_cap = if (!spec.expert_resident)
+        streamedRowsCap(spec.experts, spec.top_k, spec.cache_slots, hw_max)
+    else
+        hw_max;
+    if (!spec.expert_resident and stream_cap <= 1) return .{ .rows = 1, .why = spec.streamed_why };
+    if (!spec.on_engine) return .{ .rows = 1, .why = spec.mlx_why };
+    if (!spec.width_exact) return .{ .rows = 1, .why = spec.width_exact_why };
+    if (hw <= 1) return .{ .rows = 1, .why = if (spec.override) |ov| ov.why else spec.mlx_why };
+    return .{
+        .rows = if (!spec.expert_resident) @min(stream_cap, hw) else hw,
+        .note = if (!spec.expert_resident) spec.streamed_note else spec.resident_note,
     };
 }
 
-/// The rows one batched forward carries for this config, when the arch bounds it below `MAX_BATCH_GROUP`.
-pub fn rowCap(config: *const ModelConfig) ?usize {
+/// An arch's explicit decode row-cap override below `hwJoinedRowsMax()`, if it declares one.
+pub fn rowCapOverride(config: *const ModelConfig) ?RowCapOverride {
     const tag = tagOfConfig(config) orelse return null;
     return switch (tag) {
-        inline else => |t| if (comptime has(t, "rowCap")) S(t).rowCap(config) else null,
+        inline else => |t| if (comptime has(t, "row_cap_override")) S(t).row_cap_override else null,
     };
 }
 
-/// The loaded model batches (the config's answer, and the layers it built).
+/// An arch's static/hardware decode row cap before a model is loaded, independent of runtime cache slots or residency.
+pub fn staticRowCap(config: *const ModelConfig) ?usize {
+    const tag = tagOfConfig(config) orelse return null;
+    const hw_max = hwJoinedRowsMax();
+    return switch (tag) {
+        inline else => |t| blk: {
+            var cap: usize = if (comptime has(t, "row_cap_override"))
+                @min(hw_max, S(t).row_cap_override.rows)
+            else if (comptime has(t, "coolerRows"))
+                hw_max
+            else
+                break :blk null;
+            if (comptime has(t, "max_concurrent_slots")) cap = @min(cap, S(t).max_concurrent_slots);
+            break :blk cap;
+        },
+    };
+}
+
+const no_cooler_rows = "its arch declares no Cooler rows";
+
+/// The rows of a Cooler load of `config`. An arch with Sushi Cooler declares them (a compile error otherwise,
+/// `arch/config.zig`); only an arch that is never a Cooler load takes the one-row default.
+pub fn coolerRows(config: *const ModelConfig) CoolerRows {
+    const tag = tagOfConfig(config) orelse return .{ .rows = 1, .why = no_cooler_rows };
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "coolerRows")) S(t).coolerRows(config) else .{ .rows = 1, .why = no_cooler_rows },
+    };
+}
+
+/// A load on Sushi Cooler batches when its arch batches and its Cooler rows are more than one; on MLX the arch answers.
+pub fn coolerBatches(on_engine: bool, rows: CoolerRows, arch_batches: bool) bool {
+    return arch_batches and (!on_engine or rows.rows > 1);
+}
+
+/// A load on Sushi Cooler carries at most its Cooler rows, under the arch's own cap; on MLX the arch's cap stands.
+pub fn coolerRowCap(on_engine: bool, rows: CoolerRows, arch_cap: ?usize) ?usize {
+    if (!on_engine) return arch_cap;
+    return @min(arch_cap orelse rows.rows, rows.rows);
+}
+
+/// The load line of a Cooler load's rows; null for a load on MLX.
+pub fn coolerRowsLine(buf: []u8, config: *const ModelConfig) ?[]const u8 {
+    return coolerRowsLineOf(buf, arch_handle.onEngine(null, config), coolerRows(config));
+}
+
+pub fn coolerRowsLineOf(buf: []u8, on_engine: bool, rows: CoolerRows) ?[]const u8 {
+    if (!on_engine) return null;
+    if (rows.rows > 1) return std.fmt.bufPrint(buf, "[cooler] one forward carries {d} rows{s}{s}", .{ rows.rows, if (rows.note != null) "; " else "", rows.note orelse "" }) catch null;
+    return std.fmt.bufPrint(buf, "[cooler] one forward carries one row: {s}", .{rows.why orelse no_cooler_rows}) catch null;
+}
+
+/// Does this config decode concurrent slots as one batch? A Cooler load answers through its Cooler rows.
+pub fn batches(config: *const ModelConfig) bool {
+    const tag = tagOfConfig(config) orelse return false;
+    const arch_batches = switch (tag) {
+        inline else => |t| if (comptime has(t, "batches")) S(t).batches(config) else false,
+    };
+    if (!arch_batches) return false;
+    return coolerBatches(arch_handle.onEngine(null, config), coolerRows(config), true);
+}
+
+/// The rows one batched forward carries for this config, when the arch bounds it below `MAX_BATCH_GROUP`; a Cooler
+/// load is bounded by its Cooler rows as well.
+pub fn rowCap(config: *const ModelConfig) ?usize {
+    const tag = tagOfConfig(config) orelse return null;
+    const cap = switch (tag) {
+        inline else => |t| if (comptime has(t, "rowCap")) S(t).rowCap(config) else null,
+    };
+    if (!arch_handle.onEngine(null, config)) return cap;
+    return coolerRowCap(true, coolerRows(config), cap);
+}
+
+/// The loaded model batches (the config's answer, and the layers it built); a Cooler load through its Cooler rows.
 pub fn modelBatches(xfm: *const Trunk) bool {
     const tag = tagOfModel(xfm) orelse return false;
-    return switch (tag) {
+    const arch_batches = switch (tag) {
         inline else => |t| if (comptime has(t, "modelBatches")) S(t).modelBatches(xfm) else false,
     };
+    if (!arch_batches) return false;
+    return coolerBatches(arch_handle.onEngine(null, &xfm.config), coolerRows(&xfm.config), true);
 }
 
 /// Whether the slot whose context this is can merge into this tick's batch; one that cannot yet decodes serially.
@@ -200,6 +303,41 @@ pub fn batchedForward(
     };
 }
 
+/// A joined tick's draws on a load whose arch plans its samples: each row through its own request's planned root.
+/// True when the arch drew every row; false leaves the tick to `sampler.sampleRows`.
+pub fn sampleJoinedRows(xfm: *Trunk, gens: []const *generate.Generator, rows: []const mlx.mlx_array, params: []@import("../sampler.zig").SamplingParams, out: []i32) !bool {
+    const tag = tagOfModel(xfm) orelse return false;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "sampleJoinedRows")) S(t).sampleJoinedRows(xfm, gens, rows, params, out) else false,
+    };
+}
+
+/// Completes batched tick cost/gate observation after sampling and token-sink emit finish.
+pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "observeBatchedTick")) S(t).observeBatchedTick(xfm, tick_ns),
+    }
+}
+
+/// Whether the arch runs joined decode rows outside a scheduler (`rowsForward`); one whose rows need a request's
+/// own state from the scheduler does not.
+pub fn hasRowsForward(xfm: *const Trunk) bool {
+    const tag = tagOfModel(xfm) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime has(t, "rowsForward"),
+    };
+}
+
+/// One forward of joined decode rows outside a scheduler (a Cooler load's served warm), as `batchedForward` runs
+/// them for `arm`, for an arch with `hasRowsForward`.
+pub fn rowsForward(xfm: *Trunk, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, arm: BatchArm, hidden_rows: ?*?[]mlx.mlx_array) ![]mlx.mlx_array {
+    const tag = tagOfModel(xfm) orelse return error.NoBatchedKernel;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "rowsForward")) S(t).rowsForward(xfm, next_tokens, ctxs, rope_offsets, arm, hidden_rows) else error.NoBatchedKernel,
+    };
+}
+
 /// Plain decode rows are priced by the grouped-MTP planner as they run (its cost table learns from them).
 pub fn plannerObservesPlainRows(xfm: *const Trunk) bool {
     const tag = tagOfModel(xfm) orelse return false;
@@ -223,19 +361,48 @@ pub fn mtpGroupable(slot: *const Slot) bool {
     };
 }
 
+/// Whether this slot's next decode tick is strictly narrow (never invokes `beginWide` or wide-phase fallback) and
+/// safe to execute inside a hosted fill-wait tick while another model's Cooler execution is suspended.
+pub fn allowsHostedNarrow(slot: *const Slot) bool {
+    const tag = tagOfSlot(slot) orelse return true;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "allowsHostedNarrow")) S(t).allowsHostedNarrow(slot) else true,
+    };
+}
+
 /// Does another slot of this one's model decode this tick (a drafting slot or a plain batchable one)?
 pub fn rowsInCompany(slot: *const Slot, drafting: []const *Slot, plain: []const *Slot) bool {
     var company: usize = 0;
     for (drafting) |other| company += @intFromBool(other.model == slot.model);
     for (plain) |other| company += @intFromBool(other.model == slot.model);
-    return company >= 2;
+    return company >= rowsCompanyMin(slot);
+}
+
+/// How many slots of one model decoding at once make a drafting slot ride a plain row: the arch's crossover, else two.
+fn rowsCompanyMin(slot: *const Slot) usize {
+    const tag = tagOfSlot(slot) orelse return 2;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "rows_company_min")) S(t).rows_company_min else 2,
+    };
+}
+
+/// The fewest rows one joined forward of the model runs, one or two: a group the tick's filter leaves narrower ticks its
+/// row as a single slot.
+pub fn joinedRowsMin(xfm: *const Trunk) usize {
+    const tag = tagOfModel(xfm) orelse return 1;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "joined_rows_min")) S(t).joined_rows_min else 1,
+    };
 }
 
 /// The state a new slot owns beside its KV cache; null where the arch keeps none per request.
 pub fn initRequest(allocator: std.mem.Allocator, config: *const ModelConfig) !?NativeRequest {
     const tag = tagOfConfig(config) orelse return null;
     return switch (tag) {
-        inline else => |t| if (comptime has(t, "initRequest")) try S(t).initRequest(allocator, config) else null,
+        inline else => |t| if (comptime has(t, "initRequest") and arch_state.keepsRequest(t))
+            NativeRequest.of(t, try S(t).initRequest(allocator, config) orelse return null)
+        else
+            null,
     };
 }
 
@@ -268,9 +435,100 @@ pub fn modelStateBytes(slot: *const Slot) u64 {
     };
 }
 
-/// A slot the inference thread stops touching releases the state a later admission would otherwise read as held.
+/// Bytes of the state a model keeps between requests for the next one to take over; a live slot of the model bills
+/// them as `modelStateBytes`.
+pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
+    const tag = tagOfConfig(entry.config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "parkedStateBytes")) S(t).parkedStateBytes(entry) else 0,
+    };
+}
+
+/// What admission asks a model's parked state for: the bytes a waiting request is short of, and its prompt, whose own
+/// conversation an arch that parks several gives up last.
+pub const ParkedAsk = struct {
+    bytes: u64 = std.math.maxInt(u64),
+    prompt: []const u32 = &.{},
+    has_tools: bool = false,
+    media_limits: kv_disk_cache.MediaLimits = .{},
+    kv: ?kv_quant.KVQuantConfig = null,
+    protect_ids: []const u64 = &.{},
+};
+
+/// Admission takes the room of the state a model parks: it reaches SSD where it keeps restore points, and is released.
+/// An arch that parks several conversations (`arch/seats.zig`) releases the least recently used until `ask.bytes` went.
+pub fn releaseParked(entry: *model_registry.LoadedModel, ask: ParkedAsk) void {
+    const tag = tagOfConfig(entry.config) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "releaseParked")) S(t).releaseParked(entry, ask),
+    }
+}
+
+/// What the model parks beside its running requests, which none of them bills (`modelStateBytes`): the other
+/// conversations of a load that keeps one a request. 0 for a model that parks one state, which its request takes.
+pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
+    const tag = tagOfConfig(entry.config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "parkedBesideLive")) S(t).parkedBesideLive(entry) else 0,
+    };
+}
+
+fn configOfSlot(slot: *const Slot) ?*const ModelConfig {
+    if (slot.model.handle) |h| return &arch_handle.trunk(h).config;
+    return slot.model.config;
+}
+
+/// Frees the slot's GPU-backed KV, SSM/QSA, Generator, ring-checkpoint, and vision buffers before
+/// the ledger reservation is returned, so queued requests never race with a draining slot's VRAM.
+fn releaseSlotGpuState(slot: *Slot) void {
+    if (slot.legacy_gen) |*gen| gen.releaseGpuState(slot.allocator);
+    slot.exec_phase.deinitSalvage();
+    slot.cache.ring_marks = &.{};
+    slot.ring_cps.deinit();
+    for (slot.cache.entries) |*e| trunk.resetKVEntry(e);
+    slot.cache.step = 0;
+    if (slot.ssm_entries) |entries| {
+        for (entries) |*e| {
+            trunk.ssmFreeSpecCapture(e);
+            trunk.ssm_cache.ssmFreeFixed(e);
+            if (e.conv_state.ctx != null) {
+                _ = mlx.mlx_array_free(e.conv_state);
+                e.conv_state = .{ .ctx = null };
+            }
+            if (e.ssm_state.ctx != null) {
+                _ = mlx.mlx_array_free(e.ssm_state);
+                e.ssm_state = .{ .ctx = null };
+            }
+            arch_prefix.aux.ssmFreeQsaState(e);
+            e.initialized = false;
+        }
+        // Detach from any `PersistentSsmGroup` (leaving `group.layers` intact for siblings) so
+        // repacks skip this dead slot while `drainSlots` still drops it by `entries.ptr`.
+        trunk.ssm_cache.ssmDetachFromGroup(entries);
+    }
+    if (slot.vision_embeddings) |ve| {
+        scheduler.freeVisionArray(ve);
+        slot.vision_embeddings = null;
+        slot.ctx.vision_embeddings = null;
+    }
+}
+
+/// A slot the inference thread stops touching releases the state a later admission would otherwise read as held: an
+/// arch that keeps a conversation's state for its next turn parks it first (`parkState`, or its request's own `reset`).
 pub fn releaseState(slot: *Slot) void {
+    if (tagOfSlot(slot)) |tag| switch (tag) {
+        inline else => |t| if (comptime has(t, "parkState")) S(t).parkState(slot),
+    };
     if (slot.request) |*request| request.reset();
+    releaseSlotGpuState(slot);
+    if (configOfSlot(slot)) |cfg| {
+        if (cooler_side.onEngine(cfg)) {
+            mlx.engine.close();
+            mlx.engine.trim();
+        } else if (cfg.reservesKvCapacity() and !mlx.engine.active) {
+            _ = mlx.mlx_clear_cache();
+        }
+    }
 }
 
 /// A cancelled decode-phase slot commits at the cull when its request state is reset right after, or is the model's
@@ -356,10 +614,10 @@ pub fn handoffHistory(slot: *Slot, cps: []trunk.SSMCheckpoint) void {
 }
 
 /// The in-checkpoint head's rows a commit stores beside the KV; null refuses the head's history.
-pub fn mtpHeadCommit(slot: *const Slot, head: *const Trunk) ?HeadParts {
+pub fn mtpHeadCommit(slot: *const Slot, head: *Trunk, own_rows: bool) ?HeadParts {
     const tag = tagOfSlot(slot) orelse return .{};
     return switch (tag) {
-        inline else => |t| if (comptime has(t, "mtpHeadCommit")) S(t).mtpHeadCommit(head) else HeadParts{},
+        inline else => |t| if (comptime has(t, "mtpHeadCommit")) S(t).mtpHeadCommit(head, own_rows) else HeadParts{},
     };
 }
 
@@ -371,7 +629,33 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?RestoreTarget {
     };
 }
 
+/// The restore `restoreTarget` named is over: an arch that lent it a state takes the lend back.
+pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "restoreEnd")) S(t).restoreEnd(slot, xfm),
+    }
+}
+
+/// The restore `restoreTarget` named has reads left that touch no state (`pc.PendingRestore`): an arch that lent it a
+/// state takes the lend back until `restoreResume`, and the request keeps what it took.
+pub fn restorePause(slot: *Slot, xfm: *Trunk) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "restorePause")) S(t).restorePause(slot, xfm),
+    }
+}
+
+/// The lend `restorePause` took back, made again: for the restore's end, which `restoreEnd` follows.
+pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "restoreResume")) S(t).restoreResume(slot, xfm),
+    }
+}
+
 /// A write-through prefill chunk the arch stores its own way (true), or the generic hybrid write (false).
+/// `prompt_end`: the chunk is the prefill's last (`Generator.WriteThroughHook`).
 pub fn writeThrough(
     hc: *pc.HotPrefixCache,
     slot: *Slot,
@@ -379,11 +663,12 @@ pub fn writeThrough(
     prompt: []const u32,
     media: pc.MediaStamp,
     cps: []trunk.SSMCheckpoint,
+    prompt_end: bool,
     s: mlx.mlx_stream,
 ) bool {
     const tag = tagOfSlot(slot) orelse return false;
     return switch (tag) {
-        inline else => |t| if (comptime has(t, "writeThrough")) S(t).writeThrough(hc, slot, entry_id, prompt, media, cps, s) else false,
+        inline else => |t| if (comptime has(t, "writeThrough")) S(t).writeThrough(hc, slot, entry_id, prompt, media, cps, prompt_end, s) else false,
     };
 }
 
@@ -421,6 +706,13 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
 
 /// A request ended on this model.
 pub fn endRequest(config: *const ModelConfig) void {
+    closeRequest(config);
+    @import("cooler.zig").rest(config);
+}
+
+/// A request ended on this model, its slot still to be freed: the pool comes to rest once it is (`cooler.rest`).
+pub fn closeRequest(config: *const ModelConfig) void {
+    defer @import("cooler.zig").closeRequest(config);
     const tag = tagOfConfig(config) orelse return;
     switch (tag) {
         inline else => |t| if (comptime has(t, "endRequest")) S(t).endRequest(config),
@@ -444,14 +736,13 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 }
 
 const known_hooks = [_][]const u8{
-    "facts",           "batches",       "rowCap",         "modelBatches",             "padsBatch",       "batchArm",
-    "readyToBatch",
-    "batchedForward",  "plannerObservesPlainRows",        "tickClass",                "mtpGroupable",    "initRequest",
-    "checkKvQuant",    "coldLoadBill",  "modelStateBytes",                          "commitsAtCull",
-    "prepareCommit",   "publishLive",   "commitOwn",      "cancelledNeedsCheckpoints", "handoffHistory",  "mtpHeadCommit",
-    "restoreTarget",   "writeThrough",  "nativeDflashArmed",                          "thoughtGrid",     "armThoughtPoint",
-    "afterSpecBlock",  "endRequest",    "resetForRetry",  "flushResident",
-    "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label",
+    "facts",              "batches",              "rowCap",                "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
+    "readyToBatch",       "coolerRows",           "sampleJoinedRows",      "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
+    "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
+    "prepareCommit",      "publishLive",          "commitOwn",             "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
+    "writeThrough",       "nativeDflashArmed",    "thoughtGrid",           "armThoughtPoint",           "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
+    "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min",          "joined_rows_min",      "parkState",        "parkedBesideLive",         "restorePause",
+    "restoreResume",      "allowsHostedNarrow",
 };
 
 fn isHook(comptime name: []const u8) bool {
@@ -460,11 +751,22 @@ fn isHook(comptime name: []const u8) bool {
     return false;
 }
 
-test "every enabled arch publishes a sched module, and each of its declarations is a hook the dispatch calls" {
+/// Arch-internal grouped-scheduler exports read by an arch's own state/tests (not dispatch hooks).
+const internal_exports = [_][]const u8{
+    "evalGroupVerdicts",
+};
+
+fn isInternalExport(comptime name: []const u8) bool {
+    @setEvalBranchQuota(100_000);
+    inline for (internal_exports) |h| if (std.mem.eql(u8, h, name)) return true;
+    return false;
+}
+
+test "every enabled arch publishes a sched module, with only its known public declarations" {
     inline for (comptime std.meta.tags(Tag)) |t| {
         const M = S(t);
         inline for (comptime std.meta.declarations(M)) |d| {
-            if (comptime !isHook(d)) @compileError(@tagName(t) ++ " sched module declares " ++ d ++ ", which no dispatch function reads");
+            if (comptime !isHook(d) and !isInternalExport(d)) @compileError(@tagName(t) ++ " sched module declares " ++ d ++ ", which no dispatch function reads");
         }
     }
 }
@@ -478,8 +780,9 @@ test "an unclaimed config has no facts, batches nothing and caps no rows" {
 
 test "batching per model type: what batches, and the rows one forward carries" {
     const Row = struct { model_type: []const u8, batches: bool, cap: ?usize };
+    const qwen4_cap: ?usize = @min(hwJoinedRowsMax(), 16);
     const rows = [_]Row{
-        .{ .model_type = "qwen4_exp", .batches = true, .cap = 8 },
+        .{ .model_type = "qwen4_exp", .batches = true, .cap = qwen4_cap },
         .{ .model_type = "mimo_v2", .batches = true, .cap = 4 },
         .{ .model_type = "glm5_next", .batches = true, .cap = 4 },
         .{ .model_type = "deepseek_v41", .batches = false, .cap = null },
@@ -491,6 +794,68 @@ test "batching per model type: what batches, and the rows one forward carries" {
         try std.testing.expectEqual(r.batches, batches(&config));
         try std.testing.expectEqual(r.cap, rowCap(&config));
     }
+    if (registry.ofModelType("qwen4_exp") != null) {
+        var cooler_q4 = ModelConfig{
+            .model_type = "qwen4_exp",
+            .full_attention_interval = 4,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+        };
+        @import("../cooler_side.zig").forTest(&cooler_q4, true);
+        try std.testing.expect(batches(&cooler_q4));
+        try std.testing.expectEqual(@as(?usize, hwJoinedRowsMax()), rowCap(&cooler_q4));
+    }
+}
+
+test "Cooler rows: an arch that declares none serves one row on Sushi Cooler, and says why" {
+    var config = ModelConfig{ .model_type = "mistral" };
+    const r = coolerRows(&config);
+    try std.testing.expectEqual(@as(usize, 1), r.rows);
+    try std.testing.expectEqualStrings("its arch declares no Cooler rows", r.why.?);
+}
+
+test "Cooler rows gate admission on a Cooler load only: one row batches nothing, more rows cap the arch's own" {
+    const one: CoolerRows = .{ .rows = 1, .why = "one" };
+    const four: CoolerRows = .{ .rows = 4 };
+    // On MLX the arch's answers stand, whatever its Cooler rows.
+    try std.testing.expect(coolerBatches(false, one, true));
+    try std.testing.expect(!coolerBatches(false, four, false));
+    try std.testing.expectEqual(@as(?usize, 8), coolerRowCap(false, one, 8));
+    try std.testing.expectEqual(@as(?usize, null), coolerRowCap(false, four, null));
+    // On Sushi Cooler a batch needs the arch's batching and more than one row; the cap is the smaller.
+    try std.testing.expect(!coolerBatches(true, one, true));
+    try std.testing.expect(!coolerBatches(true, four, false));
+    try std.testing.expect(coolerBatches(true, four, true));
+    try std.testing.expectEqual(@as(?usize, 4), coolerRowCap(true, four, 8));
+    try std.testing.expectEqual(@as(?usize, 4), coolerRowCap(true, four, null));
+    try std.testing.expectEqual(@as(?usize, 2), coolerRowCap(true, four, 2));
+    try std.testing.expectEqual(@as(?usize, 1), coolerRowCap(true, one, 8));
+}
+
+test "Cooler rows: the load line names the rows, and at one row why; a load on MLX has none" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("[cooler] one forward carries 4 rows", coolerRowsLineOf(&buf, true, .{ .rows = 4 }).?);
+    try std.testing.expectEqualStrings("[cooler] one forward carries 4 rows; a cost", coolerRowsLineOf(&buf, true, .{ .rows = 4, .note = "a cost" }).?);
+    try std.testing.expectEqualStrings("[cooler] one forward carries one row: its arch declares no Cooler rows", coolerRowsLineOf(&buf, true, .{ .rows = 1, .why = "its arch declares no Cooler rows" }).?);
+    try std.testing.expect(coolerRowsLineOf(&buf, false, .{ .rows = 4 }) == null);
+}
+
+test "Cooler rows: a streamed DeepSeek load serves one row and names why; a fully resident one joins rows and names their cost" {
+    var config = ModelConfig{ .model_type = "deepseek_v41" };
+    if (registry.ofModelType(config.model_type) == null) return error.SkipZigTest;
+    config.expert_streaming = true;
+    const streamed = coolerRows(&config);
+    try std.testing.expectEqual(@as(usize, 1), streamed.rows);
+    try std.testing.expect(std.mem.indexOf(u8, streamed.why.?, "stream") != null);
+    // A resident plan still runs through the stream engine: the plan's answer is `expert_resident`.
+    config.expert_resident = true;
+    // Rows are Sushi Cooler's: a resident load on MLX keeps one row.
+    try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
+    config.cooler.for_test = true;
+    const resident = coolerRows(&config);
+    try std.testing.expect(resident.rows >= 8);
+    try std.testing.expect(resident.why == null);
+    try std.testing.expect(std.mem.indexOf(u8, resident.note.?, "exact arm") != null);
 }
 
 test "only Flash-Next gates its long-context rules and caps its checkpoints; only the thinking-point archs arm one" {
@@ -500,6 +865,8 @@ test "only Flash-Next gates its long-context rules and caps its checkpoints; onl
         .{ .model_type = "glm5_next", .long_ctx = false, .caps = false, .thought = .always, .release = true, .always = false },
         .{ .model_type = "deepseek_v41", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
         .{ .model_type = "mimo_v2", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = false },
+        .{ .model_type = "hy_v4_flash", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
+        .{ .model_type = "step5_vl", .long_ctx = false, .caps = false, .thought = .off, .release = false, .always = true },
     };
     for (rows) |r| {
         if (registry.ofModelType(r.model_type) == null) continue;
@@ -521,7 +888,7 @@ pub fn testSlot(xfm: *Trunk, lm: *model_registry.LoadedModel, config: ModelConfi
     xfm.config = config;
     lm.handle = arch_handle.fixtureHandle(xfm);
     lm.config = null;
-    var slot: Slot = undefined;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, lm);
     slot.model = lm;
     slot.request = null;
     slot.legacy_gen = null;
@@ -548,16 +915,194 @@ test "a slot's own request state is billed, released and culled with no config t
     var lm: model_registry.LoadedModel = undefined;
     lm.handle = null;
     lm.config = null;
-    var slot: Slot = undefined;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &lm);
+    slot.bindCtxForTest();
     slot.model = &lm;
     slot.request = null;
     try std.testing.expectEqual(@as(u64, 0), requestBytes(&slot));
     try std.testing.expect(!commitsAtCull(&slot));
-    slot.request = try NativeRequest.init(std.testing.allocator, 2);
+    slot.request = NativeRequest.of(.glm5, try arch_state.RequestType(.glm5).init(std.testing.allocator, 2));
     defer slot.request.?.deinit();
-    slot.request.?.offset = 4;
+    slot.request.?.as(.glm5).?.offset = 4;
     try std.testing.expectEqual(slot.request.?.residentBytes(), requestBytes(&slot));
     try std.testing.expect(commitsAtCull(&slot));
     releaseState(&slot);
-    try std.testing.expectEqual(@as(usize, 0), slot.request.?.offset);
+    try std.testing.expectEqual(@as(usize, 0), slot.request.?.as(.glm5).?.offset);
+}
+
+test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
+    const exl3 = @import("sushi_exl3");
+    try std.testing.expectEqual(@as(usize, @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }))), hwJoinedRowsMax());
+    {
+        const scope = exl3.device.forceMatrix(false);
+        defer scope.end();
+        try std.testing.expectEqual(@as(usize, 8), hwJoinedRowsMax());
+    }
+    const scope = exl3.device.forceMatrix(true);
+    defer scope.end();
+    try std.testing.expectEqual(@as(usize, 32), hwJoinedRowsMax());
+}
+
+test "row-width policy: streamedRowsCap bounds streamed caches across edge cases" {
+    // Zero experts, zero top_k, or hw_max <= 1 always stay exclusive (1 row).
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(0, 8, 128, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 0, 128, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 128, 0));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 128, 1));
+    // Unset or tighter than 2 * top_k stays exclusive (1 row).
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 0, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(384, 8, 15, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(8, 2, 3, 16));
+    try std.testing.expectEqual(@as(usize, 1), streamedRowsCap(512, 16, 31, 16));
+    // At 2 * top_k and above, scales as floor(slots / top_k) up to hw_max.
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(384, 8, 16, 16));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 3), streamedRowsCap(8, 2, 6, 16));
+    try std.testing.expectEqual(@as(usize, 2), streamedRowsCap(512, 16, 32, 16));
+    try std.testing.expectEqual(@as(usize, 8), streamedRowsCap(384, 8, 64, 16));
+    try std.testing.expectEqual(@as(usize, 16), streamedRowsCap(384, 8, 128, 16));
+    // Past hw_max * top_k, clamps to hw_max.
+    try std.testing.expectEqual(@as(usize, 16), streamedRowsCap(384, 8, 262, 16));
+    try std.testing.expectEqual(@as(usize, 8), streamedRowsCap(384, 8, 262, 8));
+    try std.testing.expectEqual(@as(usize, 4), streamedRowsCap(384, 8, 128, 4));
+}
+
+test "row-width policy: joinedCoolerRows handles residency, cache cap, side, exactness, and overrides" {
+    const hw = hwJoinedRowsMax();
+    const base: JoinedRowsSpec = .{
+        .expert_resident = true,
+        .experts = 384,
+        .top_k = 6,
+        .cache_slots = 0,
+        .on_engine = true,
+        .width_exact = true,
+        .width_exact_why = "non-exact layout",
+        .resident_note = "resident note",
+        .streamed_note = "streamed note",
+        .streamed_why = "streamed tight",
+        .mlx_why = "runs on MLX",
+    };
+
+    // Resident on engine, width-exact -> full hardware ceiling with resident note.
+    const resident = joinedCoolerRows(base);
+    try std.testing.expectEqual(hw, resident.rows);
+    try std.testing.expect(resident.why == null);
+    try std.testing.expectEqualStrings("resident note", resident.note.?);
+
+    // Non-engine load -> 1 row with mlx_why.
+    var off_engine = base;
+    off_engine.on_engine = false;
+    const mlx_res = joinedCoolerRows(off_engine);
+    try std.testing.expectEqual(@as(usize, 1), mlx_res.rows);
+    try std.testing.expectEqualStrings("runs on MLX", mlx_res.why.?);
+    try std.testing.expect(mlx_res.note == null);
+
+    // Non-width-exact load -> 1 row with width_exact_why.
+    var non_exact = base;
+    non_exact.width_exact = false;
+    const ne_res = joinedCoolerRows(non_exact);
+    try std.testing.expectEqual(@as(usize, 1), ne_res.rows);
+    try std.testing.expectEqualStrings("non-exact layout", ne_res.why.?);
+    try std.testing.expect(ne_res.note == null);
+
+    // Streamed tight (< 2 * top_k) -> 1 row with streamed_why even when off-engine.
+    var tight = base;
+    tight.expert_resident = false;
+    tight.cache_slots = 11;
+    tight.on_engine = false;
+    const tight_res = joinedCoolerRows(tight);
+    try std.testing.expectEqual(@as(usize, 1), tight_res.rows);
+    try std.testing.expectEqualStrings("streamed tight", tight_res.why.?);
+
+    // Streamed roomy on engine -> min(hw, slots / top_k) with streamed_note.
+    var roomy = base;
+    roomy.expert_resident = false;
+    roomy.cache_slots = 48;
+    const roomy_res = joinedCoolerRows(roomy);
+    try std.testing.expectEqual(@min(hw, @as(usize, 8)), roomy_res.rows);
+    try std.testing.expect(roomy_res.why == null);
+    try std.testing.expectEqualStrings("streamed note", roomy_res.note.?);
+
+    // Streamed roomy off engine -> 1 row with mlx_why.
+    var roomy_mlx = roomy;
+    roomy_mlx.on_engine = false;
+    try std.testing.expectEqualStrings("runs on MLX", joinedCoolerRows(roomy_mlx).why.?);
+
+    // Streamed roomy non-exact -> 1 row with width_exact_why.
+    var roomy_ne = roomy;
+    roomy_ne.width_exact = false;
+    try std.testing.expectEqualStrings("non-exact layout", joinedCoolerRows(roomy_ne).why.?);
+
+    // Explicit RowCapOverride below hwJoinedRowsMax caps both resident and streamed roomy loads.
+    var capped = base;
+    capped.override = .{ .rows = 4, .why = "4-row tile cap" };
+    const capped_res = joinedCoolerRows(capped);
+    try std.testing.expectEqual(@as(usize, 4), capped_res.rows);
+    try std.testing.expect(capped_res.why == null);
+    try std.testing.expectEqualStrings("resident note", capped_res.note.?);
+
+    var capped_streamed = roomy;
+    capped_streamed.override = .{ .rows = 4, .why = "4-row tile cap" };
+    try std.testing.expectEqual(@as(usize, 4), joinedCoolerRows(capped_streamed).rows);
+    capped_streamed.cache_slots = 18;
+    try std.testing.expectEqual(@as(usize, 3), joinedCoolerRows(capped_streamed).rows);
+
+    // Explicit RowCapOverride <= 1 forces 1 row and surfaces override.why on engine/exact loads,
+    // while keeping on_engine/width_exact precedence symmetric across resident and streamed roomy loads.
+    for ([_]usize{ 0, 1 }) |ov_rows| {
+        for ([_]bool{ true, false }) |resident_flag| {
+            var cap_one = base;
+            cap_one.expert_resident = resident_flag;
+            cap_one.cache_slots = if (resident_flag) 0 else 96;
+            cap_one.override = .{ .rows = ov_rows, .why = "serial only" };
+            const cap_one_res = joinedCoolerRows(cap_one);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_res.rows);
+            try std.testing.expectEqualStrings("serial only", cap_one_res.why.?);
+            try std.testing.expect(cap_one_res.note == null);
+
+            var cap_one_mlx = cap_one;
+            cap_one_mlx.on_engine = false;
+            const cap_one_mlx_res = joinedCoolerRows(cap_one_mlx);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_mlx_res.rows);
+            try std.testing.expectEqualStrings("runs on MLX", cap_one_mlx_res.why.?);
+
+            var cap_one_ne = cap_one;
+            cap_one_ne.width_exact = false;
+            const cap_one_ne_res = joinedCoolerRows(cap_one_ne);
+            try std.testing.expectEqual(@as(usize, 1), cap_one_ne_res.rows);
+            try std.testing.expectEqualStrings("non-exact layout", cap_one_ne_res.why.?);
+        }
+    }
+}
+
+test "row-width policy: every arch row_cap_override names a positive cap and non-empty reason" {
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        if (comptime has(t, "row_cap_override")) {
+            const ov: RowCapOverride = S(t).row_cap_override;
+            try std.testing.expect(ov.rows >= 1);
+            try std.testing.expect(ov.why.len > 0);
+        }
+    }
+    const Case = struct { model_type: []const u8, override_rows: ?usize };
+    const cases = [_]Case{
+        .{ .model_type = "glm5_next", .override_rows = 4 },
+        .{ .model_type = "mimo_v2", .override_rows = 4 },
+        .{ .model_type = "qwen4_exp", .override_rows = null },
+        .{ .model_type = "deepseek_v41", .override_rows = null },
+        .{ .model_type = "hy_v4_flash", .override_rows = null },
+        .{ .model_type = "step5_vl", .override_rows = null },
+        .{ .model_type = "mistral", .override_rows = null },
+    };
+    for (cases) |c| {
+        if (registry.ofModelType(c.model_type) == null and model.isServedArch(c.model_type)) continue;
+        const cfg = ModelConfig{ .model_type = c.model_type };
+        const ov = rowCapOverride(&cfg);
+        if (c.override_rows) |want| {
+            try std.testing.expect(ov != null);
+            try std.testing.expectEqual(want, ov.?.rows);
+            try std.testing.expect(ov.?.why.len > 0);
+        } else {
+            try std.testing.expect(ov == null);
+        }
+    }
 }

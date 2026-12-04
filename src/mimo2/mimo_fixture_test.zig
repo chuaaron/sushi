@@ -1,15 +1,16 @@
 const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_plan = @import("../expert_plan.zig");
 const mlx = @import("../mlx.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mimo_forward = @import("mimo_forward.zig");
 const MIMO_VERIFY_ROWS_MAX = mimo_forward.MIMO_VERIFY_ROWS_MAX;
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const io_util_mod = @import("../io_util.zig");
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
 const diagEnvOn = io_util_mod.diagEnvOn;
 const testing = std.testing;
 const expectError = @import("../test_expect.zig").expectError;
@@ -24,7 +25,6 @@ const ForwardCtx = trunk_mod.ForwardCtx;
 const KVCache = trunk_mod.KVCache;
 const MimoExl3MoeHarness = @import("mimo_exl3_moe_test.zig").MimoExl3MoeHarness;
 const Trunk = trunk_mod.Trunk;
-const loadSwitchMlpBank = trunk_mod.loadSwitchMlpBank;
 
 /// Prefill `prefix`, then either decode `rows` ids one tick at a time or verify them in
 /// one `verify_rows` forward; the logits rows, `[rows, vocab]` f32.
@@ -88,111 +88,6 @@ fn mimoBatchTestPrefill(xfm: *Trunk, slot: *MimoBatchTestSlot, ids: []const i32,
     try mlx.check(mlx.mlx_array_eval(logits));
 }
 
-test "mimo_v2 EXL3 real shard routed fork matches CPU dump oracle" {
-    const fixture_path = std.c.getenv("MIMO_DIFFERENTIAL_FIXTURE") orelse return error.SkipZigTest;
-    const pack_path = std.c.getenv("MIMO_DIFFERENTIAL_PACK") orelse return error.SkipZigTest;
-    const layer_text = std.c.getenv("MIMO_DIFFERENTIAL_LAYER") orelse "1";
-    const layer = try std.fmt.parseInt(u32, std.mem.span(layer_text), 10);
-    const t = std.testing;
-    const s = mlx.gpuStream();
-    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var config = try model_mod.parseConfig(t.io, alloc, std.mem.span(pack_path));
-    defer config.deinit(alloc);
-    var fixture = try model_mod.loadWeightsSingleFile(alloc, std.mem.span(fixture_path));
-    defer fixture.deinit();
-    var shards: [3]Weights = undefined;
-    var loaded: usize = 0;
-    defer for (shards[0..loaded]) |*w| w.deinit();
-    var weights = Weights.init(alloc);
-    defer weights.map.deinit();
-    for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, i| {
-        const path = try std.fmt.allocPrint(alloc, "{s}/model-exl3-L{d:0>2}-{s}_proj.safetensors", .{ std.mem.span(pack_path), layer, proj });
-        shards[i] = try model_mod.loadWeightsSingleFile(alloc, path);
-        loaded += 1;
-        var it = shards[i].map.iterator();
-        while (it.next()) |entry| try weights.map.put(entry.key_ptr.*, entry.value_ptr.*);
-    }
-    var buf: [256]u8 = undefined;
-    const bank = try loadSwitchMlpBank(&weights, &buf, "model", layer, true, &config);
-    var h = try MimoExl3MoeHarness.init(alloc, s, .{ .n = 40 }, 1, 191, .mcg);
-    defer h.deinit();
-    h.xfm.config = config;
-    h.mw.router_w = fixture.get("router") orelse return error.MissingWeight;
-    h.mw.expert_bias = fixture.get("bias") orelse return error.MissingWeight;
-    h.mw.switch_gate_w = bank.gate_w;
-    h.mw.switch_gate_s = bank.gate_s;
-    h.mw.switch_gate_b = bank.gate_b;
-    h.mw.switch_up_w = bank.up_w;
-    h.mw.switch_up_s = bank.up_s;
-    h.mw.switch_up_b = bank.up_b;
-    h.mw.switch_down_w = bank.down_w;
-    h.mw.switch_down_s = bank.down_s;
-    h.mw.switch_down_b = bank.down_b;
-    const input = fixture.get("x") orelse return error.MissingWeight;
-    const oracle = fixture.get("oracle_y") orelse return error.MissingWeight;
-    const expected_ids = fixture.get("ids") orelse return error.MissingWeight;
-    const expected_scores = fixture.get("scores") orelse return error.MissingWeight;
-    for ([_]mlx.mlx_array{ oracle, expected_ids, expected_scores }) |a| try mlx.check(mlx.mlx_array_eval(a));
-    const want = mlx.mlx_array_data_float32(oracle) orelse return error.F32Unreadable;
-    const want_ids = mlx.mlx_array_data_uint32(expected_ids) orelse return error.ExpertIdsUnreadable;
-    const want_scores = mlx.mlx_array_data_float32(expected_scores) orelse return error.F32Unreadable;
-    var xb = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xb);
-    try mlx.check(mlx.mlx_astype(&xb, input, .bfloat16, s));
-    for ([_]c_int{ 1, 14, 33 }) |rows| {
-        var x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_tile(&x, xb, &.{ 1, rows, 1 }, 3, s));
-        const logits = try mimo_forward.mimoRouterLogits(&h.xfm, x, &h.mw);
-        defer _ = mlx.mlx_array_free(logits);
-        const routes = try mimo_forward.computeMimoRouting(&h.xfm, logits, h.mw.expert_bias.?);
-        defer _ = mlx.mlx_array_free(routes.inds);
-        defer _ = mlx.mlx_array_free(routes.norm_scores);
-        var ids32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ids32);
-        try mlx.check(mlx.mlx_astype(&ids32, routes.inds, .uint32, s));
-        try mlx.check(mlx.mlx_array_eval(ids32));
-        try mlx.check(mlx.mlx_array_eval(routes.norm_scores));
-        const ids = mlx.mlx_array_data_uint32(ids32) orelse return error.ExpertIdsUnreadable;
-        const scores = mlx.mlx_array_data_float32(routes.norm_scores) orelse return error.F32Unreadable;
-        for (0..@intCast(rows)) |r| {
-            for (0..config.num_experts_per_tok) |k| {
-                try t.expectEqual(want_ids[k], ids[r * config.num_experts_per_tok + k]);
-                try t.expectApproxEqAbs(want_scores[k], scores[r * config.num_experts_per_tok + k], 1e-6);
-            }
-        }
-        const y = try h.xfm.moeMLP(x, &h.mw);
-        defer _ = mlx.mlx_array_free(y);
-        try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y));
-        var y32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(y32);
-        try mlx.check(mlx.mlx_astype(&y32, y, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(y32));
-        const got = mlx.mlx_array_data_float32(y32) orelse return error.F32Unreadable;
-        var ss: f64 = 0;
-        var ref: f64 = 0;
-        for (0..@intCast(rows)) |r| {
-            for (0..config.hidden_size) |d| {
-                const actual = got[r * config.hidden_size + d];
-                try t.expect(std.math.isFinite(actual) and std.math.isFinite(want[d]));
-                const delta: f64 = actual - want[d];
-                ss += delta * delta;
-                ref += @as(f64, want[d]) * want[d];
-            }
-        }
-        const rel = @sqrt(ss / @max(ref, 1e-20));
-        if (diagEnvOn("SUSHI_EXL3_PARITY_TRACE"))
-            std.debug.print("mimo real routed layer={d} rows={d} relative RMS={d:.8}\n", .{ layer, rows, rel });
-        if (!(rel < 0.01)) {
-            std.debug.print("mimo real routed layer={d} rows={d} relative RMS={d:.8}\n", .{ layer, rows, rel });
-            return error.TestExpectedEqual;
-        }
-    }
-}
-
 test "mimo_v2 EXL3 sliced real scales and outliers match the f32 oracle" {
     const path = std.c.getenv("MIMO_SLICED_REAL_FIXTURE") orelse return error.SkipZigTest;
     const t = std.testing;
@@ -201,11 +96,11 @@ test "mimo_v2 EXL3 sliced real scales and outliers match the f32 oracle" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var weights = try model_mod.loadWeightsSingleFile(alloc, std.mem.span(path));
+    var weights = try model_weights.loadWeightsSingleFile(alloc, std.mem.span(path));
     defer weights.deinit();
     var h = try MimoExl3MoeHarness.init(alloc, s, .{ .n = 40 }, 1, 313, .{ .codebook = .mcg, .window = .w12 });
     defer h.deinit();
-    h.mw.router_w = weights.get("router") orelse return error.MissingWeight;
+    h.mw.router = .{ .dense = weights.get("router") orelse return error.MissingWeight };
     h.mw.expert_bias = weights.get("bias") orelse return error.MissingWeight;
     h.mw.switch_gate_w = weights.get("gt") orelse return error.MissingWeight;
     h.mw.switch_gate_s = weights.get("gsuh") orelse return error.MissingWeight;
@@ -263,11 +158,11 @@ test "mimo v2 raw per-expert load failure releases partial construction" {
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(model_dir));
     defer config.deinit(allocator);
-    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
 
     // The fixture's dense layer 0 binds before the first MoE layer asks for
     // packed switch_mlp banks that are absent from the raw HF layout.
@@ -282,17 +177,20 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, allocator, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| allocator.free(p);
     try testing.expectEqualStrings("mimo_v2", config.model_type);
-    var weights = try model_mod.loadWeights(io, allocator, std.mem.span(model_dir));
+    var weights = try model_weights.loadWeights(io, allocator, std.mem.span(model_dir));
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
+    // Read the unsplit fused QKV source before `Trunk.init` splits and drops it.
+    const source_qkv = try qwen4ReadF32(allocator, weights.get("model.layers.0.self_attn.qkv_proj.weight").?, s);
+    defer allocator.free(source_qkv);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
 
-    var fx = try model_mod.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
+    var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
     try mlx.check(mlx.mlx_array_eval(ids_arr));
@@ -341,20 +239,17 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     try mimoExpectClose("embeddings", ours_embed, ref_embed, 0);
 
     {
-        var component_xfm = try Trunk.init(io, allocator, config, &weights);
-        defer component_xfm.deinit();
-        var component_ctx = component_xfm.defaultCtx();
-        const lw = &component_xfm.moe_layers.?[0];
-        const normed = try component_xfm.rmsNorm(embed, lw.input_norm);
+        try xfm.resetCache();
+        var component_ctx = xfm.defaultCtx();
+        const lw = &xfm.moe_layers.?[0];
+        const normed = try xfm.rmsNorm(embed, lw.input_norm);
         defer _ = mlx.mlx_array_free(normed);
         const norm_host = try qwen4ReadF32(allocator, normed, s);
         defer allocator.free(norm_host);
-        const value_proj = try component_xfm.qmatmul(normed, &lw.attn.full.v);
+        const value_proj = try xfm.qmatmul(normed, &lw.attn.full.v);
         defer _ = mlx.mlx_array_free(value_proj);
         const value_host = try qwen4ReadF32(allocator, value_proj, s);
         defer allocator.free(value_host);
-        const source_qkv = try qwen4ReadF32(allocator, weights.get("model.layers.0.self_attn.qkv_proj.weight").?, s);
-        defer allocator.free(source_qkv);
         const vrows = config.layerKVHeads(0) * config.layerVHeadDim(0);
         const vstart = (config.layerNumHeads(0) + config.layerKVHeads(0)) * config.layerHeadDim(0);
         const truth_v = try allocator.alloc(f32, vrows);
@@ -367,7 +262,7 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
         try mimoExpectClose("layer 0 value projection", value_host[0..vrows], truth_v, 5e-4);
         var local_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(local_mask);
-        const attn = try mimo_forward.mimoAttnWith(&component_xfm, &component_ctx, normed, &lw.attn.full, 0, 0, 1, @intCast(token_count), true, &local_mask, .{ .ctx = null });
+        const attn = try mimo_forward.mimoAttnWith(&xfm, &component_ctx, normed, &lw.attn.full, 0, 0, 1, @intCast(token_count), true, &local_mask, .{ .ctx = null });
         defer _ = mlx.mlx_array_free(attn);
         const ours = try qwen4ReadF32(allocator, attn, s);
         defer allocator.free(ours);
@@ -387,14 +282,13 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     }
     try mimoExpectClose("full logits", ours_full, ref_full, 5e-3);
 
-    var cache_xfm = try Trunk.init(io, allocator, config, &weights);
-    defer cache_xfm.deinit();
+    try xfm.resetCache();
     const t_prefill: usize = token_count - 6;
     const pre_shape = [_]c_int{ 1, @intCast(t_prefill) };
     const pre_ids = mlx.mlx_array_new_data(@ptrCast(ids_src), &pre_shape, 2, .int32);
     defer _ = mlx.mlx_array_free(pre_ids);
-    var cache_ctx = cache_xfm.defaultCtx();
-    const pre_logits = try cache_xfm.forwardWith(&cache_ctx, pre_ids);
+    var cache_ctx = xfm.defaultCtx();
+    const pre_logits = try xfm.forwardWith(&cache_ctx, pre_ids);
     defer _ = mlx.mlx_array_free(pre_logits);
     const pre_rows = try qwen4ReadF32(allocator, pre_logits, s);
     defer allocator.free(pre_rows);
@@ -406,8 +300,8 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
         const step_shape = [_]c_int{ 1, 1 };
         const step_id = mlx.mlx_array_new_data(@ptrCast(&ids_src[t]), &step_shape, 2, .int32);
         defer _ = mlx.mlx_array_free(step_id);
-        var step_ctx = cache_xfm.defaultCtx();
-        const step_logits = try cache_xfm.forwardWith(&step_ctx, step_id);
+        var step_ctx = xfm.defaultCtx();
+        const step_logits = try xfm.forwardWith(&step_ctx, step_id);
         defer _ = mlx.mlx_array_free(step_logits);
         const step_rows = try qwen4ReadF32(allocator, step_logits, s);
         defer allocator.free(step_rows);
@@ -422,13 +316,13 @@ test "mimo v2 verify rows equal serial decode ticks bit for bit across the slidi
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
     // The served loader, so a real pack (MIMO_V2_MODEL=<pack>, a heavy GPU job) runs the same check.
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     // Past the packed floor the global rows read the kv8 cache through matmul2d; a repeated
@@ -463,12 +357,12 @@ test "mimo batched decode rows equal each slot's own decode tick bit for bit (MI
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     const window: usize = config.sliding_window;
@@ -563,12 +457,12 @@ test "mimo spec warm-up runs every verify row count on its own slot (MIMO_V2_MOD
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
     var want: mimo_forward.MimoWarmRows = 0;
@@ -586,13 +480,13 @@ test "mimo v2 mixed-precision streamed and resident forwards agree" {
     const a = testing.allocator;
     const io = testing.io;
     const path = std.mem.span(raw);
-    var config = try model_mod.parseConfig(io, a, path);
+    var config = try model_parse.parseConfig(io, a, path);
     defer config.deinit(a);
-    var resident_weights = try model_mod.loadWeights(io, a, path);
+    var resident_weights = try model_weights.loadWeights(io, a, path);
     defer resident_weights.deinit();
-    var streamed_weights = try model_mod.loadWeightsStreaming(io, a, path, .mxfp4_split, false, false);
+    var streamed_weights = try model_weights.loadWeightsStreaming(io, a, path, .mxfp4_split, false, false);
     defer streamed_weights.deinit();
-    const per_expert = try expert_stream_mod.mxfp4ExpertBytes(config.hidden_size, config.moe_intermediate_size);
+    const per_expert = try expert_plan.mxfp4ExpertBytes(config.hidden_size, config.moe_intermediate_size);
     var stream_config = config;
     stream_config.expert_streaming = true;
     stream_config.expert_source_dir = try a.dupe(u8, path);

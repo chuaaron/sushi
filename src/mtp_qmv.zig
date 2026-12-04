@@ -1,61 +1,98 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const side_cache = @import("sushi_exl3").side_cache;
+const device = @import("sushi_exl3").device;
 const dense_rows = @import("mtp_dense_rows.zig");
+const kv_quant_config = @import("kv_quant_config.zig");
 
 // Each row retains MLX qmv's lane assignment, affine dot, accumulation order and bf16 rounding.
-const SOURCE =
+pub const SOURCE =
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint vec0 = threadgroup_position_in_grid.x * NV;
     \\const uint out_row = threadgroup_position_in_grid.y * (2u * RPS) + sg * RPS;
     \\const int K = int(K_size);
     \\const int N = int(N_size);
-    \\constexpr int VPT = FAST ? 8 : 4;
-    \\constexpr int BLOCK = VPT * 32;
+    \\const int VPT = FAST ? 8 : 4;
+    \\const int BLOCK = VPT * 32;
     \\const int groups = K / GS;
     \\const device uchar* ws = (const device uchar*)w + size_t(out_row) * K + lane * VPT;
     \\const device T* sp = sc + size_t(out_row) * groups + lane / (GS / VPT);
     \\const device T* bp = bi + size_t(out_row) * groups + lane / (GS / VPT);
-    \\const device T* xp[NV];
-    \\for (int v = 0; v < NV; ++v) xp[v] = x + size_t(min(vec0 + uint(v), uint(M - 1))) * K + lane * VPT;
-    \\float result[NV][RPS] = {};
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int NV_CAP = 4;
+    \\constexpr int RPS_CAP = 4;
+    \\constexpr int VPT_CAP = 8;
+    \\#else
+    \\constexpr int NV_CAP = NV;
+    \\constexpr int RPS_CAP = RPS;
+    \\constexpr int VPT_CAP = VPT;
+    \\#endif
+    \\const device T* xp[NV_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int v = 0; v < NV_CAP; ++v) { if (v >= NV) break; xp[v] = x + size_t(min(vec0 + uint(v), uint(M - 1))) * K + lane * VPT; }
+    \\float result[NV_CAP][RPS_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int v = 0; v < NV_CAP; ++v) {
+    \\  if (v >= NV) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int row = 0; row < RPS_CAP; ++row) { if (row >= RPS) break; result[v][row] = 0.0f; }
+    \\}
     \\int k = 0;
     \\for (; k < (FAST ? K : K - BLOCK); k += BLOCK) {
-    \\  float xt[NV][VPT];
-    \\  float sums[NV] = {};
-    \\  for (int v = 0; v < NV; ++v) {
-    \\    for (int i = 0; i < VPT; ++i) { sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
+    \\  float xt[NV_CAP][VPT_CAP];
+    \\  float sums[NV_CAP];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int v = 0; v < NV_CAP; ++v) {
+    \\    if (v >= NV) break;
+    \\    sums[v] = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
     \\  }
-    \\  for (int row = 0; row < RPS; ++row) {
-    \\    uchar codes[VPT];
-    \\    for (int i = 0; i < VPT; ++i) codes[i] = ws[row * K + i];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int row = 0; row < RPS_CAP; ++row) {
+    \\    if (row >= RPS) break;
+    \\    uchar codes[VPT_CAP];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; codes[i] = ws[row * K + i]; }
     \\    const float scale = sp[row * groups];
     \\    const float bias = bp[row * groups];
-    \\    for (int v = 0; v < NV; ++v) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < NV_CAP; ++v) {
+    \\      if (v >= NV) break;
     \\      float accum = 0.0f;
-    \\      for (int i = 0; i < VPT; ++i) accum += xt[v][i] * codes[i];
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; accum += xt[v][i] * codes[i]; }
     \\      result[v][row] += scale * accum + sums[v] * bias;
     \\    }
     \\  }
     \\  ws += BLOCK;
     \\  sp += BLOCK / GS;
     \\  bp += BLOCK / GS;
-    \\  for (int v = 0; v < NV; ++v) xp[v] += BLOCK;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int v = 0; v < NV_CAP; ++v) { if (v >= NV) break; xp[v] += BLOCK; }
     \\}
     \\if (!FAST) {
     \\  const int remaining = clamp(K - k - int(lane) * VPT, 0, VPT);
     \\  if (remaining > 0) {
-    \\    float xt[NV][VPT];
-    \\    float sums[NV] = {};
-    \\    for (int v = 0; v < NV; ++v) {
+    \\    float xt[NV_CAP][VPT_CAP];
+    \\    float sums[NV_CAP];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int v = 0; v < NV_CAP; ++v) {
+    \\      if (v >= NV) break;
+    \\      sums[v] = 0.0f;
     \\      for (int i = 0; i < remaining; ++i) { sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
     \\    }
-    \\    for (int row = 0; row < RPS; ++row) {
-    \\      uchar codes[VPT];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int row = 0; row < RPS_CAP; ++row) {
+    \\      if (row >= RPS) break;
+    \\      uchar codes[VPT_CAP];
     \\      for (int i = 0; i < remaining; ++i) codes[i] = ws[row * K + i];
     \\      const float scale = sp[row * groups];
     \\      const float bias = bp[row * groups];
-    \\      for (int v = 0; v < NV; ++v) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int v = 0; v < NV_CAP; ++v) {
+    \\        if (v >= NV) break;
     \\        float accum = 0.0f;
     \\        for (int i = 0; i < remaining; ++i) accum += xt[v][i] * codes[i];
     \\        result[v][row] += scale * accum + sums[v] * bias;
@@ -63,8 +100,12 @@ const SOURCE =
     \\    }
     \\  }
     \\}
-    \\for (int v = 0; v < NV; ++v) {
-    \\  for (int row = 0; row < RPS; ++row) {
+    \\#pragma clang loop unroll(full)
+    \\for (int v = 0; v < NV_CAP; ++v) {
+    \\  if (v >= NV) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int row = 0; row < RPS_CAP; ++row) {
+    \\    if (row >= RPS) break;
     \\    const float value = simd_sum(result[v][row]);
     \\    if (lane == 0 && vec0 + uint(v) < uint(M)) y[size_t(vec0 + uint(v)) * N + out_row + row] = T(value);
     \\  }
@@ -73,53 +114,80 @@ const SOURCE =
 
 // Row-streaming arm: O outputs per simdgroup keep their codes in registers while rows stream through, each
 // row's per-lane block chain being qmv's. SPLIT pairs simdgroups on the same outputs, MT rows each.
-const STREAM_SOURCE =
+pub const STREAM_SOURCE =
     \\const int lane = int(thread_index_in_simdgroup);
     \\const int sgi = int(simdgroup_index_in_threadgroup);
     \\const int output0 = (int(threadgroup_position_in_grid.x) * (SPLIT ? SG / 2 : SG) + (SPLIT ? sgi / 2 : sgi)) * O;
     \\const int row0 = SPLIT ? (sgi % 2) * MT : 0;
-    \\float result[MT][O];
-    \\for (int m = 0; m < MT; ++m) for (int o = 0; o < O; ++o) result[m][o] = 0.0f;
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int O_CAP = 4;
+    \\constexpr int MT_CAP = 7;
+    \\#else
+    \\constexpr int O_CAP = O;
+    \\constexpr int MT_CAP = MT;
+    \\#endif
+    \\float result[MT_CAP][O_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int m = 0; m < MT_CAP; ++m) {
+    \\  if (m >= MT) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int o = 0; o < O_CAP; ++o) { if (o >= O) break; result[m][o] = 0.0f; }
+    \\}
     \\for (int k = 0; k < K; k += 256) {
-    \\  float codes[O][8];
-    \\  float sc[O];
-    \\  float bi[O];
-    \\  for (int o = 0; o < O; ++o) {
+    \\  float codes[O_CAP][8];
+    \\  float sc[O_CAP];
+    \\  float bi[O_CAP];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int o = 0; o < O_CAP; ++o) {
+    \\    if (o >= O) break;
     \\    const device uint8_t* q = reinterpret_cast<const device uint8_t*>(w) + size_t(output0 + o) * K + k + lane * 8;
+    \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 8; ++i) codes[o][i] = float(q[i]);
     \\    const int group = (output0 + o) * (K / GS) + (k + lane * 8) / GS;
     \\    sc[o] = float(scales[group]);
     \\    bi[o] = float(biases[group]);
     \\  }
-    \\  for (int m = 0; m < MT; ++m) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int m = 0; m < MT_CAP; ++m) {
+    \\    if (m >= MT) break;
     \\    if (row0 + m >= M) break;
     \\    const device bfloat16_t* xp = x + (row0 + m) * K + k + lane * 8;
     \\    float xt[8];
     \\    float sum = 0.0f;
+    \\    #pragma clang loop unroll(full)
     \\    for (int i = 0; i < 8; ++i) { sum += xp[i]; xt[i] = xp[i]; }
-    \\    for (int o = 0; o < O; ++o) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int o = 0; o < O_CAP; ++o) {
+    \\      if (o >= O) break;
     \\      float accum = 0.0f;
+    \\      #pragma clang loop unroll(full)
     \\      for (int i = 0; i < 8; ++i) accum += xt[i] * codes[o][i];
     \\      result[m][o] += sc[o] * accum + sum * bi[o];
     \\    }
     \\  }
     \\}
-    \\for (int m = 0; m < MT; ++m) for (int o = 0; o < O; ++o) {
-    \\  const float value = simd_sum(result[m][o]);
-    \\  if (lane == 0 && row0 + m < M) y[(row0 + m) * N + output0 + o] = bfloat16_t(value);
+    \\#pragma clang loop unroll(full)
+    \\for (int m = 0; m < MT_CAP; ++m) {
+    \\  if (m >= MT) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int o = 0; o < O_CAP; ++o) {
+    \\    if (o >= O) break;
+    \\    const float value = simd_sum(result[m][o]);
+    \\    if (lane == 0 && row0 + m < M) y[(row0 + m) * N + output0 + o] = bfloat16_t(value);
+    \\  }
     \\}
 ;
 
 const Arm = enum { tile, s1x4, p4x8, p2x8 };
 
 // Measured per shape on the Flash-Next trunk and head (docs/qwen4-perf.md#verify-rows8): the tile arm above is
-// flat to 4 rows, then pays a second tile.
-fn rowsArm(n: c_int, k: c_int, m: c_int, gs: c_int) Arm {
+// flat to 4 rows, then pays a second tile. At seven rows s1x4 wins only where the GPU has matrix units (`matrix`).
+fn rowsArm(n: c_int, k: c_int, m: c_int, gs: c_int, matrix: bool) Arm {
     if (@mod(k, 256) != 0 or @mod(gs, 8) != 0) return .tile;
     const arm: Arm = switch (m) {
         5 => .s1x4,
         6 => .p4x8,
-        7 => if (n == 640) .p2x8 else .s1x4,
+        7 => if (n == 640) .p2x8 else if (matrix) .s1x4 else .tile,
         8 => if (n == 10240 or n == 12288) .p2x8 else .tile,
         else => .tile,
     };
@@ -142,14 +210,15 @@ var stream_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged = false;
-const Key = struct { dims: [8]c_int = @splat(0), ndim: usize, n: c_int, gs: c_int };
-const Entry = struct { key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k_size: mlx.mlx_array, n_size: mlx.mlx_array, tick: u64 };
+/// `side`: an entry's scalars belong to the side that made them (1 the engine's, 0 MLX's).
+const Key = struct { dims: [8]c_int = @splat(0), ndim: usize, n: c_int, gs: c_int, side: u1 };
+const Entry = struct { key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k: c_int, tick: u64 };
 var entries: [128]Entry = undefined;
 var count: usize = 0;
 var tick: u64 = 0;
 
-fn configuration(xs: []const c_int, n: c_int, k: c_int, m: c_int, gs: c_int) !*const Entry {
-    var key = Key{ .ndim = xs.len, .n = n, .gs = gs };
+fn configuration(s: mlx.mlx_stream, xs: []const c_int, n: c_int, k: c_int, m: c_int, gs: c_int) !*const Entry {
+    var key = Key{ .ndim = xs.len, .n = n, .gs = gs, .side = @intFromBool(mlx.engine.isStream(s)) };
     @memcpy(key.dims[0..xs.len], xs);
     tick +%= 1;
     for (entries[0..count]) |*entry| {
@@ -160,13 +229,9 @@ fn configuration(xs: []const c_int, n: c_int, k: c_int, m: c_int, gs: c_int) !*c
     }
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const k_size = mlx.mlx_array_new_int(k);
-    errdefer _ = mlx.mlx_array_free(k_size);
-    const n_size = mlx.mlx_array_new_int(n);
-    errdefer _ = mlx.mlx_array_free(n_size);
     var shape = key.dims;
     shape[xs.len - 1] = n;
-    const arm = rowsArm(n, k, m, gs);
+    const arm = rowsArm(n, k, m, gs, device.current().has(.matrix_g17));
     if (arm != .tile) {
         const g = armGeometry(arm);
         const per_group = if (g.split) @divExact(g.sg, 2) else g.sg;
@@ -176,7 +241,7 @@ fn configuration(xs: []const c_int, n: c_int, k: c_int, m: c_int, gs: c_int) !*c
         const mt = if (g.split) @divTrunc(m + 1, 2) else m;
         inline for (.{ "M", "N", "K", "GS", "O", "SG", "MT", "SPLIT" }, .{ m, n, k, gs, g.o, g.sg, mt, @as(c_int, @intFromBool(g.split)) }) |name, value|
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, value));
-        return store(key, arm, cfg, k_size, n_size);
+        return store(key, arm, cfg, k);
     }
     const tiles = @divTrunc(m + 3, 4);
     const nv = @divTrunc(m + tiles - 1, tiles);
@@ -193,10 +258,24 @@ fn configuration(xs: []const c_int, n: c_int, k: c_int, m: c_int, gs: c_int) !*c
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NV", nv));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "FAST", @intFromBool(fast)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RPS", rps));
-    return store(key, .tile, cfg, k_size, n_size);
+    return store(key, .tile, cfg, k);
 }
 
-fn store(key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k_size: mlx.mlx_array, n_size: mlx.mlx_array) *const Entry {
+/// Frees side `side`'s entries, when the side's last model is gone.
+pub fn dropSide(side: u1) void {
+    var kept: usize = 0;
+    for (entries[0..count]) |entry| {
+        if (entry.key.side != side) {
+            entries[kept] = entry;
+            kept += 1;
+            continue;
+        }
+        _ = mlx.mlx_fast_metal_kernel_config_free(entry.cfg);
+    }
+    count = kept;
+}
+
+fn store(key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k: c_int) *const Entry {
     var slot = count;
     if (count == entries.len) {
         slot = 0;
@@ -204,10 +283,8 @@ fn store(key: Key, arm: Arm, cfg: mlx.mlx_fast_metal_kernel_config, k_size: mlx.
             slot = i;
         };
         _ = mlx.mlx_fast_metal_kernel_config_free(entries[slot].cfg);
-        _ = mlx.mlx_array_free(entries[slot].k_size);
-        _ = mlx.mlx_array_free(entries[slot].n_size);
     } else count += 1;
-    entries[slot] = .{ .key = key, .arm = arm, .cfg = cfg, .k_size = k_size, .n_size = n_size, .tick = tick };
+    entries[slot] = .{ .key = key, .arm = arm, .cfg = cfg, .k = k, .tick = tick };
     return &entries[slot];
 }
 
@@ -222,7 +299,7 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const k = xs[xs.len - 1];
     const n = ws[0];
     if (k <= 0 or n <= 0 or ws[1] <= 0 or ss[1] <= 0 or mlx.mlx_array_dtype(w) != .uint32) return null;
-    const geom = @import("expert_quant.zig").affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), @intCast(k)) orelse return null;
+    const geom = kv_quant_config.affineGeomFromShapes(@intCast(ws[1]), @intCast(ss[1]), @intCast(k)) orelse return null;
     if (geom.bits != 8 or ss[0] != n or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows < 2 or rows > 32) return null;
@@ -245,9 +322,11 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         engaged = true;
         @import("log.zig").info("[mtp-qmv] row-identical affine8 projections engaged\n", .{});
     }
-    const cfg = try configuration(xs, n, k, @intCast(rows), gs);
+    const cfg = try configuration(s, xs, n, k, @intCast(rows), gs);
     rows_arm_calls[@intFromEnum(cfg.arm)] +%= 1;
-    const tile_inputs = [_]mlx.mlx_array{ x, w, sc, bi, cfg.k_size, cfg.n_size };
+    const k_size = try side_cache.int(cfg.key.side, cfg.k);
+    const n_size = try side_cache.int(cfg.key.side, cfg.key.n);
+    const tile_inputs = [_]mlx.mlx_array{ x, w, sc, bi, k_size, n_size };
     const stream_inputs = [_]mlx.mlx_array{ x, w, sc, bi };
     const inputs: []const mlx.mlx_array = if (cfg.arm == .tile) &tile_inputs else &stream_inputs;
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
@@ -292,7 +371,7 @@ pub fn denseMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.
 }
 
 // MLX v0.32.2 `gemv` (BM1 BN8 SM1 SN32 TM4 TN4) for f32, one threadgroup layer per row.
-const F32_GEMV_ROWS_SOURCE =
+pub const F32_GEMV_ROWS_SOURCE =
     \\constexpr int BN = 8;
     \\constexpr int SN = 32;
     \\constexpr int TM = 4;
@@ -397,9 +476,9 @@ fn f32GemvRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.mlx_
         f32_gemv_keys[i] = key;
         break :blk i;
     };
-    const k_size = mlx.mlx_array_new_int(k);
+    const k_size = try mlx.newInt(k);
     defer _ = mlx.mlx_array_free(k_size);
-    const n_size = mlx.mlx_array_new_int(n);
+    const n_size = try mlx.newInt(n);
     defer _ = mlx.mlx_array_free(n_size);
     const inputs = [_]mlx.mlx_array{ flat, w, k_size, n_size };
     const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
@@ -490,17 +569,17 @@ fn testSharedRows(gs: c_int) !void {
             sc.* = @truncate(@as(u32, @bitCast(0.001 + rng.float(f32) * 0.001)) >> 16);
             bi.* = @truncate(@as(u32, @bitCast(-0.12 + rng.float(f32) * 0.01)) >> 16);
         }
-        const w = mlx.mlx_array_new_data(wh.ptr, &[_]c_int{ n, @divExact(k, 4) }, 2, .uint32);
+        const w = try mlx.newData(wh.ptr, &[_]c_int{ n, @divExact(k, 4) }, .uint32);
         defer _ = mlx.mlx_array_free(w);
-        const sc = mlx.mlx_array_new_data(sh.ptr, &[_]c_int{ n, @divExact(k, gs) }, 2, .bfloat16);
+        const sc = try mlx.newData(sh.ptr, &[_]c_int{ n, @divExact(k, gs) }, .bfloat16);
         defer _ = mlx.mlx_array_free(sc);
-        const bi = mlx.mlx_array_new_data(bh.ptr, &[_]c_int{ n, @divExact(k, gs) }, 2, .bfloat16);
+        const bi = try mlx.newData(bh.ptr, &[_]c_int{ n, @divExact(k, gs) }, .bfloat16);
         defer _ = mlx.mlx_array_free(bi);
         for (2..10) |rows| {
             const xh = try a.alloc(u16, rows * @as(usize, @intCast(k)));
             defer a.free(xh);
             for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rng.float(f32) - 0.5) * 0.4)) >> 16);
-            const x = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), k }, 2, .bfloat16);
+            const x = try mlx.newData(xh.ptr, &[_]c_int{ @intCast(rows), k }, .bfloat16);
             defer _ = mlx.mlx_array_free(x);
             const tile_before = rows_arm_calls[0];
             const together = (try matmul(s, x, w, sc, bi)) orelse {
@@ -508,8 +587,9 @@ fn testSharedRows(gs: c_int) !void {
                 return error.KernelDeclined;
             };
             defer _ = mlx.mlx_array_free(together);
-            // The trunk geometries leave the two-tile arm from five rows on.
-            if (rows >= 5 and rows <= 7 and @mod(k, 256) == 0 and @mod(n, 16) == 0) try std.testing.expectEqual(tile_before, rows_arm_calls[0]);
+            // The trunk geometries leave the two-tile arm from five rows on (at seven, where the GPU has matrix units).
+            const leaves = rows <= 6 or device.current().has(.matrix_g17);
+            if (rows >= 5 and rows <= 7 and leaves and @mod(k, 256) == 0 and @mod(n, 16) == 0) try std.testing.expectEqual(tile_before, rows_arm_calls[0]);
             for (0..rows) |row| {
                 var xr = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(xr);
@@ -587,4 +667,13 @@ test "f32 gemv rows retain every serial MLX gemv output bit on a transposed weig
             }
         }
     }
+}
+
+test "the seven-row arm is the GPU's own: s1x4 where the matrix units are, the tile where they are not" {
+    const t = std.testing;
+    for ([_]c_int{ 248320, 12288, 6144 }) |n| {
+        try t.expectEqual(Arm.s1x4, rowsArm(n, 2560, 7, 64, true));
+        try t.expectEqual(Arm.tile, rowsArm(n, 2560, 7, 64, false));
+    }
+    try t.expectEqual(Arm.p2x8, rowsArm(640, 2560, 7, 64, true));
 }

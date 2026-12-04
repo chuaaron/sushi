@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const exl3 = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_fused = @import("kernels_source_fused.zig");
 const rate_groups = @import("rate_groups.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const fuse = @import("fuse.zig");
@@ -90,7 +91,7 @@ fn parts(alloc: std.mem.Allocator, k: Key, sh: Shared, coded_header: []const u8)
             return .{
                 .a = .{
                     .launch = .{ .tgs = .{ if (multi) @divExact(k.inter, 32) else if (k.one_row) @divExact(tiles, 2) else tiles, slots, 2 }, .threads = 128, .ints = try a_ints(alloc, k, k.hidden, k.inter), .outs = try outs(alloc, 2, .{ &.{ slots, k.inter }, &.{ slots, k.inter } }, .float16) },
-                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_PAIR_SOURCE else group2.LANE_TILED_PAIR_SOURCE) else if (k.one_row) kernels.ONE_ROW_PAIR_SOURCE else kernels.LANE_PAIR_SOURCE,
+                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_PAIR_SOURCE else group2.LANE_TILED_PAIR_SOURCE) else if (k.one_row) src_fused.ONE_ROW_PAIR_SOURCE else src_fused.LANE_PAIR_SOURCE,
                     .ins = &.{ "xg", "xu", "tg", "tu", "slots" },
                     .outs = &.{ "yg", "yu" },
                     .header = coded_header,
@@ -109,7 +110,7 @@ fn parts(alloc: std.mem.Allocator, k: Key, sh: Shared, coded_header: []const u8)
             return .{
                 .a = .{
                     .launch = .{ .tgs = .{ if (multi) @divExact(k.hidden, 32) else if (k.one_row) @divExact(tiles, 2) else tiles, slots, 1 }, .threads = 128, .ints = try a_ints(alloc, k, k.inter, k.hidden), .outs = try outs(alloc, 1, .{&.{ slots, k.hidden }}, .float16) },
-                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_SOURCE else group2.LANE_TILED_SOURCE) else if (k.one_row) kernels.ONE_ROW_COOP_SOURCE else kernels.DOWN_LANE_COOP_SOURCE,
+                    .body = if (multi) (if (k.rows == 3) group2.LANE_THREE_SOURCE else group2.LANE_TILED_SOURCE) else if (k.one_row) src_fused.ONE_ROW_COOP_SOURCE else src_fused.DOWN_LANE_COOP_SOURCE,
                     .ins = &.{ "x", "trellis", "slots" },
                     .outs = &.{"y"},
                     .header = coded_header,
@@ -131,7 +132,7 @@ fn stageFor(k: Key, sh: Shared) !*const Built {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const p = try parts(alloc, k, sh, try rate_groups.headerOf(k.dec));
+    const p = try parts(alloc, k, sh, try rate_groups.headerOf(alloc, k.dec));
     const src = try fuse.source(alloc, p.a, p.b);
     const head = try fuse.header(alloc, p.a, p.b);
     var name: std.ArrayList(u8) = .empty;
@@ -143,8 +144,10 @@ fn stageFor(k: Key, sh: Shared) !*const Built {
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
     const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, p.a, p.b), try fuse.outsOf(alloc, p.a, p.b), src, head);
-    const built: Built = .{ .kernel = kernel, .cfg = try fuse.config(alloc, p.a.launch, p.b.launch, k.shared_first) };
-    try stages.put(std.heap.page_allocator, k, built);
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    const cfg = try fuse.config(alloc, p.a.launch, p.b.launch, k.shared_first);
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try stages.put(std.heap.page_allocator, k, .{ .kernel = kernel, .cfg = cfg });
     return stages.getPtr(k).?;
 }
 
@@ -156,9 +159,10 @@ fn get(v: mlx.mlx_vector_array, i: usize) !mlx.mlx_array {
 }
 
 /// `moeClampedWithShared` with the shared expert `sh` folded in: the routed sum plus the shared expert's bf16 output,
-/// in `x`'s shape. Null where the chain or the shared kernels do not serve the inputs; nothing has run then.
+/// in `x`'s shape. `limit > 0` clamps pre-SiLU (`1..128`); `limit < 0` clamps post-SiLU (`-128..-1`, magnitude `-limit`).
+/// Null where the chain or the shared kernels do not serve the inputs; nothing has run then.
 pub fn moeClampedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, limit: c_int, sh: Shared) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or limit != 10 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
+    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or limit == 0 or limit < -128 or limit > 128 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
     const xs = mlx.getShape(x);
     const ix = mlx.getShape(inds);
     if (mlx.mlx_array_strides(x)[2] != 1 or xs[0] != 1 or xs[1] != 1 or ix.len != 3 or ix[0] != 1 or ix[1] != 1 or ix[2] <= 0 or ix[2] > kernels.REDUCE_MAX_TOPK) return null;
@@ -240,7 +244,12 @@ pub fn moeClampedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Ba
 /// shared row is the one-token kernels' bytes, which are the rows kernels'. Null where the chain or the shared kernels do
 /// not serve the inputs; nothing has run then.
 pub fn moeLayoutSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, indices: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: Shared) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
+    return moeLayoutSharedFoldedWithLimit(s, x, bank, indices, scores, dec, 10, sh);
+}
+
+/// `moeLayoutSharedFolded` with an explicit signed SwiGLU clamp `limit` (`1..128` pre-SiLU, `-128..-1` post-SiLU).
+pub fn moeLayoutSharedFoldedWithLimit(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, indices: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, limit: c_int, sh: Shared) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or limit == 0 or limit < -128 or limit > 128 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_ndim(x) != 3) return null;
     const xs = mlx.getShape(x);
     const ix = mlx.getShape(indices);
     if (mlx.mlx_array_strides(x)[2] != 1 or xs[0] != 1 or xs[1] < 2 or xs[1] > 8 or ix.len != 3 or ix[0] != 1 or ix[1] != xs[1] or ix[2] != 8) return null;
@@ -290,7 +299,7 @@ pub fn moeLayoutSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Ban
     const mid = try get(pair_ov, 2);
     defer _ = mlx.mlx_array_free(mid);
 
-    const middle = try kernels.Group2Support.lane_middle(s, ig, iu, bank.gate.svh, bank.up.svh, bank.down.suh, ids, inter, nslots, 10);
+    const middle = try kernels.Group2Support.lane_middle(s, ig, iu, bank.gate.svh, bank.up.svh, bank.down.suh, ids, inter, nslots, limit);
     defer _ = mlx.mlx_array_free(middle);
 
     key.stage = .down;

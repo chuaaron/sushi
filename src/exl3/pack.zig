@@ -61,10 +61,14 @@ pub fn biasesOf(p: Projection) Component {
     };
 }
 
+/// On-the-fly TP strided read inside one expert component: `outer` strips of `piece` bytes spaced by `stride` bytes.
+pub const Strided = struct { outer: u32, stride: u64, piece: u64 };
+
 pub const SourceSpan = struct {
     file: u16,
     offset: u64,
     len: u64,
+    strided: ?Strided = null,
 };
 
 /// `language_model.model.layers.` is the qwen4 pack's nesting, `model.layers.`
@@ -170,17 +174,47 @@ pub fn tileOrderOfMap(map: std.json.ObjectMap) !format.TileOrder {
     return if (seen_major) .pair_major else .pack;
 }
 
-pub fn tileOrderOfDir(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !format.TileOrder {
+const WeightMap = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    map: std.json.ObjectMap,
+};
+
+fn readWeightMap(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !WeightMap {
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
     defer dir.close(io);
     const raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024));
     defer allocator.free(raw);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidSafetensorsIndex;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always }) catch return error.InvalidSafetensorsIndex;
+    errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSafetensorsIndex;
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
-    return tileOrderOfMap(map.object);
+    return .{ .parsed = parsed, .map = map.object };
+}
+
+pub fn tileOrderOfDir(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !format.TileOrder {
+    const index = try readWeightMap(allocator, io, model_dir);
+    defer index.parsed.deinit();
+    return tileOrderOfMap(index.map);
+}
+
+/// The most rate groups one layer's routed experts span: a layer's groups are `g0` to `g<count - 1>`. 1 when no layer
+/// is grouped.
+pub fn widestRateGroupsOfMap(map: std.json.ObjectMap) u8 {
+    const marker = ".mlp.switch_mlp.";
+    var widest: u32 = 1;
+    for (map.keys()) |key| {
+        const at = std.mem.indexOf(u8, key, marker) orelse continue;
+        const name = gl.Name.parse(key[at + marker.len ..]) catch continue;
+        if (name.grouped) widest = @max(widest, name.group + 1);
+    }
+    return @intCast(widest);
+}
+
+pub fn widestRateGroupsOfDir(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !u8 {
+    const index = try readWeightMap(allocator, io, model_dir);
+    defer index.parsed.deinit();
+    return widestRateGroupsOfMap(index.map);
 }
 
 pub const rate_group_limit = gl.max_groups;
@@ -235,8 +269,9 @@ pub const LayerGroups = struct {
     }
 };
 
-/// Where one tensor of a group sits: its shard, first byte, bytes per expert and expert count.
-pub const GroupPiece = struct { file: u16 = 0, base: u64 = 0, per_expert: u64 = 0, experts: u32 = 0 };
+/// Where one tensor of a group sits: its shard, first byte, sliced bytes per expert, full bytes per
+/// expert (`per_expert_file`, 0 = `per_expert`), optional intra-expert strided slice (`strided`), and expert count.
+pub const GroupPiece = struct { file: u16 = 0, base: u64 = 0, per_expert: u64 = 0, per_expert_file: u64 = 0, strided: ?Strided = null, experts: u32 = 0 };
 
 /// A layer's pieces by group, then by component (weight, scales, biases per projection, as trellis, suh, svh).
 pub const GroupPieces = [rate_group_limit][component_count]GroupPiece;
@@ -261,33 +296,47 @@ pub fn groupedLayerSpans(
     align_bytes: u32,
     spans: []SourceSpan,
 ) !GroupedSpans {
+    if (plan.count > rate_group_limit) return error.Exl3GroupGeometry;
     var lg: LayerGroups = .{ .count = @intCast(plan.count), .align_bytes = align_bytes };
     var at: u32 = 0;
     var weight_total: [3]u64 = @splat(0);
     const tiles: u64 = (@as(u64, dims.hidden) / 16) * (dims.intermediate / 16);
     for (0..plan.count) |g| {
-        lg.experts[g] = @intCast(plan.groups[g].experts);
-        lg.base[g] = @intCast(at);
+        const g_experts = std.math.cast(u16, plan.groups[g].experts) orelse return error.Exl3GroupGeometry;
+        const g_base = std.math.cast(u16, at) orelse return error.Exl3GroupGeometry;
+        const next_at = std.math.add(u32, at, plan.groups[g].experts) catch return error.Exl3GroupGeometry;
+        const needed_spans = std.math.mul(usize, @intCast(next_at), component_count) catch return error.Exl3GroupGeometry;
+        if (spans.len < needed_spans) return error.Exl3GroupGeometry;
+        lg.experts[g] = g_experts;
+        lg.base[g] = g_base;
         if (drop) |d| {
-            lg.dropped[g] = @intCast(d.droppedIn(layer, at, at + plan.groups[g].experts));
+            const dropped = d.droppedIn(layer, at, next_at);
+            if (dropped > g_experts) return error.DropEmptiesRateGroup;
+            lg.dropped[g] = @intCast(dropped);
             if (lg.keptOf(g) == 0) return error.DropEmptiesRateGroup;
         }
         for (0..3) |pi| {
             lg.n[g][pi] = plan.groups[g].rates[pi].n;
-            weight_total[pi] += @as(u64, lg.keptOf(g)) * tiles * lg.n[g][pi] * 2;
+            const kept_tiles = std.math.mul(u64, @as(u64, lg.keptOf(g)), tiles) catch return error.InvalidExpertTensor;
+            const kept_halfwords = std.math.mul(u64, kept_tiles, lg.n[g][pi]) catch return error.InvalidExpertTensor;
+            const kept_bytes = std.math.mul(u64, kept_halfwords, 2) catch return error.InvalidExpertTensor;
+            weight_total[pi] = std.math.add(u64, weight_total[pi], kept_bytes) catch return error.InvalidExpertTensor;
         }
         for (0..component_count) |ci| {
             const piece = pieces[g][ci];
             if (piece.experts != plan.groups[g].experts) return error.Exl3GroupGeometry;
+            const step = if (piece.per_expert_file != 0) piece.per_expert_file else piece.per_expert;
             for (0..piece.experts) |local| {
+                const off = std.math.mul(u64, @intCast(local), step) catch return error.InvalidExpertTensor;
                 spans[(at + local) * component_count + ci] = .{
                     .file = piece.file,
-                    .offset = std.math.add(u64, piece.base, @as(u64, @intCast(local)) * piece.per_expert) catch return error.InvalidExpertTensor,
+                    .offset = std.math.add(u64, piece.base, off) catch return error.InvalidExpertTensor,
                     .len = piece.per_expert,
+                    .strided = piece.strided,
                 };
             }
         }
-        at += plan.groups[g].experts;
+        at = next_at;
     }
     return .{ .groups = lg, .weight_total = weight_total };
 }
@@ -365,4 +414,44 @@ test "sushi coder index recognizes grouped qwen4 and mimo layouts" {
         try t.expect(exl3BankComplete(map, prefix, 0, 2));
         try t.expect(hasAnyExl3Key(map, 2));
     }
+}
+
+test "a pack's widest rate-grouped layer is the most groups any one layer spans, and an ungrouped pack spans one" {
+    const t = std.testing;
+    var map: std.json.ObjectMap = .empty;
+    defer {
+        for (map.keys()) |key| t.allocator.free(key);
+        map.deinit(t.allocator);
+    }
+    try map.put(t.allocator, try t.allocator.dupe(u8, "language_model.model.layers.0.mlp.switch_mlp.down_proj.weight"), .{ .string = "a" });
+    try t.expectEqual(@as(u8, 1), widestRateGroupsOfMap(map));
+    for ([_]u32{ 3, 11 }, 0..) |count, layer| for (0..count) |g| {
+        const key = try std.fmt.allocPrint(t.allocator, "language_model.model.layers.{d}.mlp.switch_mlp.down_proj.g{d}.trellis", .{ layer + 1, g });
+        try map.put(t.allocator, key, .{ .string = "a" });
+    };
+    try t.expectEqual(@as(u8, 11), widestRateGroupsOfMap(map));
+}
+
+test "exl3 pack: R3W-10 groupedLayerSpans rejects overflowing local*step and undersized spans" {
+    const t = std.testing;
+    var plan = gl.Layout.init(128, 128, .{ .n = 64 });
+    var pieces: GroupPieces = @splat(@splat(.{}));
+    for (0..3) |p| {
+        var buf: [96]u8 = undefined;
+        _ = try plan.add(try std.fmt.bufPrint(&buf, "{s}_proj.g0.trellis", .{projections[p]}), &.{ 3, 8, 8, 32 }, .u16);
+        _ = try plan.add(try std.fmt.bufPrint(&buf, "{s}_proj.g0.suh", .{projections[p]}), &.{ 3, 128 }, .f16);
+        _ = try plan.add(try std.fmt.bufPrint(&buf, "{s}_proj.g0.svh", .{projections[p]}), &.{ 3, 128 }, .f16);
+        for (0..3) |part| {
+            pieces[0][p * 3 + part] = .{ .file = 0, .base = 0, .per_expert = 10, .experts = 3 };
+        }
+    }
+    try plan.finish(3, 2, false, 3);
+    pieces[0][0].per_expert_file = (std.math.maxInt(u64) / 2) + 1;
+    var spans: [3 * component_count]SourceSpan = undefined;
+    const dims: LayerDims = .{ .experts = 3, .hidden = 128, .intermediate = 128 };
+    const none: ?*const TestDrop = null;
+    try t.expectError(error.InvalidExpertTensor, groupedLayerSpans(&plan, &pieces, dims, none, 0, 0, &spans));
+    // Undersized spans buffer is also rejected cleanly.
+    pieces[0][0].per_expert_file = 0;
+    try t.expectError(error.Exl3GroupGeometry, groupedLayerSpans(&plan, &pieces, dims, none, 0, 0, spans[0 .. 3 * component_count - 1]));
 }

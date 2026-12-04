@@ -158,15 +158,17 @@ check "kv_quant 16 is accepted and stored as off" "$(jq -e --arg p "$MODELS/alph
 post /v1/settings '{"model":"alpha","set":{"kv_quant":null}}' >/dev/null
 check "nothing is set: every key is default" "$(echo "$S" | jq '[.models[0].settings[] | .source] | all(. == "default")')"
 check "an unknown key is refused" "$(is "$(post /v1/settings '{"model":"alpha","set":{"temperature":1}}' | jq -r '.error.type')" unknown_setting)"
+check "a removed key is refused as removed" "$(post /v1/settings '{"model":"alpha","set":{"mtp_greedy_tail":true}}' | jq -r '.error.message' | grep -c '"mtp_greedy_tail" is removed' || true)"
+check "think_penalty is refused as removed" "$(post /v1/settings '{"model":"alpha","set":{"think_penalty":2}}' | jq -r '.error.message' | grep -c '"think_penalty" is removed' || true)"
 check "a bad value is refused" "$(is "$(post /v1/settings '{"model":"alpha","set":{"ssd_prefetch":101}}' | jq -r '.error.type')" invalid_setting)"
 check "an unknown model is a 404" "$(is "$(code -X POST "$BASE/v1/settings" -d '{"model":"nope","set":{"mtp":true}}')" 404)"
-check "saving a model key is ok" "$(post /v1/settings '{"model":"alpha","set":{"kv_quant":"4","think_penalty":2}}' | jq '.ok')"
+check "saving a model key is ok" "$(post /v1/settings '{"model":"alpha","set":{"kv_quant":"4","ctx_size":8192}}' | jq '.ok')"
 S="$(get /v1/settings)"
 check "the model key reads back with source file" \
-    "$(echo "$S" | jq '.models[0].settings | (.kv_quant.file == "4") and (.kv_quant.source == "file") and (.think_penalty.file == 2)')"
+    "$(echo "$S" | jq '.models[0].settings | (.kv_quant.file == "4") and (.kv_quant.source == "file") and (.ctx_size.file == 8192)')"
 check "the file holds the model's path as the key" "$(jq -e --arg p "$MODELS/alpha" '.[$p].kv_quant == "4"' "$WORK/home/.sushi/model-settings.json" >/dev/null && echo 1 || echo 0)"
-post /v1/settings '{"model":"alpha","set":{"kv_quant":null,"think_penalty":null}}' >/dev/null
-check "null removes the keys" "$(get /v1/settings | jq '.models[0].settings | (.kv_quant.file == null) and (.think_penalty.source == "default")')"
+post /v1/settings '{"model":"alpha","set":{"kv_quant":null,"ctx_size":null}}' >/dev/null
+check "null removes the keys" "$(get /v1/settings | jq '.models[0].settings | (.kv_quant.file == null) and (.ctx_size.source == "default")')"
 check "max_tokens is a listed key" "$(get /v1/settings | jq '(.model_keys | map(.name) | index("max_tokens")) != null')"
 check "max_tokens 0 is refused" "$(is "$(post /v1/settings '{"model":"alpha","set":{"max_tokens":0}}' | jq -r .error.type)" invalid_setting)"
 check "max_tokens is saved" "$(post /v1/settings '{"model":"alpha","set":{"max_tokens":32000}}' | jq '.ok')"
@@ -210,8 +212,8 @@ boot --model-dir "$LIM" || { echo "[fail] boot"; exit 1; }
 S="$(get /v1/settings)"
 lim() { echo "$S" | jq -r --arg id "$1" ".models[] | select(.id == \$id) | .limits$2"; }
 check "GLM offers kv_quant off, 6 and 8 only" "$(is "$(lim glm '.kv_quant.choices | join(",")')" "off,6,8")"
-check "GLM has no MTP: mtp and its tail keys are disabled with a reason" \
-    "$(echo "$S" | jq '.models[] | select(.id == "glm") | [.limits.mtp, .limits.mtp_acceptance, .limits.mtp_greedy_tail] | all(.disabled and (.why | length > 0))')"
+check "GLM has no MTP: mtp is disabled with a reason" \
+    "$(echo "$S" | jq '.models[] | select(.id == "glm") | .limits.mtp | .disabled and (.why | length > 0)')"
 check "DeepSeek keeps no KV cache: kv_quant is disabled and absent from keys" \
     "$(echo "$S" | jq '.models[] | select(.id == "ds") | .limits.kv_quant.disabled and (.keys | index("kv_quant") == null)')"
 check "a pack without STQ experts has no expert prefetcher" "$(is "$(lim ds '.ssd_prefetch.disabled')" true)"
@@ -237,7 +239,7 @@ check "GET /v1/settings with the key is 200" "$(is "$(code "$BASE/v1/settings" -
 stop_server
 
 echo "[5/5] a loaded model's tier: clear through the inference thread, then a new write (tiny DeepSeek fixture, GPU lock)"
-FIXTURE="${PREFIX_ADMIN_TINY_MODEL:-${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/test-fixtures/dsv41-dspark-tiny}"
+FIXTURE="${PREFIX_ADMIN_TINY_MODEL:-${SUSHI_MODELS_DIR:-$HOME/.sushi/models}/tiny-models/dsv41-dspark-tiny}"
 if [ ! -f "$FIXTURE/config.json" ]; then
     echo "  SKIP no tiny fixture at $FIXTURE"
 else
@@ -287,8 +289,6 @@ PY
     check "the loaded model reports the keys that apply and what it loaded with" \
         "$(get /v1/settings | jq '.models[] | select(.id == "tiny") | (.loaded_with != null) and (.keys | index("kv_quant") == null) and (.keys | index("ssd_prefetch") == null) and (.limits.ssd_prefetch.disabled) and (.limits.kv_quant.disabled)')"
     S="$(get /v1/props 2>/dev/null)"
-    P="$(get /props)"
-    check "/props does not report the file's acceptance as applying on DeepSeek" "$(echo "$P" | jq '.settings.mtp.acceptance_applies == false')"
     # The entry lands after the response; wait for the listing to show it.
     wait_entries() { for _ in $(seq 1 20); do [ "$(get /v1/prefix-cache | jq '[.namespaces[].entries] | add // 0')" -ge 1 ] && return 0; sleep 0.5; done; return 1; }
     first="$(ask)"

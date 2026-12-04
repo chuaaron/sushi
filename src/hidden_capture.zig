@@ -17,6 +17,7 @@
 //! while the complete windows hold >= the budget; the consumer deletes windows it used.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 
@@ -67,7 +68,7 @@ pub const Writer = struct {
 
     pub fn openWith(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, num_layers: usize, hidden: usize, spool: ?SpoolConfig) !*Writer {
         if (num_layers == 0 or hidden == 0) return error.HiddenCaptureBadGeometry;
-        try std.Io.Dir.cwd().createDirPath(io, dir);
+        try io_util.makeDirPath(io, dir);
         const fds = try allocator.alloc(std.c.fd_t, num_layers + 1);
         @memset(fds, -1);
         const self = allocator.create(Writer) catch |e| {
@@ -333,9 +334,10 @@ fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
 const testing = std.testing;
 
 fn bf16Rows(values: []const f32, shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const f = mlx.mlx_array_new_data(values.ptr, shape.ptr, @intCast(shape.len), .float32);
+    const f = try mlx.newData(values.ptr, shape, .float32);
     defer _ = mlx.mlx_array_free(f);
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, s));
     return out;
 }

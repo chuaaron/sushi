@@ -1,7 +1,7 @@
 #!/bin/bash
 # sushi-test: tier=tool
 # The test runner: reads each script's header and runs a tier, one model pass at a time, on shared boots.
-#   tests/run.sh [--tier hermetic,host,pack,live|all] [--model qwen4|mimo2|glm5|dsv41|shared|all]
+#   tests/run.sh [--tier hermetic,host,pack,live|all] [--model qwen4|mimo2|glm5|dsv41|hy4|shared|all]
 #                [--only <glob>] [--list] [--check] [--no-matrix] [--keep-going] [--no-build] [--out <dir>]
 #   --only needs a script in a selected --tier (a live script: --tier live); an empty selection exits 2.
 # Header, scope, boots and exit codes: docs/testsuite.md, "Integration scripts". Written for bash 3.2.
@@ -45,9 +45,9 @@ for t in $(echo "$TIERS" | tr , ' '); do
     case "$t" in hermetic | host | pack | live) ;; *) echo "run.sh: --tier '$t' is not hermetic|host|pack|live" >&2; exit 2 ;; esac
 done
 case "$MODELS" in
-    all) PASSES="qwen4 mimo2 glm5 dsv41 shared" ;;
-    qwen4 | mimo2 | glm5 | dsv41 | shared) PASSES="$MODELS" ;;
-    *) echo "run.sh: --model '$MODELS' is not qwen4|mimo2|glm5|dsv41|shared|all" >&2; exit 2 ;;
+    all) PASSES="qwen4 mimo2 glm5 dsv41 hy4 shared" ;;
+    qwen4 | mimo2 | glm5 | dsv41 | hy4 | shared) PASSES="$MODELS" ;;
+    *) echo "run.sh: --model '$MODELS' is not qwen4|mimo2|glm5|dsv41|hy4|shared|all" >&2; exit 2 ;;
 esac
 
 WORK=$(mktemp -d)
@@ -108,8 +108,11 @@ parse_header() {
         return
     fi
     if [ -n "$H_PACK" ] && [ "$H_BOOT" != own ] && [ "$H_TIER" != pack ]; then
-        H_ERR="pack= is for boot=own and tier=pack only"
-        return
+        # An attach script whose property is not the model's names the one pass it runs in.
+        case "$H_BOOT:$H_PACK" in
+            api:qwen4 | exact:qwen4 | ram:qwen4 | api:glm5 | exact:glm5 | ram:glm5 | api:dsv41 | exact:dsv41 | ram:dsv41 | api:hy4 | exact:hy4 | ram:hy4 | api:mimo2 | exact:mimo2 | ram:mimo2) ;;
+            *) H_ERR="pack= is for boot=own and tier=pack, or one model's pass (qwen4|glm5|dsv41|hy4|mimo2) on an attach boot"; return ;;
+        esac
     fi
     if [ -n "$H_BOOTS" ]; then
         case "$H_BOOTS" in
@@ -132,8 +135,8 @@ scan() {
         folder=
         case "$rel" in */*) folder="${rel%%/*}" ;; esac
         case "$folder" in
-            "" | qwen4 | mimo2 | glm5 | dsv41 | lib) ;;
-            *) echo "$rel: folder '$folder' is not qwen4|mimo2|glm5|dsv41|lib" >> "$ERRORS"; continue ;;
+            "" | qwen4 | mimo2 | glm5 | dsv41 | hy4 | lib) ;;
+            *) echo "$rel: folder '$folder' is not qwen4|mimo2|glm5|dsv41|hy4|lib" >> "$ERRORS"; continue ;;
         esac
         parse_header "$f"
         if [ -n "$H_ERR" ]; then
@@ -170,6 +173,23 @@ check_attach() {
     done < "$ENTRIES"
 }
 
+# check_default_port: a script that starts a server names its port. With none the server is the default port's, and
+# its lines land in the log of the server a user runs there.
+check_default_port() {
+    local rel launch
+    while IFS=$'\t' read -r rel _; do
+        # A shell line that holds the flag is a launch; elsewhere (a docstring names it too) only a quoted argument is.
+        case "$rel" in
+            lib/*) continue ;;
+            *.sh) launch='--serve([^a-z-]|$)' ;;
+            *) launch="[\"']--serve[\"']" ;;
+        esac
+        grep -v '^[[:space:]]*#' "$TESTS_DIR/$rel" > "$WORK/body.txt"
+        grep -Eq -- "$launch" "$WORK/body.txt" || continue
+        grep -Eq -- 'lib/boot\.sh|--port' "$WORK/body.txt" || echo "$rel: launches --serve with no --port" >> "$ERRORS"
+    done < "$ENTRIES"
+}
+
 # entries_of <pass>: this pass's runnable scripts in run order: phase, folder before root, name, sleep_inhibit last
 entries_of() {
     awk -F'\t' -v OFS='\t' -v pass="$1" -v tiers=",$TIERS," '
@@ -180,7 +200,7 @@ entries_of() {
         root = (folder == "-"); sel = 0
         if (pass != "shared") {
             if (folder == pass) sel = 1
-            else if (root && tier == "live" && (boot == "api" || boot == "exact" || boot == "ram")) sel = 1
+            else if (root && tier == "live" && (boot == "api" || boot == "exact" || boot == "ram") && (pack == "-" || pack == "" || pack == pass)) sel = 1
             else if (root && tier == "live" && boot == "own" && pack == "each") sel = 1
         } else {
             if (root && (tier == "hermetic" || tier == "host" || tier == "pack")) sel = 1
@@ -237,7 +257,7 @@ require_selection() {
     done
     local hint= rel
     if [ -n "$ONLY" ]; then
-        for pass in qwen4 mimo2 glm5 dsv41 shared; do
+        for pass in qwen4 mimo2 glm5 dsv41 hy4 shared; do
             case " $PASSES " in *" $pass "*) continue ;; esac
             for rel in $(entries_of "$pass" | cut -f2); do hint="$hint; $rel runs in the $pass pass: pass --model $pass"; done
         done
@@ -289,6 +309,8 @@ print_plan() {
 RESULTS=
 FAILED=0
 HALT_NOTE=0
+PACK_LOCK_OWNER=
+PACK_CHILD=
 
 record() { # status pass rel secs
     printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$RESULTS"
@@ -314,11 +336,23 @@ run_one() {
     esac
     case "$(head -1 "$f")" in *bun*) interp=bun ;; esac
     owner="${GPU_LOCK_OWNER:-tests}-$(basename "$rel")"
-    [ "$tier" != pack ] || "$ROOT/scripts/gpu-lock.sh" acquire "$owner"
+    if [ "$tier" = pack ]; then
+        PACK_LOCK_OWNER="$owner"
+        "$ROOT/scripts/gpu-lock.sh" acquire "$owner" --pid "$$" || { PACK_LOCK_OWNER=; return 1; }
+    fi
     t0=$(date +%s)
-    (cd "$ROOT" && SUSHI_PASS_MODEL="$(pass_model "$pass")" $interp "$f" < /dev/null > "$log" 2>&1)
-    rc=$?
-    [ "$tier" != pack ] || "$ROOT/scripts/gpu-lock.sh" release "$owner"
+    if [ "$tier" = pack ]; then
+        (cd "$ROOT" && SUSHI_PASS_MODEL="$(pass_model "$pass")" $interp "$f" < /dev/null > "$log" 2>&1) &
+        PACK_CHILD=$!
+        wait "$PACK_CHILD"
+        rc=$?
+        PACK_CHILD=
+        "$ROOT/scripts/gpu-lock.sh" release "$owner"
+        PACK_LOCK_OWNER=
+    else
+        (cd "$ROOT" && SUSHI_PASS_MODEL="$(pass_model "$pass")" $interp "$f" < /dev/null > "$log" 2>&1)
+        rc=$?
+    fi
     t0=$(($(date +%s) - t0))
     case "$rc" in
         0) record PASS "$pass" "$rel" "$t0" ;;
@@ -341,13 +375,10 @@ run_boot_group() {
     t0=$(date +%s)
     echo " boot $pass-$profile"
     export SUSHI_PROFILE="$profile"
-    SUSHI_BOOT_SETTINGS=$(sushi_profile_settings "$profile" "$pack" "$OUT/$pass-$profile.settings.json")
-    export SUSHI_BOOT_SETTINGS
     # shellcheck disable=SC2086
     if ! sushi_boot "$pass-$profile" "$pack" $flags; then
         while IFS=$'\t' read -r _ rel _; do record FAIL "$pass" "$rel" 0; done < "$list"
         echo "    the boot failed; scripts not run"
-        unset SUSHI_BOOT_SETTINGS
         return 1
     fi
     while IFS=$'\t' read -r phase rel tier _ _ _ needs <&3; do
@@ -364,7 +395,6 @@ run_boot_group() {
         fi
     done 3< "$list"
     sushi_stop 0
-    unset SUSHI_BOOT_SETTINGS
     printf '%s\t%s\t%s\n' "$pass" "$profile" "$(($(date +%s) - t0))" >> "$OUT/boots.tsv"
 }
 
@@ -394,7 +424,15 @@ run_pass() {
 
 finish() {
     local rc=$?
-    trap - EXIT
+    trap - EXIT INT TERM HUP
+    if [ -n "${PACK_CHILD:-}" ]; then
+        kill -TERM "$PACK_CHILD" 2> /dev/null || true
+        PACK_CHILD=
+    fi
+    if [ -n "${PACK_LOCK_OWNER:-}" ]; then
+        "$ROOT/scripts/gpu-lock.sh" release "$PACK_LOCK_OWNER" 2> /dev/null || true
+        PACK_LOCK_OWNER=
+    fi
     if type sushi_stop > /dev/null 2>&1; then sushi_stop "$rc" || { [ "$rc" -ne 0 ] || rc=1; }; fi
     if [ -n "$RESULTS" ] && [ -d "$OUT" ]; then
         {
@@ -417,6 +455,7 @@ finish() {
 scan
 if [ "$MODE" = check ]; then
     check_attach
+    check_default_port
     [ "$NO_MATRIX" = 1 ] || check_matrix
     if [ -s "$ERRORS" ]; then
         sort -u "$ERRORS" | sed 's/^/FAIL /'
@@ -447,6 +486,14 @@ START=$(date +%s)
 export SUSHI_RUN_DIR="$OUT"
 . "$SELF_DIR/lib/boot.sh"
 SUSHI_TRAP_ARMED=1
+on_signal() {
+    local sig="$1"
+    [ -z "${PACK_CHILD:-}" ] || kill -TERM "$PACK_CHILD" 2> /dev/null || true
+    exit $((128 + sig))
+}
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
 trap finish EXIT
 
 if [ "$NO_BUILD" = 0 ] && echo ",$TIERS," | grep -Eq ',(host|pack|live),'; then

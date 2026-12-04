@@ -11,6 +11,8 @@ const attn_kernels = @import("../attn_kernels.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mimo_forward = @import("mimo_forward.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const mimo_source = @import("mimo_source.zig");
 const mimo_vision = @import("mimo_vision.zig");
 
@@ -264,9 +266,9 @@ fn runVision(run: *report.Run) anyerror!void {
     const a = std.heap.page_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = run.pack.?;
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
-    var weights = model_mod.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     try mimo_source.loadVisionWeightsInto(&weights, io, a, dir);
     var tower = try mimo_vision.MimoVision.init(a, config, &weights);
@@ -342,6 +344,7 @@ fn nextQuery(s: mlx.mlx_stream, out: mlx.mlx_array) !mlx.mlx_array {
     const vec = mlx.mlx_vector_array_new_data(&parts, 2);
     defer _ = mlx.mlx_vector_array_free(vec);
     var q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q);
     try mlx.check(mlx.mlx_concatenate_axis(&q, vec, 3, s));
     return q;
 }
@@ -402,6 +405,7 @@ fn uniformBf16(seed: u64, shape: []const c_int, lo: f32, hi: f32, s: mlx.mlx_str
     defer _ = mlx.mlx_array_free(u);
     try mlx.check(mlx.mlx_random_uniform(&u, lo_a, hi_a, shape.ptr, shape.len, .float32, key, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, u, .bfloat16, s));
     return out;
 }
@@ -438,6 +442,8 @@ fn runGlobalDecode(run: *report.Run) anyerror!void {
         for (0..layers) |i| {
             const seed = @as(u64, 0x3D2D_BE7C) + i * 4;
             caches[i] = try trunk.KVCache.initWithConfig(a, 1, kv_quant.KVQuantConfig.affine(bits));
+            // The bench writes `kv` rows: the context and one decode row.
+            caches[i].bound(@intCast(kv));
             {
                 const k = try uniformBf16(seed, &[_]c_int{ 1, decode_hkv, kv - 1, decode_dk }, -0.5, 0.5, s);
                 defer _ = mlx.mlx_array_free(k);

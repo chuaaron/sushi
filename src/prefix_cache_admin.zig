@@ -9,29 +9,14 @@ const disk_placement = @import("disk_placement.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
 const model_registry_mod = @import("model_registry.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const http_conn = @import("http_conn.zig");
 const server_state = @import("server_state.zig");
 
-pub const ns_name_len = 16;
-
-/// A namespace directory is `<16 lowercase hex>`, the model fingerprint (`disk_placement.modelFingerprint`).
-pub fn isNamespaceName(name: []const u8) bool {
-    if (name.len != ns_name_len) return false;
-    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
-    return true;
-}
-
-pub fn namespaceId(name: []const u8) ?u64 {
-    if (!isNamespaceName(name)) return null;
-    return std.fmt.parseInt(u64, name, 16) catch null;
-}
-
-/// The namespace a tier root lives in: `<base>/<fp>` or, for a private root, `<base>/<fp>/p<pid>-<n>`.
-/// 0 when the root is not under a namespace directory.
-pub fn namespaceOfRoot(root: []const u8, private_root: bool) u64 {
-    const dir = if (private_root) std.fs.path.dirname(root) orelse return 0 else root;
-    return namespaceId(std.fs.path.basename(dir)) orelse 0;
-}
+pub const ns_name_len = disk_placement.ns_name_len;
+pub const isNamespaceName = disk_placement.isNamespaceName;
+pub const namespaceId = disk_placement.namespaceId;
+pub const namespaceOfRoot = disk_placement.namespaceOfRoot;
 
 pub const Namespace = struct {
     id: u64,
@@ -143,11 +128,14 @@ pub const Deleted = struct {
     refused_links: u32 = 0,
 };
 
-/// Deletes every namespace directory whose id is not in `keep`. Each root's lock is held across its delete, so a tier
-/// that loads meanwhile takes a fresh root and one another process holds is skipped.
+/// Deletes every namespace directory whose id is not in `keep`. Each namespace's gate and root lock are held across its
+/// delete, so a tier that loads meanwhile waits for the gate and then takes a fresh root, and one another process holds
+/// is skipped.
 pub fn deleteUnused(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64) Deleted {
     return deleteNamespaces(allocator, io, base_abs, keep, null);
 }
+
+var delete_gate_hook_for_test: ?*const fn (std.Io) void = null;
 
 /// `deleteUnused`, narrowed to the one namespace `only` when given.
 pub fn deleteNamespaces(allocator: std.mem.Allocator, io: std.Io, base_abs: []const u8, keep: []const u64, only: ?u64) Deleted {
@@ -166,6 +154,12 @@ pub fn deleteNamespaces(allocator: std.mem.Allocator, io: std.Io, base_abs: []co
         if (std.mem.indexOfScalar(u64, keep, id) != null) continue;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ base_abs, dent.name }) catch continue;
+        // The root's own lock is inside the tree deleted below: the gate is what keeps a tier from opening in it meanwhile.
+        const gate = disk_placement.lockNamespaceGate(io, base_abs, dent.name) catch |err| {
+            log.warn("[prefix-cache-admin] could not take the gate of {s}: {s}\n", .{ path, @errorName(err) });
+            continue;
+        };
+        defer gate.close(io);
         const lock = (disk_placement.lockRoot(io, path) catch continue) orelse {
             res.skipped_live += 1;
             continue;
@@ -176,6 +170,7 @@ pub fn deleteNamespaces(allocator: std.mem.Allocator, io: std.Io, base_abs: []co
             continue;
         }
         const bytes = scanNamespace(allocator, io, base_abs, id).bytes;
+        if (comptime @import("builtin").is_test) if (delete_gate_hook_for_test) |hook| hook(io);
         base.deleteTree(io, dent.name) catch |err| {
             log.warn("[prefix-cache-admin] could not delete {s}: {s}\n", .{ path, @errorName(err) });
             continue;
@@ -193,9 +188,12 @@ pub const ClearRequest = struct {
     action: enum { clear, set_cap } = .clear,
     /// `set_cap`: the new operator ceiling; the tier re-derives its budget and evicts down to it.
     cap_bytes: u64 = 0,
+    /// `set_cap`: when set, published atomically onto `entry.config.prefix_cache` on the inference thread.
+    disk_ask: ?prefix_policy.DiskCacheAsk = null,
     outcome: ClearOutcome = .not_loaded,
     freed_bytes: u64 = 0,
     entries_removed: u32 = 0,
+    shutdown: bool = false,
     done: bool = false,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,
@@ -211,6 +209,8 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     }
     const entry = req.entry;
     if (entry.state != .ready) return;
+    const turn = @import("arch/handle.zig").turnFor(entry.handle, entry.config);
+    defer turn.end();
     const hc = if (entry.prefix_cache) |*h| h else return;
     if (hc.disk == null) return;
     const d = &hc.disk.?;
@@ -218,6 +218,10 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         const entries = d.entryCount();
         d.operator_cap = req.cap_bytes;
         d.refreshDiskBudget();
+        if (req.disk_ask) |ask| if (entry.config) |c| {
+            c.prefix_cache.setDiskAsk(ask);
+        };
+        @import("static_bill.zig").syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
         req.outcome = .cleared;
         return;
@@ -231,6 +235,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.entries_removed = @intCast(d.entryCount());
     hc.clearDisk();
+    @import("static_bill.zig").syncParked(entry);
     const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.freed_bytes = before.bytes -| after.bytes;
     req.outcome = .cleared;
@@ -238,9 +243,11 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
 
 // ── HTTP ──
 
-const Loaded = struct { id: []const u8, entry: *model_registry_mod.LoadedModel, snap: model_registry_mod.DiskStats.Snapshot };
+const Loaded = struct { id: []const u8, entry: *model_registry_mod.LoadedModel, snap: model_registry_mod.DiskStats.Snapshot, ready: bool };
 
-/// Ready models with an SSD tier. Entry pointers stay valid while the server runs (stubs stay registered).
+/// This process's models with an SSD tier: a model holds its namespace while it loads, serves and evicts, so a
+/// clear never takes it from under a load or an eviction. Entry pointers stay valid while the server runs (stubs stay
+/// registered).
 fn loadedTiers(allocator: std.mem.Allocator, registry: *model_registry_mod.ModelRegistry) ![]Loaded {
     var list = std.ArrayList(Loaded).empty;
     errdefer list.deinit(allocator);
@@ -249,10 +256,13 @@ fn loadedTiers(allocator: std.mem.Allocator, registry: *model_registry_mod.Model
     var it = registry.entries.valueIterator();
     while (it.next()) |p| {
         const e = p.*;
-        if (e.state != .ready) continue;
+        switch (e.state) {
+            .loading, .ready, .evicting => {},
+            .unloaded, .error_state => continue,
+        }
         const snap = e.disk_stats.snapshot();
         if (snap.namespace == 0) continue;
-        try list.append(allocator, .{ .id = e.id, .entry = e, .snap = snap });
+        try list.append(allocator, .{ .id = e.id, .entry = e, .snap = snap, .ready = e.state == .ready });
     }
     return list.toOwnedSlice(allocator);
 }
@@ -314,11 +324,11 @@ fn cacheRoot(allocator: std.mem.Allocator) ![]u8 {
 
 pub fn handleList(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     const registry = server_state.global_registry orelse {
-        try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Registry not ready", 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     const root = cacheRoot(allocator) catch {
-        try http.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
         return;
     };
     defer allocator.free(root);
@@ -340,7 +350,7 @@ pub fn handleList(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     defer volume_info.deinit(allocator);
     const body = try renderList(allocator, root, volume_info.space, volume_info.name, volume_info.path, namespaces, loaded, other);
     defer allocator.free(body);
-    try http.sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 const Scope = enum { model, stale, all, namespace };
@@ -364,25 +374,25 @@ pub fn parseScope(name: []const u8) ?Scope {
 
 pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const sch = server_state.global_scheduler orelse {
-        try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Scheduler not ready", 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_body, .{}) catch {
-        try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be JSON", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be JSON", 400);
         return;
     };
     defer parsed.deinit();
     const obj = if (parsed.value == .object) parsed.value.object else {
-        try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be a JSON object", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Body must be a JSON object", 400);
         return;
     };
     const scope_name = if (obj.get("scope")) |s| (if (s == .string) s.string else "") else "";
     const scope = parseScope(scope_name) orelse {
-        try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\" or \"all\"", 400);
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\" or \"all\"", 400);
         return;
     };
     const root = cacheRoot(allocator) catch {
-        try http.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
         return;
     };
     defer allocator.free(root);
@@ -395,44 +405,44 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
 
     if (scope == .namespace) {
         const ns = clearNamespaceId(obj) orelse {
-            try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "id must be a 16-digit lowercase hex namespace name", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "id must be a 16-digit lowercase hex namespace name", 400);
             return;
         };
         const loaded = try loadedTiers(allocator, sch.registry);
         defer allocator.free(loaded);
         if (ownerOf(loaded, ns) != null) {
-            try http.sendErrorResponse(allocator, stream, "409 Conflict", "namespace_in_use", "A loaded model uses this namespace; clear it with scope \"model\"", 409);
+            try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "namespace_in_use", "A loaded model uses this namespace; clear it with scope \"model\"", 409);
             return;
         }
         namespace_result = deleteNamespaces(allocator, stream.io, root, &.{}, ns);
         const r = namespace_result.?;
         if (r.namespaces == 0 and r.skipped_live == 0 and r.refused_links == 0) {
-            try http.sendErrorResponse(allocator, stream, "404 Not Found", "namespace_not_found", "No such namespace in the cache", 404);
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "namespace_not_found", "No such namespace in the cache", 404);
             return;
         }
     }
 
     if (scope == .model) {
         const id = clearModelId(obj) orelse {
-            try http.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "model must be a model id", 400);
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "model must be a model id", 400);
             return;
         };
         const entry = sch.registry.resolveEntry(id) catch |err| {
             const no_default = err == error.NoDefaultModel;
-            try http.sendErrorResponse(allocator, stream, if (no_default) "503 Service Unavailable" else "404 Not Found", if (no_default) "no_model" else "model_not_found", if (no_default) "No default model configured" else "Unknown model id", if (no_default) 503 else 404);
+            try http_conn.sendErrorResponse(allocator, stream, if (no_default) "503 Service Unavailable" else "404 Not Found", if (no_default) "no_model" else "model_not_found", if (no_default) http.no_model_message else "Unknown model id", if (no_default) 503 else 404);
             return;
         };
         const r = sch.prefixAdmin(.{ .entry = entry }) catch {
-            try http.sendErrorResponse(allocator, stream, "503 Service Unavailable", "shutting_down", "Server is shutting down", 503);
+            try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
             return;
         };
         switch (r.outcome) {
             .not_loaded => {
-                try http.sendErrorResponse(allocator, stream, "409 Conflict", "model_not_loaded", "The model is not loaded or has no SSD prefix cache; use scope \"stale\" to delete the caches of unloaded models", 409);
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_not_loaded", "The model is not loaded or has no SSD prefix cache; use scope \"stale\" to delete the caches of unloaded models", 409);
                 return;
             },
             .busy => {
-                try http.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "A request is using the model; retry when it finishes", 409);
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "A request is using the model; retry when it finishes", 409);
                 return;
             },
             .cleared => {
@@ -446,6 +456,11 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         const loaded = try loadedTiers(allocator, sch.registry);
         defer allocator.free(loaded);
         for (loaded) |l| {
+            // A model mid-load or mid-eviction is left alone, as a busy one is.
+            if (!l.ready) {
+                try busy.append(allocator, l.id);
+                continue;
+            }
             const r = sch.prefixAdmin(.{ .entry = l.entry }) catch break;
             switch (r.outcome) {
                 .cleared => {
@@ -481,7 +496,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
     }
     try w.writeAll("]}");
     log.info("[prefix-cache-admin] clear scope={s}: freed {d} MB\n", .{ @tagName(scope), (model_freed +| stale.bytes) >> 20 });
-    try http.sendResponse(stream, "200 OK", "application/json", out.written());
+    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
 // ── Tests ──
@@ -566,38 +581,33 @@ test "prefix cache admin: scan lists a namespace's entries, bytes and newest man
     defer cache.deinit();
     try kv_disk_cache.fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
 
-    var tiers: [2]kv_disk_cache.DiskTier = undefined;
-    const names = [_][]const u8{ "00000000000000a1", "00000000000000b2" };
-    for (&tiers, names, [_]@import("kv_disk_fs.zig").Backend{ .real, .cas }) |*t, name, b| {
-        t.* = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, name, 0, 128, b);
-        t.ssd_first = true;
-        t.armTestSpace(1 << 40, 1 << 41);
-        t.enableBackgroundWriter();
-        // Two records diverging at 520: the second hard-links the four whole chunks they share.
-        for (0..2) |k| {
-            var tokens: [600]u32 = undefined;
-            for (&tokens, 0..) |*tk, i| tk.* = @intCast(if (i < 520) i + 7 else i + 7 + 10_000 * k);
-            _ = try t.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
-        }
-        t.drainWriter();
+    const name = "00000000000000b2";
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, name, 0, 128);
+    tier.ssd_first = true;
+    tier.armTestSpace(1 << 40, 1 << 41);
+    tier.enableBackgroundWriter();
+    // Two records diverging at 520: the second hard-links the four whole chunks they share.
+    for (0..2) |k| {
+        var tokens: [600]u32 = undefined;
+        for (&tokens, 0..) |*tk, i| tk.* = @intCast(if (i < 520) i + 7 else i + 7 + 10_000 * k);
+        _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
     }
-    defer for (&tiers) |*t| t.deinit();
-    const plain = scanNamespace(testing.allocator, io, base, 0xa1);
+    tier.drainWriter();
+    defer tier.deinit();
     const layer = scanNamespace(testing.allocator, io, base, 0xb2);
-    try testing.expectEqual(@as(u32, 2), plain.entries);
-    try testing.expectEqual(plain.entries, layer.entries);
-    try testing.expectEqual(plain.bytes, layer.bytes);
+    try testing.expectEqual(@as(u32, 2), layer.entries);
+    try testing.expect(layer.bytes >= tier.total_bytes);
     try testing.expect(layer.newest_ns > 0);
 
     // The scan read the live layer without changing it: the tier keeps writing and reopens whole.
     var tokens: [600]u32 = undefined;
     for (&tokens, 0..) |*tk, i| tk.* = @intCast(i + 50_000);
-    _ = try tiers[1].appendCommit(cache.entries, 600, cache.config, &tokens, false, null, s);
-    tiers[1].drainWriter();
+    _ = try tier.appendCommit(cache.entries, 600, cache.config, &tokens, false, null, s);
+    tier.drainWriter();
     try testing.expectEqual(@as(u32, 3), scanNamespace(testing.allocator, io, base, 0xb2).entries);
-    tiers[1].deinit();
-    tiers[1] = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, names[1], 0, 128, .cas);
-    try testing.expectEqual(@as(usize, 3), tiers[1].entryCount());
+    tier.deinit();
+    tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, name, 0, 128);
+    try testing.expectEqual(@as(usize, 3), tier.entryCount());
 }
 
 test "prefix cache admin: deleteUnused: keeps the named namespaces and non-cache directories, refuses a symlink out of the root, skips a held root" {
@@ -725,10 +735,38 @@ test "prefix cache admin: clearNamespaceId: only a namespace folder name names a
     try testing.expectEqual(@as(?u64, null), clearNamespaceId(try parse(a, "{\"id\":\"../etc\"}")));
 }
 
+test "prefix cache admin: a namespace this process's model holds is owned while it loads, serves or evicts, never while unloaded" {
+    const reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    const Case = struct { id: []const u8, state: model_registry_mod.LoadState, ns: u64, owned: bool };
+    const cases = [_]Case{
+        .{ .id = "loading", .state = .loading, .ns = 0xa1, .owned = true },
+        .{ .id = "ready", .state = .ready, .ns = 0xb2, .owned = true },
+        .{ .id = "evicting", .state = .evicting, .ns = 0xc3, .owned = true },
+        .{ .id = "unloaded", .state = .unloaded, .ns = 0xd4, .owned = false },
+        .{ .id = "failed", .state = .error_state, .ns = 0xe5, .owned = false },
+    };
+    for (cases) |c| {
+        const e = try reg.registerStub(c.id, c.id, 10);
+        e.state = c.state;
+        e.disk_stats.publish(.{ .namespace = c.ns });
+    }
+    defer for (cases) |c| {
+        reg.entries.get(c.id).?.state = .unloaded;
+    };
+    // A namespace clear answers 409 for an owned one, and the stale sweep keeps it.
+    const held = try loadedTiers(testing.allocator, reg);
+    defer testing.allocator.free(held);
+    for (cases) |c| {
+        errdefer std.debug.print("\n{s}: owned {}\n", .{ c.id, ownerOf(held, c.ns) != null });
+        try testing.expectEqual(c.owned, ownerOf(held, c.ns) != null);
+    }
+}
+
 test "prefix cache admin: renderList: a loaded model's namespace carries its tier, the rest are stale or held elsewhere" {
     const ns = [_]Namespace{ .{ .id = 0xa1, .bytes = 10, .entries = 1, .newest_ns = 5 * std.time.ns_per_s }, .{ .id = 0xb2, .bytes = 20 }, .{ .id = 0xc3 } };
     var entry: model_registry_mod.LoadedModel = undefined;
-    const loaded = [_]Loaded{.{ .id = "m", .entry = &entry, .snap = .{ .budget = 100, .used = 10, .entries = 1, .written = 77, .namespace = 0xa1 } }};
+    const loaded = [_]Loaded{.{ .id = "m", .entry = &entry, .snap = .{ .budget = 100, .used = 10, .entries = 1, .written = 77, .namespace = 0xa1 }, .ready = true }};
     const body = try renderList(testing.allocator, "/cache", .{ .free = 9, .total = 99 }, "test-volume", "/cache", &ns, &loaded, &.{ false, false, true });
     defer testing.allocator.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
@@ -777,6 +815,10 @@ test "prefix cache admin: clearDisk: the index, the files and the budget agree, 
     try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
     try testing.expectEqual(@as(u64, 0), hc.disk.?.total_bytes);
     try testing.expectEqual(@as(u64, 0), scanNamespace(testing.allocator, io, base, 0xa1).bytes);
+    // What the tier reports holding on the volume (`used_bytes`): no journal of the records the clear dropped. The
+    // layer's folder keeps one named record, its snapshot's state record, which that count leaves out.
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.diskBytes());
+    try testing.expectEqual(prefix_vfs.state_record_bytes, hc.disk.?.fs.vfs.physicalBytes());
 
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 900);
     _ = try hc.commit(&cache, &tokens, false);
@@ -784,4 +826,108 @@ test "prefix cache admin: clearDisk: the index, the files and the budget agree, 
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     try testing.expect(hc.disk.?.total_bytes > 0);
     try testing.expect(scanNamespace(testing.allocator, io, base, 0xa1).bytes > 0);
+}
+
+test "a stale clear never deletes the root a tier opens while the clear holds its namespace" {
+    const io = testing.io;
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    try put(&tmp, io, "root/00000000000000a1/e0/meta.json", "{}");
+    var rbuf: [1024]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rbuf, "{s}/root", .{base});
+
+    const Gate = struct {
+        var gate_held: std.Io.Event = .unset;
+        var opener_ready: std.Io.Event = .unset;
+        fn hook(hook_io: std.Io) void {
+            gate_held.set(hook_io);
+            opener_ready.waitUncancelable(hook_io);
+            std.Io.sleep(hook_io, .fromMilliseconds(2), .awake) catch {};
+        }
+    };
+    Gate.gate_held.reset();
+    Gate.opener_ready.reset();
+    delete_gate_hook_for_test = Gate.hook;
+    defer delete_gate_hook_for_test = null;
+
+    const Opener = struct {
+        root: []const u8,
+        tier: ?kv_disk_cache.DiskTier = null,
+        open_err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            Gate.gate_held.waitUncancelable(testing.io);
+            Gate.opener_ready.set(testing.io);
+            self.tier = kv_disk_cache.DiskTier.init(testing.allocator, testing.io, self.root, "00000000000000a1", 0, 128) catch |e| {
+                self.open_err = e;
+                return;
+            };
+        }
+    };
+    var op: Opener = .{ .root = root };
+    const t = try std.Thread.spawn(.{}, Opener.run, .{&op});
+    const res = deleteUnused(testing.allocator, io, root, &.{});
+    t.join();
+    defer if (op.tier) |*tr| tr.deinit();
+    if (op.open_err) |e| return e;
+    // The opener must have reached its open while the clear ran: a test that never raced proves nothing.
+    const tier = &(op.tier orelse return error.OpenerMissedTheClear);
+    try testing.expectEqual(@as(u32, 1), res.namespaces);
+    // The tier owns a root that exists, and a second tier on the namespace takes a private root, not a second lock on it.
+    const gone = if (std.Io.Dir.cwd().access(io, tier.root, .{})) |_| false else |_| true;
+    try testing.expect(!gone);
+    var second = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "00000000000000a1", 0, 128);
+    defer second.deinit();
+    try testing.expect(second.private_root);
+}
+
+test "prefix_cache_admin: a clear drops the tier's held restore points, which are the load's host line and never on the static bill's parked line" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &pbuf);
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("admin-sync", base, 1);
+    entry.state = .ready;
+    var l: ledger.Ledger = .{};
+    l.setBudget(1 << 30);
+    var cfg: @import("model.zig").ModelConfig = .{};
+    cfg.static_ledger = &l;
+    entry.config = &cfg;
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.config = null;
+        entry.state = .unloaded;
+    }
+
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 0, 0);
+    entry.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(a, io, base, "00000000000000b1", 1 << 30, 128);
+
+    const d = &entry.prefix_cache.?.disk.?;
+    try d.held.append(a, .{
+        .id = 0,
+        .pos = 512,
+        .bytes = try a.dupe(u8, "held-point-payload"),
+    });
+    d.held_bytes = d.held.items[0].bytes.len;
+    static_bill.syncParked(entry);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+
+    var req: ClearRequest = .{ .entry = entry, .action = .clear };
+    runClear(io, &req);
+    try testing.expectEqual(ClearOutcome.cleared, req.outcome);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), d.held_bytes);
+    try testing.expectEqual(@as(usize, 0), d.held.items.len);
 }

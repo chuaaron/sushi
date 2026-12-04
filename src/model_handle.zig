@@ -8,6 +8,7 @@ const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 const trunk = @import("trunk.zig");
 const Trunk = trunk.Trunk;
 const arch_forward = @import("arch/forward.zig");
+const arch_prefix = @import("arch/prefix.zig");
 const arch_life = @import("arch/life.zig");
 const arch_request = @import("arch/request.zig");
 const arch_registry = @import("arch/registry.zig");
@@ -77,6 +78,9 @@ pub const ForwardCtx = struct {
     /// DeepSeek-V4.1 chunked prefill: the fewest rows the chunk after this one can have, 0 when none follows in the
     /// prefill loop. A model whose decoder tail nothing reads may leave state only (`dsv41_model.extendState`).
     ahead_min_rows: usize = 0,
+    /// DeepSeek-V4.1 chunked prefill: the prompt tokens the prefill runs after this chunk, which a refusal prices a
+    /// narrower width against. 0 for the last chunk and for decode.
+    prefill_rest: usize = 0,
     /// A restore point is taken at this chunk's end.
     holds_point: bool = false,
     /// Return the post-final-norm hidden instead of logits (caller frees
@@ -84,14 +88,17 @@ pub const ForwardCtx = struct {
     skip_lm_head: bool = false,
     /// Set by the Generator when this request consumes ONLY the argmax of
     /// the logits (greedy or top-1 sampling, no logit-modifying penalties,
-    /// no per-token logprobs, no grammar mask). Gates the certified lm_head
+    /// no grammar mask). Gates the certified lm_head
     /// prune, whose output row is bit-identical at every candidate slot and
     /// certified-below-the-winner elsewhere — exactly enough for an argmax,
     /// not for a tail distribution. Default false = dense path everywhere.
     argmax_only: bool = false,
+    allow_suppress: bool = true,
     /// The caller's next act is to evaluate a value computed from the returned logits, so the forward may hand them
     /// back unevaluated (DeepSeek's one-row decode). Nothing else may read the logits' bytes first.
     lazy_logits: bool = false,
+    /// Client asked for per-token logprobs (`logprobs != null`): disable greedy_head / argmax-only shortcuts so full [vocab] f32 logits are returned.
+    want_logprobs: bool = false,
     /// Batched decode over a GatedDeltaNet trunk (`forwardMoeBatchedDecode`).
     /// Non-null means: this forward runs at `batch == batch_slots.len`,
     /// `seq_len == 1`, and every per-slot KV cache lives on the slot ctxs
@@ -108,8 +115,10 @@ pub const ForwardCtx = struct {
     batch_rope_offsets: ?mlx.mlx_array = null,
     /// The ids are still a lazy sample: an arch's host-side lookup keyed on them waits for `arch_state.flushDeferred`.
     lazy_ids: bool = false,
+    /// Served slot's thinking mode for recurrent-depth reasoning (LoopCD-Hidden): `null` for unserved warm/KLD/direct
+    /// forwards (treated as thinking-on when armed); `true`/`false` when stamped from `Slot.enable_thinking`.
+    enable_thinking: ?bool = null,
 };
-
 
 // ── The loaded model's operations: each dispatches over the arch the model was loaded as ──
 
@@ -127,6 +136,11 @@ pub fn defaultCtx(self: *Trunk) ForwardCtx {
     };
 }
 
+/// The stream the sampler and the token arrays run on after a forward: the engine's for a load whose decode runs
+/// there, else the stream the model forwards on.
+pub fn outStream(self: *const Trunk) mlx.mlx_stream {
+    return arch_state.outStream(self, self.s);
+}
 
 /// `arch_state.setLayerCapture` on `ctx`, for a caller that reaches the engine only through this file.
 pub fn setLayerCapture(ctx: *ForwardCtx, input: ?mlx.mlx_array, skip_ple: bool) void {
@@ -189,8 +203,20 @@ pub fn forward(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
 }
 
 pub fn forwardWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    // A decode or verify forward past its cache's capacity grows it here, a layer per eval, not inside its graph: the KV
+    // cache's buffers, then an arch's history buffers.
+    // A prefill chunk takes its reservation (`KVCache.reserve`) at the first grow and is left to it.
+    const shape = mlx.getShape(token_ids);
+    const rows: usize = if (shape.len == 0) 1 else @intCast(shape[shape.len - 1]);
+    if (rows <= grow_ahead_rows) {
+        try ctx.cache.growAhead(rows, self.s);
+        try arch_prefix.aux.growQsaHistoryAhead(ctx.ssm_entries, rows, self.s);
+    }
     return arch_forward.forward(arch_registry.handleOf(self), ctx, token_ids);
 }
+
+/// The widest forward `forwardWith` grows the cache ahead of: past a verify block's rows it is a prefill chunk.
+const grow_ahead_rows = 64;
 
 /// Project a hidden state through the trunk's lm_head, dense (no argmax
 /// prune). DFlash draft logits come from the assistant's hidden through

@@ -132,9 +132,7 @@ pub const MimoExl3MoeHarness = struct {
             .dec = dec,
             .rows = rows,
             .mw = .{
-                .router_w = router,
-                .router_s = none,
-                .router_b = none,
+                .router = .{ .dense = router },
                 .switch_gate_w = gt,
                 .switch_gate_s = a_suh_h,
                 .switch_gate_b = a_svh_i,
@@ -179,12 +177,10 @@ pub const MimoExl3MoeHarness = struct {
             .moe_topk_group = 1,
             .moe_route_norm = true,
         };
-        h.xfm.one = one;
-        h.xfm.bits_cache = null;
-        h.xfm.compiled_moe_routing = null;
-        h.xfm.compiled_gelu = null;
-        h.xfm.compiled_geglu = null;
-        h.xfm.cost_trace_active = false;
+        h.xfm.scalars = .{ .one = one };
+        h.xfm.cells = .{};
+        h.xfm.closures = .{};
+        h.xfm.spec = .{};
         h.xfm.expert_stream = null;
         try bindLinears(&h.mw, &h.xfm.config);
         for (h.owned) |a| try mlx.check(mlx.mlx_array_eval(a));
@@ -319,7 +315,7 @@ pub fn mimoExl3DistinctRouting(rows: usize) !void {
     h.mw.switch_gate_w = h.owned[0];
     h.mw.switch_up_w = h.owned[0];
     h.mw.switch_down_w = h.owned[1];
-    h.mw.router_w = h.owned[6];
+    h.mw.router = .{ .dense = h.owned[6] };
     h.mw.expert_bias = h.owned[7];
     var x32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x32);

@@ -34,9 +34,9 @@ const Btn = struct {
     view: id = null,
     selector: [*:0]const u8,
     action: ?[*:0]const u8 = null,
-    label: [32:0]u8 = @splat(0),
-    tip: [128:0]u8 = @splat(0),
-    symbol: [48:0]u8 = @splat(0),
+    label: id = null,
+    tip: id = null,
+    symbol: id = null,
     accent: bool = false,
     enabled: bool = true,
     closes_menu: bool = true,
@@ -44,6 +44,7 @@ const Btn = struct {
     wheel: id = null,
     hover: bool = false,
     pressed: bool = false,
+    look_sig: ?u64 = null,
 };
 
 const log_i = 0;
@@ -62,16 +63,6 @@ var btns = [5]Btn{
 var target: id = null;
 var menu: id = null;
 var opaque_bg = false;
-
-fn setZ(dst: []u8, s: []const u8) void {
-    const n = @min(s.len, dst.len - 1);
-    @memcpy(dst[0..n], s[0..n]);
-    dst[n] = 0;
-}
-
-fn same(z: []const u8, s: []const u8) bool {
-    return std.mem.eql(u8, std.mem.sliceTo(z, 0), s);
-}
 
 fn btnOf(view: id) ?*Btn {
     for (&btns) |*b| if (b.view == view) return b;
@@ -112,10 +103,10 @@ fn drawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     msg(void, msg(id, objc.class("NSBezierPath"), "bezierPathWithRoundedRect:xRadius:yRadius:", .{ bounds, radius, radius }), "fill", .{});
 
     const c = ink(b);
-    const img = if (b.spinner) null else objc.symbolImage(&b.symbol, c);
+    const img = if (b.spinner) null else objc.symbolImage(b.symbol, c);
     const lay = layout(b, c, bounds.w, img);
     if (img != null) msg(void, img, "drawInRect:", .{NSRect{ .x = lay.icon_x, .y = (bounds.h - symbol_h) / 2, .w = lay.icon_w, .h = symbol_h }});
-    msg(void, objc.nsString(&b.label), "drawAtPoint:withAttributes:", .{ objc.NSPoint{ .x = lay.text_x, .y = (bounds.h - lay.text_h) / 2 }, lay.attrs });
+    msg(void, b.label, "drawAtPoint:withAttributes:", .{ objc.NSPoint{ .x = lay.text_x, .y = (bounds.h - lay.text_h) / 2 }, lay.attrs });
 }
 
 const Layout = struct { icon_x: f64, icon_w: f64, text_x: f64, text_h: f64, attrs: id };
@@ -126,7 +117,7 @@ fn layout(b: *const Btn, c: id, w: f64, img: id) Layout {
     var keys = [_]id{ NSFontAttributeName, NSForegroundColorAttributeName };
     var vals = [_]id{ font, c };
     const attrs = msg(id, objc.class("NSDictionary"), "dictionaryWithObjects:forKeys:count:", .{ @as([*]id, &vals), @as([*]id, &keys), @as(usize, 2) });
-    const tsize = msg(objc.NSSize, objc.nsString(&b.label), "sizeWithAttributes:", .{attrs});
+    const tsize = msg(objc.NSSize, b.label, "sizeWithAttributes:", .{attrs});
     const isize_ = if (img != null) msg(objc.NSSize, img, "size", .{}) else objc.NSSize{ .width = 0, .height = 0 };
     const iw: f64 = if (b.spinner) symbol_h else if (isize_.height > 0) isize_.width * symbol_h / isize_.height else 0;
     const total = iw + (if (iw > 0) symbol_gap else 0) + tsize.width;
@@ -170,10 +161,10 @@ fn mouseDown(self: id, _: objc.SEL, _: id) callconv(.c) void {
     b.hover = false;
     msg(void, self, "display", .{});
     const selector = b.action orelse b.selector;
-    if (!b.closes_menu) return msg(void, target, selector, .{self});
+    if (!b.closes_menu) return objc.msgDyn(void, target, selector, .{self});
     msg(void, menu, "cancelTracking", .{});
     // After the menu has closed: an action that opens a window or an alert must not run inside menu tracking.
-    msg(void, target, "performSelector:withObject:afterDelay:", .{ objc.sel(selector), self, @as(f64, 0) });
+    msg(void, target, "performSelector:withObject:afterDelay:", .{ objc.selDyn(selector), self, @as(f64, 0) });
 }
 
 /// `target` receives `showLog:`, `updateButton:`, `quit:`, `toggle:` and `loadModel:`; `top_menu` is closed when
@@ -239,19 +230,32 @@ pub fn createServerRow() id {
     });
 }
 
+fn lookSignature(look: Look) u64 {
+    var w = std.hash.Wyhash.init(0);
+    w.update(look.label);
+    w.update("\x00");
+    w.update(look.symbol);
+    w.update("\x00");
+    w.update(look.tip);
+    w.update("\x00");
+    w.update(std.mem.asBytes(&.{ @intFromBool(look.accent), @intFromBool(look.enabled), @intFromBool(look.spinner) }));
+    return w.final();
+}
+
 fn set(i: usize, look: Look) void {
     const b = &btns[i];
     b.closes_menu = look.closes_menu;
     b.action = look.selector;
-    if (same(&b.label, look.label) and same(&b.symbol, look.symbol) and same(&b.tip, look.tip) and b.accent == look.accent and b.enabled == look.enabled and b.spinner == look.spinner) return;
-    setZ(&b.label, look.label);
-    setZ(&b.symbol, look.symbol);
-    setZ(&b.tip, look.tip);
+    const sig = lookSignature(look);
+    if (b.look_sig == sig) return;
+    b.look_sig = sig;
+    const new_text = @intFromBool(objc.keepText(&b.label, look.label)) | @intFromBool(objc.keepText(&b.symbol, look.symbol)) | @intFromBool(objc.keepText(&b.tip, look.tip));
+    if (new_text == 0 and b.accent == look.accent and b.enabled == look.enabled and b.spinner == look.spinner) return;
     b.accent = look.accent;
     b.enabled = look.enabled;
     b.spinner = look.spinner;
     placeWheel(b);
-    msg(void, b.view, "setToolTip:", .{objc.nsString(&b.tip)});
+    msg(void, b.view, "setToolTip:", .{b.tip});
     objc.fadeNext(b.view, 0.18);
     redraw(b);
 }
@@ -317,9 +321,7 @@ pub fn renderPng(row: id, path: [*:0]const u8, dark: bool, hover: ?usize, presse
         msg(void, row, "setFrameOrigin:", .{objc.NSPoint{ .x = 0, .y = 0 }});
     }
     if (caption.len > 0) {
-        var z: [128:0]u8 = undefined;
-        setZ(&z, caption);
-        const label = msg(id, objc.class("NSTextField"), "labelWithString:", .{objc.nsString(&z)});
+        const label = msg(id, objc.class("NSTextField"), "labelWithString:", .{objc.nsText(caption)});
         msg(void, label, "setFrame:", .{NSRect{ .x = 0, .y = 0, .w = width, .h = caption_h }});
         msg(void, label, "setDrawsBackground:", .{true});
         msg(void, label, "setBackgroundColor:", .{color("windowBackgroundColor")});
@@ -327,12 +329,5 @@ pub fn renderPng(row: id, path: [*:0]const u8, dark: bool, hover: ?usize, presse
         msg(void, label, "setFont:", .{msg(id, objc.class("NSFont"), "menuFontOfSize:", .{@as(f64, 12)})});
         msg(void, host, "addSubview:", .{label});
     }
-    const name = if (dark) "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua";
-    msg(void, host, "setAppearance:", .{msg(id, objc.class("NSAppearance"), "appearanceNamed:", .{objc.nsString(name)})});
-    const rep = msg(id, host, "bitmapImageRepForCachingDisplayInRect:", .{bounds});
-    if (rep == null) return false;
-    msg(void, host, "cacheDisplayInRect:toBitmapImageRep:", .{ bounds, rep });
-    const data = msg(id, rep, "representationUsingType:properties:", .{ @as(isize, 4), @as(id, null) });
-    if (data == null) return false;
-    return msg(bool, data, "writeToFile:atomically:", .{ objc.nsString(path), true });
+    return objc.renderViewPng(host, bounds, path, dark);
 }

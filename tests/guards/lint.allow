@@ -1,7 +1,117 @@
 # <rule> <file>:<fn> <reason>. An entry that matches no finding is stale and fails. Rules: scripts/lint/.
 const-write src/model_handle.zig:ownsModuleDecodeState handleOf only tags the handle; the dispatched fns read it
 const-write src/model_handle.zig:lmHeadForDraft handleOf only tags the handle; the dispatched head projection takes *const and writes nothing
-undefined-nested-write src/qwen4/qwen4_forward.zig:qwen4_PLE_spec_capture_follows_the_verify_flag__streamed_or_not pleClaimSpecCapture reads only state.hash.ngram_size
+undefined-nested-write src/qwen4/qwen4_forward_test.zig:qwen4_PLE_spec_capture_follows_the_verify_flag__streamed_or_not pleClaimSpecCapture reads only state.hash.ngram_size
 undefined-nested-write src/qwen4/qwen4_generate_test.zig:MTP_continuation_releases_its_owned_chain_when_drafting_fails mtpRoundContinue fails on the absent head after reading only gen.ctx.arch_ctx
-undefined-nested-write src/scheduler.zig:a_slot_the_batched_tick_hands_back_to_the_serial_path_counts_its_pending_pad_once serialFallback reads only gen.ctx.ssm_entries, through readyToBatch
 std-xxhash3 src/xxh3.zig:- the short inputs (240 bytes and under) and the tests' reference values
+scope-state src/dsv41/dsv41_pipelines.zig:init a test fixture's load, in a file that is not a test file: it turns the engine on for its tests' span
+template-superlinear-std src/template/template.zig:expectLimit a test helper: finds the expected words in a diagnostic
+template-superlinear-std src/template/template.zig:expectFinderAgrees a test helper: std.mem is the oracle the finder must agree with
+json-unchecked-shape src/completions.zig:completeIds parses the object literal it formats one line above
+json-unchecked-shape src/opencode_persist.zig:merged `generated` is sushi's own provider config, of a fixed shape
+json-unchecked-shape src/chat_completions.zig:handleChatCompletions parseReasoningEffort refuses only a string reasoning_effort
+json-unchecked-shape src/text/tokenizer.zig:packTokenizerForTests test helper over a fixture file
+json-unchecked-shape src/text/tokenizer.zig:checkTokenizerRuleFixtures test helper over a fixture file
+json-unchecked-shape src/dsv41/dsv41_config.zig:parseText test helper over the release config
+json-unchecked-shape src/model_parse.zig:yarnOverrideDoc text_config is read only after `tc == .object`
+json-unchecked-shape src/repack.zig:read SafetensorsHeader.read refuses a header that is not an object
+json-unchecked-shape src/expert_io.zig:shardOf ShardIndex.open refuses an index whose weight_map is not an object
+json-unchecked-shape src/repack_stamp.zig:equalExceptStamp headerStamp returned a string, so __metadata__ is an object
+json-unchecked-shape src/dsv41/kld_capture.zig:foldJob sushi kld reads back the sums file it wrote itself
+json-unchecked-shape src/encoder/driver.zig:indexOfDir sushi convert over a source checkpoint: the converter is not served
+json-unchecked-shape src/encoder/driver.zig:layerKinds sushi convert over a source checkpoint: the converter is not served
+json-unchecked-shape src/encoder/layer_stage.zig:scan sushi convert over a source checkpoint: the converter is not served
+json-unchecked-shape src/encoder/layer_stage.zig:patchedSourceConfig sushi convert over a source checkpoint: the converter is not served
+json-unchecked-shape src/encoder/layer_stage.zig:copyRenamedShard sushi convert over a source checkpoint: the converter is not served
+json-unchecked-shape src/encoder/slice.zig:sliceQwen sushi convert over a source checkpoint: the converter is not served
+json-unchecked-shape src/glm5/glm5_kld_capture.zig:auditHeaders the files loop over the same weight_map refused a value that is not a string
+json-unchecked-shape src/model_settings.zig:fromValue accepts() runs validate, which checks each key's kind and range
+owned-insert-arg src/downloads.zig:render the list and its copies live in the render's arena
+owned-insert-arg src/model_settings.zig:writeSectionsLocked the sections and their keys live in the write's arena
+owned-insert-arg src/launch.zig:parseChatEntries the entries and their copies live in the parse's arena
+owned-insert-arg src/ubench_main.zig:main argv and its copies live in the run's arena
+owned-insert-arg src/encoder/pack.zig:buildConfig the config tree and its keys live in the build's arena
+owned-insert-arg src/glm5/glm_stream_fixture.zig:add TinyWriter's allocator is the fixture's arena
+owned-insert-arg src/repack.zig:buildPlan buildPlan runs on the shard's arena
+log-line-end src/ubench_main.zig:main the usage text it prints last ends the line
+log-line-end src/bench.zig:start the usage text it prints last ends the line
+test-unrooted src/arch/slice_check.zig:- build.zig compiles it as its own per-arch root with the arch_slice module, which no shared test root has
+engine-lifecycle src/model_load/cooler_lifecycle.zig:begin a job's turn on the engine holds it for the job's span, not a load's
+array-unowned-across-try src/verify_moe.zig:mtpCoarsePairs cachedScalarInt returns its cache's array, which the call does not own
+array-unowned-across-try src/cooler_warm.zig:spliceAhead spliceVisionRows takes h on every path, its error ones included
+array-unowned-across-try src/ubench_shared.zig:runTrunkPrefill a bench setup that fails ends the ubench process, which holds no pool beyond it
+array-unowned-across-try src/exl3_ubench/ubench.zig:runTrunkRows a bench setup that fails ends the ubench process, which holds no pool beyond it
+array-unowned-across-try src/exl3_ubench/ubench.zig:runLaunchTable a bench setup that fails ends the ubench process, which holds no pool beyond it
+caught-error-unsettled src/scheduler/model_lifecycle.zig:ensureLoadedOnce a host parse of the model's files on the requesting connection thread, which must never take the inference thread's latch
+caught-error-unsettled src/scheduler/decode_tick.zig:runSingleTick the reasoning protocol's own errors, raised by host code; the checkErrorDecode right after reads the tick's latch
+caught-error-unsettled src/scheduler/decode_tick.zig:runBatchedDecodeTickInner a host append after the group's forward: a latch pending then is the group's, which runBatchedDecodeTick's checkErrorDecode reads for every row
+promise-active src/kld.zig:runCompare a report of the memory a KLD run measured, no promise
+promise-active src/server.zig:sampleGauges the metrics gauges report the allocators' counters, no promise
+promise-active src/prefill_job.zig:prefillMem the prefill-trace log line reports the counters, no promise
+promise-active src/models_api.zig:handleProps /props reports the active bytes as MLX and the engine count them, no promise
+promise-active src/models_api.zig:handlePropsNoModel /props reports the active bytes as MLX and the engine count them, no promise
+promise-active src/expert_stream.zig:lentReading measures the lent term itself, on the reading admission subtracts it from
+promise-active src/model_load/warmup.zig:decodeFwdUbench the load's decode profile measures what its forwards allocate, no promise
+promise-active src/static_bill.zig:now the engine's counts at a load's start, which its `seen` is measured from, no promise
+promise-active src/static_bill.zig:seal measures what the active count holds of the load's own model bill (the ledger's `seen`), no promise
+request-bool-read src/responses_api.zig:appendFunctionToolEcho echoes a tool's `strict` as null for another type; it reads nothing the request acts on
+request-bool-read src/web_tools.zig:handleWebTools refuses a non-bool browse, vision and write by name before reading them
+request-bool-read src/server.zig:handleLoadModelStrict refuses a non-bool default by name before reading it
+ceiling-raw-read src/main.zig:settleDeviceReads asks the device once before any load so a load asks MLX nothing; it reads no ceiling
+ceiling-raw-read src/cli_serve.zig:autoResidentMemBytes the registry's resident-model cap at boot, before the GPU floor is measured; no admission reads it
+ceiling-raw-read src/glm5/glm5_kld_capture.zig:run the offline GLM teacher capture checks its explicit stream budget against Metal's working set; no server ceiling exists there
+folder-bytes-compare src/model_registry.zig:registerByPath trims the stored path and its id's name; folders are compared as FolderId
+folder-bytes-compare src/model_registry.zig:newFolderIdLocked slices the id's names out of the path; folders are compared as FolderId
+result-field-free src/generate.zig:deinit the one owner of a GenerationResult: frees its fields together
+reply-bypass src/generation_stream.zig:continueAfterThought a continuation is never offered to a constrained request (`ThoughtKept.keptFor`), so its ask has no span-routed case
+detached-global-read src/downloads.zig:begin RegistryUse is the gate: the downloads threads of their own read the registry only through it, and stopServing waits on registryBusy
+detached-global-read src/downloads.zig:loadedModelAtLocked runs on a connection thread (claimDest), which the shutdown drain waits for
+detached-global-read src/downloads.zig:claimDest runs on a connection thread (handleStart), which the shutdown drain waits for
+detached-global-read src/downloads.zig:handleStart runs on a connection thread, which the shutdown drain waits for
+detached-global-read src/downloads.zig:render runs on a connection thread (GET /v1/downloads), which the shutdown drain waits for
+in-place-write src/ssm_cache.zig:ssmSliceUpdateRow rewrites one row of a batch's stacked state at a fixed shape: a row patch, never an appended buffer, so it has no page grid
+engine-lifecycle src/hy4flash/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
+engine-lifecycle src/step5/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
+device-probe src/cli.zig:parseModelEfforts reads the /v1/models JSON row's architecture field, not the GPU device profile
+undefined-partial-pass src/mtp_round.zig:batched_MTP_draft_rows_stop_at_their_own_depth mtpDraftActiveRows reads only each chain's m
+undefined-partial-pass src/mtp_round.zig:batched_MTP_draft_rows_stop_without_touching_inactive_generators mtpChainBuildBatched reads only each chain's m and n_drafted here
+pack-state-seam src/cli.zig:curlDownload the pull's own download file: it resumes and renames its `.partial`, and reads no folder's state
+pack-state-seam src/cli.zig:setPullMarker the pull is the marker's writer
+pack-state-seam src/cli.zig:pullRepo the pull is the record's and the marker's writer
+pack-state-seam src/downloads.zig:partialSize counts the bytes of the partial in flight for the progress bar, not a folder's state
+pack-state-seam src/pack_update.zig:lookWith reads the record's repo and commit for the update check, not the folder's state
+pack-state-seam src/model_registry.zig:markerGate a test gate that stands in for downloads.loadGate with the marker alone
+min-narrowed-arith src/glm5/glm5_rows_tick.zig:glmTreeNodes @min(2, ..) is a u2, which holds the 3 the + 1 makes
+min-narrowed-arith src/tensor/reduce.zig:all @min(.., 1024) is a u11, which holds the 1,055 the + 31 makes
+unchecked-mlx-eval src/glm5/glm5_attention.zig:deinit infallible PackedTile cleanup settles pending work before freeing its bank and scope
+unchecked-mlx-eval src/trunk_ops.zig:specWarmEvalFree infallible warmup helper that evaluates and frees scratch outputs
+unchecked-mlx-eval src/mlx.zig:gpuTouch best-effort GPU wake helper under dropLatchedErrorUnless
+unchecked-mlx-eval src/mlx.zig:printArray void debug-logging helper
+unchecked-mlx-eval src/model_load/warmup.zig:decodeFwdUbench optional load-time decode forward microbenchmark (SUSHI_DECODE_FWD_UBENCH)
+shared-arch-seam src/main.zig:dsv41_model encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_config encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_source encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_scope encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:dsv41_kld_capture encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:hy4_config encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:hy4_census encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:has_step5 encoder converter arch-presence flag for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:step5_config encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:step5_census encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/model.zig:dsv41 ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
+shared-arch-seam src/model.zig:hy4flash ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
+shared-arch-seam src/model.zig:step5 ModelConfig OwnConfig optional arch geometry slot (docs/engine-arch-seam.md)
+shared-arch-seam src/model.zig:glm5_vision legacy GLM-5.3 vision flag on ModelConfig (cut with legacy MLX in 2.0)
+shared-arch-seam src/model.zig:tpSlicePlan TP slice geometry reads dsv41 OwnConfig until TP arch seam lands
+shared-arch-seam src/model.zig:tpConfigDigest TP startup handshake digest reads dsv41 OwnConfig until TP arch seam lands
+shared-arch-seam src/model_parse.zig:parseConfig legacy GLM-5.3 vision parse flag and Qwen4 config field error
+shared-arch-seam src/layer_weights.zig:bindLinears generic comptime reflection over Linear shadow fields (field.name ++ "_w"/"_s"/"_b")
+shared-arch-seam src/layer_weights.zig:appendStructArrays generic comptime reflection over Linear shadow fields (field.name ++ "_w")
+shared-arch-seam src/layer_weights.zig:add generic comptime reflection over Linear shadow fields (field.name ++ "_w")
+shared-arch-seam src/expert_stream.zig:stageBankOn legacy Dsv41StqLayerNotGrouped error variant queued for neutral error rename
+shared-arch-seam src/request_media.zig:glm5 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/request_media.zig:dsv41 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/request_media.zig:step5 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/trunk.zig:scanAffinePrefillProfile INT8 NAX affine prefill scan reads qwen4 mixer/mtp state
+shared-arch-seam src/kld.zig:loadModel offline KLD tool applies --ngram-bf16-dir to qwen4 checkpoints
+shared-arch-seam src/metrics.zig:renderPrometheus Prometheus gauge help string describes the qwen4 n-gram page-cache warm

@@ -5,16 +5,19 @@
 No weights load and nothing listens on a port the owner uses: every server here is headless over an empty
 --model-dir on a port above 18000, with a private HOME.
 """
+import base64
 import http.server
 import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 binary = str(Path(os.environ.get("SUSHI_BIN", "zig-out/bin/sushi")).resolve())
 root = Path(tempfile.mkdtemp(prefix="sushi-cli-flags-"))
@@ -53,31 +56,36 @@ refusals = [
     (("serve", "--port", "70000"), "--port: expected an integer in 1..65535"),
     (("serve", "--port", "0"), "--port: expected an integer in 1..65535"),
     (("serve", "--port", "-1"), "--port: expected an integer in 1..65535"),
-    (("serve", "--temp", "-1"), "--temp: expected a number of at least 0"),
+    (("serve", "--temp", "-1"), "--temp: expected a number from 0 to 2"),
+    (("serve", "--temp", "3.0"), "--temp: expected a number from 0 to 2"),
     (("serve", "--top-p", "2"), "--top-p: expected a number above 0 and at most 1"),
     (("serve", "--top-p", "0"), "--top-p: expected a number above 0 and at most 1"),
+    (("serve", "--top-k", "2000"), "--top-k: expected a whole number from 0 to 1000"),
+    (("serve", "--top-k", "-1"), "--top-k: expected a whole number from 0 to 1000"),
     (("serve", "--max-tokens", "0"), "--max-tokens: expected a whole number of at least 1"),
     (("serve", "--api-key", "--port", "18901"), "expects a value"),
     (("serve", "--model-dir", "--port", "18901"), "expects a value"),
     (("serve", "--log-file", "--port", "18901"), "expects a value"),
     (("serve", "--port", "18901", "--api-key-env", "SUSHI_API_KEY_TEST_UNSET"), "SUSHI_API_KEY_TEST_UNSET"),
-    (("serve", "--mtp-typical", "x"), "--mtp-typical: expected a number above 0; got 'x'"),
-    (("serve", "--mtp-tokenv3", "2"), "--mtp-tokenv3: expected a number from 0 to 1; got '2'"),
-    (("serve", "--mtp-typical", "0.2", "--mtp-tokenv3", "0.5"), "conflict; pass one"),
     (("serve", "--mtp", "--no-mtp"), "--mtp and --no-mtp conflict; pass one"),
     (("serve", "--no-mtp", "--mtp"), "--mtp and --no-mtp conflict; pass one"),
     (("serve", "--api-key", ""), "--api-key: the key is empty"),
     (("serve", "--max-concurrent", "0"), "--max-concurrent: expected a whole number of at least 1"),
-    (("serve", "--prefix-cache-entries", "2", "--max-concurrent", "4"), "--prefix-cache-entries 2 is below --max-concurrent 4"),
-    (("serve", "--max-concurrent", "4", "--prefix-cache-entries", "2"), "--prefix-cache-entries 2 is below --max-concurrent 4"),
+    (("serve", "--prefix-cache-entries", "2"), "--prefix-cache-entries is removed"),
+    (("serve", "--max-concurrent", "4", "--prefix-cache-entries=2"), "--prefix-cache-entries is removed"),
     (("serve", "--prefill-decode-share", "0.95"), "--prefill-decode-share: expected a number from 0 to 0.9"),
     (("serve", "--prefill-decode-share", "inf"), "--prefill-decode-share: expected a number from 0 to 0.9"),
+    (("serve", "--prefill-chunk", "4096"), "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (512, 1024, 2048, 4096 or 8192 rows)"),
+    (("serve", "--prefill-chunk=4096"), "--prefill-chunk is removed"),
+    (("serve", "--prefill-chunk-max", "3000"), "--prefill-chunk-max: expected 512, 1024, 2048, 4096 or 8192 rows"),
+    (("serve", "--prefill-chunk-min", "256"), "--prefill-chunk-min: expected 512, 1024, 2048, 4096 or 8192 rows"),
+    (("serve", "--prefill-chunk-min", "2048", "--prefill-chunk-max", "1024"), "--prefill-chunk-min 2048 is above --prefill-chunk-max 1024"),
     (("repack",), "a pack is required"),
 ]
 for args, message in refusals:
     code, out, err = run(*args)
     check(code != 0 and message in err, f"refusal {args}", f"rc={code} {err[-300:]}")
-    check(not any(name in err for name in ("InvalidAcceptanceValue", "ConflictingAcceptanceModes", "UnknownSubcommand")), f"no raw error name {args}", err[-300:])
+    check(not any(name in err for name in ("UnknownSubcommand",)), f"no raw error name {args}", err[-300:])
 
 # A set variable passes the key check; the bad --temp after it is what stops the run.
 code, _, err = run("serve", "--api-key-env", "SUSHI_API_KEY_TEST_SET", "--temp", "-1")
@@ -120,17 +128,6 @@ for flags, want in [
         check(got.replace(".", "").isdigit() and got not in ("1.0", "0.0"), f"{flags} is the machine's auto cap", got)
     else:
         check(got.startswith(want), f"{flags} is {want}", got)
-
-# The default hot-cache capacity follows --max-concurrent before any load copies it, and says so; a value typed is kept.
-for flags, line_expected in [
-    (("--max-concurrent", "64"), True),
-    (("--max-concurrent", "8"), False),
-    (("--max-concurrent", "64", "--prefix-cache-entries", "64"), False),
-]:
-    registry_cap(*flags)
-    port_log = max(root.glob("registry-*.log"), key=lambda p: p.stat().st_mtime).read_text(errors="replace")
-    has_line = "Hot prefix cache: capacity follows --max-concurrent (32 -> 64)" in port_log
-    check(has_line == line_expected, f"{flags} capacity line", port_log[-400:])
 
 # A subcommand's own errors are sentences, and its --help is usage on stdout.
 for args, message in [
@@ -228,6 +225,7 @@ def read_response(sock):
 
 port = free_port(18931)
 assert port not in (11250, 12345)
+(home / ".sushi" / "model-settings.json").write_text(json.dumps({"server": {"max_request_mb": 5}}))
 server = subprocess.Popen(
     [binary, "serve", "--model-dir", str(home / "models"), "--port", str(port), "--log-file", "off", "--no-update-check"],
     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -258,6 +256,61 @@ try:
         except ConnectionResetError:
             failures.append("a reused socket was reset")
 
+    def exchange(payload, route="/v1/request-limit-test", chunked=False):
+        with connect() as s:
+            if chunked:
+                s.sendall(f"POST {route} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
+                for start in range(0, len(payload), 65536):
+                    part = payload[start:start + 65536]
+                    s.sendall(b"%x\r\n" % len(part) + part + b"\r\n")
+                s.sendall(b"0\r\n\r\n")
+            else:
+                s.sendall(f"POST {route} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: {len(payload)}\r\n\r\n".encode())
+                interim = read_response(s)
+                if not interim.startswith(b"HTTP/1.1 100 "):
+                    return interim
+                s.sendall(payload)
+            return read_response(s)
+
+    def setting(value):
+        payload = json.dumps({"server": {"max_request_mb": value}}).encode()
+        reply = exchange(payload, "/v1/settings")
+        check(reply.startswith(b"HTTP/1.1 200"), f"save request limit {value}", reply[:300])
+
+    # A flat PNG stored without compression has real image bytes without needing an image library or model.
+    def png_chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    row = b"\x00" + b"\xff\x00\x00" * 1024
+    png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0))
+    png += png_chunk(b"IDAT", zlib.compress(row * 1024, level=0)) + png_chunk(b"IEND", b"")
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()}}
+    one = json.dumps({"messages": [{"role": "user", "content": [image]}]}).encode()
+    two = json.dumps({"messages": [{"role": "user", "content": [image, image]}]}).encode()
+    check((1 << 20) < len(one) < (5 << 20) < len(two), "image fixtures straddle the configured limits")
+    reply = exchange(two)
+    check(reply.startswith(b"HTTP/1.1 413") and b"5 MB limit" in reply, "startup reads the saved request limit", reply[:250])
+    setting(1)
+    reply = exchange(one)
+    check(reply.startswith(b"HTTP/1.1 413") and b"1 MB limit" in reply, "1 MiB rejects one image", reply[:250])
+    setting(5)
+    for chunked in (False, True):
+        reply = exchange(one, chunked=chunked)
+        check(reply.startswith(b"HTTP/1.1 404"), f"5 MiB admits one image to routing, chunked={chunked}", reply[:250])
+    reply = exchange(two)
+    check(reply.startswith(b"HTTP/1.1 413") and b"5 MB limit" in reply, "5 MiB rejects two images", reply[:250])
+    setting(None)
+    reply = exchange(two)
+    check(reply.startswith(b"HTTP/1.1 404"), "reset restores the default limit without restarting", reply[:250])
+    with connect() as s:
+        s.sendall(b"GET /v1/settings HTTP/1.1\r\nHost: x\r\n\r\n")
+        saved = json.loads(read_response(s).partition(b"\r\n\r\n")[2])["server"]["max_request_mb"]
+        check(saved["default"] == 128 and saved["file"] is None, "default is 128 MiB and reset removes the saved value", str(saved))
+    for size, status in ((70, b"HTTP/1.1 100"), (129, b"HTTP/1.1 413")):
+        with connect() as s:
+            s.sendall(f"POST /v1/request-limit-test HTTP/1.1\r\nContent-Length: {size << 20}\r\nExpect: 100-continue\r\n\r\n".encode())
+            check(read_response(s).startswith(status), f"default handles a {size} MiB request header")
+
     # A chunked body is decoded like its Content-Length twin.
     with connect() as s:
         wire = b"".join(b"%x\r\n%s\r\n" % (len(body[i:i + 5]), body[i:i + 5]) for i in range(0, len(body), 5)) + b"0\r\n\r\n"
@@ -265,9 +318,13 @@ try:
         reply = read_response(s)
         check(reply.startswith(b"HTTP/1.1 400") and b"beamster only" in reply, "chunked body decoded", reply[:300])
     with connect() as s:
-        s.sendall(b"POST /v1/downloads HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")
+        s.sendall(b"POST /v1/downloads HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
         reply = read_response(s)
         check(reply.startswith(b"HTTP/1.1 501"), "an unsupported transfer coding is refused", reply[:100])
+    with connect() as s:
+        s.sendall(b"POST /v1/downloads HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")
+        reply = read_response(s)
+        check(reply.startswith(b"HTTP/1.1 400"), "a coding the server cannot frame is a bad request", reply[:100])
 
     # Expect: 100-continue is answered before the body is sent.
     with connect() as s:

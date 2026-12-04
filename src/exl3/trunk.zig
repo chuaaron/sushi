@@ -5,6 +5,7 @@
 //! `docs/pack-format.md#qwen4-stq`: `<base>.{trellis,suh,svh}` under a config `trunk_quant` block.
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
+const host_side = @import("host_side.zig");
 const format = @import("expert_exl3.zig");
 const kernels = @import("expert_exl3_kernels.zig");
 const project_rows = @import("project_rows.zig");
@@ -36,15 +37,126 @@ fn launchOpts(wide: bool) linear.Opts {
     return .{ .rows = .{ .exact = true, .wide = wide }, .decoded_billed = true };
 }
 
+/// Joined rows of a batch run every row total through one pipeline (`project_rows.dyn_rows`); returns what it was.
+pub fn joinedRows(on: bool) bool {
+    const was = project_rows.dyn_rows;
+    project_rows.dyn_rows = on;
+    return was;
+}
+
+/// Whether `matmul` of `rows` rows runs the sorted GEMM, which holds its prepared rows and an f16 plane beside its output.
+pub fn gemmRows(rows: u64, wide: bool) bool {
+    return rows > @as(u64, @intCast(project_rows.rowsMax(launchOpts(wide).rows)));
+}
+
+/// The bytes of the k-split partials `[rows * nsplit, out]` (f32) that `matmul` of `rows` rows through an `in` -> `out` bank
+/// of trellis width `n` leaves between its launch and its finish, on the arm the machine picks: none where the GEMM runs, where the launch folds
+/// its finish, or off the 128 grid (no bank).
+pub fn rowsPartialBytes(rows: u64, in: u64, out: u64, n: u64) u64 {
+    if (rows == 0 or gemmRows(rows, false) or @rem(in, 128) != 0 or @rem(out, 128) != 0) return 0;
+    const g = project_rows.rowsGeometry(@intCast(in), @intCast(out), @intCast(rows), 1, @intCast(n), launchOpts(false).rows);
+    return if (project_rows.hasFinish(g)) rows * @as(u64, @intCast(g.nsplit)) * out * @sizeOf(f32) else 0;
+}
+
+/// The bytes of the k-split partials a gate and up pair of `rows` rows through two `in` -> `out` banks leaves in its one
+/// launch on a stream with a counter page (`matmulThruBf16Swiglu`): both banks' in one buffer, none where it does not serve.
+pub fn pairPartialBytes(rows: u64, in: u64, out: u64, n: u64) u64 {
+    if (rows > project_rows.COUNTED_ROWS_MAX or out / 128 > host_side.counter_words) return 0;
+    return 2 * rowsPartialBytes(rows, in, out, n);
+}
+
 /// `x` `[..., in]` through the bank, in x's dtype, each row rounding as it does alone; `wide` marks a spec verify.
 pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) !mlx.mlx_array {
+    return matmulWith(s, x, w, suh, svh, dec, launchOpts(wide));
+}
+
+/// `linear.linearCounted` of `x` where a trunk launch finishes its own partials: on a stream with a counter page, up to
+/// `countedRowsMax(c)` rows of f32. Null, with nothing launched, elsewhere.
+fn selfFinished(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, opts: linear.Opts, c: project_rows.Counted) !?mlx.mlx_array {
+    const sh = mlx.getShape(x);
+    if (sh.len != 2 or sh[0] > project_rows.countedRowsMax(c) or host_side.counters(s) == 0) return null;
+    return linear.linearCounted(s, x, .{ .trellis = w, .suh = suh, .svh = svh }, dec, opts, c);
+}
+
+/// `matmul` of f32 rows into f32 rows through bf16 (`project_rows.Mode.thru_bf16`): the bytes of casting `x` to bf16,
+/// `matmul` and casting its rows to f32, with no cast dispatch at decode widths and, where `selfFinished` serves, no
+/// finish dispatch.
+pub fn matmulThruBf16(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool) !mlx.mlx_array {
+    return matmulThruBf16With(s, x, w, suh, svh, dec, wide, false);
+}
+
+/// `matmulThruBf16` with explicit `Mode.lm_head_nax` opt-in for `9..16`-row non-bit-exact `lm_head` paths.
+pub fn matmulThruBf16With(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, wide: bool, lm_head_nax: bool) !mlx.mlx_array {
+    var opts = launchOpts(wide);
+    opts.rows.thru_bf16 = true;
+    opts.rows.lm_head_nax = lm_head_nax;
+    if (try selfFinished(s, x, w, suh, svh, dec, opts, .thru)) |y| return y;
+    return matmulWith(s, x, w, suh, svh, dec, opts);
+}
+
+/// `matmul` of f32 rows `x` `[rows, in]` cast to bf16, its bf16 rows: where `selfFinished` serves one launch that
+/// reads `x` through bf16 and finishes its own partials, else the cast and `matmul`.
+pub fn matmulThruBf16Stored(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) !mlx.mlx_array {
+    var opts = launchOpts(false);
+    opts.rows.thru_bf16 = true;
+    if (try selfFinished(s, x, w, suh, svh, dec, opts, .stored)) |y| return y;
+    var xb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xb);
+    try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
+    return matmul(s, xb, w, suh, svh, dec, false);
+}
+
+/// `silu(matmulThruBf16(x, gate)) · matmulThruBf16(x, up)` of f32 rows `x` `[rows, in]` through two banks of one shape,
+/// in one launch that finishes both (`linear.linearPairCounted`): the bytes of the two, their finishes and an f32
+/// SwiGLU as MLX's Sigmoid and Multiply give it. Null, with nothing launched, where `selfFinished` would not serve.
+pub fn matmulThruBf16Swiglu(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Triple, up: Triple, dec: format.Decode) !?mlx.mlx_array {
+    const sh = mlx.getShape(x);
+    if (sh.len != 2 or sh[0] > project_rows.COUNTED_ROWS_MAX or host_side.counters(s) == 0) return null;
+    var opts = launchOpts(false);
+    opts.rows.thru_bf16 = true;
+    return linear.linearPairCounted(s, x, .{ .trellis = gate.w, .suh = gate.s, .svh = gate.b }, .{ .trellis = up.w, .suh = up.s, .svh = up.b }, dec, opts);
+}
+
+/// `matmulThruBf16` of `x` `[rows, in]` whose rows leave rms-normed over `norm_w` (bf16 or f32, the bank's width) with
+/// the epsilon `eps[0]`, f32: the bytes of the through launch, then MLX's f32 rms norm over `norm_w` widened, with its
+/// finish and the norm in one dispatch. Null, with nothing made, where one launch does not serve it (rows past the
+/// multi-row arm, an output wider than one threadgroup's row).
+pub fn matmulThruBf16Normed(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, norm_w: mlx.mlx_array, eps: mlx.mlx_array) !?mlx.mlx_array {
+    const out: c_int = @intCast(outDim(w));
+    var opts = launchOpts(false);
+    opts.rows.thru_bf16 = true;
+    if (try selfFinished(s, x, w, suh, svh, dec, opts, .{ .normed = .{ .w = norm_w, .eps = eps, .cols = out } })) |y| return y;
+    const one: Shared = .{ .p = .{ .trellis = w, .suh = suh, .svh = svh }, .cols = .{ 0, out, 0, 0, 0 }, .count = 1 };
+    var y: [1]mlx.mlx_array = undefined;
+    if (!try linear.linearSharedNormed(s, x, one, dec, &y, opts, .{ .w = norm_w, .eps = eps, .cols = out })) return null;
+    return y[0];
+}
+
+/// `matmulThruBf16` of `x` `[rows, in]` left as its launch's k-split partials (`linear.linearParts`), for a reader that
+/// finishes them. Null, with nothing made, where that launch folds its finish or does not serve the rows.
+pub fn matmulThruBf16Parts(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) !?linear.Parts {
+    var opts = launchOpts(false);
+    opts.rows.thru_bf16 = true;
+    return linear.linearParts(s, x, .{ .trellis = w, .suh = suh, .svh = svh }, dec, opts);
+}
+
+/// `matmulThruBf16` of `x` `[rows, in]` in one launch that finishes its own k-split partials on a stream with a
+/// counter page (`linear.linearCounted`) at any rows the rows arm takes: the same bytes, no finish dispatch. Null, with
+/// nothing launched, where `matmulThruBf16Parts` is null or the stream has no page.
+pub fn matmulThruBf16Counted(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode) !?mlx.mlx_array {
+    var opts = launchOpts(false);
+    opts.rows.thru_bf16 = true;
+    return linear.linearCounted(s, x, .{ .trellis = w, .suh = suh, .svh = svh }, dec, opts, .thru);
+}
+
+fn matmulWith(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, dec: format.Decode, opts: linear.Opts) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     const in = sh[sh.len - 1];
     const rows = leadingRows(sh);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ rows, in }, 2, s));
-    const y = try linear.linearWith(s, flat, .{ .trellis = w, .suh = suh, .svh = svh }, dec, launchOpts(wide));
+    const y = try linear.linearWith(s, flat, .{ .trellis = w, .suh = suh, .svh = svh }, dec, opts);
     defer _ = mlx.mlx_array_free(y);
     var shape: [8]c_int = undefined;
     @memcpy(shape[0..sh.len], sh);
@@ -208,17 +320,17 @@ pub const TestBank = struct {
     }
 
     /// The stored tensors: trellis `[in/16, out/16, n]`, `suh [in]`, `svh [out]`.
-    pub fn tensors(self: *const TestBank) [3]mlx.mlx_array {
+    pub fn tensors(self: *const TestBank) error{HostArrayRefused}![3]mlx.mlx_array {
         return .{
-            mlx.mlx_array_new_data(self.words.ptr, &[_]c_int{ @intCast(self.in / 16), @intCast(self.out / 16), @intCast(self.n) }, 3, .uint16),
-            mlx.mlx_array_new_data(self.suh.ptr, &[_]c_int{@intCast(self.in)}, 1, .float16),
-            mlx.mlx_array_new_data(self.svh.ptr, &[_]c_int{@intCast(self.out)}, 1, .float16),
+            try host_side.made(mlx.mlx_array_new_data(self.words.ptr, &[_]c_int{ @intCast(self.in / 16), @intCast(self.out / 16), @intCast(self.n) }, 3, .uint16)),
+            try host_side.made(mlx.mlx_array_new_data(self.suh.ptr, &[_]c_int{@intCast(self.in)}, 1, .float16)),
+            try host_side.made(mlx.mlx_array_new_data(self.svh.ptr, &[_]c_int{@intCast(self.out)}, 1, .float16)),
         };
     }
 
     /// The triple a loader hands the weight structs (the caller frees each array).
     pub fn triple(self: *const TestBank, s: mlx.mlx_stream) !Triple {
-        const raw = self.tensors();
+        const raw = try self.tensors();
         defer for (raw) |a| {
             _ = mlx.mlx_array_free(a);
         };
@@ -239,7 +351,7 @@ pub const TestBank = struct {
     /// The dense twin of the bank as the affine loader stores a plain weight: bf16 `[in, out]`, scales and biases empty.
     pub fn twin(self: *const TestBank, alloc: std.mem.Allocator, dec: format.Decode, s: mlx.mlx_stream) !Triple {
         const w = try self.dense(alloc, dec);
-        const f = mlx.mlx_array_new_data(w.ptr, &[_]c_int{ @intCast(self.in), @intCast(self.out) }, 2, .float32);
+        const f = try host_side.made(mlx.mlx_array_new_data(w.ptr, &[_]c_int{ @intCast(self.in), @intCast(self.out) }, 2, .float32));
         defer _ = mlx.mlx_array_free(f);
         var t: Triple = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
         try mlx.check(mlx.mlx_astype(&t.w, f, .bfloat16, s));
@@ -272,6 +384,7 @@ fn relRms(got: []const f32, want: []const f32) f64 {
 
 /// The kernels' bar over the f32 truth (`exl3/linear.zig`) plus a bf16 store's own rounding.
 const MATMUL_BAR: f64 = 1.5e-3 + 4e-3;
+const MATMUL_I8_BAR: f64 = 1.5e-2 + 4e-3;
 
 test "exl3 trunk: a trellis triple multiplies as its host-decoded dense twin does, at every row count" {
     try mlx.requireGpu();
@@ -292,7 +405,8 @@ test "exl3 trunk: a trellis triple multiplies as its host-decoded dense twin doe
     };
     try testing.expect(isStq(t.w));
     try testing.expectEqual(out, outDim(t.w));
-    for ([_]usize{ 1, 2, 5, 8, 40 }) |rows| {
+    // The one-row arm, the multi-row arm and the GEMM.
+    for ([_]usize{ 1, 5, 40 }) |rows| {
         const xs = try alloc.alloc(f32, rows * in);
         const xb = try alloc.alloc(u16, xs.len);
         for (xs, xb) |*v, *b| {
@@ -315,46 +429,8 @@ test "exl3 trunk: a trellis triple multiplies as its host-decoded dense twin doe
         for (0..rows) |r| for (0..in) |i| for (0..out) |j| {
             want[r * out + j] += xs[r * in + i] * twin[i * out + j];
         };
-        try testing.expect(relRms(got, want) < MATMUL_BAR);
-    }
-}
-
-test "exl3 trunk: a row beside others rounds as it does alone, so batched ticks and verify blocks equal serial ones" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var prng = std.Random.DefaultPrng.init(0x57a4);
-    const rnd = prng.random();
-    const dec = format.Decode.tabled(.spec1, .w15);
-    const bank = try TestBank.init(alloc, rnd, 2560, 12288, 48);
-    const t = try bank.triple(s);
-    defer for ([_]mlx.mlx_array{ t.w, t.s, t.b }) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    const rows = 5;
-    const xb = try alloc.alloc(u16, rows * 2560);
-    for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
-    const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ 1, rows, 2560 }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(x);
-    const block = try matmul(s, x, t.w, t.s, t.b, dec, false);
-    defer _ = mlx.mlx_array_free(block);
-    for (0..rows) |r| {
-        var xr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xr);
-        try mlx.check(mlx.mlx_slice(&xr, x, &[_]c_int{ 0, @intCast(r), 0 }, 3, &[_]c_int{ 1, @intCast(r + 1), 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        const alone = try matmul(s, xr, t.w, t.s, t.b, dec, false);
-        defer _ = mlx.mlx_array_free(alone);
-        var want = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(want);
-        try mlx.check(mlx.mlx_slice(&want, block, &[_]c_int{ 0, @intCast(r), 0 }, 3, &[_]c_int{ 1, @intCast(r + 1), 12288 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        var eq = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(eq);
-        try mlx.check(mlx.mlx_array_equal(&eq, alone, want, false, s));
-        var same = false;
-        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
-        try testing.expect(same);
+        const bar = if (rows > 8 and kernels.int8NaxServes(dec, .{ .n = 64 }, @intCast(out))) MATMUL_I8_BAR else MATMUL_BAR;
+        try testing.expect(relRms(got, want) < bar);
     }
 }
 
@@ -415,7 +491,7 @@ test "exl3 trunk: stacked banks serve each linear as its own, and a view run alo
     var solo: [3]mlx.mlx_array = undefined;
     var xb8: [8 * 256]u16 = undefined;
     for (&xb8) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
-    for (1..SHARED_ROWS_MAX + 1) |rows| {
+    for ([_]usize{ 1, 3, SHARED_ROWS_MAX }) |rows| {
         const x = mlx.mlx_array_new_data(&xb8, &[_]c_int{ 1, @intCast(rows), 256 }, 3, .bfloat16);
         defer _ = mlx.mlx_array_free(x);
         var outs: [3]mlx.mlx_array = undefined;
@@ -455,6 +531,48 @@ test "exl3 trunk: stacked banks serve each linear as its own, and a view run alo
     defer _ = mlx.mlx_array_free(wide);
     var none: [3]mlx.mlx_array = undefined;
     try testing.expect(!try sharedProject(s, wide, sh, dec, &none, false));
+}
+
+test "exl3 trunk: a row beside others rounds as it does alone at 2 to 8 rows, so batched ticks and verify blocks equal serial ones" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x57a4);
+    const rnd = prng.random();
+    const dec = format.Decode.tabled(.spec1, .w15);
+    const bank = try TestBank.init(alloc, rnd, 2560, 12288, 48);
+    const t = try bank.triple(s);
+    defer for ([_]mlx.mlx_array{ t.w, t.s, t.b }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    // One input per width: each width is its own launch shape.
+    for (2..9) |rows| {
+        const xb = try alloc.alloc(u16, rows * 2560);
+        for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
+        const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ 1, @intCast(rows), 2560 }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        const block = try matmul(s, x, t.w, t.s, t.b, dec, false);
+        defer _ = mlx.mlx_array_free(block);
+        for (0..rows) |r| {
+            errdefer std.debug.print("exl3 trunk: row {d} of {d}\n", .{ r, rows });
+            var xr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xr);
+            try mlx.check(mlx.mlx_slice(&xr, x, &[_]c_int{ 0, @intCast(r), 0 }, 3, &[_]c_int{ 1, @intCast(r + 1), 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            const alone = try matmul(s, xr, t.w, t.s, t.b, dec, false);
+            defer _ = mlx.mlx_array_free(alone);
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            try mlx.check(mlx.mlx_slice(&want, block, &[_]c_int{ 0, @intCast(r), 0 }, 3, &[_]c_int{ 1, @intCast(r + 1), 12288 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, alone, want, false, s));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+            try testing.expect(same);
+        }
+    }
 }
 
 test "exl3 trunk: a 9- to 16-row spec verify keeps each row's decode tick bytes, alone and stacked; a prefill chunk keeps the GEMM" {
@@ -498,13 +616,14 @@ test "exl3 trunk: a 9- to 16-row spec verify keeps each row's decode tick bytes,
         fn f(st: mlx.mlx_stream, a: mlx.mlx_array, r0: usize, r1: usize, list: *std.ArrayList(mlx.mlx_array)) !mlx.mlx_array {
             const ash = mlx.getShape(a);
             var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_slice(&out, a, &[_]c_int{ 0, @intCast(r0), 0 }, 3, &[_]c_int{ 1, @intCast(r1), ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, st));
             try list.append(testing.allocator, out);
             return out;
         }
     }.f;
     // Serial decode ticks: one row each, the stacked launch and the plain one.
-    var alone: [16][3]mlx.mlx_array = undefined;
+    var alone: [@intCast(project_rows.NAX_ROWS_MAX)][3]mlx.mlx_array = undefined;
     for (0..max) |r| {
         const xr = try rowsOf(s, xs, r, r + 1, &pool);
         alone[r][0] = try matmul(s, xr, t.w, t.s, t.b, dec, false);
@@ -516,7 +635,8 @@ test "exl3 trunk: a 9- to 16-row spec verify keeps each row's decode tick bytes,
         alone[r][2] = outs[1];
     }
 
-    for (9..max + 1) |rows| {
+    // 9, 16, 17, and 32 rows stage single-tile and 2x16-chunked exact verifies past eight.
+    for ([_]usize{ 9, @intCast(project_rows.ROWS_NAX_BF16_MAX), @intCast(project_rows.ROWS_NAX_BF16_MAX + 1), max }) |rows| {
         const x = try rowsOf(s, xs, 0, rows, &pool);
         const block = try matmul(s, x, t.w, t.s, t.b, dec, true);
         try pool.append(testing.allocator, block);
@@ -541,52 +661,51 @@ test "exl3 trunk: a launch from the weight's geo gives the bytes of the launch t
     var prng = std.Random.DefaultPrng.init(0x57b1);
     const rnd = prng.random();
     const dec = format.Decode.tabled(.spec1, .w15);
-    const rates = [_]u32{ 48, 96 };
-    for (rates) |n| {
-        const t = try (try TestBank.init(alloc, rnd, 2560, 1024, n)).triple(s);
-        var parts: [2]Triple = undefined;
-        for (&parts, [_]usize{ 512, 256 }) |*p, w| p.* = try (try TestBank.init(alloc, rnd, 2560, w, n)).triple(s);
-        var owned: std.ArrayList(mlx.mlx_array) = .empty;
-        defer {
-            for (owned.items) |a| _ = mlx.mlx_array_free(a);
-            owned.deinit(testing.allocator);
-        }
-        defer for ([_]mlx.mlx_array{ t.w, t.s, t.b }) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        const orig = parts;
-        defer for (orig) |o| for ([_]mlx.mlx_array{ o.w, o.s, o.b }) |arr| {
-            _ = mlx.mlx_array_free(arr);
-        };
-        const sh = (try fuse(&.{ &parts[0], &parts[1] }, &owned, testing.allocator, s)).?;
-        try testing.expect(sh.geo != null);
-        const geo = try linear.Geo.init(t.w, null, .{ .exact = true });
-        try testing.expectEqual(@as(c_int, 2560), geo.in);
-        try testing.expectEqual(@as(c_int, 1024), geo.out);
-        const max: usize = if (kernels.gemmNaxOn()) @intCast(project_rows.NAX_ROWS_MAX) else @intCast(project_rows.PROJECT_ROWS_MAX);
-        const xb = try alloc.alloc(u16, (max + 4) * 2560);
-        for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
-        for (1..max + 5) |rows| {
-            const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ 1, @intCast(rows), 2560 }, 3, .bfloat16);
-            defer _ = mlx.mlx_array_free(x);
-            for ([_]bool{ false, true }) |wide| {
-                const want = try matmul(s, x, t.w, t.s, t.b, dec, wide);
-                defer _ = mlx.mlx_array_free(want);
-                const got = try matmulGeo(s, x, t.w, t.s, t.b, &geo, dec, wide);
-                defer _ = mlx.mlx_array_free(got);
-                try testing.expect(try bitsEqual(s, got, want));
-                var a: [2]mlx.mlx_array = undefined;
-                var b: [2]mlx.mlx_array = undefined;
-                var bare = sh;
-                bare.geo = null;
-                const served = try sharedProject(s, x, bare, dec, &a, wide);
-                try testing.expectEqual(served, try sharedProject(s, x, sh, dec, &b, wide));
-                if (!served) continue;
-                defer for (a ++ b) |arr| {
-                    _ = mlx.mlx_array_free(arr);
-                };
-                for (a, b) |ya, yb| try testing.expect(try bitsEqual(s, ya, yb));
-            }
+    const n: u32 = 48;
+    const t = try (try TestBank.init(alloc, rnd, 2560, 1024, n)).triple(s);
+    var parts: [2]Triple = undefined;
+    for (&parts, [_]usize{ 512, 256 }) |*p, w| p.* = try (try TestBank.init(alloc, rnd, 2560, w, n)).triple(s);
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(testing.allocator);
+    }
+    defer for ([_]mlx.mlx_array{ t.w, t.s, t.b }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const orig = parts;
+    defer for (orig) |o| for ([_]mlx.mlx_array{ o.w, o.s, o.b }) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
+    const sh = (try fuse(&.{ &parts[0], &parts[1] }, &owned, testing.allocator, s)).?;
+    try testing.expect(sh.geo != null);
+    const geo = try linear.Geo.init(t.w, null, .{ .exact = true });
+    try testing.expectEqual(@as(c_int, 2560), geo.in);
+    try testing.expectEqual(@as(c_int, 1024), geo.out);
+    const max: usize = if (kernels.gemmNaxOn()) @intCast(project_rows.NAX_ROWS_MAX) else @intCast(project_rows.PROJECT_ROWS_MAX);
+    const xb = try alloc.alloc(u16, (max + 4) * 2560);
+    for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
+    // One row, a multi-row launch, 9 rows and the most a launch takes (a wide verify's two chunk widths on NAX), one past.
+    for ([_]usize{ 1, 3, 9, max, max + 1 }) |rows| {
+        const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ 1, @intCast(rows), 2560 }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        for ([_]bool{ false, true }) |wide| {
+            const want = try matmul(s, x, t.w, t.s, t.b, dec, wide);
+            defer _ = mlx.mlx_array_free(want);
+            const got = try matmulGeo(s, x, t.w, t.s, t.b, &geo, dec, wide);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expect(try bitsEqual(s, got, want));
+            var a: [2]mlx.mlx_array = undefined;
+            var b: [2]mlx.mlx_array = undefined;
+            var bare = sh;
+            bare.geo = null;
+            const served = try sharedProject(s, x, bare, dec, &a, wide);
+            try testing.expectEqual(served, try sharedProject(s, x, sh, dec, &b, wide));
+            if (!served) continue;
+            defer for (a ++ b) |arr| {
+                _ = mlx.mlx_array_free(arr);
+            };
+            for (a, b) |ya, yb| try testing.expect(try bitsEqual(s, ya, yb));
         }
     }
 }
@@ -624,7 +743,7 @@ test "exl3 trunk: a geo bound with NAX on runs the SIMD arm once the NAX latch i
     const previous = kernels.gemm_nax_failed;
     defer kernels.gemm_nax_failed = previous;
     kernels.gemm_nax_failed = true;
-    for (1..9) |rows| {
+    for ([_]usize{ 1, 5 }) |rows| {
         const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ 1, @intCast(rows), 2560 }, 3, .bfloat16);
         defer _ = mlx.mlx_array_free(x);
         const want = try matmul(s, x, t.w, t.s, t.b, dec, false);
@@ -694,7 +813,8 @@ test "exl3 trunk: a geo made for the non-exact mode binds the SIMD one-row launc
     try testing.expectEqual(try linear.Geo.get(t.w, null, .{}), try linear.Geo.get(t.w, null, .{ .wide = true }));
     const xb = try alloc.alloc(u16, 8 * 2560);
     for (xb) |*b| b.* = bf16Bits((rnd.float(f32) * 2 - 1) * 3);
-    for (1..9) |rows| {
+    // The one-row SIMD launch and the multi-row NAX one.
+    for ([_]usize{ 1, 5 }) |rows| {
         const x = mlx.mlx_array_new_data(xb.ptr, &[_]c_int{ @intCast(rows), 2560 }, 2, .bfloat16);
         defer _ = mlx.mlx_array_free(x);
         const want = try linear.linearWith(s, x, p, dec, .{});

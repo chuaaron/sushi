@@ -3,6 +3,7 @@ const std = @import("std");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const mrope = @import("../mrope.zig");
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
@@ -12,6 +13,11 @@ pub const mode = .qwen;
 pub const Tower = qwen_vision.QwenVision;
 pub const scratchBytes = qwen_vision.encodeScratchBytes;
 pub const quantGroupAtLoad = qwen_vision.quantGroupAtLoad;
+
+pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
+    if (!config.qwen_vision or !@import("../cooler_side.zig").onEngine(config)) return null;
+    return @import("qwen4_encode_plan.zig").mediaBytes(config.qv_out_hidden, rows) +| input_bytes;
+}
 
 pub fn claims(config: *const model.ModelConfig) bool {
     return config.qwen_vision;
@@ -28,8 +34,10 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
-    const tower = try Tower.init(allocator, config, weights);
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
+    var tower = try Tower.init(allocator, config, weights);
+    errdefer tower.deinit();
+    try tower.warmEngine();
     log.info("Vision encoder: Qwen3-VL ViT (depth={d}, hidden={d}, heads={d}, merge={d}, out_hidden={d})\n", .{
         config.qv_depth, config.qv_hidden, config.qv_heads, config.qv_merge, config.qv_out_hidden,
     });

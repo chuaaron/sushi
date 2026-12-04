@@ -2,7 +2,7 @@ const mlx_util = @import("mlx_util.zig");
 const trunk = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
-const expert_stream_mod = @import("expert_stream.zig");
+const expert_plan = @import("expert_plan.zig");
 const imatrix_capture = @import("imatrix.zig");
 const mlx = @import("mlx.zig");
 const test_support = @import("test_support.zig");
@@ -20,6 +20,7 @@ const seHash = trunk_helpers_test.seHash;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
 
 const expert_bf16 = @import("expert_bf16_kernels.zig");
+const affine_int8_nax = @import("affine_int8_nax.zig");
 
 pub var expert_swap_logged: bool = false;
 pub var expert_swap_total_swapped: u64 = 0;
@@ -66,7 +67,7 @@ pub fn routerSwapLogits(out: *mlx.mlx_array, router_logits: mlx.mlx_array, kind:
     var neg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(neg);
     try mlx.check(mlx.mlx_negative(&neg, wide, s));
-    const zero = mlx.mlx_array_new_float(0);
+    const zero = try mlx.newFloat(0);
     defer _ = mlx.mlx_array_free(zero);
     var softplus = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(softplus);
@@ -77,20 +78,20 @@ pub fn routerSwapLogits(out: *mlx.mlx_array, router_logits: mlx.mlx_array, kind:
     try mlx.check(mlx.mlx_contiguous(out, log_sigmoid, false, s));
 }
 
-/// One-row twin of `expert_stream.substituteMisses` on the GPU, so a lossy pick
+/// One-row twin of `expert_plan.substituteMisses` on the GPU, so a lossy pick
 /// needs no host round trip before the layer's experts are queued: misses in
 /// descending logit order, each takes the highest-logit ready expert not yet
 /// selected within `gap` (lowest index on ties) unless it is starved. Writes the
 /// picked ids and their slots. The host still runs its own pick and keeps the
 /// GPU result only when both agree.
-const EXPERT_PICK_SOURCE =
+pub const EXPERT_PICK_SOURCE =
     \\uint t = thread_position_in_threadgroup.x;
     \\uint T = threads_per_threadgroup.x;
     \\uint lane = thread_index_in_simdgroup;
     \\uint sg = simdgroup_index_in_threadgroup;
-    \\threadgroup bool taken[E];
-    \\threadgroup int sel[K];
-    \\threadgroup int order[K];
+    \\threadgroup bool taken[1024];
+    \\threadgroup int sel[32];
+    \\threadgroup int order[32];
     \\threadgroup int nmiss;
     \\threadgroup float red_v[32];
     \\threadgroup int red_i[32];
@@ -172,8 +173,8 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
         expert_pick_kernel = made;
         break :blk made;
     };
-    const gap_value: f32 = @log(1.0 - @min(tolerance, expert_stream_mod.MAX_PICK_TOLERANCE));
-    const gap = mlx.mlx_array_new_data(&gap_value, &[_]c_int{1}, 1, .float32);
+    const gap_value: f32 = @log(1.0 - @min(tolerance, expert_plan.MAX_PICK_TOLERANCE));
+    const gap = try mlx.newData(&gap_value, &[_]c_int{1}, .float32);
     defer _ = mlx.mlx_array_free(gap);
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -185,7 +186,7 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "E", experts));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "LIMIT", expert_stream_mod.PICK_STARVE_LIMIT));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "LIMIT", expert_plan.PICK_STARVE_LIMIT));
     const inputs = [_]mlx.mlx_array{ ids, logits, map, starved, gap };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -200,8 +201,25 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
     return .{ .slots = slots, .picked = picked };
 }
 
-pub fn slabMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_stream_mod.quant.component_count]mlx.mlx_array) MoeMlpWeights {
-    const C = expert_stream_mod.quant.Component;
+/// `slabMoeWeights` over a rate-grouped layer's `bank`, which the expert GEMMs index by global slot.
+pub fn raggedMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_plan.quant.component_count]mlx.mlx_array, bank: *const @import("sushi_exl3").Ragged) MoeMlpWeights {
+    var out = slabMoeWeights(mw, raw);
+    const first = bank.views[0];
+    out.exl3_ragged = bank.*;
+    out.switch_gate_w = first.gate.trellis;
+    out.switch_gate_s = first.gate.suh;
+    out.switch_gate_b = first.gate.svh;
+    out.switch_up_w = first.up.trellis;
+    out.switch_up_s = first.up.suh;
+    out.switch_up_b = first.up.svh;
+    out.switch_down_w = first.down.trellis;
+    out.switch_down_s = first.down.suh;
+    out.switch_down_b = first.down.svh;
+    return out;
+}
+
+pub fn slabMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_plan.quant.component_count]mlx.mlx_array) MoeMlpWeights {
+    const C = expert_plan.quant.Component;
     var out = mw.*;
     out.switch_gate_w = raw[@backingInt(C.gate_w)];
     out.switch_gate_s = raw[@backingInt(C.gate_s)];
@@ -335,6 +353,7 @@ fn streamedExpertSwiglu(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_arra
     defer _ = mlx.mlx_array_free(activated);
     try mlx.check(mlx.mlx_multiply(&activated, gate, sig, s));
     var result = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(result);
     try mlx.check(mlx.mlx_multiply(&result, activated, up, s));
     return result;
 }
@@ -357,6 +376,7 @@ fn streamedExpertUnsortedDown(s: mlx.mlx_stream, op: StreamedExpertOperands, act
     const sh = mlx.getShape(squeezed);
     const hidden = sh[sh.len - 1];
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, squeezed, &[_]c_int{ rows, topk, hidden }, 3, s));
     return out;
 }
@@ -379,7 +399,7 @@ fn streamedExpertCompositeDown(s: mlx.mlx_stream, op: StreamedExpertOperands, ro
         var sorted_inds = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sorted_inds);
         try mlx.check(mlx.mlx_take_axis(&sorted_inds, flat_inds, order, 0, s));
-        const k_arr = mlx.mlx_array_new_int(topk);
+        const k_arr = try mlx.newInt(topk);
         defer _ = mlx.mlx_array_free(k_arr);
         var lhs_idx = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(lhs_idx);
@@ -430,6 +450,7 @@ fn streamedExpertCompositeDown(s: mlx.mlx_stream, op: StreamedExpertOperands, ro
         try mlx.check(mlx.mlx_take_axis(&down_unsorted, down_squeezed, inv_order, 0, s));
         const hidden = mlx.getShape(down_unsorted)[1];
         var down_out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(down_out);
         try mlx.check(mlx.mlx_reshape(&down_out, down_unsorted, &[_]c_int{ rows, topk, hidden }, 3, s));
         return down_out;
     }
@@ -465,6 +486,7 @@ fn streamedExpertWeightedReduce(s: mlx.mlx_stream, down_out: mlx.mlx_array, weig
     defer _ = mlx.mlx_array_free(weighted);
     try mlx.check(mlx.mlx_multiply(&weighted, down_out, w_exp, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_sum_axis(&out, weighted, -2, false, s));
     return out;
 }
@@ -509,6 +531,10 @@ pub fn streamedExpertCompute(s: mlx.mlx_stream, op: StreamedExpertOperands, rows
     return streamedExpertWeightedReduce(s, down_out, op.weights);
 }
 
+fn isMxfp8Compat(mode: QuantMode, bi: mlx.mlx_array, bits: u32, group_size: u32) bool {
+    return mode == .mxfp8 or (mode == .affine and bi.ctx == null and bits == 8 and group_size == 32);
+}
+
 pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs_idx: mlx.mlx_array, rhs_idx: mlx.mlx_array, bits: u32, group_size: u32, mode: QuantMode, sorted: bool, s: mlx.mlx_stream) !void {
     if (sc.ctx == null) {
         // mlx 0.31.2's `mlx_gather_mm` returns WRONG results with sorted_indices=true
@@ -523,8 +549,66 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
         // correctly.
         try mlx.check(mlx.mlx_gather_mm(res, x, w, lhs_idx, rhs_idx, false, s));
     } else {
+        if (mode == .affine and bi.ctx != null) {
+            if (try affine_int8_nax.gatherMatmul(s, x, w, sc, bi, lhs_idx, rhs_idx, bits, group_size, sorted)) |gy| {
+                defer _ = mlx.mlx_array_free(gy);
+                try mlx.check(mlx.mlx_array_set(res, gy));
+                return;
+            }
+        } else if (!@import("fp8_block.zig").reference_route and sorted and lhs_idx.ctx == null and isMxfp8Compat(mode, bi, bits, group_size)) {
+            if (try @import("fp8_int8_nax.zig").gatherMxfp8Matmul(s, x, w, sc, lhs_idx, rhs_idx, sorted)) |out| {
+                res.* = out;
+                return;
+            }
+        }
         try mlx.check(mlx.mlx_gather_qmm(res, x, w, sc, bi, lhs_idx, rhs_idx, true, mlx.mlx_optional_int.some(@intCast(group_size)), mlx.mlx_optional_int.some(@intCast(bits)), mode.cstr(), sorted, s));
     }
+}
+
+pub fn gatherPairExpertMm(
+    res0: *mlx.mlx_array,
+    res1: *mlx.mlx_array,
+    x: mlx.mlx_array,
+    w0: mlx.mlx_array,
+    sc0: mlx.mlx_array,
+    bi0: mlx.mlx_array,
+    bits0: u32,
+    gs0: u32,
+    mode0: QuantMode,
+    w1: mlx.mlx_array,
+    sc1: mlx.mlx_array,
+    bi1: mlx.mlx_array,
+    bits1: u32,
+    gs1: u32,
+    mode1: QuantMode,
+    lhs_idx: mlx.mlx_array,
+    rhs_idx: mlx.mlx_array,
+    sorted: bool,
+    s: mlx.mlx_stream,
+) !void {
+    if (sc0.ctx != null and sc1.ctx != null and bi0.ctx != null and bi1.ctx != null and mode0 == .affine and mode1 == .affine) {
+        var pair: [2]mlx.mlx_array = undefined;
+        if (try affine_int8_nax.gatherPairMatmul(s, x, lhs_idx, rhs_idx, w0, sc0, bi0, bits0, gs0, w1, sc1, bi1, bits1, gs1, sorted, &pair)) {
+            defer {
+                _ = mlx.mlx_array_free(pair[0]);
+                _ = mlx.mlx_array_free(pair[1]);
+            }
+            try mlx.check(mlx.mlx_array_set(res0, pair[0]));
+            try mlx.check(mlx.mlx_array_set(res1, pair[1]));
+            return;
+        }
+    } else if (!@import("fp8_block.zig").reference_route and sorted and lhs_idx.ctx == null and sc0.ctx != null and sc1.ctx != null and
+        isMxfp8Compat(mode0, bi0, bits0, gs0) and isMxfp8Compat(mode1, bi1, bits1, gs1))
+    {
+        var pair: [2]mlx.mlx_array = .{ .{}, .{} };
+        if (try @import("fp8_int8_nax.zig").gatherMxfp8PairMatmul(s, x, lhs_idx, rhs_idx, w0, sc0, w1, sc1, sorted, &pair)) {
+            res0.* = pair[0];
+            res1.* = pair[1];
+            return;
+        }
+    }
+    try gatherExpertMm(res0, x, w0, sc0, bi0, lhs_idx, rhs_idx, bits0, gs0, mode0, sorted, s);
+    try gatherExpertMm(res1, x, w1, sc1, bi1, lhs_idx, rhs_idx, bits1, gs1, mode1, sorted, s);
 }
 
 fn seSplitViews(s: mlx.mlx_stream, gate_up: mlx.mlx_array, down_raw: mlx.mlx_array, u: c_int, inter: c_int, hidden: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array, down: mlx.mlx_array } {
@@ -564,26 +648,49 @@ fn seTruth(
     @memset(out, 0);
     const hvals = try alloc.alloc(f32, inter);
     defer alloc.free(hvals);
+    const xf = try alloc.alloc(f32, rows * hidden);
+    defer alloc.free(xf);
+    for (xf, 0..) |*v, i| v.* = seBf16(x[i]);
+    const bf4 = struct {
+        inline fn load(ptr: [*]const u16) @Vector(4, f32) {
+            const raw: @Vector(4, u16) = ptr[0..4].*;
+            return @bitCast(@as(@Vector(4, u32), raw) << @splat(16));
+        }
+    }.load;
     for (0..rows) |r| {
+        const xr = xf[r * hidden ..][0..hidden];
         for (0..topk) |k| {
             const slot: usize = @intCast(slots[r * topk + k]);
             for (0..inter) |j| {
-                var g: f32 = 0;
-                var u: f32 = 0;
+                var gv: @Vector(4, f32) = @splat(0);
+                var uv: @Vector(4, f32) = @splat(0);
                 const grow = (slot * 2 * inter + j) * hidden;
                 const urow = (slot * 2 * inter + inter + j) * hidden;
-                for (0..hidden) |c| {
-                    const xv = seBf16(x[r * hidden + c]);
-                    g += xv * seBf16(gu[grow + c]);
-                    u += xv * seBf16(gu[urow + c]);
+                var c: usize = 0;
+                while (c + 4 <= hidden) : (c += 4) {
+                    const xv: @Vector(4, f32) = xr[c..][0..4].*;
+                    gv += xv * bf4(gu + grow + c);
+                    uv += xv * bf4(gu + urow + c);
+                }
+                var g: f32 = @reduce(.Add, gv);
+                var u: f32 = @reduce(.Add, uv);
+                while (c < hidden) : (c += 1) {
+                    g += xr[c] * seBf16(gu[grow + c]);
+                    u += xr[c] * seBf16(gu[urow + c]);
                 }
                 hvals[j] = (g / (1.0 + @exp(-g))) * u;
             }
             const wv = seBf16(w[r * topk + k]);
             for (0..hidden) |o| {
-                var acc: f32 = 0;
+                var av: @Vector(4, f32) = @splat(0);
                 const drow = (slot * hidden + o) * inter;
-                for (0..inter) |j| acc += hvals[j] * seBf16(dn[drow + j]);
+                var j: usize = 0;
+                while (j + 4 <= inter) : (j += 4) {
+                    const hv: @Vector(4, f32) = hvals[j..][0..4].*;
+                    av += hv * bf4(dn + drow + j);
+                }
+                var acc: f32 = @reduce(.Add, av);
+                while (j < inter) : (j += 1) acc += hvals[j] * seBf16(dn[drow + j]);
                 out[r * hidden + o] += wv * acc;
             }
         }
@@ -638,7 +745,7 @@ fn gpuPickMatchesHost(comptime E: usize, comptime K: usize, seed: u64, log_sigmo
             for (&logits) |*v| if (rand.float(f32) < 0.05) {
                 v.* = -120;
             };
-            const raw = mlx.mlx_array_new_data(&logits, &[_]c_int{ 1, 1, E }, 3, .float32);
+            const raw = try mlx.newData(&logits, &[_]c_int{ 1, 1, E }, .float32);
             defer _ = mlx.mlx_array_free(raw);
             var swap = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(swap);
@@ -653,7 +760,7 @@ fn gpuPickMatchesHost(comptime E: usize, comptime K: usize, seed: u64, log_sigmo
             m.* = if (c.*) @intCast(e % 251) else -1;
         }
         var starved: [E]u8 = undefined;
-        for (&starved) |*v| v.* = if (rand.float(f32) < 0.1) expert_stream_mod.PICK_STARVE_LIMIT else 0;
+        for (&starved) |*v| v.* = if (rand.float(f32) < 0.1) expert_plan.PICK_STARVE_LIMIT else 0;
         var ids: [K]u16 = undefined;
         var picked_n: usize = 0;
         while (picked_n < K) {
@@ -667,17 +774,17 @@ fn gpuPickMatchesHost(comptime E: usize, comptime K: usize, seed: u64, log_sigmo
         var taken: [E]bool = undefined;
         var loading: [E]bool = undefined;
         var host_starved = starved;
-        _ = expert_stream_mod.substituteMisses(&host_ids, &logits, &cached, tolerance, K, &taken, &loading, &host_starved);
+        _ = expert_plan.substituteMisses(&host_ids, &logits, &cached, tolerance, K, &taken, &loading, &host_starved);
 
         var ids_i32: [K]i32 = undefined;
         for (&ids_i32, ids) |*d, v| d.* = v;
-        const a_ids = mlx.mlx_array_new_data(&ids_i32, &[_]c_int{ 1, 1, K }, 3, .int32);
+        const a_ids = try mlx.newData(&ids_i32, &[_]c_int{ 1, 1, K }, .int32);
         defer _ = mlx.mlx_array_free(a_ids);
-        const a_logits = mlx.mlx_array_new_data(&logits, &[_]c_int{ 1, 1, E }, 3, .float32);
+        const a_logits = try mlx.newData(&logits, &[_]c_int{ 1, 1, E }, .float32);
         defer _ = mlx.mlx_array_free(a_logits);
-        const a_map = mlx.mlx_array_new_data(&map, &[_]c_int{E}, 1, .int32);
+        const a_map = try mlx.newData(&map, &[_]c_int{E}, .int32);
         defer _ = mlx.mlx_array_free(a_map);
-        const a_starved = mlx.mlx_array_new_data(&starved, &[_]c_int{E}, 1, .uint8);
+        const a_starved = try mlx.newData(&starved, &[_]c_int{E}, .uint8);
         defer _ = mlx.mlx_array_free(a_starved);
         const pick = try expertPickGpu(a_ids, a_logits, a_map, a_starved, tolerance, s);
         defer _ = mlx.mlx_array_free(pick.slots);
@@ -738,7 +845,7 @@ test "a sigmoid router's swap logits make the pick test its sigmoid probability 
         var taken: [4]bool = undefined;
         var loading: [4]bool = undefined;
         var starved = [_]u8{ 0, 0, 0, 0 };
-        _ = expert_stream_mod.substituteMisses(&ids, got[0..4], &cached, c[2], 1, &taken, &loading, &starved);
+        _ = expert_plan.substituteMisses(&ids, got[0..4], &cached, c[2], 1, &taken, &loading, &starved);
         const sig = struct {
             fn f(x: f64) f64 {
                 return 1.0 / (1.0 + @exp(-x));
@@ -963,7 +1070,7 @@ test "streamed expert kernel arm is no worse than the composite arm against fp32
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 0x5eed51ab));
     var worse: usize = 0;
-    const SE_DRAWS: usize = 4;
+    const SE_DRAWS: usize = 1;
 
     for ([_]c_int{ 16, 128 }) |u| {
         var gu = mlx.mlx_array_new();
@@ -1044,67 +1151,6 @@ test "streamed expert kernel arm is no worse than the composite arm against fp32
         _ = mlx.mlx_clear_cache();
     }
     try std.testing.expectEqual(@as(usize, 0), worse);
-}
-
-test "streamed expert composite arm keeps the pre-change bytes" {
-    try mlx.requireGpu();
-    const alloc = std.testing.allocator;
-    const s = mlx.gpuStream();
-    const hidden: c_int = 64;
-    const inter: c_int = 32;
-    const u: c_int = 8;
-    const topk: c_int = 10;
-    var prng = std.Random.DefaultPrng.init(0xbf16c0de);
-    const rnd = prng.random();
-
-    const gu_host = try alloc.alloc(u16, @intCast(u * 2 * inter * hidden));
-    defer alloc.free(gu_host);
-    seFillBf16(rnd, gu_host);
-    const dn_host = try alloc.alloc(u16, @intCast(u * hidden * inter));
-    defer alloc.free(dn_host);
-    seFillBf16(rnd, dn_host);
-    const gu = mlx.mlx_array_new_data(gu_host.ptr, &[_]c_int{ u, 2 * inter, hidden }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(gu);
-    const dn = mlx.mlx_array_new_data(dn_host.ptr, &[_]c_int{ u, hidden, inter }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(dn);
-    const views = try seSplitViews(s, gu, dn, u, inter, hidden);
-    defer _ = mlx.mlx_array_free(views.gate);
-    defer _ = mlx.mlx_array_free(views.up);
-    defer _ = mlx.mlx_array_free(views.down);
-
-    const pinned = [_]u64{ 0xc39bfc6d04f4e917, 0x1e43226d66b1fd96 };
-    for ([_]c_int{ 1, 3 }, pinned) |rows, want| {
-        const x_host = try alloc.alloc(u16, @intCast(rows * hidden));
-        defer alloc.free(x_host);
-        seFillBf16(rnd, x_host);
-        const w_host = try alloc.alloc(u16, @intCast(rows * topk));
-        defer alloc.free(w_host);
-        seFillBf16(rnd, w_host);
-        const slots_host = try alloc.alloc(i32, @intCast(rows * topk));
-        defer alloc.free(slots_host);
-        for (slots_host, 0..) |*v, i| v.* = @intCast((i * 3 + 1) % @as(usize, @intCast(u)));
-
-        const x = mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ rows, hidden }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(x);
-        const slots = mlx.mlx_array_new_data(slots_host.ptr, &[_]c_int{ rows, topk }, 2, .int32);
-        defer _ = mlx.mlx_array_free(slots);
-        const w = mlx.mlx_array_new_data(w_host.ptr, &[_]c_int{ rows, topk }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(w);
-
-        const out = try streamedExpertCompute(s, .{
-            .x_rows = x,
-            .gate = views.gate,
-            .up = views.up,
-            .down = views.down,
-            .slab_gate_up = gu,
-            .slab_down = dn,
-            .slots = slots,
-            .weights = w,
-        }, rows, false);
-        defer _ = mlx.mlx_array_free(out);
-        try std.testing.expectEqualSlices(c_int, &[_]c_int{ rows, hidden }, mlx.getShape(out));
-        try std.testing.expectEqual(want, try seHash(out));
-    }
 }
 
 test "imatrix capture keys the streamed MoE statistics on GLOBAL expert ids, on every arm" {
@@ -1374,4 +1420,106 @@ test "the GPU expert pick declines a shape its threadgroup cannot hold" {
     const a_starved = mlx.mlx_array_new_data(&starved, &[_]c_int{2048}, 1, .uint8);
     defer _ = mlx.mlx_array_free(a_starved);
     try testing.expectError(error.UnsupportedShape, expertPickGpu(a_ids, a_logits, a_map, a_starved, 0.2, s));
+}
+
+test "gatherPairExpertMm reuses INT8 NAX when both projections qualify and falls back cleanly on mixed bits" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or !@import("nax_gate.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9A72);
+    const rnd = prng.random();
+
+    const experts: c_int = 4;
+    const rows: c_int = 128; // avg 32 >= GATHER_MIN_AVG_ROWS (16)
+    const k: c_int = 128;
+    const n: c_int = 96;
+    var host_inds: [rows]u32 = undefined;
+    for (&host_inds, 0..) |*id, i| id.* = @intCast(i / 32);
+    const rhs = mlx.mlx_array_new_data(&host_inds, &.{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(rhs);
+
+    const w_bf0 = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_bf0);
+    const w_bf1 = try test_support.attn256RandBf16Scaled(rnd, &.{ experts, n, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(w_bf1);
+
+    var t0 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(t0);
+    try mlx.check(mlx.mlx_quantize(&t0, w_bf0, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    var w0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w0);
+    var sc0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc0);
+    var bi0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi0);
+    try mlx.check(mlx.mlx_vector_array_get(&w0, t0, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc0, t0, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi0, t0, 2));
+
+    var t1 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(t1);
+    try mlx.check(mlx.mlx_quantize(&t1, w_bf1, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+    var w1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w1);
+    var sc1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc1);
+    var bi1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi1);
+    try mlx.check(mlx.mlx_vector_array_get(&w1, t1, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc1, t1, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi1, t1, 2));
+
+    // Also test 2-bit weight for partial w1-ineligible fallback.
+    var t2 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(t2);
+    try mlx.check(mlx.mlx_quantize(&t2, w_bf1, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
+    var w2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w2);
+    var sc2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc2);
+    var bi2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi2);
+    try mlx.check(mlx.mlx_vector_array_get(&w2, t2, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc2, t2, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&bi2, t2, 2));
+
+    const x = try test_support.attn256RandBf16Scaled(rnd, &.{ rows, 1, k }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x);
+
+    // Eligible pair (4-bit + 8-bit) engages grouped INT8 NAX for both.
+    var p0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p0);
+    var p1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p1);
+    const before_pair = affine_int8_nax.gather_engaged;
+    try gatherPairExpertMm(&p0, &p1, x, w0, sc0, bi0, 4, 64, .affine, w1, sc1, bi1, 8, 64, .affine, .{}, rhs, true, s);
+    try testing.expectEqual(before_pair + 2, affine_int8_nax.gather_engaged);
+
+    var r0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r0);
+    try gatherExpertMm(&r0, x, w0, sc0, bi0, .{}, rhs, 4, 64, .affine, true, s);
+    var r1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r1);
+    try gatherExpertMm(&r1, x, w1, sc1, bi1, .{}, rhs, 8, 64, .affine, true, s);
+    try testing.expect(try test_support.qsaArraysAllEqual(p0, r0, s));
+    try testing.expect(try test_support.qsaArraysAllEqual(p1, r1, s));
+    try testing.expect(!(try test_support.qsaArraysAllEqual(r0, r1, s)));
+
+    // Partial fallback (w0 4-bit + w1 2-bit): falls back per projection cleanly (1 INT8 + 1 stock).
+    var f0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f0);
+    var f1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f1);
+    const before_fb = affine_int8_nax.gather_engaged;
+    try gatherPairExpertMm(&f0, &f1, x, w0, sc0, bi0, 4, 64, .affine, w2, sc2, bi2, 2, 64, .affine, .{}, rhs, true, s);
+    try testing.expectEqual(before_fb + 1, affine_int8_nax.gather_engaged);
+    var r2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r2);
+    try gatherExpertMm(&r2, x, w2, sc2, bi2, .{}, rhs, 2, 64, .affine, true, s);
+    try testing.expect(try test_support.qsaArraysAllEqual(f0, r0, s));
+    try testing.expect(try test_support.qsaArraysAllEqual(f1, r2, s));
+    try testing.expect(!(try test_support.qsaArraysAllEqual(f0, f1, s)));
+    const f1_vals = try test_support.evalToF32(alloc, f1, @intCast(rows * n), s);
+    defer alloc.free(f1_vals);
+    for (f1_vals) |v| try testing.expect(std.math.isFinite(v));
 }

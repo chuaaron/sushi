@@ -1,6 +1,7 @@
 //! Layerwise GLM tree verification with bounded branch-state lifetime.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 const forward = @import("glm5_forward.zig");
 const base = @import("glm5_model.zig");
 const primitive = @import("glm5_next.zig");
@@ -8,8 +9,6 @@ const attention = @import("glm5_attention.zig");
 const kda = @import("glm5_dflash_kda.zig");
 const tree = @import("glm5_dflash_tree.zig");
 const adapter = @import("glm5_dflash.zig");
-const think_penalty = @import("../think_penalty.zig");
-const sampler = @import("../sampler.zig");
 const Arr = mlx.mlx_array;
 const Ops = base.Ops;
 // Layers per asynchronous evaluation group; zero settles every layer synchronously.
@@ -152,8 +151,8 @@ fn mlaAttend(layer: *const forward.Mla, ops: *Ops, rows: MlaRows, from: usize, c
     const iw: c_int = @intCast(cfg.indexer_head_dim);
     const begin: c_int = @intCast(from);
     const end: c_int = begin + @as(c_int, @intCast(parents.len));
-    const latent_capacity: usize = if (state.latent.ctx != null) @intCast(mlx.getShape(state.latent)[0]) else 0;
-    const pool_capacity: usize = if (state.pooled.ctx != null) @intCast(mlx.getShape(state.pooled)[0]) else 0;
+    const latent_capacity: usize = if (state.latent.array.ctx != null) @intCast(mlx.getShape(state.latent.array)[0]) else 0;
+    const pool_capacity: usize = if (state.pooled.array.ctx != null) @intCast(mlx.getShape(state.pooled.array)[0]) else 0;
     var scratch = try @import("glm5_dflash_memory.zig").plan(state.processed, latent_capacity, pool_capacity, @intCast(width), @intCast(iw), @intCast(heads), parents.len, mlx.mlx_array_itemsize(rows.latent));
     if (native_mode) {
         const limit = @import("glm5_dflash_memory.zig").limit_bytes;
@@ -337,10 +336,7 @@ pub const Verified = struct {
             // A command buffer keeps its inputs past `mlx_eval` until it completes; drain it so the
             // pending appends hold the only references and MLX donates the buffers.
             try mlx.check(mlx.mlx_synchronize(s));
-            for (held.layers) |*layer| for ([_]*Arr{ &layer.attention.latent, &layer.attention.latent_scales, &layer.attention.latent_biases, &layer.attention.pooled }) |buffer| if (buffer.ctx != null) {
-                _ = mlx.mlx_array_free(buffer.*);
-                buffer.* = .{ .ctx = null };
-            };
+            for (held.layers) |*layer| for ([_]*mlx_pages.InPlace{ &layer.attention.latent, &layer.attention.latent_scales, &layer.attention.latent_biases, &layer.attention.pooled }) |buffer| buffer.deinit();
             try mlx.check(mlx.mlx_eval(arrays));
         } else try mlx.check(mlx.mlx_eval(arrays));
         next.offset += path.len;
@@ -354,11 +350,8 @@ pub fn verify(target: *const forward.Model, request: *const forward.Request, tok
     return out[0];
 }
 
-/// A request's logit policy (static biases, the think penalty) after its committed ids.
-pub const Penalty = struct { state: think_penalty.ThinkPenalty, markers: ?Arr };
-
-/// One request's tree in a grouped verification. A penalty shifts its rows' decisions and logits.
-pub const Group = struct { request: *const forward.Request, tokens: []const u32, parents: []const i32, penalty: ?Penalty = null };
+/// One request's tree in a grouped verification.
+pub const Group = struct { request: *const forward.Request, tokens: []const u32, parents: []const i32 };
 
 /// Rows a grouped verification carries: the row kernels' bound.
 pub const max_rows = 16;
@@ -511,7 +504,7 @@ pub fn verifyGroups(target: *const forward.Model, groups: []const Group, taps: [
     defer ops.deinit();
     const normalized = try ops.rms(try ops.reduce(h, 2, true, false), target.norm, target.cfg.rms_norm_eps);
     const raw = try kda.linearRows(&ops, target.head, normalized, mode);
-    const logits = try target.samplingLogits(&ops, try penalized(&ops, raw, groups, starts[0 .. groups.len + 1]));
+    const logits = try target.samplingLogits(&ops, raw);
     const decisions = try ops.slot();
     try mlx.check(mlx.mlx_argmax_axis(decisions, logits, -1, false, target.s));
     const u = try ops.cast(decisions.*, .uint32);
@@ -530,34 +523,6 @@ pub fn verifyGroups(target: *const forward.Model, groups: []const Group, taps: [
         @memcpy(v.targets[0..v.count], targets[starts[g]..starts[g + 1]]);
         v.logits = try ops.result(if (groups.len == 1) logits else try ops.slice(logits, 1, @intCast(starts[g]), @intCast(starts[g + 1])));
     }
-}
-
-/// Each penalized group's head rows, every row at the span state its own ancestry reaches, before
-/// the reserved-id mask as serial sampling orders them.
-fn penalized(ops: *Ops, raw: Arr, groups: []const Group, starts: []const usize) !Arr {
-    for (groups) |group| {
-        if (group.penalty != null) break;
-    } else return raw;
-    var parts: [max_rows]Arr = undefined;
-    for (groups, 0..) |group, g| {
-        const rows = if (groups.len == 1) raw else try ops.slice(raw, 1, @intCast(starts[g]), @intCast(starts[g + 1]));
-        const penalty = group.penalty orelse {
-            parts[g] = rows;
-            continue;
-        };
-        var inside: [max_rows]bool = undefined;
-        for (0..group.tokens.len) |row| {
-            var path: [16]u32 = undefined;
-            var ids: [16]u32 = undefined;
-            const on_path = ancestry(group.parents, row, &path);
-            for (on_path, ids[0..on_path.len]) |r, *id| id.* = group.tokens[r];
-            inside[row] = penalty.state.phaseAfter(ids[0..on_path.len]) == .inside;
-        }
-        const out = try ops.slot();
-        try think_penalty.shiftDecided(out, rows, penalty.markers, penalty.state, inside[0..group.tokens.len], ops.s);
-        parts[g] = out.*;
-    }
-    return if (groups.len == 1) parts[0] else ops.concat(parts[0..groups.len], 1);
 }
 
 /// Commits a single-row verification as one decode step: the request takes the row in place.
@@ -616,7 +581,7 @@ test "GLM overlay verifier past the sparse threshold on a reserved request commi
 fn verifierCommitCase(latent_bits: u8, prompt: usize) !void {
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     var cfg = try forward.completeFixture(&weights);
     cfg.max_position_embeddings = @max(cfg.max_position_embeddings, @as(u32, @intCast(prompt + 16)));
@@ -668,7 +633,7 @@ fn verifierCommitCase(latent_bits: u8, prompt: usize) !void {
             const left = committed.states[last].?;
             const right = oracle.states[last].?;
             try std.testing.expectEqual(right.offset, left.offset);
-            try std.testing.expectEqual(@as(mlx.mlx_dtype, if (latent_bits == 0) .bfloat16 else .uint32), mlx.mlx_array_dtype(left.layers[3].attention.latent));
+            try std.testing.expectEqual(@as(mlx.mlx_dtype, if (latent_bits == 0) .bfloat16 else .uint32), mlx.mlx_array_dtype(left.layers[3].attention.latent.array));
             for (left.layers, right.layers) |x, y| {
                 for (x.attention.arrays(), y.attention.arrays()) |u, v| try expectArrayBits(u, v, s);
                 try expectArrayBits(x.recurrent.conv_state, y.recurrent.conv_state, s);
@@ -705,7 +670,7 @@ fn readInFlight(request: *const forward.Request, s: mlx.mlx_stream) !void {
     var ops = Ops{ .s = s };
     defer ops.deinit();
     var total = try ops.own(mlx.mlx_array_new_float(0));
-    for (request.layers) |layer| for ([_]Arr{ layer.attention.latent, layer.attention.latent_scales, layer.attention.latent_biases }) |buffer| if (buffer.ctx != null) {
+    for (request.layers) |layer| for ([_]Arr{ layer.attention.latent.array, layer.attention.latent_scales.array, layer.attention.latent_biases.array }) |buffer| if (buffer.ctx != null) {
         const sum = try ops.slot();
         try mlx.check(mlx.mlx_sum(sum, buffer, false, s));
         total = try ops.binary(.add, total, try ops.cast(sum.*, .float32));
@@ -720,10 +685,21 @@ fn readInFlight(request: *const forward.Request, s: mlx.mlx_stream) !void {
     try mlx.check(mlx.mlx_async_eval(evals));
 }
 
+test "GLM consuming commit appends kv6 MLA rows in place when MLX's pool holds buffers two pages past their rows" {
+    try mlx.requireGpu();
+    // 256 kv6 code rows of the tiny fixture are 1.5 pages: a free 3-page buffer is a page past what MLX donates.
+    try consumingCommitCaseSeeded(6, false, 3 * 16384);
+}
+
 fn consumingCommitCase(latent_bits: u8, in_flight: bool) !void {
+    return consumingCommitCaseSeeded(latent_bits, in_flight, 0);
+}
+
+/// `seed_bytes`: MLX's pool is emptied, then holds 64 free buffers of that size when the request's rows are made.
+fn consumingCommitCaseSeeded(latent_bits: u8, in_flight: bool, seed_bytes: usize) !void {
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iterator = weights.map.iterator();
@@ -742,6 +718,17 @@ fn consumingCommitCase(latent_bits: u8, in_flight: bool) !void {
     var request = try forward.Request.init(a, target.layers.len);
     defer request.deinit();
     try request.setLatentBits(latent_bits);
+    if (seed_bytes > 0) {
+        _ = mlx.mlx_clear_cache();
+        var held: [64]Arr = undefined;
+        for (&held) |*h| {
+            h.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(h, &[_]c_int{@intCast(seed_bytes)}, 1, .uint8, s));
+            try mlx.check(mlx.mlx_array_eval(h.*));
+        }
+        try mlx.check(mlx.mlx_synchronize(s));
+        for (held) |h| _ = mlx.mlx_array_free(h);
+    }
     const ids = mlx.mlx_array_new_data(&[_]u32{ 1, 2, 3 }, &.{ 1, 3 }, 2, .uint32);
     defer _ = mlx.mlx_array_free(ids);
     const logits = try target.forwardLast(&request, ids, true);
@@ -756,8 +743,8 @@ fn consumingCommitCase(latent_bits: u8, in_flight: bool) !void {
     defer expected.deinit();
     var buffers: [16][3]?[*]const u8 = @splat(@splat(null));
     var mla_layers: usize = 0;
-    for (request.layers, 0..) |layer, i| if (layer.attention.latent.ctx != null) {
-        for (&buffers[i], [_]Arr{ layer.attention.latent, layer.attention.latent_scales, layer.attention.latent_biases }) |*slot, buffer| {
+    for (request.layers, 0..) |layer, i| if (layer.attention.latent.array.ctx != null) {
+        for (&buffers[i], [_]Arr{ layer.attention.latent.array, layer.attention.latent_scales.array, layer.attention.latent_biases.array }) |*slot, buffer| {
             if (buffer.ctx != null) slot.* = mlx.mlx_array_data_uint8(buffer) else try std.testing.expect(latent_bits == 0);
         }
         mla_layers += 1;
@@ -773,7 +760,7 @@ fn consumingCommitCase(latent_bits: u8, in_flight: bool) !void {
     try std.testing.expectEqual(left.offset, right.offset);
     for (left.layers, right.layers, request.layers, 0..) |x, y, released, i| {
         for (released.attention.arrays()[0..4]) |buffer| try std.testing.expect(buffer.ctx == null);
-        for (buffers[i], [_]Arr{ y.attention.latent, y.attention.latent_scales, y.attention.latent_biases }) |old, now| {
+        for (buffers[i], [_]Arr{ y.attention.latent.array, y.attention.latent_scales.array, y.attention.latent_biases.array }) |old, now| {
             if (old) |pointer| try std.testing.expectEqual(pointer, mlx.mlx_array_data_uint8(now).?);
         }
         for (x.attention.arrays(), y.attention.arrays()) |u, v| try expectArrayBits(u, v, s);
@@ -783,7 +770,7 @@ fn consumingCommitCase(latent_bits: u8, in_flight: bool) !void {
     try std.testing.expect(!request.failed);
 }
 
-fn randomizedFixture(weights: *@import("../model.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
+fn randomizedFixture(weights: *@import("../model_weights.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
     const cfg = try forward.completeFixture(weights);
     var iterator = weights.map.iterator();
     var seed: usize = 41;
@@ -803,7 +790,7 @@ test "GLM grouped verification gives every request exactly what it gets alone" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);
@@ -858,7 +845,7 @@ test "GLM one verified row and its commit equal a serial decode step" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);
@@ -902,7 +889,7 @@ test "GLM plain rows of several requests advance each exactly as its serial deco
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);
@@ -948,7 +935,7 @@ test "GLM plain rows of several requests advance each exactly as its serial deco
 
 /// The fixture with distinct embedding and head rows: the stock rows are all alike, so every
 /// token embeds the same and every logit ties.
-fn distinctRowsFixture(weights: *@import("../model.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
+fn distinctRowsFixture(weights: *@import("../model_weights.zig").Weights, s: mlx.mlx_stream) !@import("../model.zig").ModelConfig {
     const cfg = try randomizedFixture(weights, s);
     for ([_][]const u8{ "model.language_model.embed_tokens.weight", "lm_head.weight" }, 0..) |key, k| {
         var codes: [4 * 32]u32 = undefined;
@@ -961,98 +948,10 @@ fn distinctRowsFixture(weights: *@import("../model.zig").Weights, s: mlx.mlx_str
     return cfg;
 }
 
-test "GLM verify decides biased tree rows as serial decode under the same bias, per request" {
-    try mlx.requireGpu();
-    const a = std.testing.allocator;
-    const s = mlx.gpuStream();
-    const Bias = @import("../logit_bias.zig").Bias;
-    var weights = @import("../model.zig").Weights.init(a);
-    defer weights.deinit();
-    const cfg = try distinctRowsFixture(&weights, s);
-    var target = try forward.Model.load(a, cfg, &weights, s);
-    defer target.deinit();
-    const vocab: usize = cfg.vocab_size;
-    // Serial sampling masks reserved ids after the bias; a bias added after the mask rounds in its dtype.
-    const reserved = try think_penalty.buildMask(a, &.{0}, vocab);
-    defer _ = mlx.mlx_array_free(reserved);
-    target.suppress_mask = reserved;
-    const markers = try think_penalty.buildMask(a, &.{1}, vocab);
-    defer _ = mlx.mlx_array_free(markers);
-    var requests: [2]forward.Request = undefined;
-    for (&requests, [_][]const u32{ &.{ 3, 1, 2 }, &.{ 2, 0 } }) |*request, prompt| {
-        request.* = try forward.Request.init(a, target.layers.len);
-        const ids = mlx.mlx_array_new_data(prompt.ptr, &.{ 1, @intCast(prompt.len) }, 2, .uint32);
-        defer _ = mlx.mlx_array_free(ids);
-        const logits = try target.forwardLast(request, ids, true);
-        defer _ = mlx.mlx_array_free(logits);
-        try mlx.check(mlx.mlx_array_eval(logits));
-    }
-    defer for (&requests) |*request| request.deinit();
-    const close: u32 = 3;
-    const tokens = [_]u32{ 1, close, 2 };
-    var unbiased = try verify(&target, &requests[0], &tokens, &.{ -1, 0, 1 }, &.{}, .serial_rows);
-    defer unbiased.deinit();
-    const ban = [_]Bias{ .{ .id = unbiased.targets[0], .delta = -100 }, .{ .id = 2, .delta = 0.375 } };
-    const scoped = [_]Bias{ .{ .id = 2, .delta = 1, .scope = .reasoning }, .{ .id = 1, .delta = 0.625, .scope = .answer } };
-    const cases = [_]think_penalty.ThinkPenalty{
-        .{ .biases = &ban },
-        .{ .lambda = 1.5, .opener_id = 2, .closer_id = close, .phase = .inside, .file_biases = &scoped, .biases = &ban },
-        .{ .lambda = 1.5, .opener_id = 2, .closer_id = close, .phase = .inside },
-    };
-    for (cases) |case| {
-        var p = case;
-        try p.prepare(a, vocab, markers, s);
-        defer p.deinitPrepared();
-        // A chain crosses the closer once; the fork leaves one sibling inside the span.
-        for ([_][3]i32{ .{ -1, 0, 1 }, .{ -1, 0, 0 } }) |parents| for ([_]kda.ProjectionMode{ .serial_rows, .affine_rows_ffn }) |mode| {
-            const groups = [_]Group{
-                .{ .request = &requests[0], .tokens = &tokens, .parents = &parents, .penalty = .{ .state = p, .markers = markers } },
-                .{ .request = &requests[1], .tokens = &.{1}, .parents = &.{-1} },
-            };
-            var out: [2]Verified = undefined;
-            try verifyGroups(&target, &groups, &.{}, mode, &out);
-            defer for (&out) |*v| v.deinit();
-            var plain = try verify(&target, &requests[1], &.{1}, &.{-1}, &.{}, mode);
-            defer plain.deinit();
-            try std.testing.expectEqual(plain.targets[0], out[1].targets[0]);
-            try expectArrayBits(plain.logits, out[1].logits, s);
-            if (p.lambda == 0) try std.testing.expect(out[0].targets[0] != unbiased.targets[0]);
-            for (0..tokens.len) |row| {
-                var serial = try adapter.cloneRequest(&requests[0]);
-                defer serial.deinit();
-                var ops = Ops{ .s = s };
-                defer ops.deinit();
-                var path: [16]u32 = undefined;
-                var ids: [16]u32 = undefined;
-                var raw: Arr = undefined;
-                const rows_on_path = ancestry(&parents, row, &path);
-                for (rows_on_path, 0..) |r, k| {
-                    ids[k] = tokens[r];
-                    const one = mlx.mlx_array_new_data(&tokens[r], &.{ 1, 1 }, 2, .uint32);
-                    defer _ = mlx.mlx_array_free(one);
-                    raw = try ops.own(try target.forwardLast(&serial, one, true));
-                }
-                var state = p;
-                state.phase = p.phaseAfter(ids[0..rows_on_path.len]);
-                const shifted = try ops.slot();
-                try think_penalty.shiftScoped(shifted, raw, markers, state, null, s);
-                const decided = try ops.own(sampler.sampleTokenLazy(shifted.*, .{ .temperature = 0, .suppress_mask = reserved }, s));
-                try mlx.check(mlx.mlx_array_eval(decided));
-                var want: i32 = 0;
-                try mlx.check(mlx.mlx_array_item_int32(&want, decided));
-                try std.testing.expectEqual(@as(u32, @intCast(want)), out[0].targets[row]);
-                try expectArrayBits(try target.samplingLogits(&ops, shifted.*), try ops.slice(out[0].logits, 1, @intCast(row), @intCast(row + 1)), s);
-            }
-        };
-    }
-}
-
 test "GLM default verification schedule selects only three NAX rows" {
-    const nax_gate = @import("../nax_gate.zig");
-    const saved = nax_gate.vqmm_nax_probe_override;
-    defer nax_gate.vqmm_nax_probe_override = saved;
     for ([_]bool{ false, true }) |nax| {
-        nax_gate.vqmm_nax_probe_override = nax;
+        const forced = @import("sushi_exl3").device.forceMatrix(nax);
+        defer forced.end();
         const automatic = bindDefaultSchedule();
         defer automatic.restore();
         for ([_]usize{ 1, 2, 3, 4, 16 }) |rows| {
@@ -1071,7 +970,7 @@ test "GLM a round cut to a shorter budget commits the uncut path's prefix, ends 
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(a);
+    var weights = @import("../model_weights.zig").Weights.init(a);
     defer weights.deinit();
     const cfg = try randomizedFixture(&weights, s);
     var target = try forward.Model.load(a, cfg, &weights, s);

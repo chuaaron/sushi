@@ -4,7 +4,8 @@ const arch_serve = @import("arch/serve.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("mlx.zig");
-const bills = @import("bills.zig");
+const bills_machine = @import("bills_machine.zig");
+const device = @import("sushi_exl3").device;
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.
 const host_tier = @import("build_options").host_tier;
@@ -13,18 +14,107 @@ fn liveRead() noreturn {
     @panic("a host-tier test read the live GPU: it belongs in bills_live_test.zig");
 }
 
+/// Tests only: stand in for the bytes a loaded pack holds, which a test never loads.
+pub var active_bytes_override: ?usize = null;
+
+/// Bytes MLX has in use plus the engine's: its pool buffers bound to live tensors, the mappings it wraps (weights) and
+/// the static bill's arena, held from a planned load's end.
+/// Safe off the inference thread: the engine's side is atomics, and a tensor lent to MLX is in both counters, so the
+/// sum errs high, never low.
 pub fn activeBytes() usize {
+    if (active_bytes_override) |bytes| return bytes;
     if (host_tier) return liveRead();
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
-    return active;
+    return active + engineInUse();
 }
 
+/// The engine's free pool buffers: held by the process, reusable only by the engine.
+pub fn engineFree() usize {
+    if (host_tier) return liveRead();
+    return mlx.engine.poolFree();
+}
+
+/// The decoder pools lent out of the active bytes, which their lessee's read-back takes back (`expert_stream.lent_total`).
+pub fn lentBytes() u64 {
+    if (host_tier) return liveRead();
+    return @import("expert_stream.zig").lent_total.load(.monotonic);
+}
+
+/// Tests only: stand in for the pool `cacheBytes` reads, which GPU completions fill when no test is looking.
+pub var cache_bytes_override: ?usize = null;
+
+/// MLX's reclaimable pool plus the engine's free pool buffers: held by the process, reusable only by their owner.
 pub fn cacheBytes() usize {
+    if (cache_bytes_override) |bytes| return bytes;
     if (host_tier) return liveRead();
     var cache: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache);
-    return cache;
+    return cache + mlx.engine.poolFree();
+}
+
+/// The high-water since `resetPeak`: MLX's own peak, and beside it the engine's pool at its fullest, free buffers held
+/// included (what Metal counts), with the mappings it wraps now. The two peaks need not have met, so the sum errs high. MLX starts its peak from zero at a reset, so
+/// until it next allocates this reads below `activeBytes` by what MLX holds.
+pub fn peakBytes() usize {
+    if (host_tier) return liveRead();
+    var peak: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    return peak + mlx.engine.poolHeldPeak(.process) + mlx.engine.mappedTotal() + mlx.engine.arenaTotal();
+}
+
+pub fn resetPeak() void {
+    if (host_tier) return liveRead();
+    _ = mlx.mlx_reset_peak_memory();
+    mlx.engine.resetPoolPeak(.process);
+}
+
+fn engineInUse() usize {
+    return engineHeld().total();
+}
+
+/// The engine's own count of what it holds, by kind: its pool's buffers in use, the mappings it wraps, the arena;
+/// the pool's free buffers, which Metal holds too; and `aliased`, the `MTLBuffer.allocatedSize()` of live
+/// `wrapMappedAliased` buffers over already-counted backing pages (excluded from `mapped` and `total()`, tracked
+/// separately so `MTLDevice.currentAllocatedSize` deltas can subtract Metal's double-count).
+pub const EngineHeld = struct {
+    pool: u64,
+    mapped: u64,
+    arena: u64,
+    free: u64 = 0,
+    aliased: u64 = 0,
+
+    pub fn total(h: EngineHeld) u64 {
+        return h.pool + h.mapped + h.arena;
+    }
+};
+
+/// What Metal has allocated for the process on the default device, without querying MLX or initializing
+/// Cooler's command queue / residency sets. Safe from HTTP connection threads (e.g. `/props`).
+pub fn metalAllocatedBytes() u64 {
+    if (host_tier) return liveRead();
+    return @import("metal.zig").allocatedBytes();
+}
+
+/// What Metal has allocated for the process on the device, and what MLX holds of it (active and cached).
+pub fn metalAllocated() struct { metal: u64, mlx: u64 } {
+    if (host_tier) return liveRead();
+    var active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    var cache: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache);
+    return .{ .metal = @import("metal.zig").allocatedBytes(), .mlx = active + cache };
+}
+
+pub fn engineHeld() EngineHeld {
+    if (host_tier) return liveRead();
+    return .{
+        .pool = mlx.engine.poolTotal() -| mlx.engine.poolFree(),
+        .mapped = mlx.engine.mappedTotal(),
+        .arena = mlx.engine.arenaTotal(),
+        .free = mlx.engine.poolFree(),
+        .aliased = mlx.engine.aliasedMappedTotal(),
+    };
 }
 
 /// Read once on the main thread in `resolveMlxCadence`: the limit is static per device, and a
@@ -44,31 +134,20 @@ pub fn getGpuWorkingSetLimit() u64 {
     const cached = working_set_at_start.load(.monotonic);
     if (cached > 0) return cached;
     if (host_tier) return liveRead();
-    var dev = mlx.mlx_device{ .ctx = null };
-    _ = mlx.mlx_get_default_device(&dev);
-    defer _ = mlx.mlx_device_free(dev);
-    var info = mlx.mlx_device_info_new();
-    defer _ = mlx.mlx_device_info_free(info);
-    if (mlx.mlx_device_info_get(&info, dev) == 0) {
-        var max_rec: usize = 0;
-        if (mlx.mlx_device_info_get_size(&max_rec, info, "max_recommended_working_set_size") == 0 and max_rec > 0) {
-            return @as(u64, max_rec);
-        }
-    }
-    return bills.getMetalBufferLimit();
+    const max_rec = mlx.maxRecommendedWorkingSet();
+    if (max_rec > 0) return @as(u64, max_rec);
+    return bills_machine.getMetalBufferLimit();
 }
 
 /// Read the floor once, at startup, before MLX holds a model: the only moment the counter is
 /// clean both ways: right after a load it lags low while the weights are still being wired, and
 /// after an unload it lags high while freed pages unwire.
 pub fn measureGpuFloor() void {
-    var active: usize = 0;
-    var cache: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    _ = mlx.mlx_get_cache_memory(&cache);
+    const active = activeBytes();
+    const cache = cacheBytes();
     const in_use = metrics.getGpuInUseSystemMemBytes();
-    const floor = bills.gpuFloorFrom(in_use, active, cache);
-    bills.gpu_floor_bytes.store(floor, .monotonic);
+    const floor = bills_machine.gpuFloorFrom(in_use, active, cache);
+    bills_machine.gpu_floor_bytes.store(floor, .monotonic);
     log.info("[mem] GPU floor {d} MB (system GPU in use {d} MB, MLX active {d} MB + cache {d} MB)\n", .{
         floor >> 20,
         in_use >> 20,
@@ -78,18 +157,16 @@ pub fn measureGpuFloor() void {
 }
 
 /// Inference thread, no model resident: other processes may have released GPU memory since
-/// startup. Lowers the floor, never raises it (`bills.idleGpuFloor`).
+/// startup. Lowers the floor, never raises it (`bills_machine.idleGpuFloor`).
 pub fn refreshIdleGpuFloor() void {
-    var active: usize = 0;
-    var cache: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    _ = mlx.mlx_get_cache_memory(&cache);
+    const active = activeBytes();
+    const cache = cacheBytes();
     const in_use = metrics.getGpuInUseSystemMemBytes();
-    const was = bills.gpu_floor_bytes.load(.monotonic);
-    const floor = bills.idleGpuFloor(was, in_use, active, cache);
+    const was = bills_machine.gpu_floor_bytes.load(.monotonic);
+    const floor = bills_machine.idleGpuFloor(was, in_use, active, cache);
     if (floor == was) return;
-    bills.gpu_floor_bytes.store(floor, .monotonic);
-    bills.wired_floor_logged.store(false, .monotonic);
+    bills_machine.gpu_floor_bytes.store(floor, .monotonic);
+    bills_machine.wired_floor_logged.store(false, .monotonic);
     log.info("[mem] GPU floor {d} MB (was {d} MB): system GPU in use {d} MB, MLX active {d} MB + cache {d} MB\n", .{
         floor >> 20,
         was >> 20,
@@ -102,24 +179,19 @@ pub fn refreshIdleGpuFloor() void {
 /// Main thread, before other threads: resolve MLX's command-buffer cadence the way MLX does
 /// and say what it is, since MLX reads the env once and reports nothing.
 pub fn resolveMlxCadence() void {
-    var arch_z: [*:0]const u8 = "";
-    var dev = mlx.mlx_device{ .ctx = null };
-    _ = mlx.mlx_get_default_device(&dev);
-    defer _ = mlx.mlx_device_free(dev);
-    var info = mlx.mlx_device_info_new();
-    defer _ = mlx.mlx_device_info_free(info);
-    if (mlx.mlx_device_info_get(&info, dev) == 0) _ = mlx.mlx_device_info_get_string(&arch_z, info, "architecture");
-    const arch = std.mem.span(arch_z);
+    const class = device.current().class;
+    var arch_buf: [64]u8 = undefined;
+    const arch = device.archName(&arch_buf);
     const env_mb: ?[]const u8 = if (std.c.getenv("MLX_MAX_MB_PER_BUFFER")) |v| std.mem.span(v) else null;
     const env_ops: ?[]const u8 = if (std.c.getenv("MLX_MAX_OPS_PER_BUFFER")) |v| std.mem.span(v) else null;
-    bills.mlx_mb_per_buffer = bills.mlxPerBufferFromEnv(env_mb, bills.mlxDefaultMbPerBuffer(arch));
-    const ops = bills.mlxPerBufferFromEnv(env_ops, bills.mlxDefaultOpsPerBuffer(arch));
+    bills_machine.mlx_mb_per_buffer = bills_machine.mlxPerBufferFromEnv(env_mb, bills_machine.mlxDefaultMbPerBuffer(class));
+    const ops = bills_machine.mlxPerBufferFromEnv(env_ops, bills_machine.mlxDefaultOpsPerBuffer(class));
     log.info("[mem] MLX command buffers: {d} ops / {d} MB ({s}, {s}); prefill bill +{d} MB in flight\n", .{
         ops,
-        bills.mlx_mb_per_buffer,
+        bills_machine.mlx_mb_per_buffer,
         if (env_mb != null or env_ops != null) "env" else "default",
         if (arch.len > 0) arch else "unknown arch",
-        bills.cadenceInflightBytes(bills.mlx_mb_per_buffer) >> 20,
+        bills_machine.cadenceInflightBytes(bills_machine.mlx_mb_per_buffer) >> 20,
     });
     measureGpuFloor();
     working_set_at_start.store(getGpuWorkingSetLimit(), .monotonic);
@@ -132,27 +204,40 @@ pub fn resolveMlxCadence() void {
 ///
 /// Never RAISES a tighter existing cap.
 pub fn applyMlxCacheLimit() void {
-    const cap = bills.mlxCacheLimitBytes(metrics.getTotalMemBytes());
+    const cap = bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
     if (prev < cap) {
         var tmp: usize = 0;
         _ = mlx.mlx_set_cache_limit(&tmp, prev);
+        mlx.engine.setFreeCap(prev);
         return;
     }
+    mlx.engine.setFreeCap(cap);
     log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
 }
 
-/// Lowers MLX's buffer-pool cap to a per-model ledger term; never raises the RAM-wide cap.
-pub fn capMlxPool(bytes: u64) void {
+/// Lowers MLX's buffer-pool cap and the engine's free cap to a per-model ledger term; never raises the RAM-wide cap.
+/// True when it lowered them: the model's arch holds them from then (`arch_serve.poolCapped`), and its unload hook gives
+/// them back (`restoreMlxPool`), on a failed load as on an unload.
+pub fn capMlxPool(bytes: u64) bool {
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(bytes));
     if (prev < bytes) {
         var tmp: usize = 0;
         _ = mlx.mlx_set_cache_limit(&tmp, prev);
-        return;
+        return false;
     }
+    mlx.engine.setFreeCap(bytes);
     arch_serve.poolCapped(prev);
     log.info("[mem] MLX buffer-pool cap {d} MB from the ssd-budget ledger (was {d} MB)\n", .{ bytes >> 20, prev >> 20 });
+    return true;
+}
+
+/// Gives MLX's buffer pool and the engine's free buffers the process-wide cap `bytes` back.
+pub fn restoreMlxPool(bytes: u64) void {
+    var prev: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&prev, @intCast(bytes));
+    mlx.engine.setFreeCap(bytes);
 }

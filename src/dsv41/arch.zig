@@ -1,28 +1,38 @@
 //! DeepSeek-V4.1-Flash (`deepseek_v41`) as the registry sees it: its one public face.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const log = @import("../log.zig");
 const trunk = @import("../trunk.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
+const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
+const dsv41_vision = @import("dsv41_vision.zig");
+const bills_ledger = @import("../bills_ledger.zig");
+const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/admission.zig");
 const registry = @import("../arch/registry.zig");
+const tp = @import("../tp.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
 pub const Model = *Trunk;
 pub const State = dsv41_state.State;
+pub const Ctx = dsv41_state.Ctx;
 
 pub const packs = struct { // slot:packs (S2h)
     pub const product = "DeepSeek-V4.1-Flash";
     pub const aliases = [_]@import("../arch/packs.zig").Alias{
         .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams_experts = true },
+        .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", .tier_gb = 64, .recommend_gb = 256, .streams_experts = true },
     };
 };
 pub const flags = @import("dsv41_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("dsv41_drafter.zig");
+pub const spec_rounds = @import("dsv41_dspark.zig");
 
 pub const sched = @import("dsv41_sched.zig"); // slot:sched (S2b)
 
@@ -41,10 +51,46 @@ pub const streamed_mtp_head = struct {
         return layout == .mxfp4_w123 or layout == .exl3_k4;
     }
 };
+/// The pool parked beside the model between requests: MLX's decode pool, or on a Cooler load the engine's free
+/// buffers under the cap a request's end leaves it (`dsv41_borrow.endRequest`). MLX's pool is empty under such a load.
+pub fn expertPoolBytes(config: *const Config) u64 {
+    const c = config.dsv41 orelse return config_file.dsv41_pool_bytes;
+    const borrow = @import("dsv41_borrow.zig");
+    return if (cooler_side.onEngine(config)) borrow.ownCap(&c, true, 1) else config_file.dsv41_pool_bytes;
+}
+
+/// An STQ pack on Sushi Cooler keeps the scales of the experts it has read (`dsv41_borrow.keepsScales`).
+pub fn expertKeepsScales(config: *const Config) bool {
+    if (config.dsv41 == null) return false;
+    return @import("dsv41_borrow.zig").keepsScales(config);
+}
+
+/// Base backoff for completion prompts (`dsv41_prefix.snapshotBackoff` returns null without `<｜Assistant｜>`).
+/// Matches `r21e-clean`: only 1 token is held back for decode instead of 30, avoiding both a ~73 ms wide-tail
+/// prefill and the KLD numerical drift from routing the final 30 prompt tokens through prefill kernels.
+pub const completion_backoff: usize = 1;
+
+pub fn snapshotBackoffWith(tok: arch_config.TokenLookup, prompt_ids: []const u32, use_completion_backoff: bool) ?usize {
+    const fallback: ?usize = if (use_completion_backoff) completion_backoff else null;
+    const opener = tok.specialTokenId("<｜Assistant｜>") orelse return fallback;
+    return dsv41_prefix.snapshotBackoff(opener, prompt_ids) orelse fallback;
+}
+
+/// Where a prompt's last forward starts (`dsv41_prefix.snapshotBackoff`); `tok` names the assistant opener.
+/// Keep TP1 completion prompts on the default snapshot backoff (`null` -> 30) so prefix checkpoints still land
+/// ahead of prompt-end retries/continuations; TP2 uses `completion_backoff` (1) to avoid 30-token RDMA tail prefills.
+pub fn snapshotBackoff(tok: arch_config.TokenLookup, prompt_ids: []const u32) ?usize {
+    return snapshotBackoffWith(tok, prompt_ids, tp.on());
+}
+
 pub const config_facts: arch_config.Facts = .{
     .thinks_by_default = true,
+    .interleave_chunk = config_file.interleave_chunk,
+    .ssd_tables = &.{".engram.embed."},
     .reads_pair_major = true,
-    .prefill_start_width = config_file.prefill_width,
+    .prefill_start_width_of = config_file.prefillWidthFor,
+    .static_chunk_max = config_file.widest_chunk,
+    .static_chunk_default = config_file.default_chunk,
     .expert_pool_bytes = config_file.dsv41_pool_bytes,
     .streams_experts = true,
     .renders_own_chat_template = true,
@@ -58,6 +104,8 @@ pub const config_facts: arch_config.Facts = .{
     .streams_rate_groups = true,
     .reads_own_source = true,
 };
+/// Its STQ packs' routed experts, trunk and DSpark stages, take the pair-major layout (`sushi repack`).
+pub const repack: arch_config.Repack = .{};
 pub const OwnConfig = config_file.Config;
 pub const serveDefaults = config_file.Config.serveDefaults;
 
@@ -71,30 +119,64 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
-    return dsv41_prefix.namespaceTag(dsparkOn(config));
+    return dsv41_prefix.namespaceTag(drafterOn(config));
 }
 
+pub const cooler: @import("../arch/config.zig").Cooler = .{ .opt_out = .{
+    .flag = "--ds41-mlx-engine",
+    .setting = "ds41_cooler",
+} };
+
+/// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
+pub const cooler_contract = @import("dsv41_contract.zig");
+
 /// Does this load keep the DSpark stages resident? They are its MTP head: `--mtp` under streaming.
-pub fn dsparkOn(config: *const Config) bool {
+pub fn drafterOn(config: *const Config) bool {
     const c = config.dsv41 orelse return false;
     return config.stream_mtp_head and c.dspark.block > 0;
 }
 
 pub const load = @import("dsv41_load.zig");
-pub const parseConfig = config_file.parseFamily;
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
-    const source = @import("dsv41_source.zig");
-    return .{
-        .trunk = try source.residentBytes(io, allocator, model_dir),
-        .mtp = if (config.dsv41.?.dspark.block > 0) try source.dsparkBytes(io, allocator, model_dir) else 0,
-        .vision = if (config.has_vision) try source.visionBytes(io, allocator, model_dir, @import("../vision_common.zig").vision_bf16) else 0,
-    };
+/// The pack's widest rate-grouped layer, which the forward cap's routing worst case reads.
+pub fn adoptLayout(config: *Config) void {
+    if (config.dsv41) |*c| c.rate_groups = config.expert_rate_groups;
 }
 
-pub fn streamedResidentExtra(config: *const Config) u64 {
+/// The pools a routed chain makes follow the expert plan: a resident plan holds every expert in the cache, so no route spills.
+pub fn adoptPlan(config: *Config) void {
+    if (config.dsv41) |*c| c.spill_pools = !config.expert_resident;
+}
+
+/// The wide forward's arms and loop metadata the load recorded, which admission and billing read.
+pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
+    config.loop = loaded.loop;
+    if (config.dsv41) |*c| {
+        c.wide_arms = loaded.dsv41.?.wide_arms;
+        c.spill_pools = loaded.dsv41.?.spill_pools;
+    }
+}
+pub const parseConfig = config_file.parseFamily;
+
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
+    const source = @import("dsv41_source.zig");
+    const engine = cooler_side.onEngine(config);
+    return try source.streamedSplitWithPlan(
+        io,
+        allocator,
+        model_dir,
+        config.dsv41.?.dspark.block > 0,
+        config.has_vision,
+        @import("../vision_common.zig").vision_bf16,
+        engine,
+        try config.tpSlicePlan(),
+    );
+}
+
+pub fn residentExtra(config: *const Config) u64 {
     const c = config.dsv41 orelse return 0;
-    return @import("dsv41_engram.zig").cacheBytes(c.engram);
+    const loop_bytes: u64 = if (config.loop.active) bill.loopResidentBytes(c.loopResidentBytes()) else 0;
+    return @import("dsv41_engram.zig").cacheBytes(c.engram) +| loop_bytes;
 }
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
@@ -111,18 +193,276 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     return serving.initDsv41(allocator, config, weights, s);
 }
 
+/// A Cooler load runs on the engine's stream.
+/// Every DeepSeek pack runs on Sushi Cooler, STQ or the release's own FP8 trunk and MXFP4 experts, on any GPU (the
+/// arms a GPU has are `device`'s): only the user's opt-out keeps one on MLX.
+pub fn coolerGap(_: *const Config) ?[]const u8 {
+    return null;
+}
+
 pub fn deinit(xfm: Model) void {
+    const held = if (xfm.arch_state.dsv41.model) |m| m.onEngine() else false;
+    if (tp.on() and tp.isLead()) {
+        tp.markShutdown();
+        tp.lead(.shutdown, .{}, &.{}) catch {};
+    }
+    tp.cancelForShutdown();
     xfm.arch_state.dsv41.deinit(xfm.allocator);
     xfm.deinitTrunk();
+    tp.deinit();
+    if (!held) return;
+    const breaks = mlx.rest_breaks.load(.monotonic);
+    const swallows = mlx.rest_swallows.load(.monotonic);
+    if (breaks != 0 or swallows != 0) log.warn("[engine] while MLX was at rest it was called {d} times and asked {d} settings that reached nothing (process totals): work outside its model's turn\n", .{ breaks, swallows });
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
+    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try tp.lead(.reset_cache, .{}, &.{});
+    }
     xfm.arch_state.dsv41.reset();
     return xfm.resetTrunk();
 }
 
+/// What a DeepSeek load's pipeline manifest is keyed by (`dsv41_pipelines.scopeKey`): pure over `config` so
+/// `model_load.beginPipelinesAsync` overlaps Metal pipeline preloading with trunk weight I/O.
+pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    return @import("dsv41_pipelines.zig").scopeKey(config);
+}
+
+fn linRateTag(l: @import("dsv41_weights.zig").Lin) u64 {
+    if (l.stq) |q| {
+        const sh = mlx.getShape(q.p.trellis);
+        return if (sh.len > 0) 2 + @as(u64, @intCast(sh[sh.len - 1])) else 2;
+    }
+    if (l.s.ctx != null) return 1;
+    return 0;
+}
+
+/// What the arch warm's kernels follow beside the scope: the wide prefill width, joined row count, DSpark, vision
+/// tower, spill pools, lent routes, wide arms, activation dtype, embed/trunk quant rates, engine plan, and expert cache sizing.
+pub fn archWarmMarker(
+    scope: [16]u8,
+    config: *const Config,
+    m: *const @import("dsv41_model.zig").Model,
+    engine: ?*const @import("../expert_stream.zig").Engine,
+    stq: ?*const @import("dsv41_stream.zig").StqStream,
+    width: usize,
+) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    var d: manifest.Digest = .{};
+    d.add("dsv41 arch warm", &scope);
+    d.addInt("width", width);
+    d.addInt("joined", if (m.serves_rows) m.servedJoinedRows() else 1);
+    d.addInt("act", @as(u32, @bitCast(@backingInt(m.act))));
+    d.addInt("embed affine", @intFromBool(m.embed.scales.ctx != null));
+    d.addInt("embed bits", @intCast(@max(m.embed.bits, 0)));
+    d.addInt("embed group", @intCast(@max(m.embed.group, 0)));
+    d.addInt("head lin", linRateTag(m.head));
+    for (m.layers) |*ly| {
+        for ([_]@import("dsv41_weights.zig").Lin{
+            ly.wq_a,      ly.wq_b,      ly.wkv,       ly.wo_a, ly.wo_b,
+            ly.shared[0], ly.shared[1], ly.shared[2],
+        }) |l| d.addInt("trunk lin", linRateTag(l));
+        if (ly.comp) |cw| {
+            d.addInt("comp wkv", linRateTag(cw.wkv));
+            if (cw.wgate) |wg| d.addInt("comp wgate", linRateTag(wg));
+        }
+        if (ly.idx) |iw| {
+            d.addInt("idx wq_b", linRateTag(iw.wq_b));
+            d.addInt("idx weights_proj", linRateTag(iw.weights_proj));
+            if (iw.wk) |wk| d.addInt("idx wk", linRateTag(wk));
+        }
+    }
+    for (m.engrams) |*eg| d.addInt("engram wkv", linRateTag(eg.wkv));
+    d.addInt("dspark", @intFromBool(m.dspark != null));
+    if (m.dspark) |ds_w| {
+        d.addInt("dspark main_proj", linRateTag(ds_w.main_proj));
+        d.addInt("dspark stq", ds_w.stq.len);
+        for (ds_w.stq) |rb| {
+            d.addInt("dspark stq tile_major", @intFromBool(rb.tile_major));
+            for (rb.rates[0..rb.count]) |grp| {
+                for (grp) |r| d.addInt("dspark stq rate", r);
+            }
+        }
+    }
+    d.addInt("vision", @intFromBool(config.keeps_tower));
+    d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
+    d.addInt("engine resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
+    d.addInt("engine drop_n", if (engine) |e| e.geometry.drop_n else config.drop_expert);
+    d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
+    d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
+        (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
+    else
+        0xff);
+    d.addInt("expert cache", config.expert_cache_bytes);
+    d.addInt("ssd budget", config.expert_ssd_budget_bytes);
+    if (tp.on()) {
+        d.addInt("tp rank", tp.rank);
+        d.addInt("tp world_size", tp.size);
+    }
+    if (m.loop) |lp| {
+        d.addInt("loop active", 1);
+        d.addInt("loop depth", lp.depth);
+        d.addInt("loop core start", lp.meta.core_start);
+        d.addInt("loop core end", lp.meta.core_end);
+        d.addInt("loop entry rank", lp.meta.entry_rank);
+        d.addInt("loop round", @backingInt(lp.meta.round));
+        d.addInt("loop control", @intFromBool(lp.meta.control));
+        d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
+        d.addInt("loop digest", lp.digest);
+    }
+    return d.hex();
+}
+
 pub fn warmup(xfm: Model) !void {
-    return xfm.warmupTrunk();
+    if (tp.isLost()) return error.TpLost;
+    const was_suppressed = tp.leadSuppressed();
+    if (tp.on()) tp.setSuppressLead(true);
+    defer if (tp.on()) tp.setSuppressLead(was_suppressed);
+    if (!cooler_side.onEngine(&xfm.config)) return xfm.warmupTrunk();
+    const ds = &xfm.arch_state.dsv41;
+    const m = ds.model orelse return xfm.warmupTrunk();
+    const load_clock = @import("../load_clock.zig");
+    const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
+    const marker: ?[16]u8 = if (!tp.on())
+        (if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+            archWarmMarker(scope, &xfm.config, m, xfm.expert_stream, ds.stq_experts, w)
+        else
+            null)
+    else
+        null;
+    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+        log.info("[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n", .{});
+        return;
+    };
+    const warm_t0 = load_clock.now();
+    const made_before = mlx.engine.pipelinesMade();
+    try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
+    try xfm.warmupTrunk();
+    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
+    const made = mlx.engine.pipelinesMade();
+    load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
+    mlx.engine.trim();
+}
+
+/// Records narrow worst-case plans and sample draws before the warm (`planRecord`) so candidate prefill chunks price against them.
+pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
+    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
+    if (!m.onEngine() or m.plans != null or m.recorded != null) return;
+    const reach: usize = bills_ledger.recordReach(&xfm.config);
+    const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
+    const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
+    const loaded_dsv41_tower: ?*const dsv41_vision.Dsv41Vision = if (loaded_tower) |t|
+        (if (std.meta.activeTag(t.arch) == .dsv41) &t.arch.dsv41 else null)
+    else
+        null;
+    const vision_tower_ready = m.cfg.vision != null and xfm.config.keeps_tower and
+        if (loaded_tower != null)
+            loaded_dsv41_tower != null
+        else
+            (xfm.arch_state.dsv41.loader_weights != null and xfm.arch_state.dsv41.loader_weights.?.get("vision.patch_embed.proj.weight") != null);
+    const vision_quantized = if (!vision_tower_ready)
+        false
+    else if (loaded_dsv41_tower) |t|
+        (t.blocks.len > 0 and t.blocks[0].wqkv.q != null)
+    else
+        !@import("../vision_common.zig").vision_bf16;
+    const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
+
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+        dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
+    else
+        null;
+    if (env_key) |ek| {
+        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, ek)) |loaded_in| {
+            var loaded = loaded_in;
+            defer loaded.deinit(xfm.allocator);
+            m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+            return;
+        }
+    }
+
+    const p = try dsv41_plan.record(m, xfm.allocator, reach, 0, joined);
+    errdefer {
+        p.deinit();
+        xfm.allocator.destroy(p);
+    }
+    try dsv41_sample_plan.record(m, p, masks);
+    if (m.cfg.vision != null and xfm.config.keeps_tower) {
+        if (loaded_tower) |t| {
+            if (std.meta.activeTag(t.arch) == .dsv41) {
+                try dsv41_plan.recordEncode(p, .{ .tower = &t.arch.dsv41, .max_patches = max_patches });
+            }
+        } else if (xfm.arch_state.dsv41.loader_weights) |w| if (w.get("vision.patch_embed.proj.weight") != null) {
+            var tower = try dsv41_vision.Dsv41Vision.initForPlan(xfm.allocator, xfm.config, w);
+            defer tower.deinit();
+            try dsv41_plan.recordEncode(p, .{ .tower = &tower, .max_patches = max_patches });
+        };
+    }
+    p.envelope_key = env_key;
+    p.envelope_dirty = env_key != null;
+    m.recorded = p;
+}
+
+/// Arena bytes held with prefill chunks of `chunk` rows; null on MLX or when no plans are recorded/built.
+pub fn planArena(xfm: Model, chunk: u32) !?u64 {
+    const m = xfm.arch_state.dsv41.model orelse return null;
+    const p = m.recorded orelse m.plans orelse return null;
+    const need = try dsv41_plan.regionAt(m, p, @min(@as(usize, chunk), p.reach));
+    return p.billedArenaBytesWith(need);
+}
+
+/// Finalizes recorded plans at the widest chosen prefill chunk and allocates the shared static arena + tail alias.
+pub fn planBuild(xfm: Model) !void {
+    const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
+    if (!m.onEngine() or m.plans != null) return;
+    try planRecord(xfm, null);
+    const p = m.recorded.?;
+    const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
+    _ = try dsv41_plan.regionAt(m, p, chunk);
+    try dsv41_plan.makeArenaWithBorrowBudget(m, p, dsv41_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
+    if (p.envelope_dirty) dsv41_plan.saveEnvelope(p);
+    m.recorded = null;
+    m.plans = p;
+}
+
+pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    return dsv41_sample_plan.begin(m, mix);
+}
+
+pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
+    return dsv41_sample_plan.token(xfm.arch_state.dsv41.model.?, lazy);
+}
+
+pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
+    const m = xfm.arch_state.dsv41.model orelse return null;
+    return dsv41_sample_plan.forced(m, id);
+}
+
+pub fn sampleEnd(xfm: Model) !void {
+    return dsv41_sample_plan.end(xfm.arch_state.dsv41.model.?);
+}
+
+pub fn sampleFail(xfm: Model) void {
+    dsv41_sample_plan.fail(xfm.arch_state.dsv41.model.?);
+}
+
+pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
+    const m = xfm.arch_state.dsv41.model orelse return null;
+    if (m.plans == null) return null;
+    return try m.idsInput(ids);
+}
+
+/// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
+pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+
+/// Tensor-parallel follower loop (`arch/serve.zig` `followLoop`), dispatching incoming TP commands on rank > 0.
+pub fn followLoop(xfm: Model) !void {
+    return serving.followLoop(xfm);
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
@@ -136,18 +476,85 @@ pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
     return error.DraftHeadUnsupported;
 }
 
+/// One request at a time, unless the load joins rows: each request then runs a decode state of its own.
 pub fn ownsModuleDecodeState(xfm: Model) bool {
-    _ = xfm;
-    return true;
+    const m = dsv41_state.modelOf(xfm) orelse return true;
+    return !m.serves_rows;
 }
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
-    return .{ .drop_expert = true, .prefetch = true, .tile_major = config.expert_layout == .exl3_k4, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };
+    return .{ .drop_expert = true, .prefetch = true, .cache_bias = true, .tile_major = config.expert_layout == .exl3_k4, .stq_experts = if (config.dsv41) |c| c.expert_dec != null else false };
 }
+
+pub const memory_bill = struct {
+    pub const envelope_arch: []const u8 = dsv41_plan.envelope_arch;
+
+    pub fn hasMtpTensors(catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) bool {
+        return catalog.hasPrefix("mtp.");
+    }
+
+    pub fn catalogResidentSplit(
+        allocator: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        _: *const Config,
+        _: bool,
+        want_vision: bool,
+        mtp_on: bool,
+        engine: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        const dsv41_source = @import("dsv41_source.zig");
+        const want_stages = mtp_on and dsv41_source.shipsDsparkFromCatalog(catalog);
+        return try dsv41_source.streamedSplitFromCatalog(
+            allocator,
+            catalog,
+            want_stages,
+            want_vision,
+            @import("../vision_common.zig").vision_bf16,
+            engine,
+        );
+    }
+};
 
 test "a model stamped as dsv41 is dispatched to dsv41" {
     const tag = registry.ofModelType(model_types[0]) orelse return;
     var xfm: Trunk = undefined;
     xfm.arch = tag;
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
+}
+
+test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools, wide arms, embed quant and dtype" {
+    const own = try config_file.parseText(config_file.release_config);
+    const none: mlx.mlx_array = .{ .ctx = null };
+    var m: @import("dsv41_model.zig").Model = undefined;
+    m.cfg = own;
+    m.cfg.spill_pools = false;
+    m.cfg.wide_arms = config_file.WideArms.kernels;
+    m.act = .bfloat16;
+    m.embed = .{ .w = none };
+    m.head = .{ .w = none };
+    m.layers = &.{};
+    m.engrams = &.{};
+    m.serves_rows = false;
+    m.joined_rows_cap = 0;
+    m.dspark = null;
+    const cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own, .keeps_tower = false, .expert_cache_bytes = 64 << 20 };
+    const scope: [16]u8 = @splat('d');
+    const base = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m, null, null, 1024)));
+    var cfg_v = cfg;
+    cfg_v.keeps_tower = true;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg_v, &m, null, null, 2048)));
+    var m_spill = m;
+    m_spill.cfg.spill_pools = true;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_spill, null, null, 2048)));
+    var m_arms = m;
+    m_arms.cfg.wide_arms = .{ .expand_fused = false, .engram_fused = true, .grouped_heads = true };
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_arms, null, null, 2048)));
+    var m_embed = m;
+    m_embed.embed.bits = 4;
+    m_embed.embed.group = 64;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_embed, null, null, 2048)));
+    var m_act = m;
+    m_act.act = .float16;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_act, null, null, 2048)));
 }

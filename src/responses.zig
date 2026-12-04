@@ -6,101 +6,22 @@
 
 const arch_fx = @import("arch_fixtures_test.zig");
 const std = @import("std");
+const request_fields = @import("request_fields.zig");
+const request_parse = @import("request_parse.zig");
+const json_text = @import("text/json_text.zig");
 const chat_mod = @import("chat.zig");
-
-// ─── small json helpers (intentionally duplicated from server.zig to avoid
-// ─── a circular import; identical behavior) ──────────────────────────────
-
-/// Escape into a JSON string literal. Every string here is built from model
-/// bytes, and a token is a BPE fragment — see the same chokepoint in server.zig.
-pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (!std.unicode.utf8ValidateSlice(input)) {
-        const clean = try chat_mod.utf8Sanitize(allocator, input);
-        defer allocator.free(clean);
-        return jsonEscapeValid(allocator, clean);
-    }
-    return jsonEscapeValid(allocator, input);
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            0x08 => try buf.appendSlice(allocator, "\\b"),
-            0x0C => try buf.appendSlice(allocator, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => {
-                var hex_buf: [8]u8 = undefined;
-                const s = try std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c});
-                try buf.appendSlice(allocator, s);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
-    return try buf.toOwnedSlice(allocator);
-}
-
-pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
-    switch (value) {
-        .null => try buf.appendSlice(allocator, "null"),
-        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |i| {
-            var n: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&n, "{d}", .{i}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            var n: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .string => |s| {
-            const e = try jsonEscape(allocator, s);
-            defer allocator.free(e);
-            try buf.appendSlice(allocator, e);
-        },
-        .array => |arr| {
-            try buf.append(allocator, '[');
-            for (arr.items, 0..) |item, i| {
-                if (i > 0) try buf.append(allocator, ',');
-                try serializeJsonValue(allocator, buf, item);
-            }
-            try buf.append(allocator, ']');
-        },
-        .object => |obj| {
-            try buf.append(allocator, '{');
-            var iter = obj.iterator();
-            var first = true;
-            while (iter.next()) |entry| {
-                if (!first) try buf.append(allocator, ',');
-                first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
-                try buf.append(allocator, ':');
-                try serializeJsonValue(allocator, buf, entry.value_ptr.*);
-            }
-            try buf.append(allocator, '}');
-        },
-        .number_string => |s| try buf.appendSlice(allocator, s),
-    }
-}
+const request_arm = @import("request_arm.zig");
 
 // ─── ID generation ────────────────────────────────────────────────────────
 
-var id_counter: std.atomic.Value(u64) = .{ .raw = 0 };
+pub const MAX_INPUT_ITEMS: usize = request_parse.MAX_INPUT_ITEMS;
 
+/// Generate an unpredictable 128-bit CSPRNG hex identifier (`<prefix>_<32 lowercase hex>`).
 pub fn makeId(io: std.Io, allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
-    const ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    const seq = id_counter.fetchAdd(1, .monotonic);
-    return std.fmt.allocPrint(allocator, "{s}_{d}_{x}", .{ prefix, ms, seq });
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    return std.fmt.allocPrint(allocator, "{s}_{s}", .{ prefix, hex });
 }
 
 // ─── reasoning effort ────────────────────────────────────────────────────
@@ -161,6 +82,8 @@ pub fn parseTextFormat(text_val: ?std.json.Value) TextFormat {
     if (fmt_val != .object) return .{ .kind = "text", .schema_value = null };
     const t_val = fmt_val.object.get("type") orelse return .{ .kind = "text", .schema_value = null };
     const t = if (t_val == .string) t_val.string else "text";
+    // Only a json_schema format carries a schema: one beside another type is not enforced.
+    if (!std.mem.eql(u8, t, "json_schema")) return .{ .kind = t, .schema_value = null };
     // Prefer flat `schema`; fall back to nested `json_schema.schema`.
     var schema = fmt_val.object.get("schema");
     var holder = fmt_val.object;
@@ -184,6 +107,7 @@ pub fn parseResponseFormatAlias(rf_val: ?std.json.Value) TextFormat {
     if (v != .object) return .{ .kind = "text", .schema_value = null };
     const t_val = v.object.get("type") orelse return .{ .kind = "text", .schema_value = null };
     const t = if (t_val == .string) t_val.string else "text";
+    if (!std.mem.eql(u8, t, "json_schema")) return .{ .kind = t, .schema_value = null };
     var schema = v.object.get("schema");
     var holder = v.object;
     if (schema == null) {
@@ -209,26 +133,24 @@ pub fn inputContainsFunctionCallOutput(input_val: std.json.Value) bool {
 
 /// Re-shape Responses tools (`{type:"function", name, parameters, description}`)
 /// into the nested OpenAI form (`{type:"function", function:{name, parameters,
-/// description}}`) that `chat_mod.formatChat` expects. Returns owned JSON.
+/// description}}`) that `chat_mod.formatChat` expects. A `namespace` tool's member functions are
+/// listed in place under their own names; the reply names the namespace back (`appendFunctionCallItem`).
+/// The caller has run `request_parse.toolsFault`, which refuses every other tool type. Returns owned JSON.
 pub fn buildToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try buf.append(allocator, '[');
     var emitted: usize = 0;
-    for (tools_array.items) |tool_val| {
-        if (tool_val != .object) continue;
-        const tool = tool_val.object;
-        // Only function tools are supported locally (web_search/file_search/computer_use are not)
-        const t = if (tool.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-        if (!std.mem.eql(u8, t, "function")) continue;
-
+    var it = request_parse.responsesFunctions(.{ .array = tools_array });
+    while (it.next()) |f| {
+        const tool = if (f.namespace == null) request_parse.functionHolder(f.tool) else f.tool;
         if (emitted > 0) try buf.append(allocator, ',');
         emitted += 1;
         const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";
         const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
-        const esc_n = try jsonEscape(allocator, name);
+        const esc_n = try json_text.jsonEscape(allocator, name);
         defer allocator.free(esc_n);
-        const esc_d = try jsonEscape(allocator, desc);
+        const esc_d = try json_text.jsonEscape(allocator, desc);
         defer allocator.free(esc_d);
         try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
         try buf.appendSlice(allocator, esc_n);
@@ -236,7 +158,7 @@ pub fn buildToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array)
         try buf.appendSlice(allocator, esc_d);
         try buf.appendSlice(allocator, ",\"parameters\":");
         if (tool.get("parameters")) |params_val| {
-            try serializeJsonValue(allocator, &buf, params_val);
+            try json_text.appendValue(allocator, &buf, params_val);
         } else {
             try buf.appendSlice(allocator, "{}");
         }
@@ -254,9 +176,9 @@ pub fn appendOutputTextMessage(
     item_id: []const u8,
     text: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_text = try jsonEscape(allocator, text);
+    const esc_text = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc_text);
     try buf.appendSlice(allocator, "{\"type\":\"message\",\"id\":");
     try buf.appendSlice(allocator, esc_id);
@@ -271,9 +193,9 @@ pub fn appendReasoningItem(
     item_id: []const u8,
     summary_text: []const u8,
 ) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
+    const esc_id = try json_text.jsonEscape(allocator, item_id);
     defer allocator.free(esc_id);
-    const esc_text = try jsonEscape(allocator, summary_text);
+    const esc_text = try json_text.jsonEscape(allocator, summary_text);
     defer allocator.free(esc_text);
     try buf.appendSlice(allocator, "{\"type\":\"reasoning\",\"id\":");
     try buf.appendSlice(allocator, esc_id);
@@ -282,31 +204,40 @@ pub fn appendReasoningItem(
     try buf.appendSlice(allocator, "}]}");
 }
 
-pub fn appendFunctionCallItem(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayList(u8),
-    item_id: []const u8,
+/// A `function_call` output item. `namespace` is set for a call to a member of a `namespace` tool, which the client
+/// routes by (namespace, name).
+pub const CallItem = struct {
+    id: []const u8,
     call_id: []const u8,
     name: []const u8,
-    arguments_json: []const u8,
-) !void {
-    const esc_id = try jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    const esc_call = try jsonEscape(allocator, call_id);
-    defer allocator.free(esc_call);
-    const esc_name = try jsonEscape(allocator, name);
-    defer allocator.free(esc_name);
-    const esc_args = try jsonEscape(allocator, arguments_json);
-    defer allocator.free(esc_args);
+    namespace: ?[]const u8 = null,
+    arguments: []const u8,
+    status: []const u8 = "completed",
+};
+
+fn appendEscaped(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), text: []const u8) !void {
+    const esc = try json_text.jsonEscape(allocator, text);
+    defer allocator.free(esc);
+    try buf.appendSlice(allocator, esc);
+}
+
+/// The item as the envelope's `output` and a stream's `output_item.done` carry it: one writer, so the two agree.
+pub fn appendFunctionCallItem(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), item: CallItem) !void {
     try buf.appendSlice(allocator, "{\"type\":\"function_call\",\"id\":");
-    try buf.appendSlice(allocator, esc_id);
+    try appendEscaped(allocator, buf, item.id);
     try buf.appendSlice(allocator, ",\"call_id\":");
-    try buf.appendSlice(allocator, esc_call);
+    try appendEscaped(allocator, buf, item.call_id);
     try buf.appendSlice(allocator, ",\"name\":");
-    try buf.appendSlice(allocator, esc_name);
+    try appendEscaped(allocator, buf, item.name);
+    if (item.namespace) |ns| {
+        try buf.appendSlice(allocator, ",\"namespace\":");
+        try appendEscaped(allocator, buf, ns);
+    }
     try buf.appendSlice(allocator, ",\"arguments\":");
-    try buf.appendSlice(allocator, esc_args);
-    try buf.appendSlice(allocator, ",\"status\":\"completed\"}");
+    try appendEscaped(allocator, buf, item.arguments);
+    try buf.appendSlice(allocator, ",\"status\":\"");
+    try buf.appendSlice(allocator, item.status);
+    try buf.appendSlice(allocator, "\"}");
 }
 
 // ─── input-item parser ────────────────────────────────────────────────────
@@ -417,47 +348,48 @@ pub fn parseInput(
             try pi.messages.append(allocator, .{ .role = "user", .content = s });
         },
         .array => |arr| {
-            // The assistant message a preceding reasoning item opened, still open to join.
-            var reasoning_turn: ?usize = null;
+            if (arr.items.len > MAX_INPUT_ITEMS) return error.TooManyInputItems;
+            // The assistant message the items before this one opened, still open to join.
+            var open_turn: ?usize = null;
+            // Accumulate consecutive function_calls in place (linear O(N)) instead of
+            // reallocating and retaining O(N^2) slices on every join.
+            var open_calls: std.ArrayList(chat_mod.ToolCall) = .empty;
+            defer open_calls.deinit(allocator);
             for (arr.items, 0..) |item, item_index| {
-                if (item != .object) {
-                    reasoning_turn = null;
-                    continue;
-                }
+                if (item != .object) return error.InputItemWrongShape;
                 const obj = item.object;
                 const sink: ImageSink = .{ .decoder = image_decoder, .vp = vp, .item = item_index };
                 const before = pi.messages.items.len;
                 const t_val = obj.get("type") orelse {
                     // Bare {role, content} (some clients omit "type":"message")
                     try appendMessageItem(allocator, &pi, obj, sink);
-                    joinReasoningTurn(&pi, &reasoning_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &open_turn, &open_calls, before);
                     continue;
                 };
-                if (t_val != .string) {
-                    reasoning_turn = null;
-                    continue;
-                }
+                if (t_val != .string) return error.InputItemWrongShape;
                 const t = t_val.string;
-                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) reasoning_turn = null;
+                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) {
+                    try flushOpenCalls(allocator, &pi, &open_turn, &open_calls);
+                }
                 if (std.mem.eql(u8, t, "message")) {
                     try appendMessageItem(allocator, &pi, obj, sink);
-                    joinReasoningTurn(&pi, &reasoning_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &open_turn, &open_calls, before);
                 } else if (std.mem.eql(u8, t, "function_call")) {
-                    try appendFunctionCallInputItem(allocator, &pi, obj);
-                    joinReasoningTurn(&pi, &reasoning_turn, before);
+                    try appendFunctionCallInputItem(allocator, &pi, &open_turn, &open_calls, obj);
                 } else if (std.mem.eql(u8, t, "function_call_output")) {
                     try appendFunctionCallOutputItem(allocator, &pi, obj, sink);
                 } else if (std.mem.eql(u8, t, "reasoning")) {
-                    if (try appendReasoningInputItem(allocator, &pi, obj)) reasoning_turn = pi.messages.items.len - 1;
+                    if (try appendReasoningInputItem(allocator, &pi, obj)) open_turn = pi.messages.items.len - 1;
                 } else if (std.mem.eql(u8, t, "compaction")) {
-                    appendCompactionInputItem(allocator, &pi, obj) catch {};
+                    try appendCompactionInputItem(allocator, &pi, obj);
                 } else {
                     // Unknown item type — skip silently.
                     continue;
                 }
             }
+            try flushOpenCalls(allocator, &pi, &open_turn, &open_calls);
         },
-        else => {},
+        else => return error.InputWrongShape,
     }
 
     return pi;
@@ -479,7 +411,7 @@ fn appendReasoningInputItem(
     const content: ?std.json.Value = if (obj.get("content")) |value| (if (value == .null) null else value) else null;
     const parts = content orelse obj.get("summary") orelse return false;
     if (parts != .array) return false;
-    var text = std.ArrayList(u8).empty;
+    var text: chat_mod.TextJoin = .{};
     defer text.deinit(allocator);
     for (parts.array.items) |part| {
         if (part != .object) return false;
@@ -491,49 +423,63 @@ fn appendReasoningInputItem(
         else
             std.mem.eql(u8, kind.string, "summary_text");
         if (!valid) return false;
-        try text.appendSlice(allocator, value.string);
+        try text.add(allocator, value.string);
     }
-    if (text.items.len == 0) return false;
-    const owned = try text.toOwnedSlice(allocator);
-    errdefer allocator.free(owned);
-    try pi.owned_strings.append(allocator, owned);
-    try pi.messages.append(allocator, .{ .role = "assistant", .content = "", .reasoning_content = owned });
+    const joined = try text.finish(allocator);
+    if (joined.text.len == 0) return false;
+    if (joined.owned) pi.owned_strings.append(allocator, joined.text) catch |e| {
+        allocator.free(joined.text);
+        return e;
+    };
+    try pi.messages.append(allocator, .{ .role = "assistant", .content = "", .reasoning_content = joined.text });
     return true;
 }
 
-/// Folds the assistant message just appended (index `before`) into the reasoning turn it follows, so
+/// Finalizes any tool calls accumulated in `open_calls` onto the open assistant turn (once, in O(N) total memory)
+/// and closes `turn`.
+fn flushOpenCalls(
+    allocator: std.mem.Allocator,
+    pi: *ParsedInput,
+    turn: *?usize,
+    open_calls: *std.ArrayList(chat_mod.ToolCall),
+) !void {
+    if (turn.*) |idx| {
+        if (open_calls.items.len > 0) {
+            const owned = try open_calls.toOwnedSlice(allocator);
+            pi.owned_tool_calls.append(allocator, owned) catch |e| {
+                allocator.free(owned);
+                return e;
+            };
+            pi.messages.items[idx].tool_calls = owned;
+        }
+    }
+    turn.* = null;
+}
+
+/// Folds the assistant message just appended (index `before`) into the assistant turn it follows, so
 /// reasoning, text and parallel calls render as ONE assistant turn like chat completions. Never joins
-/// across a user/tool turn or two nonempty assistant texts.
-fn joinReasoningTurn(pi: *ParsedInput, turn: *?usize, before: usize) void {
-    const index = turn.* orelse return;
-    if (pi.messages.items.len != before + 1) {
-        turn.* = null;
+/// across a user/tool turn or two nonempty assistant texts: the message then opens a turn of its own.
+fn joinAssistantTurn(
+    allocator: std.mem.Allocator,
+    pi: *ParsedInput,
+    turn: *?usize,
+    open_calls: *std.ArrayList(chat_mod.ToolCall),
+    before: usize,
+) !void {
+    if (pi.messages.items.len != before + 1 or !std.mem.eql(u8, pi.messages.items[before].role, "assistant")) {
+        try flushOpenCalls(allocator, pi, turn, open_calls);
         return;
     }
+    const index = turn.* orelse {
+        turn.* = before;
+        return;
+    };
     const next = pi.messages.items[before];
     const target = &pi.messages.items[index];
-    if (!std.mem.eql(u8, next.role, "assistant") or
-        (target.content.len > 0 and next.content.len > 0) or
-        (target.images != null and next.images != null))
-    {
-        turn.* = null;
+    if ((target.content.len > 0 and next.content.len > 0) or (target.images != null and next.images != null)) {
+        try flushOpenCalls(allocator, pi, turn, open_calls);
+        turn.* = before;
         return;
-    }
-    if (next.tool_calls) |calls| {
-        if (target.tool_calls) |existing| {
-            const joined = pi.allocator.alloc(chat_mod.ToolCall, existing.len + calls.len) catch {
-                turn.* = null;
-                return;
-            };
-            pi.owned_tool_calls.append(pi.allocator, joined) catch {
-                pi.allocator.free(joined);
-                turn.* = null;
-                return;
-            };
-            @memcpy(joined[0..existing.len], existing);
-            @memcpy(joined[existing.len..], calls);
-            target.tool_calls = joined;
-        } else target.tool_calls = calls;
     }
     if (next.content.len > 0) target.content = next.content;
     if (next.images) |images| {
@@ -552,7 +498,7 @@ const InputParts = struct {
 };
 
 fn readInputParts(allocator: std.mem.Allocator, pi: *ParsedInput, parts: []const std.json.Value, sink: ImageSink) !InputParts {
-    var text_parts = std.ArrayList(u8).empty;
+    var text_parts: chat_mod.TextJoin = .{};
     defer text_parts.deinit(allocator);
     var image_list = std.ArrayList(chat_mod.ImageData).empty;
     errdefer {
@@ -568,35 +514,56 @@ fn readInputParts(allocator: std.mem.Allocator, pi: *ParsedInput, parts: []const
         const pt = pt_val.string;
         if (std.mem.eql(u8, pt, "input_text") or std.mem.eql(u8, pt, "text") or std.mem.eql(u8, pt, "output_text")) {
             const tx = part.object.get("text") orelse continue;
-            if (tx == .string) {
-                if (text_parts.items.len > 0) try text_parts.append(allocator, '\n');
-                try text_parts.appendSlice(allocator, tx.string);
-            }
+            if (tx == .string) try text_parts.add(allocator, tx.string);
         } else if (std.mem.eql(u8, pt, "input_image")) {
             pi.n_images += 1;
             const dec = sink.decoder orelse continue;
             if (pi.n_images > chat_mod.MAX_REQUEST_IMAGES or pi.media_fault != null) continue;
+            const detail_val: ?std.json.Value = part.object.get("detail") orelse blk: {
+                const url_val = part.object.get("image_url") orelse break :blk null;
+                break :blk if (url_val == .object) url_val.object.get("detail") else null;
+            };
+            const detail: chat_mod.ImageDetail = if (detail_val) |dv| switch (dv) {
+                .null => .auto,
+                .string => |s| if (std.mem.eql(u8, s, "auto"))
+                    .auto
+                else if (std.mem.eql(u8, s, "low"))
+                    .low
+                else if (std.mem.eql(u8, s, "high"))
+                    .high
+                else {
+                    pi.media_fault = .{ .item = sink.item, .reason = "detail must be \"low\", \"high\", or \"auto\"" };
+                    continue;
+                },
+                else => {
+                    pi.media_fault = .{ .item = sink.item, .reason = "detail must be \"low\", \"high\", or \"auto\"" };
+                    continue;
+                },
+            } else .auto;
             const url: ?[]const u8 = if (part.object.get("image_url")) |url_val| switch (url_val) {
                 .string => |u| u,
                 .object => |io| if (io.get("url")) |u| (if (u == .string) u.string else null) else null,
                 else => null,
             } else null;
+            const before_len = image_list.items.len;
             const reason = if (url) |u| dec(allocator, &image_list, u, sink.vp) else "the part carries no image_url";
             if (reason) |r| {
                 pi.media_fault = .{ .item = sink.item, .reason = r };
             } else {
-                try placed.append(allocator, .{ .at = text_parts.items.len, .kind = .image });
+                for (image_list.items[before_len..]) |*img| img.detail = detail;
+                try placed.append(allocator, .{ .at = text_parts.len(), .kind = .image });
             }
         } else if (std.mem.eql(u8, pt, "input_audio")) {
             if (pi.media_fault == null) pi.media_fault = .{ .item = sink.item, .kind = .unsupported_audio };
         }
     }
     var out: InputParts = .{};
-    if (text_parts.items.len > 0) {
-        const owned = try allocator.dupe(u8, text_parts.items);
-        try pi.owned_strings.append(allocator, owned);
-        out.text = owned;
-    }
+    const joined = try text_parts.finish(allocator);
+    if (joined.owned) pi.owned_strings.append(allocator, joined.text) catch |e| {
+        allocator.free(joined.text);
+        return e;
+    };
+    out.text = joined.text;
     if (image_list.items.len > 0) {
         const owned = try image_list.toOwnedSlice(allocator);
         try pi.owned_images.append(allocator, owned);
@@ -618,45 +585,47 @@ fn appendMessageItem(
     obj: std.json.ObjectMap,
     sink: ImageSink,
 ) !void {
-    const role_val = obj.get("role") orelse return;
-    if (role_val != .string) return;
-    const role = chat_mod.canonicalRole(role_val.string);
+    const message = try request_fields.messageOf(.{ .object = obj });
+    const role = chat_mod.canonicalRole(message.role);
 
-    const content_val = obj.get("content") orelse return;
     var read: InputParts = .{};
-    switch (content_val) {
-        .string => |s| read.text = s,
-        .array => |arr| read = try readInputParts(allocator, pi, arr.items, sink),
-        else => {},
+    switch (try request_fields.contentOf(obj.get("content"))) {
+        .none => {},
+        .text => |t| read.text = t,
+        .parts => |parts| read = try readInputParts(allocator, pi, parts, sink),
     }
 
-    if (read.text.len == 0 and read.images == null) return;
-    try pi.messages.append(allocator, .{
-        .role = role,
-        .content = read.text,
-        .images = read.images,
-        .media_parts = read.media_parts,
-    });
+    const msg: chat_mod.Message = .{ .role = role, .content = read.text, .images = read.images, .media_parts = read.media_parts };
+    if (!msg.carriesNothing()) try pi.messages.append(allocator, msg);
 }
 
 fn appendFunctionCallInputItem(
     allocator: std.mem.Allocator,
     pi: *ParsedInput,
+    turn: *?usize,
+    open_calls: *std.ArrayList(chat_mod.ToolCall),
     obj: std.json.ObjectMap,
 ) !void {
-    const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
-    const name = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
-    const args = if (obj.get("arguments")) |v| (if (v == .string) v.string else "{}") else "{}";
+    const call_id_v = obj.get("call_id") orelse return error.MissingCallId;
+    if (call_id_v != .string or call_id_v.string.len == 0) return error.MissingCallId;
+    const call_id = call_id_v.string;
+    const name_v = obj.get("name") orelse return error.MissingToolName;
+    if (name_v != .string or name_v.string.len == 0) return error.MissingToolName;
+    const name = name_v.string;
+    const args = try json_text.callArguments(allocator, obj.get("arguments"));
+    if (args.owned) pi.owned_strings.append(allocator, args.text) catch |e| {
+        allocator.free(args.text);
+        return e;
+    };
 
-    const tcs = try allocator.alloc(chat_mod.ToolCall, 1);
-    errdefer allocator.free(tcs);
-    tcs[0] = .{ .id = call_id, .name = name, .arguments = args };
-    try pi.owned_tool_calls.append(allocator, tcs);
-    try pi.messages.append(allocator, .{
-        .role = "assistant",
-        .content = "",
-        .tool_calls = tcs,
-    });
+    if (turn.* == null) {
+        try pi.messages.append(allocator, .{
+            .role = "assistant",
+            .content = "",
+        });
+        turn.* = pi.messages.items.len - 1;
+    }
+    try open_calls.append(allocator, .{ .id = call_id, .name = name, .arguments = args.text });
 }
 
 fn appendFunctionCallOutputItem(
@@ -665,7 +634,9 @@ fn appendFunctionCallOutputItem(
     obj: std.json.ObjectMap,
     sink: ImageSink,
 ) !void {
-    const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
+    const call_id_v = obj.get("call_id") orelse return error.MissingCallId;
+    if (call_id_v != .string or call_id_v.string.len == 0) return error.MissingCallId;
+    const call_id = call_id_v.string;
     // `output` is a string, or a part list that can carry `input_image`.
     var read: InputParts = .{};
     if (obj.get("output")) |v| switch (v) {
@@ -701,12 +672,12 @@ pub fn encodeCompactionBlob(allocator: std.mem.Allocator, messages: []const chat
     var emitted: usize = 0;
     for (messages) |m| {
         // Skip empty turns and tool-role messages (no faithful round-trip path).
-        if (m.content.len == 0) continue;
+        if (m.content.len == 0 or std.mem.eql(u8, m.role, "tool")) continue;
         if (emitted > 0) try json_buf.append(allocator, ',');
         emitted += 1;
-        const esc_role = try jsonEscape(allocator, m.role);
+        const esc_role = try json_text.jsonEscape(allocator, m.role);
         defer allocator.free(esc_role);
-        const esc_content = try jsonEscape(allocator, m.content);
+        const esc_content = try json_text.jsonEscape(allocator, m.content);
         defer allocator.free(esc_content);
         try json_buf.appendSlice(allocator, "{\"role\":");
         try json_buf.appendSlice(allocator, esc_role);
@@ -747,6 +718,9 @@ fn appendCompactionInputItem(
     if (v_val != .integer or v_val.integer != 1) return;
     const msgs_val = root.get("msgs") orelse return;
     if (msgs_val != .array) return;
+    if (msgs_val.array.items.len > MAX_INPUT_ITEMS or pi.messages.items.len + msgs_val.array.items.len > MAX_INPUT_ITEMS) {
+        return error.TooManyInputItems;
+    }
 
     for (msgs_val.array.items) |m_val| {
         if (m_val != .object) continue;
@@ -758,9 +732,15 @@ fn appendCompactionInputItem(
         // Inner JSON values are owned by `parsed` (freed at scope end).
         // Dupe both fields so they outlive this function.
         const role_owned = try allocator.dupe(u8, role_val.string);
-        try pi.owned_strings.append(allocator, role_owned);
+        pi.owned_strings.append(allocator, role_owned) catch |e| {
+            allocator.free(role_owned);
+            return e;
+        };
         const content_owned = try allocator.dupe(u8, content_val.string);
-        try pi.owned_strings.append(allocator, content_owned);
+        pi.owned_strings.append(allocator, content_owned) catch |e| {
+            allocator.free(content_owned);
+            return e;
+        };
 
         try pi.messages.append(allocator, .{
             .role = role_owned,
@@ -788,6 +768,28 @@ pub const StoredResponse = struct {
     arena: std.heap.ArenaAllocator,
 
     list_node: std.DoublyLinkedList.Node = .{},
+    /// Approximate heap bytes charged against the store's byte budget while resident.
+    cached_bytes: usize = 0,
+    /// The `ResponseStore.acquire` holds not yet released, and whether the store has let the record go (deleted,
+    /// evicted or replaced): the last release of a let-go record frees it. Both under the store's lock.
+    holds: u32 = 0,
+    dropped: bool = false,
+
+    /// Approximate resident heap bytes owned by this stored response (struct, strings, body JSON, history, tool calls).
+    pub fn approxBytes(self: *const StoredResponse) usize {
+        var total: usize = @sizeOf(StoredResponse) +| self.id.len +| self.model.len +| self.status.len +| self.body_json.len;
+        total +|= self.history.len *| @sizeOf(chat_mod.Message);
+        for (self.history) |m| {
+            total +|= m.role.len +| m.content.len;
+            if (m.reasoning_content) |rc| total +|= rc.len;
+            if (m.tool_call_id) |tid| total +|= tid.len;
+            if (m.tool_calls) |tcs| {
+                total +|= tcs.len *| @sizeOf(chat_mod.ToolCall);
+                for (tcs) |tc| total +|= tc.id.len +| tc.name.len +| tc.arguments.len;
+            }
+        }
+        return total;
+    }
 
     pub fn deinit(self: *StoredResponse) void {
         var arena = self.arena;
@@ -797,77 +799,100 @@ pub const StoredResponse = struct {
     }
 };
 
+/// The stored responses, bounded LRU by both entry count (`cap`) and resident byte budget (`max_bytes`).
+/// Every read and write takes its lock: a caller holds a record through `acquire`/`release`, never a bare pointer,
+/// so a delete or an eviction while it reads frees nothing under it.
 pub const ResponseStore = struct {
+    /// Default resident memory cap for the global HTTP Responses store (64 MiB).
+    pub const default_max_bytes: usize = 64 * 1024 * 1024;
+
     mu: std.Io.Mutex = .init,
-    map: std.StringHashMapUnmanaged(*StoredResponse) = .{},
-    lru: std.DoublyLinkedList = .{},
+    by_id: std.StringHashMapUnmanaged(*StoredResponse) = .{},
+    recency: std.DoublyLinkedList = .{},
     cap: usize,
+    max_bytes: usize,
+    used_bytes: usize = 0,
     gpa: std.mem.Allocator,
     io: std.Io,
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator, cap: usize) ResponseStore {
-        return .{ .io = io, .gpa = gpa, .cap = cap };
+        return initWithByteCap(io, gpa, cap, default_max_bytes);
     }
 
+    pub fn initWithByteCap(io: std.Io, gpa: std.mem.Allocator, cap: usize, max_bytes: usize) ResponseStore {
+        return .{ .io = io, .gpa = gpa, .cap = cap, .max_bytes = max_bytes };
+    }
+
+    pub fn usedBytes(self: *ResponseStore) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.used_bytes;
+    }
+
+    /// Frees every record; a record still held is the holder's to release, and its release frees it.
     pub fn deinit(self: *ResponseStore) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var node = self.lru.first;
-        while (node) |n| {
-            const next = n.next;
-            const sr: *StoredResponse = @fieldParentPtr("list_node", n);
-            sr.deinit();
-            node = next;
-        }
-        self.map.deinit(self.gpa);
-        self.lru = .{};
+        while (self.recency.first) |n| self.dropLocked(@fieldParentPtr("list_node", n));
+        self.by_id.deinit(self.gpa);
     }
 
-    /// Take ownership of `sr`. Evicts the LRU tail if at capacity.
+    /// Take ownership of `sr`. Evicts LRU entries to satisfy both `cap` and `max_bytes`.
+    /// An entry larger than `max_bytes` (or when `cap == 0`) is dropped without evicting existing entries.
     /// `sr.id` must already be set.
     pub fn put(self: *ResponseStore, sr: *StoredResponse) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-
-        // If id already exists, evict the old entry first
-        if (self.map.fetchRemove(sr.id)) |kv| {
-            const old = kv.value;
-            self.lru.remove(&old.list_node);
-            old.deinit();
+        const entry_bytes = sr.approxBytes();
+        if (self.by_id.get(sr.id)) |old| self.dropLocked(old);
+        if (self.cap == 0 or entry_bytes > self.max_bytes) {
+            sr.deinit();
+            return;
         }
-
-        if (self.map.count() >= self.cap) {
-            // Evict LRU tail
-            if (self.lru.last) |tail_node| {
-                const tail: *StoredResponse = @fieldParentPtr("list_node", tail_node);
-                _ = self.map.remove(tail.id);
-                self.lru.remove(tail_node);
-                tail.deinit();
-            }
+        while (self.by_id.count() >= self.cap or self.used_bytes +| entry_bytes > self.max_bytes) {
+            const tail = self.recency.last orelse break;
+            self.dropLocked(@fieldParentPtr("list_node", tail));
         }
-
-        try self.map.put(self.gpa, sr.id, sr);
-        self.lru.prepend(&sr.list_node);
+        try self.by_id.put(self.gpa, sr.id, sr);
+        sr.cached_bytes = entry_bytes;
+        self.used_bytes += entry_bytes;
+        self.recency.prepend(&sr.list_node);
     }
 
-    /// Returns a borrowed reference (do not free). Touches LRU.
-    pub fn get(self: *ResponseStore, id: []const u8) ?*StoredResponse {
+    /// The record `id` held until `release`, which the caller owes; it stays whole whatever the store does meanwhile.
+    /// Touches LRU.
+    pub fn acquire(self: *ResponseStore, id: []const u8) ?*StoredResponse {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        const sr = self.map.get(id) orelse return null;
-        self.lru.remove(&sr.list_node);
-        self.lru.prepend(&sr.list_node);
+        const sr = self.by_id.get(id) orelse return null;
+        self.recency.remove(&sr.list_node);
+        self.recency.prepend(&sr.list_node);
+        sr.holds += 1;
         return sr;
+    }
+
+    pub fn release(self: *ResponseStore, sr: *StoredResponse) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        sr.holds -= 1;
+        if (sr.dropped and sr.holds == 0) sr.deinit();
     }
 
     /// Returns true if removed.
     pub fn delete(self: *ResponseStore, id: []const u8) bool {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        const kv = self.map.fetchRemove(id) orelse return false;
-        self.lru.remove(&kv.value.list_node);
-        kv.value.deinit();
+        self.dropLocked(self.by_id.get(id) orelse return false);
         return true;
+    }
+
+    fn dropLocked(self: *ResponseStore, sr: *StoredResponse) void {
+        _ = self.by_id.remove(sr.id);
+        self.recency.remove(&sr.list_node);
+        self.used_bytes -|= sr.cached_bytes;
+        sr.cached_bytes = 0;
+        sr.dropped = true;
+        if (sr.holds == 0) sr.deinit();
     }
 };
 
@@ -984,6 +1009,44 @@ test "buildToolsJson nests Responses-shape into OpenAI-shape" {
     try testing.expect(std.mem.startsWith(u8, out, "[{\"type\":\"function\""));
 }
 
+const codex_tools =
+    \\[{"type":"function","name":"exec_command","description":"Runs a command.","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}},
+    \\ {"type":"namespace","name":"multi_agent_v1","description":"Tools for spawning and managing sub-agents.","tools":[
+    \\   {"type":"function","name":"close_agent","description":"Close an agent.","strict":false,"parameters":{"type":"object","properties":{"target":{"type":"string"}}}},
+    \\   {"type":"function","name":"spawn_agent","description":"Spawn one.","strict":false,"parameters":{"type":"object","properties":{}}}]},
+    \\ {"type":"function","name":"view_image","description":"View.","strict":false,"parameters":{"type":"object","properties":{}}}]
+;
+
+test "buildToolsJson lists a namespace's member functions in place, each under its own name" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, codex_tools, .{});
+    defer parsed.deinit();
+    const out = try buildToolsJson(testing.allocator, parsed.value.array);
+    defer testing.allocator.free(out);
+    const listed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    defer listed.deinit();
+    const want = [_][]const u8{ "exec_command", "close_agent", "spawn_agent", "view_image" };
+    try testing.expectEqual(want.len, listed.value.array.items.len);
+    for (want, listed.value.array.items) |name, tool| {
+        try testing.expectEqualStrings("function", tool.object.get("type").?.string);
+        try testing.expectEqualStrings(name, tool.object.get("function").?.object.get("name").?.string);
+    }
+    try testing.expect(std.mem.indexOf(u8, out, "multi_agent_v1") == null);
+}
+
+test "a call item names the namespace of a member function, and no namespace for a top-level one" {
+    const a = testing.allocator;
+    const cases = [_]struct { namespace: ?[]const u8, want: []const u8 }{
+        .{ .namespace = "multi_agent_v1", .want = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"close_agent\",\"namespace\":\"multi_agent_v1\",\"arguments\":\"{\\\"target\\\":\\\"a\\\"}\",\"status\":\"completed\"}" },
+        .{ .namespace = null, .want = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"close_agent\",\"arguments\":\"{\\\"target\\\":\\\"a\\\"}\",\"status\":\"completed\"}" },
+    };
+    for (cases) |c| {
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a);
+        try appendFunctionCallItem(a, &buf, .{ .id = "fc_1", .call_id = "call_1", .name = "close_agent", .namespace = c.namespace, .arguments = "{\"target\":\"a\"}" });
+        try testing.expectEqualStrings(c.want, buf.items);
+    }
+}
+
 test "buildToolsJson skips non-function tools" {
     const json =
         \\[{"type":"web_search"},{"type":"function","name":"f","parameters":{}}]
@@ -1063,6 +1126,40 @@ test "parseInput places input_image parts wherever they appear, tool outputs inc
     try std.testing.expectEqualStrings("shot:", msgs[2].content);
     try std.testing.expectEqual(@as(usize, 1), msgs[2].images.?.len);
     try std.testing.expectEqualSlices(chat_mod.MediaPart, &.{.{ .at = 5, .kind = .image }}, msgs[2].media_parts.?);
+}
+
+test "parseInput parses input_image detail (low/high/auto) and rejects invalid values" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[
+        \\  {"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"low"},
+        \\  {"type":"input_image","image_url":{"url":"data:image/png;base64,AAAA","detail":"high"}},
+        \\  {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+        \\]}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(allocator, parsed.value, null, null, testAcceptingDecoder, .{});
+    defer pi.deinit();
+    try std.testing.expect(pi.media_fault == null);
+    const imgs = pi.messages.items[0].images.?;
+    try std.testing.expectEqual(@as(usize, 3), imgs.len);
+    try std.testing.expectEqual(chat_mod.ImageDetail.low, imgs[0].detail);
+    try std.testing.expectEqual(chat_mod.ImageDetail.high, imgs[1].detail);
+    try std.testing.expectEqual(chat_mod.ImageDetail.auto, imgs[2].detail);
+
+    for ([_][]const u8{
+        \\[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"ultra"}]}]
+        ,
+        \\[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":42}]}]
+        ,
+    }) |bad_body| {
+        var bad = try std.json.parseFromSlice(std.json.Value, allocator, bad_body, .{});
+        defer bad.deinit();
+        var bad_pi = try parseInput(allocator, bad.value, null, null, testAcceptingDecoder, .{});
+        defer bad_pi.deinit();
+        const fault = bad_pi.media_fault orelse return error.ExpectedDetailFault;
+        try std.testing.expect(std.mem.indexOf(u8, fault.reason, "detail") != null);
+    }
 }
 
 test "parseInput names the input item of an image it could not decode" {
@@ -1203,6 +1300,34 @@ test "compaction blob round-trips through encode + parseInput" {
     try testing.expectEqualStrings("hi back", pi.messages.items[1].content);
 }
 
+test "L-56: encodeCompactionBlob skips tool-role turns and empty turns" {
+    const msgs = [_]chat_mod.Message{
+        .{ .role = "user", .content = "run lookup" },
+        .{ .role = "assistant", .content = "" },
+        .{ .role = "tool", .content = "{\"result\":42}", .tool_call_id = "call_1" },
+        .{ .role = "assistant", .content = "The result is 42." },
+    };
+    const blob = try encodeCompactionBlob(testing.allocator, &msgs);
+    defer testing.allocator.free(blob);
+
+    const input_json = try std.fmt.allocPrint(testing.allocator,
+        \\[{{"type":"compaction","id":"cmp_2","encrypted_content":"{s}"}}]
+    , .{blob});
+    defer testing.allocator.free(input_json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input_json, .{});
+    defer parsed.deinit();
+
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, .{});
+    defer pi.deinit();
+
+    try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
+    try testing.expectEqualStrings("user", pi.messages.items[0].role);
+    try testing.expectEqualStrings("run lookup", pi.messages.items[0].content);
+    try testing.expectEqualStrings("assistant", pi.messages.items[1].role);
+    try testing.expectEqualStrings("The result is 42.", pi.messages.items[1].content);
+}
+
 test "compaction with malformed envelope is silently skipped" {
     // Bad base64 + bogus inner JSON shouldn't crash, just produces no messages.
     const inputs = [_][]const u8{
@@ -1243,10 +1368,10 @@ test "ResponseStore basic put/get/delete" {
     const sr = try makeTestStored(gpa, "resp_1");
     try store.put(sr);
 
-    try testing.expect(store.get("resp_1") != null);
-    try testing.expect(store.get("missing") == null);
+    store.release(store.acquire("resp_1").?);
+    try testing.expect(store.acquire("missing") == null);
     try testing.expectEqual(true, store.delete("resp_1"));
-    try testing.expect(store.get("resp_1") == null);
+    try testing.expect(store.acquire("resp_1") == null);
 }
 
 test "ResponseStore evicts LRU at cap" {
@@ -1261,14 +1386,36 @@ test "ResponseStore evicts LRU at cap" {
         try store.put(sr);
     }
     // Cap is 2, inserted 3 — first one should be evicted
-    try testing.expect(store.get("id_0") == null);
-    try testing.expect(store.get("id_1") != null);
-    try testing.expect(store.get("id_2") != null);
+    try testing.expect(store.acquire("id_0") == null);
+    store.release(store.acquire("id_1").?);
+    store.release(store.acquire("id_2").?);
 }
 
-fn expectSameQwenPrompt(actual: []const chat_mod.Message, expected: []const chat_mod.Message) !void {
+test "ResponseStore: a held record stays whole through its delete and its eviction, and its last release frees it" {
+    const gpa = testing.allocator;
+    var store = ResponseStore.init(testing.io, gpa, 1);
+    defer store.deinit();
+    try store.put(try makeTestStored(gpa, "a"));
+    const held = store.acquire("a").?;
+    const again = store.acquire("a").?;
+    try testing.expect(store.delete("a"));
+    try testing.expectEqualStrings("a", held.id);
+    store.release(again);
+    try testing.expectEqualStrings("{}", held.body_json);
+    store.release(held);
+    try store.put(try makeTestStored(gpa, "b"));
+    const b = store.acquire("b").?;
+    try store.put(try makeTestStored(gpa, "c"));
+    try testing.expect(store.acquire("b") == null);
+    try testing.expectEqualStrings("b", b.id);
+    store.release(b);
+}
+
+/// `holds`: text the prompt must carry, so two renders that both lost it do not pass as equal.
+fn expectSameQwenPrompt(actual: []const chat_mod.Message, expected: []const chat_mod.Message, holds: []const u8) !void {
     const a = testing.allocator;
-    var config = arch_fx.qwenChatConfig(a) orelse return error.SkipZigTest;
+    var config = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
+    defer config.dropCompiled();
     config.preserve_thinking = true;
     const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}}}]";
     const got = try chat_mod.renderChatTemplate(a, actual, &config, tools, null, true, null, false);
@@ -1276,7 +1423,7 @@ fn expectSameQwenPrompt(actual: []const chat_mod.Message, expected: []const chat
     const want = try chat_mod.renderChatTemplate(a, expected, &config, tools, null, true, null, false);
     defer a.free(want);
     try testing.expectEqualStrings(want, got);
-    try testing.expect(std.mem.indexOf(u8, got, "inspect both") != null);
+    try testing.expect(std.mem.indexOf(u8, got, holds) != null);
 }
 
 test "parseInput: a replayed reasoning item renders the chat-completions prompt" {
@@ -1303,7 +1450,63 @@ test "parseInput: a replayed reasoning item renders the chat-completions prompt"
         .{ .role = "tool", .content = "second", .tool_call_id = "c2" },
     };
     try testing.expectEqual(expected.len, pi.messages.items.len);
-    try expectSameQwenPrompt(pi.messages.items, &expected);
+    try expectSameQwenPrompt(pi.messages.items, &expected, "inspect both");
+}
+
+test "parseInput: an assistant's text and parallel calls are one turn with no reasoning item before them" {
+    const a = testing.allocator;
+    const calls = [_]chat_mod.ToolCall{
+        .{ .id = "c1", .name = "lookup", .arguments = "{\"id\":1}" },
+        .{ .id = "c2", .name = "lookup", .arguments = "{\"id\":2}" },
+    };
+    const results = [_]chat_mod.Message{
+        .{ .role = "tool", .content = "first", .tool_call_id = "c1" },
+        .{ .role = "tool", .content = "second", .tool_call_id = "c2" },
+    };
+    const cases = [_]struct { input: []const u8, turn: chat_mod.Message }{
+        .{ .input =
+        \\[{"role":"user","content":"compare"},
+        \\ {"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"id\":1}"},
+        \\ {"type":"function_call","call_id":"c2","name":"lookup","arguments":"{\"id\":2}"},
+        \\ {"type":"function_call_output","call_id":"c1","output":"first"},
+        \\ {"type":"function_call_output","call_id":"c2","output":"second"}]
+        , .turn = .{ .role = "assistant", .content = "", .tool_calls = &calls } },
+        .{ .input =
+        \\[{"role":"user","content":"compare"},
+        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking both up."}]},
+        \\ {"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"id\":1}"},
+        \\ {"type":"function_call","call_id":"c2","name":"lookup","arguments":"{\"id\":2}"},
+        \\ {"type":"function_call_output","call_id":"c1","output":"first"},
+        \\ {"type":"function_call_output","call_id":"c2","output":"second"}]
+        , .turn = .{ .role = "assistant", .content = "Looking both up.", .tool_calls = &calls } },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, case.input, .{});
+        defer parsed.deinit();
+        var pi = try parseInput(a, parsed.value, null, null, null, .{});
+        defer pi.deinit();
+        const expected = [_]chat_mod.Message{ .{ .role = "user", .content = "compare" }, case.turn, results[0], results[1] };
+        try testing.expectEqual(expected.len, pi.messages.items.len);
+        try expectSameQwenPrompt(pi.messages.items, &expected, "second");
+    }
+}
+
+test "parseInput: two assistant texts in a row stay two turns, and calls join the later one" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"role":"user","content":"compare"},
+        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"One."}]},
+        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Two."}]},
+        \\ {"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(a, parsed.value, null, null, null, .{});
+    defer pi.deinit();
+    try testing.expectEqual(@as(usize, 3), pi.messages.items.len);
+    try testing.expectEqualStrings("One.", pi.messages.items[1].content);
+    try testing.expect(pi.messages.items[1].tool_calls == null);
+    try testing.expectEqualStrings("Two.", pi.messages.items[2].content);
+    try testing.expectEqualStrings("c1", pi.messages.items[2].tool_calls.?[0].id);
 }
 
 test "parseInput: an unreadable reasoning item is dropped without an error" {
@@ -1338,7 +1541,7 @@ test "parseInput: reasoning joins the assistant message that follows it" {
     const a = testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, a,
         \\[{"role":"user","content":"q"},
-        \\ {"type":"reasoning","content":[{"type":"reasoning_text","text":"think "},{"type":"reasoning_text","text":"hard"}]},
+        \\ {"type":"reasoning","content":[{"type":"reasoning_text","text":"think"},{"type":"reasoning_text","text":"hard"}]},
         \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
         \\ {"role":"user","content":"next"}]
     , .{});
@@ -1347,5 +1550,224 @@ test "parseInput: reasoning joins the assistant message that follows it" {
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 3), pi.messages.items.len);
     try testing.expectEqualStrings("answer", pi.messages.items[1].content);
-    try testing.expectEqualStrings("think hard", pi.messages.items[1].reasoning_content.?);
+    // Reasoning parts join as a message's text parts do (`chat.TextJoin`).
+    try testing.expectEqualStrings("think\nhard", pi.messages.items[1].reasoning_content.?);
+}
+
+test "parseInput: a function_call whose arguments are a JSON object keeps them" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"role":"user","content":"q"},
+        \\ {"type":"function_call","call_id":"c1","name":"f","arguments":{"path":"a.txt","n":2}},
+        \\ {"type":"function_call","call_id":"c2","name":"g","arguments":"{\"k\":1}"},
+        \\ {"type":"function_call","call_id":"c3","name":"h","arguments":7}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(a, parsed.value, null, null, null, .{});
+    defer pi.deinit();
+    var args: [3][]const u8 = undefined;
+    var n: usize = 0;
+    for (pi.messages.items) |m| if (m.tool_calls) |tcs| for (tcs) |tc| {
+        args[n] = tc.arguments;
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\",\"n\":2}", args[0]);
+    try testing.expectEqualStrings("{\"k\":1}", args[1]);
+    try testing.expectEqualStrings("{}", args[2]);
+}
+
+test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
+    // Class guard over the three escapers (OpenAI/Anthropic, Responses, the prompt
+    // render): one passing bytes through loses a whole reply.
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "near\xe8\x91\xe4\xb8\x89 in", // 3-byte lead, one continuation, then another lead
+        "\xff\xfe", // never-valid lead bytes
+        "tail\xf0\x9f", // first half of a 4-byte emoji, cut by max_tokens
+    };
+    for (cases) |bad| {
+        const a1 = try json_text.jsonEscape(a, bad);
+        defer a.free(a1);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
+
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a);
+        try json_text.appendJsonString(a, &buf, bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+        try std.testing.expectEqualStrings(buf.items, a1);
+    }
+    // Valid input is passed through byte for byte.
+    const good = try json_text.jsonEscape(a, "héllo \u{1F600}");
+    defer a.free(good);
+    try std.testing.expectEqualStrings("\"héllo \u{1F600}\"", good);
+}
+
+test "responses: a forced tool_choice is committed at the answer boundary on every family" {
+    const a = std.testing.allocator;
+    const wire =
+        \\[{"type":"function","name":"get_time","parameters":{"type":"object","properties":{"timezone":{"type":"string"}}}},
+        \\ {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+    defer parsed.deinit();
+    const tools = try buildToolsJson(a, parsed.value.array);
+    defer a.free(tools);
+    try request_arm.expectSurfaceForcesCall("{\"type\":\"function\",\"name\":\"get_time\"}", tools, "get_time");
+    try request_arm.expectSurfaceForcesCall("\"required\"", tools, null);
+}
+
+test "H-03: parseInput builds consecutive function_call tool_calls in linear heap memory" {
+    const a = testing.allocator;
+    const n_calls: usize = 500;
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "[{\"role\":\"user\",\"content\":\"go\"}");
+    var tmp: [128]u8 = undefined;
+    for (0..n_calls) |i| {
+        try body.appendSlice(a, try std.fmt.bufPrint(&tmp, ",{{\"type\":\"function_call\",\"call_id\":\"c{d}\",\"name\":\"lookup\",\"arguments\":\"{{}}\"}}", .{i}));
+    }
+    try body.append(a, ']');
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+    defer parsed.deinit();
+
+    var pi = try parseInput(a, parsed.value, null, null, null, .{});
+    defer pi.deinit();
+    try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
+    try testing.expectEqual(n_calls, pi.messages.items[1].tool_calls.?.len);
+    // Linear accumulation keeps a single owned slice of N calls, never O(N^2) intermediate copies.
+    try testing.expectEqual(@as(usize, 1), pi.owned_tool_calls.items.len);
+    var retained_slots: usize = 0;
+    for (pi.owned_tool_calls.items) |s| retained_slots += s.len;
+    try testing.expectEqual(n_calls, retained_slots);
+
+    // Over-cap input arrays are rejected by parseInput as well.
+    var over = std.json.Array.init(a);
+    defer over.deinit();
+    try over.appendNTimes(.null, MAX_INPUT_ITEMS + 1);
+    try testing.expectError(error.TooManyInputItems, parseInput(a, .{ .array = over }, null, null, null, .{}));
+}
+
+test "H-06: makeId generates 128-bit CSPRNG hex IDs without predictable timestamp or counter" {
+    const a = testing.allocator;
+    const id1 = try makeId(testing.io, a, "resp");
+    defer a.free(id1);
+    const id2 = try makeId(testing.io, a, "resp");
+    defer a.free(id2);
+
+    try testing.expect(std.mem.startsWith(u8, id1, "resp_"));
+    try testing.expectEqual("resp_".len + 32, id1.len);
+    try testing.expectEqual("resp_".len + 32, id2.len);
+    for (id1["resp_".len..]) |c| {
+        try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+    try testing.expect(!std.mem.eql(u8, id1, id2));
+}
+
+test "M-15: ResponseStore enforces byte budget and evicts LRU before count cap" {
+    const gpa = testing.allocator;
+    var store = ResponseStore.init(testing.io, gpa, 256);
+    defer store.deinit();
+
+    // 20 entries x 4 MiB = 80 MiB exceeds the 64 MiB default byte budget even though 20 < 256.
+    const chunk_len: usize = 4 * 1024 * 1024;
+    var id_buf: [32]u8 = undefined;
+    for (0..20) |i| {
+        const sr = try gpa.create(StoredResponse);
+        errdefer gpa.destroy(sr);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const id = try std.fmt.bufPrint(&id_buf, "big_{d}", .{i});
+        const payload = try aa.alloc(u8, chunk_len);
+        @memset(payload, 'a');
+        sr.* = .{
+            .id = try aa.dupe(u8, id),
+            .created_at = 0,
+            .model = try aa.dupe(u8, "m"),
+            .status = try aa.dupe(u8, "completed"),
+            .body_json = payload,
+            .history = &[_]chat_mod.Message{},
+            .arena = arena,
+        };
+        try store.put(sr);
+    }
+    // Oldest entries must have been evicted by the byte budget before hitting the 256 count cap.
+    if (store.acquire("big_0")) |sr| {
+        store.release(sr);
+        return error.ExpectedEvictedByByteCap;
+    }
+    const newest = store.acquire("big_19") orelse return error.ExpectedNewestRetained;
+    store.release(newest);
+    try testing.expect(store.usedBytes() <= ResponseStore.default_max_bytes);
+
+    // Tight byte-cap edge cases: LRU touch protection, delete accounting, and oversized single-entry rejection.
+    const makeSized = struct {
+        fn build(alloc: std.mem.Allocator, id: []const u8, payload_len: usize) !*StoredResponse {
+            const sr = try alloc.create(StoredResponse);
+            errdefer alloc.destroy(sr);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            errdefer arena.deinit();
+            const aa = arena.allocator();
+            const payload = try aa.alloc(u8, payload_len);
+            @memset(payload, 'z');
+            sr.* = .{
+                .id = try aa.dupe(u8, id),
+                .created_at = 0,
+                .model = try aa.dupe(u8, "m"),
+                .status = try aa.dupe(u8, "completed"),
+                .body_json = payload,
+                .history = &[_]chat_mod.Message{},
+                .arena = arena,
+            };
+            return sr;
+        }
+    }.build;
+
+    const one = try makeSized(gpa, "s1", 512);
+    const one_bytes = one.approxBytes();
+    var tight = ResponseStore.initWithByteCap(testing.io, gpa, 64, one_bytes * 2 + 64);
+    defer tight.deinit();
+
+    try tight.put(one);
+    try tight.put(try makeSized(gpa, "s2", 512));
+    // Touch s1 so s2 becomes the LRU victim when s3 pushes over byte cap.
+    tight.release(tight.acquire("s1").?);
+    try tight.put(try makeSized(gpa, "s3", 512));
+    try testing.expect(tight.acquire("s2") == null);
+    tight.release(tight.acquire("s1").?);
+    tight.release(tight.acquire("s3").?);
+    try testing.expect(tight.usedBytes() <= tight.max_bytes);
+
+    // A single entry exceeding max_bytes is dropped without evicting s1/s3 or leaking.
+    try tight.put(try makeSized(gpa, "huge", one_bytes * 4));
+    try testing.expect(tight.acquire("huge") == null);
+    tight.release(tight.acquire("s1").?);
+    tight.release(tight.acquire("s3").?);
+    try testing.expect(tight.delete("s1"));
+    try testing.expect(tight.delete("s3"));
+    try testing.expectEqual(@as(usize, 0), tight.usedBytes());
+}
+
+test "L-89: parseInput refuses missing or empty call_id or name on function_call and function_call_output" {
+    const a = testing.allocator;
+    const Case = struct { input: []const u8, want: anyerror };
+    for ([_]Case{
+        .{ .input = "[{\"type\":\"function_call\",\"name\":\"f\",\"arguments\":\"{}\"}]", .want = error.MissingCallId },
+        .{ .input = "[{\"type\":\"function_call\",\"call_id\":\"\",\"name\":\"f\",\"arguments\":\"{}\"}]", .want = error.MissingCallId },
+        .{ .input = "[{\"type\":\"function_call\",\"call_id\":\"c1\",\"arguments\":\"{}\"}]", .want = error.MissingToolName },
+        .{ .input = "[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"\",\"arguments\":\"{}\"}]", .want = error.MissingToolName },
+        .{ .input = "[{\"type\":\"function_call_output\",\"output\":\"ok\"}]", .want = error.MissingCallId },
+        .{ .input = "[{\"type\":\"function_call_output\",\"call_id\":\"\",\"output\":\"ok\"}]", .want = error.MissingCallId },
+    }) |c| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, c.input, .{});
+        defer parsed.deinit();
+        if (parseInput(a, parsed.value, null, null, null, .{})) |*pi_ok| {
+            var pi = pi_ok.*;
+            pi.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(c.want, err);
+        }
+    }
 }

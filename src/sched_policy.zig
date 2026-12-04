@@ -4,10 +4,16 @@
 //! only, so the host tier runs them (`server-lifecycle.md#scheduler-policy`).
 
 const std = @import("std");
+const spec_kind = @import("spec_kind.zig");
 const testing = std.testing;
 
 /// Slots one batched forward can carry; the tail decodes serial this tick.
 pub const MAX_BATCH_GROUP = 32;
+
+/// The longest a round the MTP planner chooses may hold a row's next token back, in ms, read against the round's
+/// measured upper bound (`engine-mtp.md#batched-mtp`). A probe with no standing price may pass it, and a prefill
+/// unit's width is its arch's own, fixed at load.
+pub const STALL_CEILING_MS: f32 = 250;
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -43,7 +49,6 @@ pub const BatchVerdict = enum {
     head_release_pending,
     grammar,
     forced_call,
-    logprobs,
     penalty,
     arch,
     pad_waste,
@@ -62,7 +67,6 @@ pub const BatchFacts = struct {
     grammar: bool,
     /// A forced call decides its own successor, and the batched tick samples every slot's.
     forced_call_pending: bool,
-    logprobs: bool,
     penalty: bool,
     /// The transformer's batching answer, never a config compare; null when the slot has no transformer.
     model_batches: ?bool,
@@ -74,7 +78,6 @@ pub fn batchVerdictOf(f: BatchFacts) BatchVerdict {
     if (f.release_pending) return .head_release_pending;
     if (f.grammar) return .grammar;
     if (f.forced_call_pending) return .forced_call;
-    if (f.logprobs) return .logprobs;
     if (f.penalty) return .penalty;
     return if (f.model_batches orelse false) .ok else .arch;
 }
@@ -120,6 +123,18 @@ pub fn sortByModel(comptime T: type, items: []T) void {
             return @intFromPtr(a.model) < @intFromPtr(b.model);
         }
     }.lt);
+}
+
+/// Moves the items `want` takes to the front, both parts in their order; returns how many it took. A permutation, so a
+/// caller's slice still holds every item it held.
+pub fn takeFront(comptime T: type, items: []T, ctx: anytype, comptime want: fn (@TypeOf(ctx), T) bool) usize {
+    var taken: usize = 0;
+    for (0..items.len) |i| {
+        if (!want(ctx, items[i])) continue;
+        std.mem.rotate(T, items[taken .. i + 1], i - taken);
+        taken += 1;
+    }
+    return taken;
 }
 
 /// The end of the run that starts at `start` and shares its `model` (items sorted by it).
@@ -224,30 +239,164 @@ pub fn slotDrivesHead(enable_mtp: bool, enable_drafter: bool, has_dflash: bool) 
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what
-/// admission needs: an opaque model identity + the exclusive-decode bit.
-pub const AdmitCand = struct { model: usize, exclusive: bool };
+/// admission needs: an opaque model identity, the exclusive-decode bit, and
+/// the model's concurrency and KV-token facts.
+pub const AdmitCand = struct {
+    model: usize,
+    exclusive: bool,
+    /// Live slots of this model that hold admission this tick (decoding,
+    /// prefilling, or queued for cleanup and not freed).
+    live: u32 = 0,
+    /// Prompt + max_tokens of those live slots.
+    reserved: u64 = 0,
+    /// Tokens this model's retained hot-cache entries hold; counted only
+    /// when `max_kv_tokens` is set.
+    retained: u64 = 0,
+    /// Tokens of the retained entry this candidate would restore from, already
+    /// inside `reservation`: counted once, never also as retained.
+    own_retained: u64 = 0,
+    /// The retained entry `own_retained` is (0: none), so two candidates restoring from one entry count it once.
+    own_id: u64 = 0,
+    /// This candidate's own prompt + max_tokens.
+    reservation: u64 = 0,
+    /// The model's resolved count cap; 0 = none (no flag and no key: no count gate).
+    max_concurrent: u32 = 0,
+    /// The model's KV-token cap; 0 = no cap.
+    max_kv_tokens: u64 = 0,
+};
+
+pub const AdmitVerdict = enum { admit, wait, refuse, reclaim };
+
+pub const HeldTokens = struct {
+    live: u64,
+    retained: u64,
+
+    pub fn total(self: HeldTokens) u64 {
+        return self.live +| self.retained;
+    }
+};
+
+/// One tally for the cap decision and its wait line: an admitted sibling's restored entry is inside its reservation.
+pub fn heldTokensFor(c: AdmitCand, cands: []const AdmitCand, verdicts: []const AdmitVerdict) HeldTokens {
+    var tick_reserved: u64 = 0;
+    var tick_own: u64 = 0;
+    for (verdicts, 0..) |v, k| {
+        const o = cands[k];
+        if (v != .admit or o.model != c.model) continue;
+        tick_reserved +|= o.reservation;
+        const id = o.own_id;
+        if (id == 0 or id == c.own_id) continue;
+        const seen = for (cands[0..k], verdicts[0..k]) |e, ev| {
+            if (ev == .admit and e.model == c.model and e.own_id == id) break true;
+        } else false;
+        if (!seen) tick_own +|= o.own_retained;
+    }
+    return .{
+        .live = c.reserved +| tick_reserved,
+        .retained = c.retained -| c.own_retained -| tick_own,
+    };
+}
 
 /// FIFO admission for one drain tick. An EXCLUSIVE candidate admits only if
 /// no EXCLUSIVE `active` slot (live decoding) holds its model and no earlier
 /// admitted exclusive candidate claimed it this tick
 /// (a same-tick sibling is not in `decoding` yet — the claim covers the
-/// window). Non-exclusive candidates always admit — no head-of-line
-/// blocking behind a held exclusive request. Writes admitted candidate
-/// indices to `out` (queue order preserved), returns the count. Held
-/// candidates stay where they are and retry next tick; no release
-/// bookkeeping exists — the busy signal IS presence in `decoding`.
-pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out: []usize) usize {
+/// window). A non-exclusive candidate waits while its model already runs
+/// `max_concurrent` slots. With a `max_kv_tokens` cap, a candidate whose
+/// reservation would not fit beside the live reservations is `refuse`d when
+/// it alone exceeds the cap, and is `reclaim` when only retained entries
+/// stand in its way (the caller evicts them and asks again); it `wait`s when
+/// live slots alone fill the pool. Writes admitted candidate indices to `out`
+/// (queue order preserved) and one verdict per candidate to `verdicts`,
+/// returns the admitted count. Held candidates stay where they are and retry
+/// next tick; no release bookkeeping exists — the busy signal IS presence in
+/// `decoding`.
+fn exclusiveClaimed(cands: []const AdmitCand, active: []const AdmitCand, admitted: []const usize, model: usize) bool {
+    for (active) |a| if (a.exclusive and a.model == model) return true;
+    for (admitted) |j| if (cands[j].exclusive and cands[j].model == model) return true;
+    return false;
+}
+
+fn recordBlocked(blocked: []usize, n_blocked: *usize, overflow: *bool, model: usize) void {
+    if (n_blocked.* < blocked.len) {
+        blocked[n_blocked.*] = model;
+        n_blocked.* += 1;
+    } else {
+        overflow.* = true;
+    }
+}
+
+fn modelBlocked(
+    cands: []const AdmitCand,
+    verdicts: []const AdmitVerdict,
+    active: []const AdmitCand,
+    admitted: []const usize,
+    blocked: []const usize,
+    overflow: bool,
+    out_full_at: ?usize,
+    model: usize,
+) bool {
+    for (blocked) |m| if (m == model) return true;
+    if (!overflow) return false;
+    for (cands[0..verdicts.len], verdicts, 0..) |prev, v, j| {
+        if (prev.model != model) continue;
+        if (v == .reclaim) return true;
+        if (v != .wait) continue;
+        if (prev.exclusive and exclusiveClaimed(cands, active, admitted, model)) continue;
+        if (out_full_at == null or j < out_full_at.?) return true;
+        // Once `out` filled, `tick_live` is fixed; distinguish cap waits from `n >= out.len`.
+        var tick_live: u32 = 0;
+        for (admitted) |a| if (cands[a].model == model) {
+            tick_live += 1;
+        };
+        if (prev.max_concurrent > 0 and prev.live +| tick_live >= prev.max_concurrent) return true;
+        if (prev.max_kv_tokens > 0 and heldTokensFor(prev, cands, verdicts[0 .. j + 1]).live +| prev.reservation > prev.max_kv_tokens) return true;
+    }
+    return false;
+}
+
+pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out: []usize, verdicts: []AdmitVerdict) usize {
     var n: usize = 0;
-    outer: for (cands, 0..) |c, i| {
-        if (n >= out.len) break;
-        if (c.exclusive) {
-            for (active) |a| if (a.exclusive and a.model == c.model) continue :outer;
-            for (out[0..n]) |j| {
-                if (cands[j].exclusive and cands[j].model == c.model) continue :outer;
+    // FIFO per model: a candidate that waits holds back every later candidate of the same model, so a small request
+    // never passes a large one of its own model.
+    var blocked: [MAX_BATCH_GROUP * 2]usize = undefined;
+    var n_blocked: usize = 0;
+    var overflow = false;
+    var out_full_at: ?usize = if (out.len == 0) 0 else null;
+    for (cands, 0..) |c, i| {
+        verdicts[i] = .wait;
+        if (c.max_kv_tokens > 0 and c.reservation > c.max_kv_tokens) {
+            verdicts[i] = .refuse;
+            continue;
+        }
+        if (modelBlocked(cands, verdicts[0..i], active, out[0..n], blocked[0..n_blocked], overflow, out_full_at, c.model)) continue;
+        if (c.exclusive and exclusiveClaimed(cands, active, out[0..n], c.model)) continue;
+        var tick_live: u32 = 0;
+        for (out[0..n]) |j| {
+            if (cands[j].model == c.model) tick_live += 1;
+        }
+        if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent) {
+            recordBlocked(&blocked, &n_blocked, &overflow, c.model);
+            continue;
+        }
+        if (c.max_kv_tokens > 0) {
+            const held_tokens = heldTokensFor(c, cands, verdicts[0 .. i + 1]);
+            const live_tokens = held_tokens.live +| c.reservation;
+            if (live_tokens > c.max_kv_tokens) {
+                recordBlocked(&blocked, &n_blocked, &overflow, c.model);
+                continue;
+            }
+            if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
+                verdicts[i] = .reclaim;
+                recordBlocked(&blocked, &n_blocked, &overflow, c.model);
+                continue;
             }
         }
+        if (n >= out.len) continue;
+        verdicts[i] = .admit;
         out[n] = i;
         n += 1;
+        if (n == out.len and out_full_at == null) out_full_at = i + 1;
     }
     return n;
 }
@@ -298,24 +447,44 @@ pub fn specInitWiring(
     };
 }
 
-/// Which spec mode a decode tick drives for a slot.
+/// Authoritative decode-tick speculation paradigm. Keeps autoregressive MTP heads,
+/// parallel block drafters, and legacy 1.x DFlash2 strictly distinct.
+pub const SpecParadigm = spec_kind.SpecParadigm;
+
+/// Pure decode-tick dispatch decision. The slot flags carry the REQUEST's wish; the
+/// generator-side booleans carry what prefill actually armed. Every arm requires BOTH.
+pub fn specParadigm(
+    slot_enable_mtp: bool,
+    gen_has_mtp: bool,
+    gen_has_block_drafter: bool,
+    slot_enable_drafter: bool,
+    gen_has_dflash: bool,
+) SpecParadigm {
+    if (slot_enable_drafter and gen_has_dflash) return .legacy_dflash;
+    if (slot_enable_mtp and gen_has_block_drafter) return .parallel_block;
+    if (slot_enable_mtp and gen_has_mtp) return .autoregressive_mtp;
+    return .none;
+}
+
+/// Compatibility projection for arch schedulers outside Track F.2's edit scope;
+/// shared scheduler/outcome/tick callers use `specParadigm` (`spec_kind.SpecParadigm`).
 pub const SpecTickMode = enum { mtp, dflash, regular };
 
-/// Pure decode-tick dispatch decision. The slot flags carry the REQUEST's
-/// wish; the generator-side values carry what `Generator.initWithOptions`
-/// actually armed. Every arm must require BOTH.
 pub fn specTickMode(
     slot_enable_mtp: bool,
     gen_has_mtp: bool,
     slot_enable_drafter: bool,
     gen_has_dflash: bool,
 ) SpecTickMode {
-    if (slot_enable_drafter and gen_has_dflash) return .dflash;
-    if (slot_enable_mtp and gen_has_mtp) return .mtp;
-    return .regular;
+    return switch (specParadigm(slot_enable_mtp, gen_has_mtp, false, slot_enable_drafter, gen_has_dflash)) {
+        .autoregressive_mtp, .parallel_block => .mtp,
+        .legacy_dflash => .dflash,
+        .none => .regular,
+    };
 }
 
 pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
+
 pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
     const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
     if (!(v >= 0 and v <= PREFILL_DECODE_SHARE_MAX)) return error.InvalidDecodeShare;
@@ -328,19 +497,323 @@ pub fn decodeShareBudgetNs(chunk_ns: u64, share: f32) u64 {
     if (budget >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
     return @intFromFloat(budget);
 }
-pub const OwedTicks = struct { ticks: u32, spent_ns: u64 };
-pub fn runOwedDecodeTicks(share: f32, chunk_ns: u64, first_ns: u64, ctx: *anyopaque, tick: *const fn (*anyopaque) u64) OwedTicks {
-    var result = OwedTicks{ .ticks = 1, .spent_ns = first_ns };
-    if (first_ns == 0) return result;
-    const budget = decodeShareBudgetNs(chunk_ns, share);
-    while (result.spent_ns < budget) {
-        const ns = tick(ctx);
-        if (ns == 0) break;
-        result.ticks +|= 1;
-        result.spent_ns +|= ns;
+
+/// Maximum number of distinct concurrently decoding models tracked by `ModelDecodeShare` and `DecodeShare`.
+pub const MAX_DECODE_MODELS: usize = 16;
+
+/// What the loop owes the decoding streams after a prefill unit: one tick at any share, then ticks until their time
+/// reaches `unit * S / (1 - S)`. A unit may leave GPU work in flight, which the first tick after it waits out: the part
+/// of that tick past `TAIL_TICKS` clean ticks is the unit's, so no synchronize is needed to split the two.
+/// Clean-tick baselines are keyed per model so fast and slow co-resident models never corrupt each other's tail split.
+pub const DecodeShare = struct {
+    pub const CleanTick = struct {
+        model: usize,
+        ns: u64,
+    };
+
+    unit_ns: u64 = 0,
+    spent_ns: u64 = 0,
+    /// Ticks since the unit; null when no unit is being paid for.
+    ticks: ?u32 = null,
+    /// Per-model last tick that did not follow a unit directly (keyed by `@intFromPtr(slot.model)`, or `0` unkeyed).
+    clean_ticks: [MAX_DECODE_MODELS]CleanTick = undefined,
+    clean_ticks_len: usize = 0,
+
+    pub const TAIL_TICKS = 2;
+
+    pub fn prefillRan(self: *DecodeShare, unit_ns: u64) void {
+        self.unit_ns = unit_ns;
+        self.spent_ns = 0;
+        self.ticks = 0;
     }
-    return result;
+
+    fn cleanTickFor(self: *const DecodeShare, model: usize) u64 {
+        for (self.clean_ticks[0..self.clean_ticks_len]) |e| {
+            if (e.model == model) return e.ns;
+        }
+        return 0;
+    }
+
+    fn recordCleanTick(self: *DecodeShare, model: usize, ns: u64) void {
+        for (self.clean_ticks[0..self.clean_ticks_len]) |*e| {
+            if (e.model == model) {
+                e.ns = ns;
+                return;
+            }
+        }
+        if (self.clean_ticks_len < self.clean_ticks.len) {
+            self.clean_ticks[self.clean_ticks_len] = .{ .model = model, .ns = ns };
+            self.clean_ticks_len += 1;
+        } else {
+            // Evict oldest entry when more than MAX_DECODE_MODELS distinct models have been seen.
+            std.mem.copyForwards(CleanTick, self.clean_ticks[0 .. self.clean_ticks.len - 1], self.clean_ticks[1..]);
+            self.clean_ticks[self.clean_ticks.len - 1] = .{ .model = model, .ns = ns };
+        }
+    }
+
+    /// Counts a decode tick for `model` (`@intFromPtr(slot.model)`, or `0` for unkeyed callers).
+    /// Returns the part of it that was the unit's GPU tail (0 for a clean tick or an unseen model).
+    pub fn decodeRanFor(self: *DecodeShare, model: usize, tick_ns: u64) u64 {
+        const n = self.ticks orelse {
+            self.recordCleanTick(model, tick_ns);
+            return 0;
+        };
+        self.ticks = n +| 1;
+        if (n > 0) {
+            self.recordCleanTick(model, tick_ns);
+            self.spent_ns +|= tick_ns;
+            return 0;
+        }
+        const clean = self.cleanTickFor(model);
+        const own = if (clean == 0) tick_ns else @min(tick_ns, TAIL_TICKS *| clean);
+        self.spent_ns = own;
+        self.unit_ns +|= tick_ns - own;
+        return tick_ns - own;
+    }
+
+    /// Counts a decode tick on the default unkeyed model (0).
+    pub fn decodeRan(self: *DecodeShare, tick_ns: u64) u64 {
+        return self.decodeRanFor(0, tick_ns);
+    }
+
+    /// Whether the decoding streams tick before the next prefill unit.
+    pub fn owed(self: DecodeShare, share: f32) bool {
+        const n = self.ticks orelse return false;
+        return n == 0 or self.spent_ns < decodeShareBudgetNs(self.unit_ns, share);
+    }
+};
+
+/// Zero-allocation wall-time deficit scheduler across concurrently decoding models.
+///
+/// When `<= 1` distinct model has active decoding slots, `pick()` resets state and returns `null` so the
+/// single-model decode path is bypassed with zero overhead. When `>= 2` distinct models are active, each
+/// decode tick runs one model — the active model with the lowest accumulated wall time (`spent_ns`) —
+/// converging to equal wall-time share (`1/N`, 50/50 for two models) regardless of per-tick speed ratio.
+/// Newly joining models start at the current active minimum (`min(spent_ns)`) to prevent burst catch-up,
+/// and rebasing by `min(spent_ns)` prevents drift or overflow.
+pub const ModelDecodeShare = struct {
+    pub const Entry = struct {
+        model: usize,
+        spent_ns: u64,
+    };
+
+    entries: [MAX_DECODE_MODELS]Entry = undefined,
+    len: usize = 0,
+    last_picked: usize = 0,
+
+    pub fn reset(self: *ModelDecodeShare) void {
+        self.len = 0;
+        self.last_picked = 0;
+    }
+
+    fn find(self: *const ModelDecodeShare, model: usize) ?usize {
+        for (self.entries[0..self.len], 0..) |e, i| {
+            if (e.model == model) return i;
+        }
+        return null;
+    }
+
+    fn rebase(self: *ModelDecodeShare) void {
+        if (self.len == 0) return;
+        var min_spent: u64 = std.math.maxInt(u64);
+        for (self.entries[0..self.len]) |e| min_spent = @min(min_spent, e.spent_ns);
+        if (min_spent == 0) return;
+        for (self.entries[0..self.len]) |*e| e.spent_ns -= min_spent;
+    }
+
+    /// Picks which model runs this decode tick from `active_models` (may contain duplicates).
+    /// Returns `null` when `<= 1` distinct model is active (single-model bypass).
+    pub fn pick(self: *ModelDecodeShare, active_models: []const usize) ?usize {
+        var unique: [MAX_DECODE_MODELS]usize = undefined;
+        var u_len: usize = 0;
+        for (active_models) |m| {
+            const seen = for (unique[0..u_len]) |u| {
+                if (u == m) break true;
+            } else false;
+            if (!seen and u_len < unique.len) {
+                unique[u_len] = m;
+                u_len += 1;
+            }
+        }
+        if (u_len <= 1) {
+            self.reset();
+            return null;
+        }
+
+        // Prune inactive models, preserving relative order of survivors.
+        var write_idx: usize = 0;
+        for (self.entries[0..self.len]) |e| {
+            const still_active = for (unique[0..u_len]) |u| {
+                if (u == e.model) break true;
+            } else false;
+            if (still_active) {
+                self.entries[write_idx] = e;
+                write_idx += 1;
+            }
+        }
+        self.len = write_idx;
+        self.rebase();
+
+        // After rebase, active survivors have `min(spent_ns) == 0` (or `len == 0`), so newly-active
+        // models enter at `min_spent` (`0`), preventing burst catch-up or starvation.
+        for (unique[0..u_len]) |u| {
+            if (self.find(u) == null and self.len < self.entries.len) {
+                self.entries[self.len] = .{ .model = u, .spent_ns = 0 };
+                self.len += 1;
+            }
+        }
+
+        // Pick active model with minimum `spent_ns`, rotating past `last_picked` on ties so even 0-ns ticks
+        // round-robin cleanly.
+        var start_idx: usize = 0;
+        if (self.last_picked != 0) {
+            for (unique[0..u_len], 0..) |u, i| {
+                if (u == self.last_picked) {
+                    start_idx = (i + 1) % u_len;
+                    break;
+                }
+            }
+        }
+        var best_model: usize = unique[start_idx];
+        var best_spent: u64 = std.math.maxInt(u64);
+        for (0..u_len) |offset| {
+            const m = unique[(start_idx + offset) % u_len];
+            const idx = self.find(m) orelse continue;
+            const spent = self.entries[idx].spent_ns;
+            if (spent < best_spent) {
+                best_spent = spent;
+                best_model = m;
+            }
+        }
+        self.last_picked = best_model;
+        return best_model;
+    }
+
+    /// Picks one hosted model from `eligible_models` (already excluding the suspended host model) without
+    /// pruning or resetting existing entries in `self`, preserving the suspended host model's wall-time balance.
+    /// Inserts unseen eligible models when tracking multiple models (`self.len > 0 or eligible_models.len > 1`)
+    /// so `record(chosen, h_ns)` tracks every candidate and unseen models cannot starve seen ones.
+    /// Returns null when `eligible_models` is empty.
+    pub fn pickHosted(self: *ModelDecodeShare, eligible_models: []const usize) ?usize {
+        if (eligible_models.len == 0) return null;
+        if (self.len > 0 or eligible_models.len > 1) {
+            for (eligible_models) |m| {
+                if (self.find(m) == null and self.len < self.entries.len) {
+                    self.entries[self.len] = .{ .model = m, .spent_ns = 0 };
+                    self.len += 1;
+                }
+            }
+        }
+        if (eligible_models.len == 1) {
+            self.last_picked = eligible_models[0];
+            return eligible_models[0];
+        }
+        var start_idx: usize = 0;
+        if (self.last_picked != 0) {
+            for (eligible_models, 0..) |m, i| {
+                if (m == self.last_picked) {
+                    start_idx = (i + 1) % eligible_models.len;
+                    break;
+                }
+            }
+        }
+        var best_model: usize = eligible_models[start_idx];
+        var best_spent: u64 = std.math.maxInt(u64);
+        for (0..eligible_models.len) |offset| {
+            const m = eligible_models[(start_idx + offset) % eligible_models.len];
+            const spent: u64 = if (self.find(m)) |idx| self.entries[idx].spent_ns else 0;
+            if (spent < best_spent) {
+                best_spent = spent;
+                best_model = m;
+            }
+        }
+        self.last_picked = best_model;
+        return best_model;
+    }
+
+    /// Charges `tick_ns` of decode wall time to `model` and rebases active entries by `min(spent_ns)`.
+    pub fn record(self: *ModelDecodeShare, model: usize, tick_ns: u64) void {
+        if (self.find(model)) |idx| {
+            self.entries[idx].spent_ns +|= tick_ns;
+            self.rebase();
+        }
+    }
+};
+
+/// Whether `prefillChunk` yields `.more` after a chunk ran so `DecodeShare` can tick active decoders before
+/// `PrefillJob.finish()` runs the final-span forward (preventing last-chunk + last-token back-to-back stalls).
+pub fn yieldBeforePrefillFinish(interleave_enabled: bool, ran_chunk: bool, has_active_decoders: bool) bool {
+    return interleave_enabled and ran_chunk and has_active_decoders;
 }
+
+/// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk: the arch's width where
+/// the load is on Sushi Cooler, never above the chunk the load prices and warms, so no request runs a width the load
+/// did not. 0 = a chunk keeps its width.
+pub fn interleaveChunkAt(arch_width: u32, on_engine: bool, chunk: u32) u32 {
+    if (!on_engine or arch_width == 0) return 0;
+    return if (chunk == 0) arch_width else @min(arch_width, chunk);
+}
+
+/// The chunk width the pick counts a prefill's units at before its load pinned one.
+pub const UNPINNED_PICK_WIDTH: usize = 2048;
+
+/// One request's prefill as the loop's pick sees it.
+pub const PrefillCand = struct {
+    /// Units its prefill has left (chunks at its width, and what comes before them).
+    remaining: u32,
+    /// Units of other prefills that ran while it waited, since it last ran.
+    passed: u32,
+    /// Admission order: the lower arrived first.
+    arrival: u64,
+};
+
+/// Which prefill runs the next unit: the fewest remaining, each unit it waited through counting one off, ties to the
+/// earliest arrival. A prefill with n units left runs after at most n units of others. Null when there is none.
+pub fn pickPrefill(cands: []const PrefillCand) ?usize {
+    var best: ?usize = null;
+    for (cands, 0..) |c, i| {
+        const b = cands[best orelse {
+            best = i;
+            continue;
+        }];
+        const key = c.remaining -| c.passed;
+        const best_key = b.remaining -| b.passed;
+        if (key < best_key or (key == best_key and c.arrival < b.arrival)) best = i;
+    }
+    return best;
+}
+
+/// A wall clock over one request's own decode work. The loop moves its epoch whenever it ran anything else, and a lap
+/// across that move has no sample: no site resets a clock by hand.
+pub const EpochClock = struct {
+    at_ns: u64 = 0,
+    epoch: u64 = 0,
+    running: bool = false,
+
+    /// The time since the clock last started, null when it is stopped or the epoch moved since.
+    pub fn read(self: EpochClock, now_ns: u64, epoch: u64) ?u64 {
+        if (!self.running or self.epoch != epoch or now_ns < self.at_ns) return null;
+        return now_ns - self.at_ns;
+    }
+
+    pub fn start(self: *EpochClock, now_ns: u64, epoch: u64) void {
+        self.* = .{ .at_ns = now_ns, .epoch = epoch, .running = true };
+    }
+
+    /// `read`, then `start`.
+    pub fn lap(self: *EpochClock, now_ns: u64, epoch: u64) ?u64 {
+        defer self.start(now_ns, epoch);
+        return self.read(now_ns, epoch);
+    }
+
+    pub fn stop(self: *EpochClock) void {
+        self.running = false;
+    }
+};
+
+/// What one unit of a request's restore from SSD reads before the loop has the thread back
+/// (`server-lifecycle.md#restore-units`).
+pub const RESTORE_UNIT_BYTES: u64 = 256 << 20;
 
 /// Shorter than the idle time after which the state is gone.
 pub const GPU_WARM_TICK_NS: u64 = 500 * std.time.ns_per_ms;
@@ -393,6 +866,15 @@ pub fn idleEvictTickMs(window_ms: i64) i64 {
     return @max(1000, @min(@divTrunc(window_ms, 4), 30_000));
 }
 
+/// Next sleep for `idleEvictLoop`: null to park on `state_cond` when no idle `.ready` model exists,
+/// 0 when an entry is already due, else the remaining window capped at `tick_ms` (so a lid-close wake
+/// still evicts promptly).
+pub fn idleEvictWaitMs(min_remaining_ms: ?i64, tick_ms: i64) ?i64 {
+    const rem = min_remaining_ms orelse return null;
+    if (rem <= 0) return 0;
+    return @min(rem, tick_ms);
+}
+
 // Tests.
 
 test "a slot ends once: a second finish, and an error after any end, are ignored" {
@@ -425,7 +907,6 @@ test "batchVerdictOf: the first reason in the gate's order wins, and a model wit
         .release_pending = false,
         .grammar = false,
         .forced_call_pending = false,
-        .logprobs = false,
         .penalty = false,
         .model_batches = true,
     };
@@ -442,7 +923,6 @@ test "batchVerdictOf: the first reason in the gate's order wins, and a model wit
         .{ .field = "release_pending", .why = .head_release_pending },
         .{ .field = "grammar", .why = .grammar },
         .{ .field = "forced_call_pending", .why = .forced_call },
-        .{ .field = "logprobs", .why = .logprobs },
         .{ .field = "penalty", .why = .penalty },
     };
     var all = base;
@@ -468,7 +948,7 @@ test "bucketOf: a plain slot batches, a speculating one by its class, and a full
     try testing.expectEqual(TickBucket.mtp, bucketOf(.spec_active, .mtp_group, empty));
     try testing.expectEqual(TickBucket.rows, bucketOf(.spec_active, .rows_company, empty));
     try testing.expectEqual(TickBucket.serial, bucketOf(.spec_active, .none, empty));
-    inline for (.{ .grammar, .logprobs, .penalty, .arch, .forced_call, .head_release_pending }) |why| {
+    inline for (.{ .grammar, .penalty, .arch, .forced_call, .head_release_pending }) |why| {
         try testing.expectEqual(TickBucket.serial, bucketOf(why, .none, empty));
     }
 
@@ -587,17 +1067,19 @@ test "admitPendingTick: exclusive single-flight FIFO contract" {
     const A: usize = 0xA0;
     const B: usize = 0xB0;
     var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
 
     // Held while a live slot on the same exclusive model is decoding.
     {
         const cands = [_]AdmitCand{.{ .model = A, .exclusive = true }};
         const active = [_]AdmitCand{.{ .model = A, .exclusive = true }};
-        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &active, &out));
+        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &active, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
     }
     // Admits once no live slot holds the model.
     {
         const cands = [_]AdmitCand{.{ .model = A, .exclusive = true }};
-        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out));
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
         try testing.expectEqual(@as(usize, 0), out[0]);
     }
     // Two exclusive candidates on the SAME model in one tick: only the
@@ -607,7 +1089,7 @@ test "admitPendingTick: exclusive single-flight FIFO contract" {
             .{ .model = A, .exclusive = true },
             .{ .model = A, .exclusive = true },
         };
-        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out));
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
         try testing.expectEqual(@as(usize, 0), out[0]);
     }
     // Distinct exclusive models admit independently.
@@ -616,7 +1098,7 @@ test "admitPendingTick: exclusive single-flight FIFO contract" {
             .{ .model = A, .exclusive = true },
             .{ .model = B, .exclusive = true },
         };
-        try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &.{}, &out));
+        try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &.{}, &out, &verdicts));
         try testing.expectEqual(@as(usize, 0), out[0]);
         try testing.expectEqual(@as(usize, 1), out[1]);
     }
@@ -625,41 +1107,191 @@ test "admitPendingTick: exclusive single-flight FIFO contract" {
 test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
     const A: usize = 0xA0;
     const L: usize = 0x10;
+    const wide = MAX_BATCH_GROUP;
     var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
 
     // Non-exclusive candidates (per-slot state) admit freely
     // even beside live slots — their serial-tick interleave is safe.
     {
         const cands = [_]AdmitCand{
-            .{ .model = L, .exclusive = false },
-            .{ .model = L, .exclusive = false },
+            .{ .model = L, .exclusive = false, .max_concurrent = wide },
+            .{ .model = L, .exclusive = false, .max_concurrent = wide },
         };
         const active = [_]AdmitCand{.{ .model = L, .exclusive = false }};
-        try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &active, &out));
+        try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &active, &out, &verdicts));
     }
     // A held exclusive candidate must not head-of-line-block a later
     // candidate on another model (requests for OTHER models keep flowing).
     {
         const cands = [_]AdmitCand{
             .{ .model = A, .exclusive = true },
-            .{ .model = L, .exclusive = false },
+            .{ .model = L, .exclusive = false, .max_concurrent = wide },
         };
         const active = [_]AdmitCand{.{ .model = A, .exclusive = true }};
-        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &active, &out));
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &active, &out, &verdicts));
         try testing.expectEqual(@as(usize, 1), out[0]);
     }
     // `out` caps the admitted count (mirrors to_prefill's 16), in order.
     {
         const cands = [_]AdmitCand{
-            .{ .model = L, .exclusive = false },
-            .{ .model = L, .exclusive = false },
-            .{ .model = L, .exclusive = false },
+            .{ .model = L, .exclusive = false, .max_concurrent = wide },
+            .{ .model = L, .exclusive = false, .max_concurrent = wide },
+            .{ .model = L, .exclusive = false, .max_concurrent = wide },
         };
         var small: [2]usize = undefined;
-        try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &.{}, &small));
+        try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &.{}, &small, &verdicts));
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
+}
+
+test "admitPendingTick: a model at its max_concurrent holds the next candidate, another model still admits, and a freed slot admits it" {
+    const A: usize = 0xA0;
+    const B: usize = 0xB0;
+    var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
+
+    // A runs its one slot: its next request waits, B's still admits.
+    {
+        const cands = [_]AdmitCand{
+            .{ .model = A, .exclusive = false, .max_concurrent = 1, .live = 1 },
+            .{ .model = B, .exclusive = false, .max_concurrent = 2, .live = 0 },
+        };
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(@as(usize, 1), out[0]);
+        try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
+        try testing.expectEqual(AdmitVerdict.admit, verdicts[1]);
+    }
+    // One frees: the held candidate admits on the next tick.
+    {
+        const cands = [_]AdmitCand{.{ .model = A, .exclusive = false, .max_concurrent = 1, .live = 0 }};
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.admit, verdicts[0]);
+    }
+    // Two arrivals on a two-slot model: the first admits, the second sees the tick's claim and waits.
+    {
+        const cands = [_]AdmitCand{
+            .{ .model = A, .exclusive = false, .max_concurrent = 2, .live = 1 },
+            .{ .model = A, .exclusive = false, .max_concurrent = 2, .live = 1 },
+        };
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.admit, verdicts[0]);
+        try testing.expectEqual(AdmitVerdict.wait, verdicts[1]);
+    }
+}
+
+test "admitPendingTick: a KV cap holds a candidate that would pass the sum, admits one that fits beside, and refuses a lone one over it" {
+    const A: usize = 0xA0;
+    var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
+
+    // Live 6,000 + candidate 4,000 = the cap exactly: fits.
+    {
+        const cands = [_]AdmitCand{.{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 6_000, .reservation = 4_000, .max_kv_tokens = 10_000 }};
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.admit, verdicts[0]);
+    }
+    // 6,000 + 4,001 passes the cap: waits.
+    {
+        const cands = [_]AdmitCand{.{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 6_000, .reservation = 4_001, .max_kv_tokens = 10_000 }};
+        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
+    }
+    // Retained entries are the only thing over the line: reclaim them, do not wait.
+    {
+        const cands = [_]AdmitCand{.{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 6_000, .retained = 3_000, .reservation = 4_000, .max_kv_tokens = 10_000 }};
+        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.reclaim, verdicts[0]);
+    }
+    // A lone candidate over the cap is refused, never waited out.
+    {
+        const cands = [_]AdmitCand{.{ .model = A, .exclusive = false, .max_concurrent = 4, .reservation = 12_000, .max_kv_tokens = 10_000 }};
+        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.refuse, verdicts[0]);
+    }
+    // Siblings in one tick share the pool.
+    {
+        const cands = [_]AdmitCand{
+            .{ .model = A, .exclusive = false, .max_concurrent = 4, .reservation = 6_000, .max_kv_tokens = 10_000 },
+            .{ .model = A, .exclusive = false, .max_concurrent = 4, .reservation = 6_000, .max_kv_tokens = 10_000 },
+        };
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.admit, verdicts[0]);
+        try testing.expectEqual(AdmitVerdict.wait, verdicts[1]);
+    }
+    // No cap: reservations never hold anyone.
+    {
+        const cands = [_]AdmitCand{.{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 1_000_000, .reservation = 1_000_000 }};
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+        try testing.expectEqual(AdmitVerdict.admit, verdicts[0]);
+    }
+}
+
+test "a candidate restoring its own retained entry counts that entry once and admits at the cap" {
+    const A: usize = 0xA0;
+    var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
+    // Cap 100,000; the entry it restores from holds 60,000; its own request reserves
+    // 70,000 prompt + 20,000 reply = 90,000, which fits alone. Counting the entry
+    // again would wait forever, since that entry is the one it restores from.
+    const cands = [_]AdmitCand{.{
+        .model = A,
+        .exclusive = false,
+        .max_concurrent = 4,
+        .retained = 60_000,
+        .own_retained = 60_000,
+        .reservation = 90_000,
+        .max_kv_tokens = 100_000,
+    }};
+    try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.admit, verdicts[0]);
+}
+
+test "no max_concurrent means no count gate: any number of that model's requests admit" {
+    const A: usize = 0xA0;
+    var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
+    const cands = [_]AdmitCand{
+        .{ .model = A, .exclusive = false, .max_concurrent = 0, .live = 5 },
+        .{ .model = A, .exclusive = false, .max_concurrent = 0, .live = 5 },
+    };
+    try testing.expectEqual(@as(usize, 2), admitPendingTick(&cands, &.{}, &out, &verdicts));
+}
+
+test "a candidate waiting on max_kv_tokens holds back later candidates of its own model" {
+    const A: usize = 0xA0;
+    var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
+    // The first needs 80 of 70 free (30 live); the second would fit, but FIFO keeps it behind the big one.
+    const cands = [_]AdmitCand{
+        .{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 30, .reservation = 80, .max_kv_tokens = 100 },
+        .{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 30, .reservation = 5, .max_kv_tokens = 100 },
+    };
+    try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[1]);
+    // Once the big one fits, it admits before the small one.
+    const roomy = [_]AdmitCand{
+        .{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 0, .reservation = 80, .max_kv_tokens = 100 },
+        .{ .model = A, .exclusive = false, .max_concurrent = 4, .reserved = 0, .reservation = 5, .max_kv_tokens = 100 },
+    };
+    try testing.expectEqual(@as(usize, 2), admitPendingTick(&roomy, &.{}, &out, &verdicts));
+    try testing.expectEqual(@as(usize, 0), out[0]);
+    try testing.expectEqual(@as(usize, 1), out[1]);
+}
+
+test "a candidate over max_kv_tokens alone is refused at once, even behind a waiting one of its model" {
+    const A: usize = 0xA0;
+    var out: [16]usize = undefined;
+    var verdicts: [16]AdmitVerdict = undefined;
+    const cands = [_]AdmitCand{
+        .{ .model = A, .exclusive = false, .reserved = 30, .reservation = 80, .max_kv_tokens = 100 },
+        .{ .model = A, .exclusive = false, .reserved = 30, .reservation = 120, .max_kv_tokens = 100 },
+    };
+    try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &.{}, &out, &verdicts));
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[0]);
+    try testing.expectEqual(AdmitVerdict.refuse, verdicts[1]);
 }
 
 test "idleEvictTickMs: sweeps well inside the window without spinning" {
@@ -672,6 +1304,11 @@ test "idleEvictTickMs: sweeps well inside the window without spinning" {
     try testing.expectEqual(@as(i64, 1000), idleEvictTickMs(2000));
     try testing.expectEqual(@as(i64, 30_000), idleEvictTickMs(28_800_000));
     try testing.expect(idleEvictTickMs(0) >= 1000);
+    try testing.expectEqual(@as(?i64, null), idleEvictWaitMs(null, 30_000));
+    try testing.expectEqual(@as(?i64, 0), idleEvictWaitMs(0, 30_000));
+    try testing.expectEqual(@as(?i64, 0), idleEvictWaitMs(-50, 30_000));
+    try testing.expectEqual(@as(?i64, 4_200), idleEvictWaitMs(4_200, 30_000));
+    try testing.expectEqual(@as(?i64, 30_000), idleEvictWaitMs(250_000, 30_000));
 }
 
 test "re-arm: a declined tier is looked at once a minute, a settings save at once, a tier that is up never" {
@@ -783,6 +1420,24 @@ test "specInitWiring: a module-owned arch only gets the spec modes it can roll b
     }
 }
 
+test "specParadigm: separates autoregressive MTP, parallel block drafters, and legacy DFlash2" {
+    // Each paradigm requires both the slot's wish AND the generator's armed state.
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false, false, false));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(true, false, false, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, true, false, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, true, false, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, true, false));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, false, false));
+
+    // Legacy DFlash2 outranks MTP/block when explicitly armed; dropping enable_drafter falls back.
+    try testing.expectEqual(SpecParadigm.legacy_dflash, specParadigm(false, false, false, true, true));
+    try testing.expectEqual(SpecParadigm.legacy_dflash, specParadigm(true, true, false, true, true));
+    try testing.expectEqual(SpecParadigm.autoregressive_mtp, specParadigm(true, true, false, false, true));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, false, true, false, true));
+    try testing.expectEqual(SpecParadigm.none, specParadigm(false, false, false, false, true));
+}
+
 test "specTickMode: every spec arm requires the GENERATOR's armed state, not the slot flag alone" {
     // mtp and dflash each need the slot's wish AND the generator's handle.
     try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true, false, false));
@@ -819,49 +1474,461 @@ test "decode share: the budget is chunk * S / (1 - S), zero when off" {
     try testing.expectApproxEqAbs(@as(f64, 400 * ms * 3 / 7), @as(f64, @floatFromInt(decodeShareBudgetNs(400 * ms, 0.3))), 1e4);
 }
 
-const FakeDecodeTicks = struct {
-    left: u32,
-    ns: u64,
-    calls: u32 = 0,
-    fn tick(ctx: *anyopaque) u64 {
-        const f: *FakeDecodeTicks = @ptrCast(@alignCast(ctx));
-        f.calls += 1;
-        if (f.left == 0) return 0;
-        f.left -= 1;
-        return f.ns;
-    }
-};
-
-test "decode share: ticks to the budget, keeps one tick at zero, stops when decoders run out" {
+test "decode share: after a prefill unit the streams tick once at any share, then to the unit's budget" {
     const ms = std.time.ns_per_ms;
-    // S=0.5 on a 400 ms chunk with 8 ms ticks: 50 ticks, 400 ms of decode.
-    var full = FakeDecodeTicks{ .left = 1000, .ns = 8 * ms };
-    const r = runOwedDecodeTicks(0.5, 400 * ms, 8 * ms, &full, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 50), r.ticks);
-    try testing.expectEqual(@as(u64, 400 * ms), r.spent_ns);
-    // Share zero retains sushi's single boundary tick.
-    for ([_]u64{ 100, 300, 2300, 8000 }) |c| {
-        var legacy = FakeDecodeTicks{ .left = 1000, .ns = 8 * ms };
-        const l = runOwedDecodeTicks(0, c * ms, 8 * ms, &legacy, FakeDecodeTicks.tick);
-        try testing.expectEqual(@as(u32, 1), l.ticks);
+    // Nothing is owed before a prefill unit ran.
+    var share: DecodeShare = .{};
+    try testing.expect(!share.owed(0.5));
+    // S=0.5 on a 400 ms unit with 8 ms ticks: 50 ticks, 400 ms of decode.
+    share.prefillRan(400 * ms);
+    var ticks: u32 = 0;
+    while (share.owed(0.5)) : (ticks += 1) try testing.expectEqual(@as(u64, 0), share.decodeRan(8 * ms));
+    try testing.expectEqual(@as(u32, 50), ticks);
+    try testing.expectEqual(@as(u64, 400 * ms), share.spent_ns);
+    // Share zero keeps the one tick of the boundary, whatever the unit took.
+    for ([_]u64{ 100, 300, 2300, 8000 }) |unit| {
+        share.prefillRan(unit * ms);
+        try testing.expect(share.owed(0));
+        _ = share.decodeRan(8 * ms);
+        try testing.expect(!share.owed(0));
     }
-    // The decoders finish after 3 more ticks: the 4th call returns 0 and the loop stops.
-    var dry = FakeDecodeTicks{ .left = 3, .ns = 8 * ms };
-    const d = runOwedDecodeTicks(0.5, 400 * ms, 8 * ms, &dry, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 4), d.ticks);
-    try testing.expectEqual(@as(u32, 4), dry.calls);
-    try testing.expectEqual(@as(u64, 32 * ms), d.spent_ns);
-    // Nobody decoding at the boundary: the first tick measured 0, no more are tried.
-    var none = FakeDecodeTicks{ .left = 1000, .ns = 8 * ms };
-    const n = runOwedDecodeTicks(0.5, 2300 * ms, 0, &none, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 1), n.ticks);
-    try testing.expectEqual(@as(u32, 0), none.calls);
+    // 0.25 owes a third of the unit's time.
+    share.prefillRan(3000 * ms);
+    ticks = 0;
+    while (share.owed(0.25)) : (ticks += 1) _ = share.decodeRan(10 * ms);
+    try testing.expectEqual(@as(u32, 100), ticks);
 }
 
-test "decode share: 0.25 owes a third of the chunk time in ticks" {
+test "decode share: a first tick that waited out the unit's GPU work gives that wait to the unit" {
     const ms = std.time.ns_per_ms;
-    var f = FakeDecodeTicks{ .left = 1000, .ns = 10 * ms };
-    const r = runOwedDecodeTicks(0.25, 3000 * ms, 10 * ms, &f, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 100), r.ticks);
-    try testing.expectEqual(@as(u64, 1000 * ms), r.spent_ns);
+    var share: DecodeShare = .{};
+    // No clean tick measured yet: the first tick is all decode.
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRan(900 * ms));
+    try testing.expect(!share.owed(0.5));
+    // A clean 10 ms tick is known: a 910 ms first tick is 20 ms of decode and 890 ms of the unit, which the budget
+    // then counts, so the streams are not starved by a wait they did not cause.
+    share = .{};
+    try testing.expectEqual(@as(u64, 0), share.decodeRan(10 * ms));
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 890 * ms), share.decodeRan(910 * ms));
+    try testing.expectEqual(@as(u64, 990 * ms), share.unit_ns);
+    try testing.expectEqual(@as(u64, 20 * ms), share.spent_ns);
+    try testing.expect(share.owed(0.5));
+    // A first tick within twice a clean one is a tick: nothing moves to the unit.
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRan(19 * ms));
+    try testing.expectEqual(@as(u64, 100 * ms), share.unit_ns);
+}
+
+test "interleave chunk: the arch's width on Cooler, never above the load's chunk; none off the engine" {
+    try testing.expectEqual(@as(u32, 2048), interleaveChunkAt(2048, true, 4096));
+    try testing.expectEqual(@as(u32, 2048), interleaveChunkAt(2048, true, 8192));
+    // A load whose chunk is narrower runs that chunk: nothing wider than what it billed and warmed.
+    try testing.expectEqual(@as(u32, 512), interleaveChunkAt(2048, true, 512));
+    try testing.expectEqual(@as(u32, 2048), interleaveChunkAt(2048, true, 0));
+    try testing.expectEqual(@as(u32, 0), interleaveChunkAt(2048, false, 4096));
+    try testing.expectEqual(@as(u32, 0), interleaveChunkAt(0, true, 4096));
+}
+
+test "prefill pick: the fewest units left runs first, a wait counts one off, ties go to the earliest arrival" {
+    try testing.expectEqual(@as(?usize, null), pickPrefill(&.{}));
+    // A turn of 2 chunks that arrived behind a 13-chunk prefill runs first.
+    try testing.expectEqual(@as(?usize, 1), pickPrefill(&.{
+        .{ .remaining = 13, .passed = 0, .arrival = 1 },
+        .{ .remaining = 2, .passed = 0, .arrival = 2 },
+    }));
+    // Equal keys: the earlier arrival.
+    try testing.expectEqual(@as(?usize, 0), pickPrefill(&.{
+        .{ .remaining = 3, .passed = 0, .arrival = 4 },
+        .{ .remaining = 3, .passed = 0, .arrival = 9 },
+    }));
+    try testing.expectEqual(@as(?usize, 1), pickPrefill(&.{
+        .{ .remaining = 3, .passed = 0, .arrival = 9 },
+        .{ .remaining = 5, .passed = 2, .arrival = 4 },
+    }));
+    // A wait longer than the units left saturates: it never outranks an earlier arrival at zero.
+    try testing.expectEqual(@as(?usize, 0), pickPrefill(&.{
+        .{ .remaining = 1, .passed = 1, .arrival = 1 },
+        .{ .remaining = 2, .passed = 7, .arrival = 2 },
+    }));
+}
+
+test "prefill pick: a long prefill behind a stream of one-unit turns waits at most its own unit count" {
+    // The long prefill has 5 units; a one-unit turn arrives after every unit served. At 4 pass-overs it ties and is the
+    // earlier arrival.
+    var long: PrefillCand = .{ .remaining = 5, .passed = 0, .arrival = 0 };
+    var waited: u32 = 0;
+    var arrival: u64 = 1;
+    while (true) : (arrival += 1) {
+        const picked = pickPrefill(&.{ long, .{ .remaining = 1, .passed = 0, .arrival = arrival } }).?;
+        if (picked == 0) break;
+        long.passed += 1;
+        waited += 1;
+        try testing.expect(waited <= 5);
+    }
+    try testing.expectEqual(@as(u32, 4), waited);
+}
+
+test "epoch clock: a lap has a sample only inside one epoch" {
+    var c: EpochClock = .{};
+    // Stopped: no sample, and the lap starts it.
+    try testing.expectEqual(@as(?u64, null), c.lap(100, 7));
+    try testing.expectEqual(@as(?u64, 40), c.lap(140, 7));
+    try testing.expectEqual(@as(?u64, 25), c.read(165, 7));
+    // The loop ran something else: the interval is no one's sample, and the clock restarts in the new epoch.
+    try testing.expectEqual(@as(?u64, null), c.lap(900, 8));
+    try testing.expectEqual(@as(?u64, 5), c.lap(905, 8));
+    c.stop();
+    try testing.expectEqual(@as(?u64, null), c.read(910, 8));
+}
+
+test "takeFront moves the taken items to the front in their order and keeps every item" {
+    var items = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    const odd = struct {
+        fn want(_: void, x: u8) bool {
+            return x % 2 == 1;
+        }
+    }.want;
+    try testing.expectEqual(@as(usize, 3), takeFront(u8, &items, {}, odd));
+    try testing.expectEqualSlices(u8, &.{ 1, 3, 5, 2, 4, 6 }, &items);
+    var none = [_]u8{ 2, 4 };
+    try testing.expectEqual(@as(usize, 0), takeFront(u8, &none, {}, odd));
+    try testing.expectEqualSlices(u8, &.{ 2, 4 }, &none);
+    var all = [_]u8{ 1, 3 };
+    try testing.expectEqual(@as(usize, 2), takeFront(u8, &all, {}, odd));
+    try testing.expectEqualSlices(u8, &.{ 1, 3 }, &all);
+}
+
+test "admitPendingTick: more than 64 blocked models preserve FIFO without out-of-bounds slice" {
+    const N_BLOCKED = MAX_BATCH_GROUP * 2 + 6; // 70 distinct blocked models (> 64)
+    var cands: [N_BLOCKED + 2]AdmitCand = undefined;
+    for (0..N_BLOCKED) |i| {
+        // Blocked on max_kv_tokens (live 60 + req 50 > 100), so a later small req on the same model must still wait.
+        cands[i] = .{
+            .model = 0x1000 + i,
+            .exclusive = false,
+            .max_concurrent = 4,
+            .reserved = 60,
+            .reservation = 50,
+            .max_kv_tokens = 100,
+        };
+    }
+    // Follow-up small request for the 69th blocked model (past the 64-entry stack cache): must stay held behind it.
+    cands[N_BLOCKED] = .{
+        .model = 0x1000 + N_BLOCKED - 2,
+        .exclusive = false,
+        .max_concurrent = 4,
+        .reserved = 60,
+        .reservation = 10,
+        .max_kv_tokens = 100,
+    };
+    // Unblocked distinct model at the tail must still admit.
+    cands[N_BLOCKED + 1] = .{
+        .model = 0x9000,
+        .exclusive = false,
+        .max_concurrent = 4,
+        .reserved = 0,
+        .reservation = 10,
+        .max_kv_tokens = 100,
+    };
+    var out: [16]usize = undefined;
+    var verdicts: [cands.len]AdmitVerdict = undefined;
+    const admitted = admitPendingTick(&cands, &.{}, &out, &verdicts);
+    try testing.expectEqual(@as(usize, 1), admitted);
+    try testing.expectEqual(@as(usize, N_BLOCKED + 1), out[0]);
+    for (verdicts[0..N_BLOCKED]) |v| try testing.expectEqual(AdmitVerdict.wait, v);
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[N_BLOCKED]);
+    try testing.expectEqual(AdmitVerdict.admit, verdicts[N_BLOCKED + 1]);
+
+    // Overflow + `out_full_at != null`: distinguish cap-blocked waits from `n >= out.len` waits past the 64-entry stack cache.
+    var full_cands: [N_BLOCKED + 6]AdmitCand = undefined;
+    // Candidate 0 fills `small_out` (`out_full_at = 1`).
+    full_cands[0] = .{ .model = 0x8000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .reservation = 10, .max_kv_tokens = 100 };
+    // Candidates 1..N_BLOCKED: 69 blocked on max_kv_tokens + 1 blocked on max_concurrent, overflowing `blocked[64]`.
+    for (0..N_BLOCKED - 1) |i| {
+        full_cands[1 + i] = .{ .model = 0x1000 + i, .exclusive = false, .max_concurrent = 4, .reserved = 60, .reservation = 50, .max_kv_tokens = 100 };
+    }
+    full_cands[N_BLOCKED] = .{ .model = 0x1000 + N_BLOCKED - 1, .exclusive = false, .live = 2, .max_concurrent = 2, .reserved = 0, .reservation = 10, .max_kv_tokens = 100 };
+    // Candidate N_BLOCKED + 1 (model 0x9000): fits caps, so it waits ONLY because `n >= small_out.len`.
+    full_cands[N_BLOCKED + 1] = .{ .model = 0x9000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .reservation = 10, .max_kv_tokens = 100 };
+    // Follow-up for 0x9000 needing reclaim: must NOT be treated as blocked by the `out`-full wait above -> `.reclaim`.
+    full_cands[N_BLOCKED + 2] = .{ .model = 0x9000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+    // Follow-up for the 69th kv-blocked model (past `out_full_at` and past `blocked[64]`): stays `.wait` instead of `.reclaim`.
+    full_cands[N_BLOCKED + 3] = .{ .model = 0x1000 + N_BLOCKED - 2, .exclusive = false, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+    // Follow-up for the 70th max_concurrent-blocked model (past `out_full_at` and past `blocked[64]`): stays `.wait` instead of `.reclaim`.
+    full_cands[N_BLOCKED + 4] = .{ .model = 0x1000 + N_BLOCKED - 1, .exclusive = false, .live = 1, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+    // Follow-up for model 0x8000 (admitted at 0, not blocked) needing reclaim: reaches `.reclaim`.
+    full_cands[N_BLOCKED + 5] = .{ .model = 0x8000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+
+    var small_out: [1]usize = undefined;
+    var full_verdicts: [full_cands.len]AdmitVerdict = undefined;
+    try testing.expectEqual(@as(usize, 1), admitPendingTick(&full_cands, &.{}, &small_out, &full_verdicts));
+    try testing.expectEqual(@as(usize, 0), small_out[0]);
+    try testing.expectEqual(AdmitVerdict.admit, full_verdicts[0]);
+    for (full_verdicts[1 .. N_BLOCKED + 2]) |v| try testing.expectEqual(AdmitVerdict.wait, v);
+    try testing.expectEqual(AdmitVerdict.reclaim, full_verdicts[N_BLOCKED + 2]);
+    try testing.expectEqual(AdmitVerdict.wait, full_verdicts[N_BLOCKED + 3]);
+    try testing.expectEqual(AdmitVerdict.wait, full_verdicts[N_BLOCKED + 4]);
+    try testing.expectEqual(AdmitVerdict.reclaim, full_verdicts[N_BLOCKED + 5]);
+}
+
+test "ModelDecodeShare: <= 1 distinct model bypasses and resets state" {
+    var ms: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{}));
+    try testing.expectEqual(@as(usize, 0), ms.len);
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{0x100}));
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{ 0x100, 0x100, 0x100 }));
+    try testing.expectEqual(@as(usize, 0), ms.len);
+
+    // Engage 2 models, charge one, then return to 1 model -> must reset cleanly.
+    const picked = ms.pick(&.{ 0x100, 0x200 });
+    try testing.expect(picked != null);
+    try testing.expectEqual(@as(usize, 2), ms.len);
+    ms.record(picked.?, 200 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{0x100}));
+    try testing.expectEqual(@as(usize, 0), ms.len);
+    try testing.expectEqual(@as(usize, 0), ms.last_picked);
+}
+
+test "ModelDecodeShare: 35ms vs 229ms converges to 50/50 wall time (~6-7 fast ticks per slow tick)" {
+    const fast: usize = 0x1000;
+    const slow: usize = 0x2000;
+    const fast_ns: u64 = 35 * std.time.ns_per_ms;
+    const slow_ns: u64 = 229 * std.time.ns_per_ms;
+
+    var ms: ModelDecodeShare = .{};
+    var fast_ticks: u64 = 0;
+    var slow_ticks: u64 = 0;
+    var fast_wall: u64 = 0;
+    var slow_wall: u64 = 0;
+
+    // Include duplicate model entries to mirror multiple concurrent slots on the same model.
+    const active = [_]usize{ fast, fast, slow, fast };
+    for (0..150) |_| {
+        const chosen = ms.pick(&active) orelse return error.TestUnexpectedResult;
+        if (chosen == fast) {
+            fast_ticks += 1;
+            fast_wall += fast_ns;
+            ms.record(fast, fast_ns);
+        } else {
+            try testing.expectEqual(slow, chosen);
+            slow_ticks += 1;
+            slow_wall += slow_ns;
+            ms.record(slow, slow_ns);
+        }
+        // At every tick boundary, wall-time difference stays within one slow tick.
+        const diff = if (fast_wall >= slow_wall) fast_wall - slow_wall else slow_wall - fast_wall;
+        try testing.expect(diff <= slow_ns);
+    }
+
+    // 229 / 35 = 6.543 -> ~130 fast ticks, ~20 slow ticks (ratio 6.0..7.0).
+    try testing.expect(slow_ticks >= 18 and slow_ticks <= 22);
+    try testing.expect(fast_ticks >= slow_ticks * 6 and fast_ticks <= slow_ticks * 7);
+    const total_wall: f64 = @floatFromInt(fast_wall + slow_wall);
+    const fast_frac: f64 = @as(f64, @floatFromInt(fast_wall)) / total_wall;
+    try testing.expect(fast_frac >= 0.47 and fast_frac <= 0.53);
+}
+
+test "ModelDecodeShare: 3-model equal 1/3 wall-time share and zero-ns tie round-robin" {
+    const m1: usize = 0x10;
+    const m2: usize = 0x20;
+    const m3: usize = 0x30;
+    var ms: ModelDecodeShare = .{};
+
+    // 0-ns ticks must round-robin cleanly without starving any model.
+    const first = ms.pick(&.{ m1, m2, m3 }).?;
+    ms.record(first, 0);
+    const second = ms.pick(&.{ m1, m2, m3 }).?;
+    ms.record(second, 0);
+    const third = ms.pick(&.{ m1, m2, m3 }).?;
+    ms.record(third, 0);
+    try testing.expect(first != second and second != third and first != third);
+
+    ms.reset();
+    const costs = [_]u64{ 20 * std.time.ns_per_ms, 60 * std.time.ns_per_ms, 180 * std.time.ns_per_ms };
+    const ids = [_]usize{ m1, m2, m3 };
+    var walls = [_]u64{ 0, 0, 0 };
+    for (0..180) |_| {
+        const chosen = ms.pick(&ids).?;
+        const idx: usize = if (chosen == m1) 0 else if (chosen == m2) 1 else 2;
+        walls[idx] += costs[idx];
+        ms.record(chosen, costs[idx]);
+    }
+    const tot: f64 = @floatFromInt(walls[0] + walls[1] + walls[2]);
+    for (walls) |w| {
+        const frac = @as(f64, @floatFromInt(w)) / tot;
+        try testing.expect(frac >= 0.30 and frac <= 0.37);
+    }
+}
+
+test "ModelDecodeShare: dynamic join starts at active min (no burst starvation) and overflow-safe rebase" {
+    const a: usize = 0xA;
+    const b: usize = 0xB;
+    const c: usize = 0xC;
+    var ms: ModelDecodeShare = .{};
+
+    // Run A and B until B holds a large spent lead (194ms ahead of A).
+    try testing.expectEqual(@as(?usize, a), ms.pick(&.{ a, b }));
+    ms.record(a, 35 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(?usize, b), ms.pick(&.{ a, b }));
+    ms.record(b, 229 * std.time.ns_per_ms);
+
+    // C joins alongside A and B: C starts at min(spent_ns) == 0, NOT behind B by 194ms nor ahead of A.
+    const next1 = ms.pick(&.{ a, b, c }).?;
+    try testing.expect(next1 == a or next1 == c);
+    ms.record(next1, 35 * std.time.ns_per_ms);
+    const next2 = ms.pick(&.{ a, b, c }).?;
+    // Whichever of {a, c} did not run runs next, proving neither bursts ahead of the other.
+    try testing.expect(next2 == (if (next1 == a) c else a));
+    ms.record(next2, 35 * std.time.ns_per_ms);
+
+    // A departs while C and B stay: rebasing prevents stale debt from A affecting B vs C.
+    const after_leave = ms.pick(&.{ b, c }).?;
+    try testing.expectEqual(c, after_leave);
+    try testing.expectEqual(@as(usize, 2), ms.len);
+
+    // Overflow safety under huge tick_ns: charging both models equally saturates without wrapping
+    // and preserves the pre-existing 159ms difference (`b = 159ms, c = 0`).
+    const huge: u64 = std.math.maxInt(u64) - 10;
+    ms.record(c, huge);
+    try testing.expectEqual(@as(?usize, b), ms.pick(&.{ b, c }));
+    ms.record(b, huge);
+    try testing.expectEqual(@as(u64, 159 * std.time.ns_per_ms), ms.entries[ms.find(b).?].spent_ns);
+    try testing.expectEqual(@as(u64, 0), ms.entries[ms.find(c).?].spent_ns);
+}
+
+test "yieldBeforePrefillFinish requires interleave, a real chunk, and active decoders" {
+    try testing.expect(yieldBeforePrefillFinish(true, true, true));
+    try testing.expect(!yieldBeforePrefillFinish(false, true, true));
+    try testing.expect(!yieldBeforePrefillFinish(true, false, true));
+    try testing.expect(!yieldBeforePrefillFinish(true, true, false));
+}
+
+test "DecodeShare: per-model clean_tick_ns isolates fast and slow co-resident models in both directions" {
+    const ms = std.time.ns_per_ms;
+    const fast: usize = 0x1000;
+    const slow: usize = 0x2000;
+    const fast_ns: u64 = 35 * ms;
+    const slow_ns: u64 = 229 * ms;
+
+    var share: DecodeShare = .{};
+    // 1. Fast model sets its 35ms clean baseline.
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(fast, fast_ns));
+
+    // Prefill runs (100ms), then first post-prefill tick runs slow model (unseen -> no clamp!).
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
+    try testing.expectEqual(slow_ns, share.spent_ns);
+    try testing.expectEqual(100 * ms, share.unit_ns);
+
+    // Second tick (n == 1) on slow model establishes slow's 229ms clean baseline without overwriting fast's 35ms!
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
+
+    // 2. Slow -> fast direction: prefill leaves 200ms GPU tail on fast's first post-prefill tick (235ms total).
+    //    Must split against fast's own 35ms baseline (TAIL_TICKS * 35ms = 70ms), NOT slow's 229ms baseline!
+    share.prefillRan(100 * ms);
+    const tail_on_fast = share.decodeRanFor(fast, fast_ns + 200 * ms);
+    try testing.expectEqual((235 - 70) * ms, tail_on_fast);
+    try testing.expectEqual(70 * ms, share.spent_ns);
+    try testing.expectEqual((100 + 165) * ms, share.unit_ns);
+
+    // 3. Fast -> slow direction with both baselines established: clean 229ms slow tick after prefill is NOT clamped!
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
+    try testing.expectEqual(slow_ns, share.spent_ns);
+    try testing.expectEqual(100 * ms, share.unit_ns);
+}
+
+test "ModelDecodeShare.pickHosted balances hosted models without pruning or resetting the suspended host model" {
+    const ms = std.time.ns_per_ms;
+    const host: usize = 0x1000;
+    const qwen: usize = 0x2000;
+    const mlx_m: usize = 0x3000;
+
+    var ms_share: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(?usize, null), ms_share.pickHosted(&.{}));
+
+    // Seed balance with host ahead of qwen (e.g. host ran 50ms, qwen 0ms).
+    try testing.expectEqual(@as(?usize, host), ms_share.pick(&.{ host, qwen }));
+    ms_share.record(host, 50 * ms);
+    try testing.expectEqual(@as(usize, 2), ms_share.len);
+
+    // Single eligible hosted model must NOT reset `ms_share` or prune `host`.
+    try testing.expectEqual(@as(?usize, qwen), ms_share.pickHosted(&.{qwen}));
+    try testing.expectEqual(@as(usize, 2), ms_share.len);
+    ms_share.record(qwen, 70 * ms);
+    // Rebased: host has 0ms, qwen now has 20ms -> top-level pick chooses host next!
+    try testing.expectEqual(@as(?usize, host), ms_share.pick(&.{ host, qwen }));
+
+    // Two eligible hosted models beside suspended host: minimum spent_ns wins, tie round-robins, host stays tracked.
+    ms_share.reset();
+    _ = ms_share.pick(&.{ host, qwen, mlx_m });
+    ms_share.record(host, 40 * ms);
+    ms_share.record(qwen, 30 * ms);
+    ms_share.record(mlx_m, 10 * ms);
+    // mlx_m (0ms after rebase) beats qwen (20ms); host (30ms) remains intact.
+    try testing.expectEqual(@as(?usize, mlx_m), ms_share.pickHosted(&.{ qwen, mlx_m }));
+    ms_share.record(mlx_m, 20 * ms);
+    try testing.expectEqual(@as(usize, 3), ms_share.len);
+    // Now qwen (20ms) and mlx_m (20ms) are tied -> rotates past last_picked (mlx_m) to qwen.
+    try testing.expectEqual(@as(?usize, qwen), ms_share.pickHosted(&.{ qwen, mlx_m }));
+    try testing.expect(ms_share.find(host) != null);
+}
+
+test "ModelDecodeShare.pickHosted inserts unseen models to prevent starvation and ensure empty-share wall-time fairness" {
+    const ms = std.time.ns_per_ms;
+    const model_a: usize = 0x1000;
+    const model_b: usize = 0x2000;
+    const model_c: usize = 0x3000;
+
+    // (a) 3-model [A suspended, B seen, C unseen]: C must be inserted so record(C, h_ns) increments its spent_ns
+    //     and C cannot starve B forever while A's balance stays preserved.
+    var share: ModelDecodeShare = .{};
+    _ = share.pick(&.{ model_a, model_b });
+    share.record(model_a, 60 * ms);
+    share.record(model_b, 20 * ms); // after rebase: A=40ms, B=0ms
+    try testing.expectEqual(@as(usize, 2), share.len);
+
+    // First hosted pick sees [B, C]: C is inserted at 0ms, B is at 0ms (last_picked was A -> starts at B).
+    const p1 = share.pickHosted(&.{ model_b, model_c }).?;
+    try testing.expectEqual(@as(usize, 3), share.len);
+    try testing.expect(share.find(model_a) != null);
+    try testing.expect(share.find(model_c) != null);
+    share.record(p1, 15 * ms);
+
+    // Second hosted pick MUST choose the other model (0ms < 15ms), and recording 30ms puts it ahead!
+    const p2 = share.pickHosted(&.{ model_b, model_c }).?;
+    try testing.expect(p2 != p1);
+    share.record(p2, 30 * ms);
+
+    // Third hosted pick MUST return to p1 (15ms < 30ms) -> zero starvation!
+    const p3 = share.pickHosted(&.{ model_b, model_c }).?;
+    try testing.expectEqual(p1, p3);
+    try testing.expect(share.find(model_a) != null);
+
+    // (b) Empty share (e.g. runPrefill) with fast B (10ms) and slow C (40ms): converges to wall-time fairness.
+    var prefill_share: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(usize, 0), prefill_share.len);
+    var b_ns: u64 = 0;
+    var c_ns: u64 = 0;
+    for (0..10) |_| {
+        const chosen = prefill_share.pickHosted(&.{ model_b, model_c }).?;
+        const tick_ns: u64 = if (chosen == model_b) 10 * ms else 40 * ms;
+        prefill_share.record(chosen, tick_ns);
+        if (chosen == model_b) b_ns += tick_ns else c_ns += tick_ns;
+    }
+    try testing.expectEqual(@as(usize, 2), prefill_share.len);
+    // 8 ticks of B (80ms) + 2 ticks of C (80ms) = exact 50/50 wall-time share!
+    try testing.expectEqual(80 * ms, b_ns);
+    try testing.expectEqual(80 * ms, c_ns);
+
+    // (c) Single unseen eligible model while share already tracks host A: inserts B so host A's balance tracks against B.
+    var two_share: ModelDecodeShare = .{};
+    two_share.entries[0] = .{ .model = model_a, .spent_ns = 30 * ms };
+    two_share.len = 1;
+    try testing.expectEqual(@as(?usize, model_b), two_share.pickHosted(&.{model_b}));
+    try testing.expectEqual(@as(usize, 2), two_share.len);
+    two_share.record(model_b, 50 * ms);
+    try testing.expectEqual(@as(?usize, model_a), two_share.pick(&.{ model_a, model_b }));
 }

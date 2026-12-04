@@ -1,12 +1,10 @@
 #!/bin/bash
 # gpu-lock.sh — the box-exclusive lock (CLAUDE.md, Team process).
 #
-# Take it for a full model load (server boot, `kld capture|compare`, a live test) or a quiet-box bench or
-# timing run whose absolute number is recorded. Conversions, pilots, builds and tests run without it, in
-# parallel, as long as memory fits (never beside a MiMo-size load).
-# Acquire right before EACH run and release as soon as it ends; never hold the
-# lock across a queue, or while analysing, editing, building or waiting.
+# When to take it is RULE below (`gpu-lock.sh rule` prints it). Acquire right before EACH run and release as soon as
+# it ends; never hold the lock across a queue, or while analysing, editing, building or waiting.
 #
+#   gpu-lock.sh rule              print the rule: what the lock is for, and what runs beside it without it
 #   gpu-lock.sh run <owner> [--max-min N] -- <cmd...>
 #                                 take the lock, run <cmd>, release on any exit (signals included), exit with its
 #                                 status; the recorded holder PID is the command's
@@ -29,6 +27,20 @@
 # the lock. A ticket whose waiter process is gone is skipped and pruned.
 # GPU_LOCK_DIR overrides the lock directory; every agent on the box must share it.
 set -u
+
+RULE='The GPU lock is for three things, and never there to block others:
+  1. quiet: a run that needs the box to itself (it also sets ~/.sushi/runs/QUIET);
+  2. timing: a bench, timing or profile whose number is recorded;
+  3. a big job: one whose memory beside the box'"'"'s other jobs could run it out of memory.
+Everything else runs beside whatever holds the lock, without taking it: a conversion, a tune, a KLD
+reading, a logits or byte comparison, a pilot, a build, a test. Load moves none of their results, only
+their speed.
+M5 Ultra (256 GB): before a job starts, add its planned peak to what the box holds now; when the sum stays
+30 GB under the box, it runs without the lock. A job that does not fit, or any one job of 120 GB or more
+(a resident DeepSeek STQ load, a BF16 Hy4-Flash load), takes the lock and waits for it.
+A long job that is not quiet, timed or big never holds the lock, so a conversion or a tune leaves it free
+for a KLD beside it. A timing taken beside other work is stated as contended; a quiet run waits for the
+box to empty.'
 
 L="${GPU_LOCK_DIR:-/tmp/sushi-gpu.lock.d}"
 Q="$L.queue"
@@ -91,14 +103,38 @@ settle() {
   echo "gpu-lock: available memory still rising after ${SETTLE_MAX}s; starting anyway" >&2
 }
 
-# take <owner> <pid|empty> <max-min>
+# Returns 0 when the caller of `acquire` (original parent process, or explicit --pid target) is gone.
+caller_gone() {
+  local orig_ppid=$1 target_pid=$2 cur_ppid
+  if [ -n "$target_pid" ] && ! alive "$target_pid"; then return 0; fi
+  if [ -n "$orig_ppid" ] && [ "$orig_ppid" -gt 1 ]; then
+    cur_ppid=$(ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ')
+    if [ -n "$cur_ppid" ] && [ "$cur_ppid" != "$orig_ppid" ]; then return 0; fi
+    if ! alive "$orig_ppid"; then return 0; fi
+  fi
+  return 1
+}
+
+# take <owner> <pid|empty> <max-min> [watch_ppid]
 take() {
-  local owner=$1 n last t ahead
+  local owner=$1 target_pid=$2 max_min=$3 watch_ppid=${4:-} n last t ahead held=0
   mkdir -p "$Q"
   last=$(tickets | tail -1)
   n=$((${last:-0} + 1))
   until ln -s "$$ $owner" "$Q/$n" 2>/dev/null; do n=$((n + 1)); done
+  abort_take() {
+    [ "$held" = 1 ] && rm -rf "$L"
+    ln -s done "$Q/.done.$$" 2>/dev/null && mv -f "$Q/.done.$$" "$Q/$n" 2>/dev/null || rm -f "$Q/$n"
+  }
+  trap 'abort_take; exit 130' INT
+  trap 'abort_take; exit 143' TERM
+  trap 'abort_take; exit 129' HUP
   while :; do
+    if caller_gone "$watch_ppid" "$target_pid"; then
+      abort_take
+      echo "gpu-lock: caller/target pid gone while waiting; aborting acquire for $owner" >&2
+      exit 1
+    fi
     reap
     ahead=
     for t in $(tickets); do
@@ -106,15 +142,29 @@ take() {
       if live "$t"; then ahead=$t; break; fi
       rm -f "$Q/$t"
     done
-    [ -z "$ahead" ] && mkdir "$L" 2>/dev/null && break
+    if [ -z "$ahead" ] && mkdir "$L" 2>/dev/null; then
+      held=1
+      if caller_gone "$watch_ppid" "$target_pid"; then
+        abort_take
+        echo "gpu-lock: caller/target pid gone on acquire; releasing lock for $owner" >&2
+        exit 1
+      fi
+      break
+    fi
     sleep "$POLL"
   done
   echo "$owner $(date '+%Y-%m-%d %H:%M:%S')" > "$L/owner"
   date +%s > "$L/start"
-  echo "$3" > "$L/max_min"
-  [ -z "$2" ] || echo "$2" > "$L/pid"
+  echo "$max_min" > "$L/max_min"
+  [ -z "$target_pid" ] || echo "$target_pid" > "$L/pid"
   ln -s done "$Q/.done.$$" && mv -f "$Q/.done.$$" "$Q/$n"
   settle
+  if caller_gone "$watch_ppid" "$target_pid"; then
+    rm -rf "$L"
+    echo "gpu-lock: caller/target pid gone during settle; releasing lock for $owner" >&2
+    exit 1
+  fi
+  trap - INT TERM HUP
 }
 
 # release_as <owner> [break]: fails unless <owner> holds the lock
@@ -130,7 +180,7 @@ release_as() {
 }
 
 usage() {
-  echo "usage: gpu-lock.sh run <owner> [--max-min N] -- <cmd...> | acquire <owner> [--pid P] [--max-min N] | release|break <owner> | status" >&2
+  echo "usage: gpu-lock.sh run <owner> [--max-min N] -- <cmd...> | acquire <owner> [--pid P] [--max-min N] | release|break <owner> | status | rule" >&2
   exit 2
 }
 
@@ -158,7 +208,7 @@ case "${1:-}" in
     shift 2
     pid= max=15
     parse acquire "$@"
-    take "$owner" "$pid" "$max"
+    take "$owner" "$pid" "$max" "$PPID"
     ;;
   run)
     owner="${2:-}"; [ -n "$owner" ] || usage
@@ -182,6 +232,9 @@ case "${1:-}" in
   release | break)
     owner="${2:-}"; [ -n "$owner" ] || usage
     release_as "$owner" "$1" || exit 1
+    ;;
+  rule)
+    echo "$RULE"
     ;;
   status)
     reap

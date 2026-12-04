@@ -2,43 +2,23 @@ const std = @import("std");
 const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const log = @import("log.zig");
-const token_mask = @import("token_mask.zig");
-const io_util = @import("io_util.zig");
 const mtp_mod = @import("mtp.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
-const think_penalty = @import("think_penalty.zig");
 const seen_penalty = @import("seen_penalty.zig");
-const logit_bias = @import("logit_bias.zig");
+const random = @import("tensor/random.zig");
+const sampler_draw = @import("sampler_draw.zig");
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash.zig");
-const ThinkPenalty = think_penalty.ThinkPenalty;
 const testing = std.testing;
-const mtp_plan = @import("mtp_plan.zig");
-const ThinkBound = mtp_plan.ThinkBound;
-const generate = @import("generate.zig");
-const mtp_round = @import("mtp_round.zig");
-const mtp_policy = @import("mtp_policy.zig");
-const CallForce = generate.CallForce;
-const Constraint = generate.Constraint;
-const Generator = generate.Generator;
-const SchemaConstraint = generate.SchemaConstraint;
-const tokenArray = generate.tokenArray;
-const verifyArgmax = generate.verifyArgmax;
-
-/// Per-token logprob info (OpenAI format).
-pub const TokenLogprob = struct {
-    token_id: u32,
-    logprob: f32,
-};
-
-/// Logprob result for a single generated token.
-pub const LogprobResult = struct {
-    token_logprob: f32, // logprob of the chosen token
-    top_logprobs: []TokenLogprob, // top N alternatives (caller must free)
-};
+const decode_constraints = @import("text/decode_constraints.zig");
+const spec_types = @import("spec_types.zig");
+const CallForce = decode_constraints.CallForce;
+const Constraint = decode_constraints.Constraint;
+const ThinkBound = decode_constraints.ThinkBound;
+const verifyArgmax = spec_types.verifyArgmax;
 
 pub fn isGreedyTemperature(temperature: f32) bool {
     return temperature < 0.01;
@@ -49,13 +29,18 @@ pub const SamplingParams = struct {
     temperature: f32 = 1.0,
     top_p: f32 = 1.0,
     top_k: u32 = 0, // 0 = disabled
+    /// Keeps an id whose probability after temperature, top-k and top-p is at least this share of the top one's; 0 = off.
+    min_p: f32 = 0,
     repeat_penalty: f32 = 1.0,
     presence_penalty: f32 = 0.0, // 0.0 = disabled
     /// OpenAI's: subtracted once per earlier occurrence of a token (0.0 = disabled).
     frequency_penalty: f32 = 0.0,
     seed: ?u64 = null,
-    /// Draw index under `seed`: every sample takes a fresh key.
+    /// Draw index under `seed`: every sample takes a fresh key. It is the generated position the draw predicts.
     draw: u64 = 0,
+    /// The root of the engine's draw keys (`random.drawKey(root, draw)`): the seed, else one number from the OS taken
+    /// once per request. Set by the generator on a load whose decode runs on the engine; MLX's draws never read it.
+    draw_root: ?u64 = null,
     /// When non-null, generation is constrained to outputs that satisfy the
     /// grammar at byte level. Forces a synchronous sampling path (no lazy
     /// pipeline) since grammar advancement requires the realized token id.
@@ -73,25 +58,19 @@ pub const SamplingParams = struct {
     /// OWNED by the Trunk (`suppress_mask`), non-owning here; wired by
     /// `Generator.initWithOptions` so every sampling path inherits it.
     /// Applied by both samplers and both stochastic-verify filters, fully
-    /// lazy (`mlx_where` + -inf, no host sync); logprobs deliberately keep
-    /// reading the RAW logits — the field reports the model, the mask is
-    /// sampling policy. Null = no suppression (kill switch, no-template
+    /// lazy (`mlx_where` + -inf, no host sync). Null = no suppression (kill switch, no-template
     /// models, every non-suppressing arch).
     suppress_mask: ?mlx.mlx_array = null,
-    /// Overthinking-marker penalty; the Generator's copy tracks the span over its committed ids.
-    think_penalty: ThinkPenalty = .{},
 };
 
 /// Whether a request consumes only each position's argmax: greedy (or top-1), no logit-moving
-/// penalty, no logprobs, no grammar or forced call choosing among ids. Only then may a
+/// penalty, no grammar or forced call choosing among ids. Only then may a
 /// forward serve pruned or shortlisted logits.
-pub fn argmaxOnlyRequest(sampling: SamplingParams, logprobs_n: u32) bool {
+pub fn argmaxOnlyRequest(sampling: SamplingParams) bool {
     return (isGreedyTemperature(sampling.temperature) or sampling.top_k == 1) and
         !penaltyActive(sampling) and
-        !sampling.think_penalty.active() and
         sampling.constraint == null and
-        sampling.call_force == null and
-        logprobs_n == 0;
+        sampling.call_force == null;
 }
 
 /// Build the `[vocab]` bool suppression mask (true = never sample) on the
@@ -109,13 +88,14 @@ pub fn argmaxOnlyRequest(sampling: SamplingParams, logprobs_n: u32) bool {
 /// nothing — a mask that suppressed the whole vocab is `-inf` everywhere,
 /// which argmaxes to id 0 (the all-false-mask class, from the other side).
 pub fn buildSuppressMask(ids: []const u32, defined_vocab: usize, vocab: usize, s: mlx.mlx_stream) !mlx.mlx_array {
-    _ = s;
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const alloc = std.heap.page_allocator;
     const buf = try alloc.alloc(bool, vocab);
     defer alloc.free(buf);
     fillSuppressMask(buf, ids, defined_vocab);
     const shape = [_]c_int{@intCast(vocab)};
-    return mlx.mlx_array_new_data(buf.ptr, &shape, 1, .bool_);
+    return try mlx.newData(buf.ptr, &shape, .bool_);
 }
 
 /// The host half of `buildSuppressMask`, pure so the row set is testable
@@ -130,18 +110,14 @@ pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) voi
     }
 }
 
-/// Derive + install the reserved-token suppression mask on a freshly-built
-/// Trunk (both the serve load path and the CLI run path call this).
-/// The id set is `tokenizer.reservedOutputIds`: `special: true` added tokens
-/// minus EOS/stop ids minus template-emitted markers. Never fails a load — any error logs and
-/// leaves the mask null (suppression off), and engagement is one-shot-logged
-/// so a silent no-op is visible (the silent-fallback class).
-pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer, chat_template: []const u8, eos_ids: []const u32) void {
-    const ids = tokenizer_mod.reservedOutputIds(xfm.allocator, tok.flagged_specials, chat_template, eos_ids) catch |err| {
-        log.warn("[suppress] derivation failed ({s}); reserved-token suppression off\n", .{@errorName(err)});
-        return;
-    };
-    defer xfm.allocator.free(ids);
+/// Install the reserved-token suppression mask on a freshly-built Trunk (both
+/// the serve load path and the CLI run path call this), after
+/// `Tokenizer.bindTemplate` derived the id set: `special: true` added tokens
+/// minus EOS/stop ids minus the markers the template may print. Never fails a
+/// load — a mask build error logs and leaves the mask null (suppression off),
+/// and engagement is one-shot-logged so a silent no-op is visible.
+pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer) void {
+    const ids = tok.reserved_ids;
     const logits_dim: usize = xfm.config.vocab_size;
     // Padding rows past the tokenizer's last defined id.
     const defined_vocab: usize = tok.definedVocabSize();
@@ -150,21 +126,34 @@ pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer, chat_template: []
     else
         0;
     if (ids.len == 0 and pad_rows == 0) return;
-    xfm.suppress_mask = buildSuppressMask(ids, defined_vocab, logits_dim, xfm.s) catch |err| {
+    xfm.suppress_mask = buildSuppressMask(ids, defined_vocab, logits_dim, xfm.outStream()) catch |err| {
         log.warn("[suppress] mask build failed ({s}); reserved-token suppression off\n", .{@errorName(err)});
         return;
     };
-    log.info(
-        "[suppress] {d} of {d} flagged specials masked from sampling (template + eos exempt); {d} padding rows past id {d} of {d}\n",
-        .{ ids.len, tok.flagged_specials.len, pad_rows, defined_vocab, logits_dim },
-    );
+    var line_buf: [320]u8 = undefined;
+    log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+}
+
+/// The load's `[suppress]` line. The masked ids are the reserved flagged specials and the ids only the template or a
+/// media path writes, which no flag marks: each is counted as what it is.
+fn suppressLine(buf: []u8, masked: []const u32, flagged: []const tokenizer_mod.FlaggedSpecial, pad_rows: usize, defined_vocab: usize, logits_dim: usize) []const u8 {
+    var of_flagged: usize = 0;
+    for (masked) |id| {
+        for (flagged) |f| if (f.id == id) {
+            of_flagged += 1;
+            break;
+        };
+    }
+    return std.fmt.bufPrint(buf, "[suppress] {d} ids masked from sampling: {d} of {d} flagged specials (template + eos exempt), {d} the template frames with or a media path places; {d} padding rows past id {d} of {d}", .{
+        masked.len, of_flagged, flagged.len, masked.len - of_flagged, pad_rows, defined_vocab, logits_dim,
+    }) catch buf[0..0];
 }
 
 /// `out = where(mask, -inf, logits)` — the masked lanes get EXACTLY -inf
 /// (never an additive -inf, whose 0×-inf/NaN edge the parity rules exist
 /// for). `[V]` broadcasts over both `[1, V]` and `[1, 1, V]` logits.
 pub fn applySuppressMask(out: *mlx.mlx_array, logits: mlx.mlx_array, mask: mlx.mlx_array, s: mlx.mlx_stream) !void {
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(out, mask, neg_inf, logits, s));
 }
@@ -210,7 +199,7 @@ pub fn probsAllPositions(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: 
     }
 
     if (sampling.temperature != 1.0) {
-        const t = mlx.mlx_array_new_float(sampling.temperature);
+        const t = try mlx.newFloat(sampling.temperature);
         defer _ = mlx.mlx_array_free(t);
         var scaled = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(scaled);
@@ -218,9 +207,10 @@ pub fn probsAllPositions(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: 
         _ = mlx.mlx_array_free(current);
         current = scaled;
     }
-    if (sampling.top_k > 0 or sampling.top_p < 1.0) {
+    if (filters(sampling)) {
         var masked = mlx.mlx_array_new();
-        filterTopKTopP(&masked, current, sampling.top_p, sampling.top_k, s) catch {};
+        errdefer _ = mlx.mlx_array_free(masked);
+        try filterRows(&masked, current, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = masked;
     }
@@ -288,7 +278,7 @@ pub fn probsAtLastPos(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: mlx
     return filteredProbsRows(owned, sampling, s);
 }
 
-/// Temperature → top-k → top-p → softmax over the LAST axis of an owned
+/// Temperature → top-k → top-p → min-p → softmax over the LAST axis of an owned
 /// `[.., V]` array (consumed). The ONE place a proposal or target density is
 /// built: a draft sampled from a distribution that is not byte-for-byte the
 /// `q` handed to `specAcceptProb` breaks exactness silently, so both sides
@@ -297,9 +287,9 @@ pub fn probsAtLastPos(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: mlx
 fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     var current = owned_rows;
     errdefer _ = mlx.mlx_array_free(current);
-    // Apply temperature → top-k → top-p (same order as `sampleTokenLazy`).
+    // Apply temperature → top-k → top-p → min-p (same order as `sampleTokenLazy`).
     if (sampling.temperature != 1.0) {
-        const t = mlx.mlx_array_new_float(sampling.temperature);
+        const t = try mlx.newFloat(sampling.temperature);
         defer _ = mlx.mlx_array_free(t);
         var scaled = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(scaled);
@@ -307,9 +297,10 @@ fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx
         _ = mlx.mlx_array_free(current);
         current = scaled;
     }
-    if (sampling.top_k > 0 or sampling.top_p < 1.0) {
+    if (filters(sampling)) {
         var masked = mlx.mlx_array_new();
-        filterTopKTopP(&masked, current, sampling.top_p, sampling.top_k, s) catch {};
+        errdefer _ = mlx.mlx_array_free(masked);
+        try filterRows(&masked, current, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = masked;
     }
@@ -327,7 +318,7 @@ fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx
 pub fn probAt(probs: mlx.mlx_array, token_id: u32, s: mlx.mlx_stream) !f32 {
     const idx_val: i32 = @intCast(token_id);
     const idx_shape = [_]c_int{1};
-    const idx_arr = mlx.mlx_array_new_data(&idx_val, &idx_shape, 1, .int32);
+    const idx_arr = try mlx.newData(&idx_val, &idx_shape, .int32);
     defer _ = mlx.mlx_array_free(idx_arr);
 
     var taken = mlx.mlx_array_new();
@@ -344,20 +335,11 @@ pub fn probAt(probs: mlx.mlx_array, token_id: u32, s: mlx.mlx_stream) !f32 {
     return v;
 }
 
-/// Sample one token from probability distribution `probs` (shape `[B, V]`).
-/// Returns a u32 token id (caller can append directly).
-pub fn sampleFromProbs(probs: mlx.mlx_array, s: mlx.mlx_stream) !u32 {
-    // mlx_random_categorical takes logits and applies softmax. Feed log(probs)
-    // so the categorical's softmax recovers the original distribution.
-    var log_probs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(log_probs);
-    try mlx.check(mlx.mlx_log(&log_probs, probs, s));
-
-    const null_key = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(null_key);
-    var sampled = mlx.mlx_array_new();
+/// Sample one token from probability distribution `probs` (shape `[1, V]`) under the draw `sampling` names
+/// (`drawRowsLogProbs`: the request's key on the engine). Returns a u32 token id (caller can append directly).
+pub fn sampleFromProbs(probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !u32 {
+    const sampled = try sampleFromProbsLazy(probs, sampling, s);
     defer _ = mlx.mlx_array_free(sampled);
-    try mlx.check(mlx.mlx_random_categorical(&sampled, log_probs, -1, null_key, s));
     try mlx.check(mlx.mlx_array_eval(sampled));
     var v: i32 = 0;
     try mlx.check(mlx.mlx_array_item_int32(&v, sampled));
@@ -375,7 +357,7 @@ pub fn pldOneHotRow(index: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array 
 
     const target_val: i32 = @intCast(index);
     const tgt_shape = [_]c_int{1};
-    const target_idx = mlx.mlx_array_new_data(&target_val, &tgt_shape, 1, .int32);
+    const target_idx = try mlx.newData(&target_val, &tgt_shape, .int32);
     defer _ = mlx.mlx_array_free(target_idx);
 
     var mask_bool = mlx.mlx_array_new();
@@ -388,6 +370,7 @@ pub fn pldOneHotRow(index: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array 
 
     const out_shape = [_]c_int{ 1, vocab };
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, mask_f32, &out_shape, 2, s));
     return out;
 }
@@ -403,9 +386,9 @@ pub fn selectorQRow(sp: *const dflash_mod.SelectedPath, step: usize, m: u32, voc
     const z_shape = [_]c_int{ 1, vocab };
     try mlx.check(mlx.mlx_zeros(&zeros, &z_shape, 2, .float32, s));
     const row_shape = [_]c_int{ 1, @intCast(kk) };
-    const ids_arr = mlx.mlx_array_new_data(sp.cand_ids.ptr + step * kk, &row_shape, 2, .int32);
+    const ids_arr = try mlx.newData(sp.cand_ids.ptr + step * kk, &row_shape, .int32);
     defer _ = mlx.mlx_array_free(ids_arr);
-    const vals_arr = mlx.mlx_array_new_data(sp.q.?.ptr + step * kk, &row_shape, 2, .float32);
+    const vals_arr = try mlx.newData(sp.q.?.ptr + step * kk, &row_shape, .float32);
     defer _ = mlx.mlx_array_free(vals_arr);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -472,20 +455,8 @@ pub fn argmaxStepProposal(amax: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) 
     return .{ .id = id, .q = try lazyOneHotRow(id, vocab, s) };
 }
 
-/// A depth of a chain that carries densities, off the rerank shortlist: a
-/// sampling depth draws from it (`shortlistProposal`), an argmax depth (the
-/// greedy tail) takes the token a greedy chain drafts.
-pub fn shortlistStepProposal(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !StepProposal {
-    if (!isGreedyTemperature(sampling.temperature)) return shortlistProposal(sl, sampling, s);
-    return argmaxStepProposal(try mtp_mod.shortlistArgmax(s, sl), sl.rows, s);
-}
-
-/// `shortlistStepProposal` off the draft head's full `[1, 1, V]` logits.
+/// `shortlistProposal` off the draft head's full `[1, 1, V]` logits.
 pub fn logitsStepProposal(logits: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !StepProposal {
-    if (isGreedyTemperature(sampling.temperature)) {
-        const shape = mlx.getShape(logits);
-        return argmaxStepProposal(sampleTokenLazy(logits, sampling, s), shape[shape.len - 1], s);
-    }
     const q = try probsAtLastPos(logits, sampling, s);
     errdefer _ = mlx.mlx_array_free(q);
     return .{ .id = try sampleFromProbsLazy(q, sampling, s), .q = q };
@@ -494,12 +465,13 @@ pub fn logitsStepProposal(logits: mlx.mlx_array, sampling: SamplingParams, s: ml
 /// `shortlistProposal` for K rows at once: ONE filtered block over the
 /// stacked `[K, 32]` logits and ONE categorical (the kernels are launch-bound,
 /// so rows are nearly free and a per-row loop is not). Requires one shared
-/// sampler (`sampleRowsHomogeneous`) and no seeded row: one categorical
-/// cannot carry a per-row key.
+/// sampler (`sampleRowsHomogeneous`) and no seeded row; row j draws under
+/// `draws[j]` (`drawRowsEach`).
 pub fn shortlistProposalRows(
     shortlists: []const mtp_mod.Shortlist,
     rows: []const usize,
     sampling: SamplingParams,
+    draws: []const SamplingParams,
     s: mlx.mlx_stream,
 ) !struct {
     ids: [32]mlx.mlx_array,
@@ -535,15 +507,13 @@ pub fn shortlistProposalRows(
     defer _ = mlx.mlx_array_free(q_block);
 
     // ONE categorical over the block -> [K] shortlist indices.
-    var picks = mlx.mlx_array_new();
+    var picks: mlx.mlx_array = .{ .ctx = null };
     defer _ = mlx.mlx_array_free(picks);
     {
         var logq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logq);
         try mlx.check(mlx.mlx_log(&logq, q_block, s));
-        const null_key = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(null_key);
-        try mlx.check(mlx.mlx_random_categorical(&picks, logq, -1, null_key, s));
+        picks = try drawRowsEach(logq, draws, s);
     }
 
     var ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
@@ -571,6 +541,50 @@ pub fn shortlistProposalRows(
         qs[j] = try scatterShortlistQ(shortlists[row], q_row, s);
     }
     return .{ .ids = ids, .qs = qs };
+}
+
+/// A draft off the rerank shortlist on the engine (`engineDraws`): the shortlist's logits at their own vocab ids, -inf
+/// elsewhere, so each id takes the noise the target's draw at the same position gives it; an argmax depth takes the
+/// shortlist's argmax.
+pub fn shortlistDraw(sl: mtp_mod.Shortlist, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (isGreedyTemperature(sampling.temperature)) return mtp_mod.shortlistArgmax(s, sl);
+    const n = mlx.getShape(sl.exact)[mlx.getShape(sl.exact).len - 1];
+    var row = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row);
+    {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, sl.exact, &[_]c_int{ 1, n }, 2, s));
+        try mlx.check(mlx.mlx_astype(&row, flat, .float32, s));
+    }
+    var cand_row = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_row);
+    try mlx.check(mlx.mlx_reshape(&cand_row, sl.cands, &[_]c_int{ 1, n }, 2, s));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
+    var floor = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(floor);
+    try mlx.check(mlx.mlx_full(&floor, &[_]c_int{ 1, sl.rows }, 2, neg_inf, .float32, s));
+    var dense = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dense);
+    try mlx.check(mlx.mlx_put_along_axis(&dense, floor, cand_row, row, 1, s));
+    const drawn = try engineDraws(dense, sampling, s);
+    defer _ = mlx.mlx_array_free(drawn);
+    var id = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(id);
+    try mlx.check(mlx.mlx_astype(&id, drawn, .int32, s));
+    return id;
+}
+
+/// The serial step's draws of a verify block's first `1 + m` rows (`[1, >= 1+m, V]` logits, shifted as the serial step
+/// shifts them): row j under the key of the position `sampling.draw + j`, as a lazy `[1+m]`.
+pub fn verifyDraws(logits: mlx.mlx_array, m: u32, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    if (sampling.suppress_mask) |mask| try applySuppressMask(&masked, logits, mask, s);
+    const rows2d = try spec_types.verifyRows2d(if (sampling.suppress_mask != null) masked else logits, m, s);
+    defer _ = mlx.mlx_array_free(rows2d);
+    return engineDraws(rows2d, sampling, s);
 }
 
 /// One row's `[1, 32]` shortlist density as the dense `[1, V]` q the verify
@@ -617,18 +631,18 @@ fn lazyOneHotRow(id: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_ar
 /// renormalized. Used on stochastic-verify reject so the corrected token
 /// preserves the target distribution (per Leviathan et al. speculative
 /// decoding paper).
-pub fn sampleResidual(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, s: mlx.mlx_stream) !u32 {
+pub fn sampleResidual(target_probs: mlx.mlx_array, draft_probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !u32 {
     var diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(diff);
     try mlx.check(mlx.mlx_subtract(&diff, target_probs, draft_probs, s));
 
-    const zero = mlx.mlx_array_new_float(0.0);
+    const zero = try mlx.newFloat(0.0);
     defer _ = mlx.mlx_array_free(zero);
     var residual = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(residual);
     try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
 
-    return sampleFromProbs(residual, s);
+    return sampleFromProbs(residual, sampling, s);
 }
 
 /// Lazy categorical sample from an already-filtered probability row
@@ -639,46 +653,143 @@ pub fn sampleFromProbsLazy(probs: mlx.mlx_array, sampling: SamplingParams, s: ml
     var logp = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(logp);
     try mlx.check(mlx.mlx_log(&logp, probs, s));
+    return drawRowsLogProbs(logp, sampling, s);
+}
+
+/// One categorical draw per row of `logp2d` (`[rows, vocab]` log-probabilities, -inf where a token is out) under the
+/// draw index `sampling.draw`. On the engine's stream row j takes the key of that index under the request's root
+/// salted by j, in one kernel: MLX is asked for nothing, and the rows of one verify block never share a key. On MLX's
+/// stream every row takes `seedKey`, as before.
+pub fn drawRowsLogProbs(logp2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    if (host.own) {
+        const root = sampling.draw_root orelse {
+            _ = mlx.engine.refuse("mtp draw", "a draw on the engine needs the request's draw root for its key");
+            return error.EngineDrawNeedsRoot;
+        };
+        const n: usize = @intCast(mlx.getShape(logp2d)[0]);
+        var keys: [sampler_draw.max_rows][2]u32 = undefined;
+        if (n > keys.len) return error.SamplerDrawUnsupported;
+        for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root ^ (@as(u64, j) *% row_salt), sampling.draw);
+        return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, keys[0..n], s);
+    }
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
-    const key = seedKey(sampling);
+    const key = try seedKey(sampling);
     defer _ = mlx.mlx_array_free(key);
-    try mlx.check(mlx.mlx_random_categorical(&sampled, logp, -1, key, s));
+    try mlx.check(mlx.mlx_random_categorical(&sampled, logp2d, -1, key, s));
     return sampled;
+}
+
+const row_salt: u64 = 0xD1B5_4A32_D192_ED03;
+
+/// What decides a sample's structure, from the logits to the token (docs/bill_redesign.md, D24): the root of its
+/// execution on a load that plans its samples. The temperature's value, top-k, top-p, min-p and the seed are not in it:
+/// the engine's draw takes them as arguments (`engineDraws`) and its keys come from the host.
+pub const Mix = struct {
+    entry: Entry,
+    /// A verdict's rows; 1 for every other entry.
+    rows: u8 = 1,
+    suppress: bool = false,
+    greedy: bool = false,
+    /// The repeat penalty, and the presence and frequency penalties, which apply as one sum (`seen_penalty.apply`).
+    repeat: bool = false,
+    additive: bool = false,
+    /// The grammar's mask: one row's (`step`), or each verify row's (`verdict`).
+    grammar: bool = false,
+
+    /// `step`: a lazy draw (`sampleStep`); `sync`: the serial draw that reads its token back (`sampleToken`); `verdict`:
+    /// a verify block's draws judged against its drafts.
+    pub const Entry = enum(u8) { step, sync, verdict };
+
+    pub fn penalties(m: *Mix, pen: seen_penalty.Penalties) void {
+        m.repeat = seen_penalty.repeatOn(pen.repeat);
+        m.additive = pen.presence != 0.0 or pen.frequency != 0.0;
+    }
+};
+
+/// A lazy draw: the grammar's mask, the penalties over `generated`, then `sampleTokenLazy`.
+pub const Step = struct {
+    logits: mlx.mlx_array,
+    sampling: SamplingParams,
+    generated: []const u32 = &.{},
+    grammar: ?[]const bool = null,
+
+    pub fn mix(st: Step) Mix {
+        var m: Mix = .{ .entry = .step, .suppress = st.sampling.suppress_mask != null, .greedy = isGreedyTemperature(st.sampling.temperature), .grammar = st.grammar != null };
+        if (penaltyActive(st.sampling) and st.generated.len > 0) m.penalties(penaltiesOf(st.sampling));
+        return m;
+    }
+};
+
+/// `st`'s token, lazy: `[1]` or `[1, 1]`.
+pub fn sampleStep(allocator: std.mem.Allocator, st: Step, s: mlx.mlx_stream) !mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var masked: mlx.mlx_array = .{ .ctx = null };
+    defer if (masked.ctx != null) {
+        _ = mlx.mlx_array_free(masked);
+    };
+    var logits = st.logits;
+    if (st.grammar) |g| {
+        masked = mlx.mlx_array_new();
+        try applyGrammarMask(allocator, &masked, logits, g, s);
+        logits = masked;
+    }
+    return penalizedSampleLazy(allocator, logits, st.sampling, st.generated, s);
+}
+
+/// The mix of `sampleToken` over these arguments.
+pub fn syncMix(sampling: SamplingParams, generated_ids: ?[]const u32) Mix {
+    var m: Mix = .{ .entry = .sync, .suppress = sampling.suppress_mask != null, .greedy = isGreedyTemperature(sampling.temperature) };
+    if (penaltyActive(sampling)) if (generated_ids) |ids| if (ids.len > 0) m.penalties(penaltiesOf(sampling));
+    return m;
+}
+
+/// A drawn token read back (`[1]` or `[1, 1]`, evaluated): a readback that steers no shape (`mlx.hostResult`).
+fn tokenOf(drawn: mlx.mlx_array, vocab: c_int) !u32 {
+    return (try mlx.hostResult(u32, drawn, @intCast(vocab)))[0];
 }
 
 /// `sampleTokenLazy` under the request's penalties over `generated_ids`.
 pub fn penalizedSampleLazy(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     if (penaltyActive(sampling) and generated_ids.len > 0) {
         var penalized = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(penalized);
         try applyPenaltiesWithAllocator(allocator, &penalized, logits, generated_ids, penaltiesOf(sampling), s);
-        return sampleTokenLazy(penalized, sampling, s);
+        return try sampleTokenLazy(penalized, sampling, s);
     }
-    return sampleTokenLazy(logits, sampling, s);
+    return try sampleTokenLazy(logits, sampling, s);
 }
 
-/// Prefill's first token under the think penalty when the prompt leaves the span open.
-pub fn firstTokenSample(xfm: *Trunk, logits: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
-    const tp = sampling.think_penalty;
-    if (!tp.active()) return firstTokenLazy(logits, sampling, s);
-    if (!tp.hasBias() and (xfm.think_marker_mask == null or tp.phase != .inside)) return firstTokenLazy(logits, sampling, s);
-    var shifted = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(shifted);
-    try think_penalty.shiftScoped(&shifted, logits, xfm.think_marker_mask, tp, null, s);
-    return firstTokenLazy(shifted, sampling, s);
-}
-
-/// Prefill's first token: a forced call's when it owns token 0, else a sample.
-fn firstTokenLazy(logits: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) mlx.mlx_array {
-    if (sampling.call_force) |cf| switch (cf.decide(&.{})) {
-        .force => |id| return tokenArray(id),
-        .sample, .choose => {},
+/// The token a forced call owns at position 0, if it does.
+pub fn firstForced(sampling: SamplingParams) ?u32 {
+    const cf = sampling.call_force orelse return null;
+    return switch (cf.decide(&.{})) {
+        .force => |id| id,
+        .sample, .choose => null,
     };
-    return sampleTokenLazy(logits, sampling, s);
 }
 
-pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) mlx.mlx_array {
+/// Prefill's first draw: no penalty over ids yet.
+pub fn firstStep(_: *const Trunk, logits: mlx.mlx_array, sampling: SamplingParams) Step {
+    return .{ .logits = logits, .sampling = sampling };
+}
+
+pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const in_sh = mlx.getShape(logits_in);
+    if (in_sh.len == 3 and in_sh[1] == 1 and in_sh[2] == 1 and mlx.mlx_array_dtype(logits_in) == .uint32) {
+        var result = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(result);
+        const sq = [_]c_int{ 1, 1 };
+        try mlx.check(mlx.mlx_reshape(&result, logits_in, &sq, 2, s));
+        return result;
+    }
     // Reserved-token suppression first, so every path below (greedy fast
     // path included — the collapse drew `<|fim_hole|>` at temp 0) sees the
     // masked row. Lazy like everything else here. The handle starts null-ctx
@@ -691,7 +802,8 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     };
     const logits = if (sampling.suppress_mask) |m| blk: {
         suppressed = mlx.mlx_array_new();
-        applySuppressMask(&suppressed, logits_in, m, s) catch break :blk logits_in;
+        // A mask that could not be applied fails the draw: the unmasked row would hand out a reserved id.
+        try applySuppressMask(&suppressed, logits_in, m, s);
         break :blk suppressed;
     } else logits_in;
 
@@ -705,61 +817,74 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     // argmax-on-2D combo cuts ~one FFI call per decode step.
     if (seq_len == 1 and isGreedyTemperature(sampling.temperature)) {
         var result = mlx.mlx_array_new();
-        _ = mlx.mlx_argmax_axis(&result, logits, -1, false, s);
+        errdefer _ = mlx.mlx_array_free(result);
+        try mlx.check(mlx.mlx_argmax_axis(&result, logits, -1, false, s));
         return result;
     }
 
     // Extract last position: [1, seq_len, vocab] -> [1, vocab]
     // `current` is the single owned intermediate — freed before each reassignment.
     var current = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(current);
 
     if (seq_len == 1) {
         const sq_shape = [_]c_int{ 1, shape[2] };
-        _ = mlx.mlx_reshape(&current, logits, &sq_shape, 2, s);
+        try mlx.check(mlx.mlx_reshape(&current, logits, &sq_shape, 2, s));
     } else {
         const start = [_]c_int{ 0, seq_len - 1, 0 };
         const stop = [_]c_int{ 1, seq_len, shape[2] };
         const strides = [_]c_int{ 1, 1, 1 };
         var sliced = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sliced);
-        _ = mlx.mlx_slice(&sliced, logits, &start, 3, &stop, 3, &strides, 3, s);
+        try mlx.check(mlx.mlx_slice(&sliced, logits, &start, 3, &stop, 3, &strides, 3, s));
 
         const sq_shape = [_]c_int{ 1, shape[2] };
-        _ = mlx.mlx_reshape(&current, sliced, &sq_shape, 2, s);
+        try mlx.check(mlx.mlx_reshape(&current, sliced, &sq_shape, 2, s));
     }
 
     // Greedy: argmax (no temperature)
     if (isGreedyTemperature(sampling.temperature)) {
         var result = mlx.mlx_array_new();
-        _ = mlx.mlx_argmax_axis(&result, current, -1, false, s);
+        errdefer _ = mlx.mlx_array_free(result);
+        try mlx.check(mlx.mlx_argmax_axis(&result, current, -1, false, s));
         _ = mlx.mlx_array_free(current);
+        current = .{ .ctx = null };
         return result;
+    }
+
+    if (host.own) {
+        const drawn = engineDraws(current, sampling, s);
+        _ = mlx.mlx_array_free(current);
+        current = .{};
+        return drawn;
     }
 
     // Scale by 1/temperature
     if (sampling.temperature != 1.0) {
-        const temp_arr = mlx.mlx_array_new_float(sampling.temperature);
+        const temp_arr = try mlx.newFloat(sampling.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         var next = mlx.mlx_array_new();
-        _ = mlx.mlx_divide(&next, current, temp_arr, s);
+        errdefer _ = mlx.mlx_array_free(next);
+        try mlx.check(mlx.mlx_divide(&next, current, temp_arr, s));
         _ = mlx.mlx_array_free(current);
         current = next;
     }
 
-    // Apply top-k and top-p in one pass (lazy)
-    if (sampling.top_k > 0 or sampling.top_p < 1.0) {
+    // Top-k and top-p in one pass, then min-p (lazy)
+    if (filters(sampling)) {
         var next = mlx.mlx_array_new();
-        filterTopKTopP(&next, current, sampling.top_p, sampling.top_k, s) catch {};
+        errdefer _ = mlx.mlx_array_free(next);
+        try filterRows(&next, current, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = next;
     }
 
     // Sample from categorical distribution (lazy — no eval!)
     var sampled = mlx.mlx_array_new();
-    const key = seedKey(sampling);
-    defer _ = mlx.mlx_array_free(key);
-    _ = mlx.mlx_random_categorical(&sampled, current, -1, key, s);
+    errdefer _ = mlx.mlx_array_free(sampled);
+    try categorical(&sampled, current, sampling, s);
     _ = mlx.mlx_array_free(current);
+    current = .{ .ctx = null };
 
     return sampled; // Shape [1], lazy
 }
@@ -794,7 +919,7 @@ pub fn sampleRows(out: []i32, row_logits: []const mlx.mlx_array, params: []Sampl
 pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
     const p0 = params[0];
     for (params[1..]) |p| {
-        if (p.temperature != p0.temperature or p.top_k != p0.top_k or p.top_p != p0.top_p) return false;
+        if (p.temperature != p0.temperature or p.top_k != p0.top_k or p.top_p != p0.top_p or p.min_p != p0.min_p) return false;
         const m0 = p0.suppress_mask;
         const m1 = p.suppress_mask;
         if (m0 == null and m1 == null) continue;
@@ -804,7 +929,7 @@ pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
     return true;
 }
 
-fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
+pub fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
     for (params) |p| {
         if (!isGreedyTemperature(p.temperature)) return false;
     }
@@ -814,6 +939,7 @@ fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
 fn concatLogitRows(rows: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     if (rows.len == 1) {
         var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_set(&out, rows[0]));
         return out;
     }
@@ -861,10 +987,12 @@ fn sampleRowsLazyConcat(row_logits: []const mlx.mlx_array, params: []const Sampl
     }
     const one = [_]c_int{1};
     for (row_logits, params) |logits, p| {
-        const raw = sampleTokenLazy(logits, p, s);
+        const raw = try sampleTokenLazy(logits, p, s);
         defer _ = mlx.mlx_array_free(raw);
-        parts[n_parts] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&parts[n_parts], raw, &one, 1, s));
+        var reshaped = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(reshaped);
+        try mlx.check(mlx.mlx_reshape(&reshaped, raw, &one, 1, s));
+        parts[n_parts] = reshaped;
         n_parts += 1;
     }
     return concatLogitRows(parts[0..n_parts], s);
@@ -877,9 +1005,10 @@ pub fn sampleRowsAnySeed(params: []const SamplingParams) bool {
     return false;
 }
 
-fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const n: c_int = @intCast(row_logits.len);
-    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or sampleRowsAnySeed(params)) {
+    const past_engine_draw = mlx.engine.isStream(s) and row_logits.len > sampler_draw.max_rows;
+    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or sampleRowsAnySeed(params) or past_engine_draw) {
         return sampleRowsLazyConcat(row_logits, params, s);
     }
     const stacked = try concatLogitRows(row_logits, s);
@@ -891,21 +1020,13 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
     };
     const p0 = params[0];
 
-    var suppressed: mlx.mlx_array = .{ .ctx = null };
-    defer if (suppressed.ctx != null) {
-        _ = mlx.mlx_array_free(suppressed);
-    };
     if (p0.suppress_mask) |m| {
-        suppressed = mlx.mlx_array_new();
-        applySuppressMask(&suppressed, current, m, s) catch {
-            _ = mlx.mlx_array_free(suppressed);
-            suppressed = .{ .ctx = null };
-        };
-        if (suppressed.ctx != null) {
-            _ = mlx.mlx_array_free(current);
-            current = suppressed;
-            suppressed = .{ .ctx = null };
-        }
+        var suppressed = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(suppressed);
+        // A mask that could not be applied fails the draw: the unmasked rows would hand out a reserved id.
+        try applySuppressMask(&suppressed, current, m, s);
+        _ = mlx.mlx_array_free(current);
+        current = suppressed;
     }
 
     if (sampleRowsAllGreedy(params)) {
@@ -916,30 +1037,31 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
         owned = false;
         return result;
     }
+    if (mlx.engine.isStream(s)) {
+        const drawn = try engineDrawsJoined(current, params, s);
+        _ = mlx.mlx_array_free(current);
+        owned = false;
+        return drawn;
+    }
 
     if (p0.temperature != 1.0) {
-        const temp_arr = mlx.mlx_array_new_float(p0.temperature);
+        const temp_arr = try mlx.newFloat(p0.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         var next = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_divide(&next, current, temp_arr, s)) catch |err| {
-            _ = mlx.mlx_array_free(next);
-            return err;
-        };
+        errdefer _ = mlx.mlx_array_free(next);
+        try mlx.check(mlx.mlx_divide(&next, current, temp_arr, s));
         _ = mlx.mlx_array_free(current);
         current = next;
     }
-    if (p0.top_k > 0 or p0.top_p < 1.0) {
+    if (filters(p0)) {
         var next = mlx.mlx_array_new();
-        filterTopKTopP(&next, current, p0.top_p, p0.top_k, s) catch {
-            _ = mlx.mlx_array_free(next);
-            next = current;
-            current = mlx.mlx_array_new();
-        };
-        if (current.ctx != null) _ = mlx.mlx_array_free(current);
+        errdefer _ = mlx.mlx_array_free(next);
+        try filterRows(&next, current, p0, s);
+        _ = mlx.mlx_array_free(current);
         current = next;
     }
 
-    const key = seedKey(p0);
+    const key = try seedKey(p0);
     defer _ = mlx.mlx_array_free(key);
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
@@ -949,28 +1071,84 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
     return sampled;
 }
 
+/// One draw from the filtered logits `row` on MLX, under `seedKey`.
+fn categorical(res: *mlx.mlx_array, row: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !void {
+    const key = try seedKey(sampling);
+    defer _ = mlx.mlx_array_free(key);
+    return mlx.check(mlx.mlx_random_categorical(res, row, -1, key, s));
+}
+
+/// The engine's sampled draws of `rows2d` (`[rows, vocab]`, masked and penalized, before temperature): row j under the
+/// key of the position `sampling.draw + j`, in one kernel (`sampler_draw`). A serial step and a DSpark row both draw
+/// here, so one position gives one token whichever of them draws it. A request with no root for its keys is refused.
+pub fn engineDraws(rows2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const root = sampling.draw_root orelse {
+        _ = mlx.engine.refuse("sampler draw", "a draw on the engine needs the request's draw root for its key");
+        return error.EngineDrawNeedsRoot;
+    };
+    const n: usize = @intCast(mlx.getShape(rows2d)[0]);
+    var keys: [sampler_draw.max_rows][2]u32 = undefined;
+    if (n > keys.len) return error.SamplerDrawUnsupported;
+    for (keys[0..n], 0..) |*k, j| k.* = random.drawKey(root, sampling.draw +% j);
+    return sampler_draw.rows(rows2d, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, keys[0..n], s);
+}
+
+/// The engine's draws of joined rows `rows2d` (`[rows, vocab]`, masked, before temperature), one request a row under
+/// one sampler: row j under its own request's key at its own draw index, as its one-row step draws (`engineDraws`).
+fn engineDrawsJoined(rows2d: mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    var keys: [sampler_draw.max_rows][2]u32 = undefined;
+    const p0 = params[0];
+    return sampler_draw.rows(rows2d, p0.temperature, p0.top_p, p0.top_k, p0.min_p, try rowKeys(params, &keys), s);
+}
+
+/// Row j's key: its own request's root at its own draw index, as its one-row draw takes it.
+fn rowKeys(params: []const SamplingParams, keys: *[sampler_draw.max_rows][2]u32) ![]const [2]u32 {
+    if (params.len > keys.len) return error.SamplerDrawUnsupported;
+    for (params, keys[0..params.len]) |p, *k| {
+        const root = p.draw_root orelse {
+            _ = mlx.engine.refuse("sampler draw", "a draw on the engine needs the request's draw root for its key");
+            return error.EngineDrawNeedsRoot;
+        };
+        k.* = random.drawKey(root, p.draw);
+    }
+    return keys[0..params.len];
+}
+
+/// One categorical draw per row of `logp2d` (`[rows, vocab]` log-probabilities), row j under `draws[j]`: on the
+/// engine's stream its request's key (`rowKeys`), on MLX's under `seedKey` of the first, whose rows share no seed.
+fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (mlx.engine.isStream(s)) {
+        var keys: [sampler_draw.max_rows][2]u32 = undefined;
+        return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+    }
+    var sampled = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sampled);
+    const key = try seedKey(draws[0]);
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_categorical(&sampled, logp2d, -1, key, s));
+    return sampled;
+}
+
 /// PRNG key for one draw: `seed` mixed with the draw index, so a seeded
 /// request replays byte-for-byte and consecutive draws never share a key.
 /// Null-ctx (MLX global RNG) when the request set no seed.
-pub fn seedKey(sampling: SamplingParams) mlx.mlx_array {
+pub fn seedKey(sampling: SamplingParams) !mlx.mlx_array {
     const seed = sampling.seed orelse return mlx.mlx_array_new();
     var key = mlx.mlx_array_new();
-    _ = mlx.mlx_random_key(&key, seed +% sampling.draw *% 0x9E3779B97F4A7C15);
+    errdefer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, seed +% sampling.draw *% 0x9E3779B97F4A7C15));
     return key;
 }
 
 pub const SampleResult = struct {
     token_id: u32,
-    logprob_result: ?LogprobResult = null,
 };
-
-/// A host-decided think penalty for one sample: lower the `mask` ids by `lambda`.
-pub const MarkerShift = struct { mask: ?mlx.mlx_array, state: ThinkPenalty };
 
 /// Sample a token from the last position's logits.
 /// temperature < 0.01 (`isGreedyTemperature`): greedy argmax. Otherwise: scale logits, apply top_p, and sample.
-/// If logprobs_n > 0, also computes logprobs for the sampled token and top N alternatives.
-pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, logprobs_n: u32, marker_shift: ?MarkerShift, s: mlx.mlx_stream) !SampleResult {
+pub fn sampleToken(logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, s: mlx.mlx_stream) !SampleResult {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const shape = mlx.getShape(logits);
     const seq_len = shape[1];
 
@@ -997,9 +1175,7 @@ pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling
     var current = last_logits;
 
     // Reserved-token suppression — before any other transform, so the greedy
-    // arm below can't draw a suppressed id. `logprobs_logits` stays
-    // `last_logits`: the reported distribution is the MODEL's, so under
-    // suppression rank 1 may legitimately differ from the chosen token.
+    // arm below can't draw a suppressed id.
     var suppressed = mlx.mlx_array_new();
     var suppressed_owned = false;
     defer if (suppressed_owned) {
@@ -1009,13 +1185,6 @@ pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling
         try applySuppressMask(&suppressed, current, m, s);
         current = suppressed;
         suppressed_owned = true;
-    }
-
-    var marked = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(marked);
-    if (marker_shift) |m| {
-        try think_penalty.shiftScoped(&marked, current, m.mask, m.state, null, s);
-        current = marked;
     }
 
     // Apply repeat penalty to already-generated tokens
@@ -1037,12 +1206,7 @@ pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling
 
     // Greedy if temperature is ~0
     if (isGreedyTemperature(sampling.temperature)) {
-        const token_id = try argmax(current, s);
-        var logprob_result: ?LogprobResult = null;
-        if (logprobs_n > 0) {
-            logprob_result = try computeLogprobs(allocator, last_logits, token_id, logprobs_n, s);
-        }
-        return .{ .token_id = token_id, .logprob_result = logprob_result };
+        return .{ .token_id = try argmax(current, shape[2], s) };
     }
 
     // Scale logits by 1/temperature
@@ -1052,197 +1216,48 @@ pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling
         _ = mlx.mlx_array_free(scaled);
     };
 
-    if (sampling.temperature != 1.0) {
-        const temp_arr = mlx.mlx_array_new_float(sampling.temperature);
+    // The engine's draw takes the temperature and the filters itself (`engineDraws`).
+    if (!host.own and sampling.temperature != 1.0) {
+        const temp_arr = try mlx.newFloat(sampling.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         try mlx.check(mlx.mlx_divide(&scaled, current, temp_arr, s));
         current = scaled;
         scaled_owned = true;
     }
 
-    // Logprobs report the MODEL's distribution, so they read the position's raw
-    // logits — not `current`, which by here carries the client's temperature
-    // (and any penalty) and would make the same token's logprob move with a
-    // sampling knob.
-    const logprobs_logits = last_logits;
-
-    // Apply top-k and top-p in one pass
+    // Top-k and top-p in one pass, then min-p
     var filtered = mlx.mlx_array_new();
     var filtered_owned = false;
     defer if (filtered_owned) {
         _ = mlx.mlx_array_free(filtered);
     };
 
-    if (sampling.top_k > 0 or sampling.top_p < 1.0) {
-        try filterTopKTopP(&filtered, current, sampling.top_p, sampling.top_k, s);
+    if (!host.own and filters(sampling)) {
+        try filterRows(&filtered, current, sampling, s);
         current = filtered;
         filtered_owned = true;
     }
 
     // Sample from categorical distribution
-    var sampled = mlx.mlx_array_new();
+    const sampled = if (host.own) try engineDraws(current, sampling, s) else blk: {
+        var drawn = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(drawn);
+        try categorical(&drawn, current, sampling, s);
+        break :blk drawn;
+    };
     defer _ = mlx.mlx_array_free(sampled);
-
-    const key = seedKey(sampling);
-    defer _ = mlx.mlx_array_free(key);
-    try mlx.check(mlx.mlx_random_categorical(&sampled, current, -1, key, s));
 
     // Eval and extract
     try mlx.check(mlx.mlx_array_eval(sampled));
-    var val: i32 = 0;
-    try mlx.check(mlx.mlx_array_item_int32(&val, sampled));
-
-    const token_id: u32 = @intCast(val);
-
-    // Compute logprobs after sampling (we now know the token_id)
-    var logprob_result: ?LogprobResult = null;
-    if (logprobs_n > 0) {
-        logprob_result = try computeLogprobs(allocator, logprobs_logits, token_id, logprobs_n, s);
-    }
-
-    return .{ .token_id = token_id, .logprob_result = logprob_result };
-}
-
-/// Logprobs for the FIRST generated token, taken from the prefill's
-/// final-position logits — the one distribution the decode loop never sees.
-/// `chosen` is the id the lazy sampler actually drew, so the reported
-/// `token_logprob` belongs to the token that was really emitted (re-sampling
-/// here would disagree with it at any temperature above 0).
-pub fn firstTokenLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: u32, logprobs_n: u32, s: mlx.mlx_stream) !?LogprobResult {
-    if (logprobs_n == 0) return null;
-    const shape = mlx.getShape(logits);
-    if (shape.len != 3) return null;
-    var last = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(last);
-    const sq_shape = [_]c_int{ 1, shape[2] };
-    if (shape[1] == 1) {
-        try mlx.check(mlx.mlx_reshape(&last, logits, &sq_shape, 2, s));
-    } else {
-        const start = [_]c_int{ 0, shape[1] - 1, 0 };
-        const stop = [_]c_int{ 1, shape[1], shape[2] };
-        const strides = [_]c_int{ 1, 1, 1 };
-        var sliced = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sliced);
-        try mlx.check(mlx.mlx_slice(&sliced, logits, &start, 3, &stop, 3, &strides, 3, s));
-        try mlx.check(mlx.mlx_reshape(&last, sliced, &sq_shape, 2, s));
-    }
-    return try computeLogprobs(allocator, last, chosen, logprobs_n, s);
-}
-
-/// Compute log-probabilities from logits. Returns the logprob of the chosen token
-/// and the top N alternatives with their token IDs and logprobs.
-///
-/// `logits` are the MODEL's logits for the position — before temperature,
-/// penalties and top-k/top-p — so the reported distribution is the model's, as
-/// OpenAI's is. Reading them after temperature made every value move with a
-/// knob the client set (and at temp 0 the distribution SATURATES, so most
-/// entries report exactly 0.0).
-///
-/// Ids travel WITH their values through `mlx_argpartition_axis` + a gather.
-/// Recovering them afterwards by scanning the vocab for float equality — what
-/// this did — is ambiguous the moment two logits tie, which under the
-/// saturation above is everywhere: rank 1 was measured to be the chosen token
-/// in 0 of 5 positions on a trivial greedy prompt.
-pub fn computeLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen_token: u32, top_n: u32, s: mlx.mlx_stream) !LogprobResult {
-    // log_softmax in f32: `log(softmax(x))` in bf16 lands on bf16's grid (0.125 apart
-    // between -16 and -32), and f16 underflows to -inf.
-    var logits32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(logits32);
-    try mlx.check(mlx.mlx_astype(&logits32, logits, .float32, s));
-    var lse = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lse);
-    try mlx.check(mlx.mlx_logsumexp_axis(&lse, logits32, -1, true, s));
-    var log_probs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(log_probs);
-    try mlx.check(mlx.mlx_subtract(&log_probs, logits32, lse, s));
-
-    const lp_shape = mlx.getShape(log_probs);
-    const rank = lp_shape.len;
-    const vocab_size: usize = @intCast(lp_shape[rank - 1]);
-    const k: usize = @min(@as(usize, @min(top_n, 20)), vocab_size);
-
-    // Top-k INDICES, carried alongside their values. Negating turns "k largest"
-    // into the "k smallest" that argpartition puts in the leading slots.
-    var neg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg);
-    try mlx.check(mlx.mlx_negative(&neg, log_probs, s));
-
-    var part_idx = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part_idx);
-    try mlx.check(mlx.mlx_argpartition_axis(&part_idx, neg, @intCast(if (k == 0) 0 else k - 1), -1, s));
-
-    var start_buf: [8]c_int = @splat(0);
-    var stop_buf: [8]c_int = @splat(1);
-    var stride_buf: [8]c_int = @splat(1);
-    for (0..rank) |i| stop_buf[i] = lp_shape[i];
-    stop_buf[rank - 1] = @intCast(k);
-
-    var idx_k = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(idx_k);
-    try mlx.check(mlx.mlx_slice(&idx_k, part_idx, &start_buf, rank, &stop_buf, rank, &stride_buf, rank, s));
-
-    var vals_raw = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vals_raw);
-    try mlx.check(mlx.mlx_take_axis(&vals_raw, log_probs, idx_k, @intCast(rank - 1), s));
-
-    var vals_k = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(vals_k);
-    try mlx.check(mlx.mlx_astype(&vals_k, vals_raw, .float32, s));
-
-    var ids_k = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ids_k);
-    try mlx.check(mlx.mlx_astype(&ids_k, idx_k, .int32, s));
-
-    try mlx.check(mlx.mlx_array_eval(log_probs));
-    try mlx.check(mlx.mlx_array_eval(vals_k));
-    try mlx.check(mlx.mlx_array_eval(ids_k));
-
-    // Read the logprob of the chosen token from the full array
-    const lp_data = mlx.mlx_array_data_float32(log_probs);
-    const chosen_logprob: f32 = if (lp_data) |ptr|
-        (if (chosen_token < vocab_size) ptr[chosen_token] else -100.0)
-    else
-        -100.0;
-
-    const val_ptr = mlx.mlx_array_data_float32(vals_k);
-    const id_ptr = mlx.mlx_array_data_int32(ids_k);
-
-    var top_logprobs = try allocator.alloc(TokenLogprob, k);
-    errdefer allocator.free(top_logprobs);
-    var filled: usize = 0;
-    if (val_ptr) |vp| {
-        if (id_ptr) |ip| {
-            for (0..k) |i| {
-                const tid = ip[i];
-                if (tid < 0 or @as(usize, @intCast(tid)) >= vocab_size) continue;
-                top_logprobs[filled] = .{ .token_id = @intCast(tid), .logprob = vp[i] };
-                filled += 1;
-            }
-        }
-    }
-    // argpartition leaves the winners UNORDERED; ties break on the lower id so
-    // the ranking is deterministic run to run.
-    std.mem.sort(TokenLogprob, top_logprobs[0..filled], {}, struct {
-        fn lt(_: void, a: TokenLogprob, b: TokenLogprob) bool {
-            if (a.logprob != b.logprob) return a.logprob > b.logprob;
-            return a.token_id < b.token_id;
-        }
-    }.lt);
-
-    if (filled < top_logprobs.len) {
-        top_logprobs = allocator.realloc(top_logprobs, filled) catch top_logprobs;
-    }
-
-    return .{
-        .token_logprob = chosen_logprob,
-        .top_logprobs = top_logprobs,
-    };
+    return .{ .token_id = try tokenOf(sampled, shape[2]) };
 }
 
 /// Apply a grammar token mask to logits. `mask[i]==true` keeps `logits[i]`,
 /// `false` replaces it with `-inf`. The mask is broadcast over leading dims so
 /// `logits` can be either `[1, vocab]` or `[1, 1, vocab]`.
 pub fn applyGrammarMask(allocator: std.mem.Allocator, res: *mlx.mlx_array, logits: mlx.mlx_array, mask: []const bool, s: mlx.mlx_stream) !void {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const shape = mlx.getShape(logits);
     const vocab_size: usize = @intCast(shape[shape.len - 1]);
     const logit_mask = try maskForLogitVocab(allocator, mask, vocab_size);
@@ -1250,10 +1265,10 @@ pub fn applyGrammarMask(allocator: std.mem.Allocator, res: *mlx.mlx_array, logit
 
     // Zig's `bool` is one byte and matches MLX's `.bool_` storage exactly.
     const arr_shape = [_]c_int{@intCast(vocab_size)};
-    const mask_arr = mlx.mlx_array_new_data(@ptrCast(logit_mask.slice.ptr), &arr_shape, 1, .bool_);
+    const mask_arr = try mlx.newData(@ptrCast(logit_mask.slice.ptr), &arr_shape, .bool_);
     defer _ = mlx.mlx_array_free(mask_arr);
 
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
 
     try mlx.check(mlx.mlx_where(res, mask_arr, logits, neg_inf, s));
@@ -1261,10 +1276,12 @@ pub fn applyGrammarMask(allocator: std.mem.Allocator, res: *mlx.mlx_array, logit
 
 /// `logits` `[1, rows, vocab]` with each row's forbidden tokens at -inf; `masks` is `rows * vocab` bools.
 pub fn applyRowMasks(res: *mlx.mlx_array, logits: mlx.mlx_array, masks: []const bool, rows: usize, vocab: usize, s: mlx.mlx_stream) !void {
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const shape = [_]c_int{ 1, @intCast(rows), @intCast(vocab) };
-    const mask_arr = mlx.mlx_array_new_data(@ptrCast(masks.ptr), &shape, 3, .bool_);
+    const mask_arr = try mlx.newData(@ptrCast(masks.ptr), &shape, .bool_);
     defer _ = mlx.mlx_array_free(mask_arr);
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(res, mask_arr, logits, neg_inf, s));
 }
@@ -1370,7 +1387,7 @@ fn topRanksDescending(
     var padded = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(padded);
     if (groups * chunk != v) {
-        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+        const neg_inf = try mlx.newFloat(-std.math.inf(f32));
         defer _ = mlx.mlx_array_free(neg_inf);
         var pad_val = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(pad_val);
@@ -1427,7 +1444,7 @@ fn topRanksDescending(
     try mlx.check(mlx.mlx_take_along_axis(&cand_2d, blk, gather_idx, @intCast(lead), s));
 
     // Column id of every candidate: chunk id * chunk + offset within the chunk.
-    const chunk_arr = mlx.mlx_array_new_int(@intCast(chunk));
+    const chunk_arr = try mlx.newInt(@intCast(chunk));
     defer _ = mlx.mlx_array_free(chunk_arr);
     var base = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(base);
@@ -1448,7 +1465,7 @@ fn topRanksDescending(
     try mlx.check(mlx.mlx_reshape(&cand_ids_flat, cand_ids_2d, &dims, lead + 1, s));
     // A padded tail column is -inf, so it only ranks when the row holds fewer
     // than `want` finite values; clamp so the scatter stays in range regardless.
-    const last_col = mlx.mlx_array_new_int(@intCast(v - 1));
+    const last_col = try mlx.newInt(@intCast(v - 1));
     defer _ = mlx.mlx_array_free(last_col);
     var cand_ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cand_ids);
@@ -1487,12 +1504,12 @@ fn keepByIndex(res: *mlx.mlx_array, logits: mlx.mlx_array, keep_idx: mlx.mlx_arr
     var zeros = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(zeros);
     try mlx.check(mlx.mlx_zeros(&zeros, shape.ptr, shape.len, .bool_, s));
-    const t = mlx.mlx_array_new_bool(true);
+    const t = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(t);
     var mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mask);
     try mlx.check(mlx.mlx_put_along_axis(&mask, zeros, keep_idx, t, -1, s));
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(res, mask, logits, neg_inf, s));
 }
@@ -1505,6 +1522,44 @@ fn keepByIndex(res: *mlx.mlx_array, logits: mlx.mlx_array, keep_idx: mlx.mlx_arr
 fn filterTopKTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
     if (top_p >= 1.0) return applyTopK(res, logits, top_k, s);
     return applyTopP(res, logits, top_p, top_k, s);
+}
+
+/// Whether a filter runs over the scaled logits: top-k, the nucleus or min-p.
+fn filters(p: SamplingParams) bool {
+    return p.top_k > 0 or p.top_p < 1.0 or p.min_p > 0;
+}
+
+/// The filters in llama.cpp's order over logits after temperature: top-k and the nucleus (`filterTopKTopP`), then
+/// min-p (`applyMinP`).
+fn filterRows(res: *mlx.mlx_array, logits: mlx.mlx_array, p: SamplingParams, s: mlx.mlx_stream) !void {
+    if (p.min_p <= 0) return filterTopKTopP(res, logits, p.top_p, p.top_k, s);
+    if (p.top_k == 0 and p.top_p >= 1.0) return applyMinP(res, logits, p.min_p, s);
+    var cut = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cut);
+    try filterTopKTopP(&cut, logits, p.top_p, p.top_k, s);
+    return applyMinP(res, cut, p.min_p, s);
+}
+
+/// Min-p: an id whose value less the row's top value is under `ln(min_p)` goes to -inf, compared in f32 as
+/// `sampler_draw` compares it.
+fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_stream) !void {
+    var vals = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vals);
+    try mlx.check(mlx.mlx_astype(&vals, logits, .float32, s));
+    var top = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(top);
+    try mlx.check(mlx.mlx_max_axis(&top, vals, -1, true, s));
+    var below = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(below);
+    try mlx.check(mlx.mlx_subtract(&below, vals, top, s));
+    const floor = try mlx.newFloat(@log(min_p));
+    defer _ = mlx.mlx_array_free(floor);
+    var keep = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(keep);
+    try mlx.check(mlx.mlx_greater_equal(&keep, below, floor, s));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
+    try mlx.check(mlx.mlx_where(res, keep, logits, neg_inf, s));
 }
 
 /// Apply top-p (nucleus) sampling: mask logits outside the top-p probability
@@ -1549,7 +1604,7 @@ fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bou
     var above = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(above);
     try mlx.check(mlx.mlx_cumsum(&above, probs, -1, false, false, s));
-    const threshold = mlx.mlx_array_new_float(@max(top_p, std.math.floatMin(f32)));
+    const threshold = try mlx.newFloat(@max(top_p, std.math.floatMin(f32)));
     defer _ = mlx.mlx_array_free(threshold);
     var in_nucleus = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(in_nucleus);
@@ -1561,7 +1616,7 @@ fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bou
     var mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mask);
     try mlx.check(mlx.mlx_put_along_axis(&mask, zeros, ids, in_nucleus, -1, s));
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     try mlx.check(mlx.mlx_where(res, mask, logits, neg_inf, s));
 }
@@ -1579,17 +1634,45 @@ fn applyPenaltiesWithAllocator(allocator: std.mem.Allocator, res: *mlx.mlx_array
     try seen_penalty.apply(res, logits, counts, pen, s);
 }
 
-/// Greedy argmax over the last axis.
-fn argmax(last_logits: mlx.mlx_array, s: mlx.mlx_stream) !u32 {
+/// Greedy argmax over the last axis, `vocab` wide.
+fn argmax(last_logits: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) !u32 {
     var argmax_arr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(argmax_arr);
     try mlx.check(mlx.mlx_argmax_axis(&argmax_arr, last_logits, -1, false, s));
 
     try mlx.check(mlx.mlx_array_eval(argmax_arr));
-    var val: i32 = 0;
-    try mlx.check(mlx.mlx_array_item_int32(&val, argmax_arr));
+    return tokenOf(argmax_arr, vocab);
+}
 
-    return @intCast(val);
+test "the [suppress] line counts the masked flagged specials against the flagged specials, and names the masked ids that are none of them" {
+    const flagged = [_]tokenizer_mod.FlaggedSpecial{ .{ .id = 5, .content = "<a>" }, .{ .id = 6, .content = "<b>" }, .{ .id = 7, .content = "<c>" } };
+    // Two flagged specials, and two ids the template frames a turn with that no flag marks.
+    var buf: [320]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[suppress] 4 ids masked from sampling: 2 of 3 flagged specials (template + eos exempt), 2 the template frames with or a media path places; 0 padding rows past id 30 of 30",
+        suppressLine(&buf, &.{ 6, 7, 20, 21 }, &flagged, 0, 30, 30),
+    );
+    try std.testing.expectEqualStrings(
+        "[suppress] 1 ids masked from sampling: 1 of 3 flagged specials (template + eos exempt), 0 the template frames with or a media path places; 2 padding rows past id 30 of 32",
+        suppressLine(&buf, &.{5}, &flagged, 2, 30, 32),
+    );
+}
+
+test "suppressLine counts masked ids once when flagged_specials repeats an id" {
+    const dup_flagged = [_]tokenizer_mod.FlaggedSpecial{
+        .{ .id = 5, .content = "<a>" },
+        .{ .id = 5, .content = "<b>" },
+        .{ .id = 7, .content = "<c>" },
+    };
+    var buf: [320]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[suppress] 1 ids masked from sampling: 1 of 3 flagged specials (template + eos exempt), 0 the template frames with or a media path places; 0 padding rows past id 30 of 30",
+        suppressLine(&buf, &.{5}, &dup_flagged, 0, 30, 30),
+    );
+    try std.testing.expectEqualStrings(
+        "[suppress] 2 ids masked from sampling: 1 of 3 flagged specials (template + eos exempt), 1 the template frames with or a media path places; 2 padding rows past id 30 of 32",
+        suppressLine(&buf, &.{ 5, 20 }, &dup_flagged, 2, 30, 32),
+    );
 }
 
 test "SamplingParams defaults" {
@@ -1681,8 +1764,8 @@ test "a repeat penalty of 0 or below is off" {
     try testing.expect(!penaltyActive(.{ .repeat_penalty = 0 }));
     try testing.expect(!penaltyActive(.{ .repeat_penalty = -1.5 }));
     try testing.expect(penaltyActive(.{ .repeat_penalty = 0, .presence_penalty = 0.3 }));
-    try testing.expect(!argmaxOnlyRequest(.{ .temperature = 0, .repeat_penalty = 1.1 }, 0));
-    try testing.expect(argmaxOnlyRequest(.{ .temperature = 0, .repeat_penalty = 0 }, 0));
+    try testing.expect(!argmaxOnlyRequest(.{ .temperature = 0, .repeat_penalty = 1.1 }));
+    try testing.expect(argmaxOnlyRequest(.{ .temperature = 0, .repeat_penalty = 0 }));
 }
 
 test "a constrained penalised step picks what sampleToken picks on the same masked logits, penalised once" {
@@ -1706,7 +1789,7 @@ test "a constrained penalised step picks what sampleToken picks on the same mask
         try applyGrammarMask(a, &masked, logits, &allowed, s);
         const sampling = SamplingParams{ .temperature = 0, .presence_penalty = 0.5 };
         const generated = [_]u32{ 0, 3 };
-        const sync = try sampleToken(a, masked, sampling, &generated, 0, null, s);
+        const sync = try sampleToken(masked, sampling, &generated, s);
         const lazy = try penalizedSampleLazy(std.heap.page_allocator, masked, sampling, &generated, s);
         defer _ = mlx.mlx_array_free(lazy);
         const got = try samplerTestReadFlat(a, lazy, 1, s);
@@ -1743,7 +1826,7 @@ test "argmax selects highest value" {
     const arr = mlx.mlx_array_new_data(&data, &shape, 2, .float32);
     defer _ = mlx.mlx_array_free(arr);
 
-    const result = try argmax(arr, s);
+    const result = try argmax(arr, 5, s);
     try testing.expectEqual(@as(u32, 2), result); // index 2 has value 0.9
 }
 
@@ -1754,7 +1837,7 @@ test "argmax with negative values" {
     const arr = mlx.mlx_array_new_data(&data, &shape, 2, .float32);
     defer _ = mlx.mlx_array_free(arr);
 
-    const result = try argmax(arr, s);
+    const result = try argmax(arr, 5, s);
     try testing.expectEqual(@as(u32, 3), result); // index 3 has value -0.5 (highest)
 }
 
@@ -1867,7 +1950,7 @@ test "the serial and lazy samplers count every occurrence under frequency_penalt
         .{ .sampling = .{ .temperature = 0, .frequency_penalty = 0.1 }, .want = 1 },
         .{ .sampling = .{ .temperature = 0, .presence_penalty = 0.1 }, .want = 0 },
     }) |c| {
-        const sync = try sampleToken(a, logits, c.sampling, &generated, 0, null, s);
+        const sync = try sampleToken(logits, c.sampling, &generated, s);
         const lazy = try penalizedSampleLazy(std.heap.page_allocator, logits, c.sampling, &generated, s);
         defer _ = mlx.mlx_array_free(lazy);
         const got = try samplerTestReadFlat(a, lazy, 1, s);
@@ -1901,7 +1984,6 @@ test "applyPenalties combined penalties" {
 }
 
 test "sampleToken greedy selects argmax" {
-    const allocator = testing.allocator;
     const s = mlx.gpuStream();
 
     // Create logits [1, 1, 5] — 5 vocab entries, token at index 3 has highest
@@ -1911,12 +1993,11 @@ test "sampleToken greedy selects argmax" {
     defer _ = mlx.mlx_array_free(logits);
 
     const params = SamplingParams{ .temperature = 0.0 };
-    const result = try sampleToken(allocator, logits, params, null, 0, null, s);
+    const result = try sampleToken(logits, params, null, s);
     try testing.expectEqual(@as(u32, 3), result.token_id);
 }
 
 test "sampleToken with temperature produces valid token" {
-    const allocator = testing.allocator;
     const s = mlx.gpuStream();
 
     const data = [_]f32{ 1.0, 2.0, 3.0 };
@@ -1925,7 +2006,7 @@ test "sampleToken with temperature produces valid token" {
     defer _ = mlx.mlx_array_free(logits);
 
     const params = SamplingParams{ .temperature = 0.5 };
-    const result = try sampleToken(allocator, logits, params, null, 0, null, s);
+    const result = try sampleToken(logits, params, null, s);
     // Token should be in valid range
     try testing.expect(result.token_id < 3);
 }
@@ -1941,7 +2022,7 @@ test "seeded lazy sampling replays the same draws and advances per draw" {
     for (&runs) |*run| {
         var params = SamplingParams{ .temperature = 1.0, .seed = 42 };
         for (run) |*out| {
-            const lazy = sampleTokenLazy(logits, params, s);
+            const lazy = try sampleTokenLazy(logits, params, s);
             defer _ = mlx.mlx_array_free(lazy);
             try mlx.check(mlx.mlx_array_eval(lazy));
             try mlx.check(mlx.mlx_array_item_int32(out, lazy));
@@ -1968,8 +2049,8 @@ test "batched greedy ids equal two solo ids and one sampling eval" {
     defer _ = mlx.mlx_array_free(r1);
 
     const greedy = SamplingParams{ .temperature = 0.0 };
-    const solo0 = try evalLazyToken(sampleTokenLazy(r0, greedy, s));
-    const solo1 = try evalLazyToken(sampleTokenLazy(r1, greedy, s));
+    const solo0 = try evalLazyToken(try sampleTokenLazy(r0, greedy, s));
+    const solo1 = try evalLazyToken(try sampleTokenLazy(r1, greedy, s));
 
     sample_rows_evals = 0;
     var ids: [2]i32 = undefined;
@@ -1995,7 +2076,7 @@ test "batched mixed greedy and sampled rows produce two ids" {
 
     const greedy = SamplingParams{ .temperature = 0.0 };
     const sampled = SamplingParams{ .temperature = 0.7 };
-    const solo_g = try evalLazyToken(sampleTokenLazy(r0, greedy, s));
+    const solo_g = try evalLazyToken(try sampleTokenLazy(r0, greedy, s));
 
     sample_rows_evals = 0;
     var ids: [2]i32 = undefined;
@@ -2020,8 +2101,8 @@ test "batched stacked seedless top_k top_p rows equal solo draws" {
     defer _ = mlx.mlx_array_free(r1);
 
     const p = SamplingParams{ .temperature = 0.7, .top_k = 1, .top_p = 0.9 };
-    const solo0 = try evalLazyToken(sampleTokenLazy(r0, p, s));
-    const solo1 = try evalLazyToken(sampleTokenLazy(r1, p, s));
+    const solo0 = try evalLazyToken(try sampleTokenLazy(r0, p, s));
+    const solo1 = try evalLazyToken(try sampleTokenLazy(r1, p, s));
 
     sample_rows_evals = 0;
     var ids: [2]i32 = undefined;
@@ -2064,6 +2145,40 @@ test "top-k and top-p break exact ties by rank, not by value" {
     for (out3, 0..) |v, i| try testing.expect((v != -std.math.inf(f32)) == (i >= 1 and i <= 3));
 }
 
+test "min_p: MLX's densities, the host sampler and the lazy sampler keep the rule's set on a toy row" {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const inf = std.math.inf(f32);
+    const data = [_]f32{ 3.0, 2.5, 1.0, 0.0, -1.0, 2.9, -inf, 2.0 };
+    const logits = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 1, data.len }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    var order: [data.len]u32 = undefined;
+    for ([_]SamplingParams{
+        .{ .temperature = 1.0, .min_p = 0.5 },
+        .{ .temperature = 2.0, .min_p = 0.5 },
+        .{ .temperature = 1.0, .min_p = 1.0 },
+        .{ .temperature = 1.0, .top_k = 6, .min_p = 0.05 },
+        .{ .temperature = 1.0, .top_p = 0.9, .min_p = 0.2 },
+    }) |base| {
+        const rule = sampler_draw.hostDraw(&data, &order, base.temperature, base.top_p, base.top_k, base.min_p, .{ 0, 0 });
+        var kept: [data.len]bool = @splat(false);
+        for (order[0..rule.kept]) |id| kept[id] = data[id] > -inf;
+        const probs = try probsAtLastPos(logits, base, s);
+        defer _ = mlx.mlx_array_free(probs);
+        const p = try proposalTestRead(a, probs, data.len, s);
+        defer a.free(p);
+        for (p, kept) |v, k| try testing.expectEqual(k, v > 0);
+        var params = base;
+        params.seed = 9;
+        for (0..48) |_| {
+            const sync = try sampleToken(logits, params, null, s);
+            try testing.expect(kept[sync.token_id]);
+            try testing.expect(kept[try evalLazyToken(try sampleTokenLazy(logits, params, s))]);
+            params.draw +%= 1;
+        }
+    }
+}
+
 test "batched stacked seedless rows honour a suppress mask" {
     const s = mlx.gpuStream();
     const mask = try buildSuppressMask(&[_]u32{1}, 0, 4, s);
@@ -2079,8 +2194,8 @@ test "batched stacked seedless rows honour a suppress mask" {
     defer _ = mlx.mlx_array_free(r1);
 
     const p = SamplingParams{ .temperature = 0.7, .top_k = 1, .top_p = 0.9, .suppress_mask = mask };
-    const solo0 = try evalLazyToken(sampleTokenLazy(r0, p, s));
-    const solo1 = try evalLazyToken(sampleTokenLazy(r1, p, s));
+    const solo0 = try evalLazyToken(try sampleTokenLazy(r0, p, s));
+    const solo1 = try evalLazyToken(try sampleTokenLazy(r1, p, s));
 
     sample_rows_evals = 0;
     var ids: [2]i32 = undefined;
@@ -2108,8 +2223,8 @@ test "batched seeded draws keep per-row keys" {
 
     const p0 = SamplingParams{ .temperature = 1.0, .seed = 7, .draw = 2 };
     const p1 = SamplingParams{ .temperature = 1.0, .seed = 99, .draw = 5 };
-    const solo0 = try evalLazyToken(sampleTokenLazy(r0, p0, s));
-    const solo1 = try evalLazyToken(sampleTokenLazy(r1, p1, s));
+    const solo0 = try evalLazyToken(try sampleTokenLazy(r0, p0, s));
+    const solo1 = try evalLazyToken(try sampleTokenLazy(r1, p1, s));
 
     sample_rows_evals = 0;
     var ids: [2]i32 = undefined;
@@ -2124,7 +2239,6 @@ test "batched seeded draws keep per-row keys" {
 }
 
 test "sampleToken from prefill logits (seq_len > 1)" {
-    const allocator = testing.allocator;
     const s = mlx.gpuStream();
 
     // [1, 3, 4] — 3 positions, 4 vocab, should take last position
@@ -2138,74 +2252,8 @@ test "sampleToken from prefill logits (seq_len > 1)" {
     defer _ = mlx.mlx_array_free(logits);
 
     const params = SamplingParams{ .temperature = 0.0 };
-    const result = try sampleToken(allocator, logits, params, null, 0, null, s);
+    const result = try sampleToken(logits, params, null, s);
     try testing.expectEqual(@as(u32, 0), result.token_id); // pos 2, index 0 = 9.0
-}
-
-/// Ids a CallForce commits after `published`, each published in turn, until it samples.
-fn drainCallForce(cf: *CallForce, published: []const u32) ![]u32 {
-    var gen = std.ArrayList(u32).empty;
-    defer gen.deinit(std.testing.allocator);
-    try gen.appendSlice(std.testing.allocator, published);
-    while (true) switch (cf.decide(gen.items)) {
-        .force => |id| try gen.append(std.testing.allocator, id),
-        .sample => break,
-        .choose => return error.UnexpectedChoice,
-    };
-    return std.testing.allocator.dupe(u32, gen.items[published.len..]);
-}
-
-test "CallForce: the call follows the closed thought, every other position samples" {
-    const OPEN: u32 = 900;
-    const CLOSE: u32 = 901;
-    const NL2: u32 = 271;
-    const forced = [_]u32{ NL2, 10, 11, 12 }; // separator, then the call
-    const call = forced[1..];
-    const t = std.testing;
-
-    // A prompt-opened thought runs free; the closer brings the separator and the call.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .thinking, .last = 5 };
-        try t.expect(cf.pending());
-        try t.expect(cf.decide(&.{ 1, 2 }) == .sample);
-        const got = try drainCallForce(&cf, &.{ 1, 2, CLOSE });
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, &forced, got);
-        try t.expect(!cf.pending());
-    }
-    // A thought the prompt closed on the closer itself: from token 0, separator first.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .answer, .last = CLOSE };
-        const got = try drainCallForce(&cf, &.{});
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, &forced, got);
-    }
-    // The prompt already wrote the separator: only the call.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .answer, .last = NL2 };
-        const got = try drainCallForce(&cf, &.{});
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, call, got);
-    }
-    // A reasoning-budget commit already wrote the separator after the closer.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .phase = .thinking, .last = 5 };
-        const got = try drainCallForce(&cf, &.{ 1, CLOSE, NL2 });
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, call, got);
-    }
-    // The template leaves the opener to the model: it is committed at token 0,
-    // the thought then runs free until its closer.
-    {
-        var cf = CallForce{ .forced = &forced, .call_at = 1, .closer_id = CLOSE, .opener = .{OPEN}, .phase = .open, .last = 5 };
-        const first = try drainCallForce(&cf, &.{});
-        defer t.allocator.free(first);
-        try t.expectEqualSlices(u32, &.{OPEN}, first);
-        try t.expect(cf.decide(&.{ OPEN, 1, 2 }) == .sample);
-        const got = try drainCallForce(&cf, &.{ OPEN, 1, 2, CLOSE });
-        defer t.allocator.free(got);
-        try t.expectEqualSlices(u32, &forced, got);
-    }
 }
 
 /// One flat f32 host copy of a lazy array, for the proposal-row assertions.
@@ -2249,7 +2297,7 @@ test "shortlistProposal: q is zero off the shortlist, sums to 1, and peaks on th
     var sl = mtp_mod.Shortlist{ .cands = cands, .exact = exact, .rows = V };
     defer sl.deinit();
 
-    const sampling = Generator.mtpDraftSamplingFor(.{ .temperature = 1.0 }, false, mtp_round.MTP_DRAFT_TEMP);
+    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
     const prop = try shortlistProposal(sl, sampling, s);
     defer _ = mlx.mlx_array_free(prop.id);
     defer _ = mlx.mlx_array_free(prop.q);
@@ -2315,9 +2363,10 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
     }
     defer for (&sl) |*x| x.deinit();
 
-    const sampling = Generator.mtpDraftSamplingFor(.{ .temperature = 1.0 }, false, mtp_round.MTP_DRAFT_TEMP);
+    const sampling = SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
     const rows = [_]usize{ 0, 1, 2 };
-    const out = try shortlistProposalRows(&sl, &rows, sampling, s);
+    const draws = [_]SamplingParams{ sampling, sampling, sampling };
+    const out = try shortlistProposalRows(&sl, &rows, sampling, &draws, s);
     defer for (0..N) |j| {
         _ = mlx.mlx_array_free(out.ids[j]);
         _ = mlx.mlx_array_free(out.qs[j]);
@@ -2338,91 +2387,6 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
         const drawn = try proposalTestRead(allocator, out.ids[r], 1, s);
         defer allocator.free(drawn);
         try testing.expect(std.mem.indexOfScalar(u32, &ids[r], @intFromFloat(drawn[0])) != null);
-    }
-}
-
-test "mtpDraftStepPath: a sampled proposal keeps the rerank shortlist" {
-    // Bar: a sampled proposal reads the rerank shortlist; only the chunk-A
-    // confidence gate needs the full lm_head.
-    const P = mtp_round.DraftStepPath;
-    try testing.expectEqual(P.rerank_sampled, Generator.mtpDraftStepPath(true, true, false));
-    try testing.expectEqual(P.rerank_greedy, Generator.mtpDraftStepPath(true, false, false));
-    // The extension gate wants ln p_head over the whole vocabulary.
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(true, true, true));
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(true, false, true));
-    // No coarse head: nothing to shortlist.
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(false, true, false));
-    try testing.expectEqual(P.full_logits, Generator.mtpDraftStepPath(false, false, false));
-}
-
-test "mtpDraftSamplingFor: sharpened fixed proposal for stochastic targets, greedy stays greedy" {
-    // Stochastic target: drafts sample from the FIXED sharpened distribution
-    // (temp 0.6 / top_p 0.95 / top_k 20 — oMLX Lightning's _DRAFT_SAMPLER_*
-    // constants; matched-temp drafting collapses on high-entropy content).
-    const target = SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .repeat_penalty = 1.1 };
-    const d = Generator.mtpDraftSamplingFor(target, false, mtp_round.MTP_DRAFT_TEMP);
-    try testing.expectEqual(@as(f32, 0.6), d.temperature);
-    try testing.expectEqual(@as(f32, 0.95), d.top_p);
-    try testing.expectEqual(@as(u32, 20), d.top_k);
-    // Non-sampler fields ride through untouched.
-    try testing.expectEqual(@as(f32, 1.1), d.repeat_penalty);
-
-    // Greedy target keeps greedy drafts (the temp-0 identity contract).
-    const greedy = SamplingParams{ .temperature = 0.0 };
-    try testing.expectEqual(@as(f32, 0.0), Generator.mtpDraftSamplingFor(greedy, false, mtp_round.MTP_DRAFT_TEMP).temperature);
-    const near_greedy = SamplingParams{ .temperature = 0.005 };
-    try testing.expectEqual(@as(f32, 0.0), Generator.mtpDraftSamplingFor(near_greedy, false, mtp_round.MTP_DRAFT_TEMP).temperature);
-
-    // An explicit greedy request wins.
-    try testing.expectEqual(@as(f32, 0.0), Generator.mtpDraftSamplingFor(target, true, mtp_round.MTP_DRAFT_TEMP).temperature);
-
-    // The draft temperature is the FAMILY's, passed in, never a global.
-    try testing.expectEqual(@as(f32, 1.0), Generator.mtpDraftSamplingFor(target, false, 1.0).temperature);
-}
-
-test "mtpDraftGreedyFor: the proposal mode is a property of the REQUEST" {
-    const sampled = SamplingParams{ .temperature = 1.0 };
-    const warm = SamplingParams{ .temperature = 0.7 };
-    const cold = SamplingParams{ .temperature = 0.0 };
-    const near_cold = SamplingParams{ .temperature = 0.005 };
-    // top_k 1 is a deterministic target: its filtered p is one-hot, so the
-    // argmax proposal already accepts with probability 1.
-    const one_way = SamplingParams{ .temperature = 1.0, .top_k = 1 };
-
-    // Sampled targets propose from the shortlist, greedy ones do not.
-    try testing.expect(!Generator.mtpDraftGreedyFor(sampled));
-    try testing.expect(!Generator.mtpDraftGreedyFor(warm));
-    try testing.expect(Generator.mtpDraftGreedyFor(cold));
-    // Bar: a sharp target keeps the argmax, a flat one samples.
-    try testing.expect(Generator.mtpDraftGreedyFor(.{ .temperature = 0.3 }));
-    try testing.expect(Generator.mtpDraftGreedyFor(near_cold));
-    try testing.expect(Generator.mtpDraftGreedyFor(one_way));
-}
-
-const qwen_draft_temp: f32 = 1.0;
-
-test "mtpDraftGreedyAt: the greedy tail samples depth 0 only; a greedy request drafts the same bytes either way" {
-    const sampled = SamplingParams{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
-    for (0..4) |d| {
-        const step: u32 = @intCast(d);
-        try testing.expect(!Generator.mtpDraftGreedyAt(sampled, false, step));
-        try testing.expectEqual(step > 0, Generator.mtpDraftGreedyAt(sampled, true, step));
-    }
-    // A request whose chain is greedy already stays greedy at every depth.
-    try testing.expect(Generator.mtpDraftGreedyAt(.{ .temperature = 0.3 }, true, 0));
-
-    // The byte-identity contract: a greedy target's draft sampler is the same
-    // value at every depth with the tail on as off, so its chain allocates no q
-    // and drafts the argmax exactly as before.
-    for ([_]f32{ 0.0, 0.005 }) |t| {
-        const target = SamplingParams{ .temperature = t, .top_p = 0.95, .top_k = 20, .seed = 7 };
-        for (0..mtp_mod.MAX_DEPTH) |d| {
-            const step: u32 = @intCast(d);
-            const on = Generator.mtpDraftSamplingFor(target, Generator.mtpDraftGreedyAt(target, true, step), qwen_draft_temp);
-            const off = Generator.mtpDraftSamplingFor(target, Generator.mtpDraftGreedyAt(target, false, step), qwen_draft_temp);
-            try testing.expect(std.meta.eql(on, off));
-            try testing.expect(isGreedyTemperature(on.temperature));
-        }
     }
 }
 
@@ -2457,16 +2421,13 @@ const ToyDist = struct {
     }
 };
 
-test "spec sampling exactness: a greedy tail (depth 0 sampled, argmax after it, one-hot q) reproduces the target chain (toy vocab)" {
+test "spec sampling exactness: a sampled depth then a one-hot depth reproduce the target chain (toy vocab)" {
     // Two draft depths over V = 4, run through the engine's exact acceptance
     // (`exactPrefix`): depth 0 is drawn from q0 and handed to the verify as q0,
-    // depth 1 is the draft head's argmax after the depth-0 token with a one-hot q.
+    // depth 1 is a point mass after the depth-0 token (a one-hot q, as a copied draft carries).
     // Rejecting at a depth resamples normalize(max(p - q, 0)); a reject at depth 0
     // leaves depth 1 to the next round, i.e. to the target itself. Every emitted
     // pair must follow the target's joint p0(x0) p1(x1 | x0).
-    const target = SamplingParams{ .temperature = 1.0 };
-    try testing.expect(!Generator.mtpDraftGreedyAt(target, true, 0));
-    try testing.expect(Generator.mtpDraftGreedyAt(target, true, 1));
     const V = 4;
     const p0 = [V]f64{ 0.1, 0.2, 0.3, 0.4 };
     const p1 = [V][V]f64{
@@ -2488,7 +2449,7 @@ test "spec sampling exactness: a greedy tail (depth 0 sampled, argmax after it, 
         const d1 = head_argmax[d0];
         const p_at = [_]f32{ @floatCast(p0[d0]), @floatCast(p1[d0][d1]) };
         const q_at = [_]f32{ @floatCast(q0[d0]), 1.0 };
-        const accepted = mtp_acceptance.exactPrefix(&p_at, &q_at, null, &prng);
+        const accepted = mtp_acceptance.exactPrefix(&p_at, &q_at, &prng);
         var x0 = d0;
         var x1 = d1;
         switch (accepted) {
@@ -2509,309 +2470,6 @@ test "spec sampling exactness: a greedy tail (depth 0 sampled, argmax after it, 
     }
     // The argmax tail lands (0.17 of rounds here), so the joint is not the target by rejection alone.
     try testing.expect(tail_accepts > N / 10);
-}
-
-test "mtpRegimeObserve: averages the first 1/beta samples, then moves by the cost beta, reseeds on a new base depth" {
-    var r = mtp_policy.MtpRegime{};
-    Generator.mtpRegimeObserve(&r, true, 3, 45.0, 4.0); // first round counts
-    try testing.expect(r.two_tok > 0.0);
-    Generator.mtpRegimeObserve(&r, false, 3, 45.0, 4.0); // transition: dropped
-    try testing.expect(r.one_tok == 0.0);
-    Generator.mtpRegimeObserve(&r, false, 3, 50.0, 4.0);
-    try testing.expectApproxEqAbs(@as(f32, 50.0), r.one_ms, 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 4.0), r.one_tok, 1e-6);
-    Generator.mtpRegimeObserve(&r, false, 3, 60.0, 5.0);
-    try testing.expectApproxEqAbs(@as(f32, 55.0), r.one_ms, 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 4.5), r.one_tok, 1e-4);
-    for (0..8) |_| Generator.mtpRegimeObserve(&r, false, 3, 60.0, 5.0);
-    try testing.expectApproxEqAbs(@as(f32, 59.0), r.one_ms, 1e-3);
-    Generator.mtpRegimeObserve(&r, false, 3, 70.0, 5.0);
-    try testing.expectApproxEqAbs(59.0 + mtp_policy.MTP_EV_COST_BETA * 11.0, r.one_ms, 1e-3);
-    // The climb moved m_lo: the depth-3 rounds are not the depth-4 regime.
-    Generator.mtpRegimeObserve(&r, false, 4, 70.0, 5.0);
-    try testing.expectApproxEqAbs(@as(f32, 70.0), r.one_ms, 1e-6);
-    // A two-chunk reading at a different base depth yields no verdict.
-    Generator.mtpRegimeObserve(&r, true, 3, 80.0, 6.0);
-    Generator.mtpRegimeObserve(&r, true, 3, 80.0, 6.0);
-    try testing.expect(Generator.mtpRegimeTwoChunkWorse(r) == null);
-}
-
-test "mtpEmaMs: seeds on the first sample then folds nanoseconds into a ms EMA" {
-    const D = Generator;
-    // First sample seeds (prev <= 0): 45 ms == 45_000_000 ns, exactly.
-    try testing.expectApproxEqAbs(@as(f32, 45.0), D.mtpEmaMs(0.0, 45_000_000), 1e-3);
-    // A subsequent sample folds at MTP_EV_COST_BETA toward the new value.
-    const folded = D.mtpEmaMs(45.0, 40_000_000); // 40 ms sample
-    try testing.expectApproxEqAbs(45.0 + mtp_policy.MTP_EV_COST_BETA * (40.0 - 45.0), folded, 1e-3);
-    // Env parse: default on, "0" off, "" on.
-    try testing.expect(D.mtpCostTableEnabledFromEnv(null));
-    try testing.expect(!D.mtpCostTableEnabledFromEnv("0"));
-    try testing.expect(D.mtpCostTableEnabledFromEnv(""));
-}
-
-test "batched corrections: point-mass residuals sample deterministically, accept vec gathers draft probs" {
-    const s = mlx.gpuStream();
-    // V=4, m=2. Row residuals are POINT MASSES so the batched categorical
-    // is deterministic end-to-end (no seed dependence):
-    //   row0: p=[.5,.5,0,0], draft=0 → residual [0,.5,0,0] → corr 1
-    //   row1: p=[0,.25,.75,0], draft=2 → residual [0,.25,0,0] → corr 1
-    //   bonus: p=[0,0,0,1] → corr 3
-    const p_data = [_]f32{ 0.5, 0.5, 0, 0, 0, 0.25, 0.75, 0, 0, 0, 0, 1.0 };
-    const p_shape = [_]c_int{ 1, 3, 4 };
-    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs_all);
-    const id_shape = [_]c_int{1};
-    const d0_data: i32 = 0;
-    const d1_data: i32 = 2;
-    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(d0);
-    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(d1);
-    const drafts = [_]mlx.mlx_array{ d0, d1 };
-
-    // Greedy proposals (q == null): one-hot residuals.
-    var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
-    defer g.deinit();
-    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
-    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
-    try testing.expectEqual(@as(i32, 1), corr[0]);
-    try testing.expectEqual(@as(i32, 1), corr[1]);
-    try testing.expectEqual(@as(i32, 3), corr[2]);
-    try mlx.check(mlx.mlx_array_eval(g.accept_p));
-    const ap = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 0.5), ap[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.75), ap[1], 1e-6);
-    try testing.expect(g.accept_q.ctx == null);
-
-    // Sharp proposals: q rows equal to the one-hots reproduce the same
-    // residuals, and accept_q gathers the proposal's own density.
-    const q_data0 = [_]f32{ 1, 0, 0, 0 };
-    const q_data1 = [_]f32{ 0, 0, 1, 0 };
-    const q_shape = [_]c_int{ 1, 4 };
-    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q0);
-    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q1);
-    const qs = [_]mlx.mlx_array{ q0, q1 };
-    var gs = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{}, s);
-    defer gs.deinit();
-    try mlx.check(mlx.mlx_array_eval(gs.corr_samples));
-    const corr2 = mlx.mlx_array_data_int32(gs.corr_samples) orelse return error.InvalidDtype;
-    try testing.expectEqual(@as(i32, 1), corr2[0]);
-    try testing.expectEqual(@as(i32, 1), corr2[1]);
-    try testing.expectEqual(@as(i32, 3), corr2[2]);
-    try mlx.check(mlx.mlx_array_eval(gs.accept_q));
-    const aq = mlx.mlx_array_data_float32(gs.accept_q) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 1.0), aq[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), aq[1], 1e-6);
-}
-
-test "seeded MTP draft and correction draws replay despite unrelated MLX random draws" {
-    const s = mlx.gpuStream();
-    const q_data = [_]f32{ 0.5, 0.5, 0.0, 0.0 };
-    const q_shape = [_]c_int{ 1, 4 };
-    const q = mlx.mlx_array_new_data(&q_data, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q);
-    const p_data = [_]f32{ 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0 };
-    const p_shape = [_]c_int{ 1, 2, 4 };
-    const p = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(p);
-    const d_data: i32 = 3;
-    const d_shape = [_]c_int{1};
-    const d = mlx.mlx_array_new_data(&d_data, &d_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(d);
-    const drafts = [_]mlx.mlx_array{d};
-
-    var runs: [2][16][3]i32 = undefined;
-    for (&runs) |*run| {
-        for (run, 0..) |*out, index| {
-            const draft_params = SamplingParams{ .seed = 0xC0FFEE, .draw = @as(u64, @intCast(index)) * 2 };
-            const lazy_draft = try sampleFromProbsLazy(q, draft_params, s);
-            defer _ = mlx.mlx_array_free(lazy_draft);
-            try mlx.check(mlx.mlx_array_eval(lazy_draft));
-            try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy_draft));
-
-            const correction_params = SamplingParams{ .seed = 0xC0FFEE, .draw = draft_params.draw + 1 };
-            var graph = try Generator.mtpBatchedAcceptGraph(p, &drafts, null, 1, correction_params, s);
-            defer graph.deinit();
-            try mlx.check(mlx.mlx_array_eval(graph.corr_samples));
-            const corrected = mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.MlxArrayDataNull;
-            out[1] = corrected[0];
-            out[2] = corrected[1];
-        }
-
-        // A seeded replay must not depend on unrelated requests consuming the
-        // process-global MLX RNG between runs.
-        const unrelated = try sampleFromProbsLazy(q, SamplingParams{}, s);
-        defer _ = mlx.mlx_array_free(unrelated);
-        try mlx.check(mlx.mlx_array_eval(unrelated));
-    }
-    try testing.expectEqualSlices([3]i32, &runs[0], &runs[1]);
-    var all_same = true;
-    for (runs[0][1..]) |draw| all_same = all_same and std.mem.eql(i32, &draw, &runs[0][0]);
-    try testing.expect(!all_same);
-}
-
-test "typical + greedy tail: an argmax tail is accepted when it clears the entropy floor" {
-    // Depth 0 is the sampled token 1 (p 0.3, floor 0.2 * exp(-H) = 0.071); depth 1
-    // is the head's argmax, judged against row 1's floor of 0.130. The q rows the
-    // chain carries (a density, then a one-hot) do not move a typical decision.
-    const s = mlx.gpuStream();
-    const p_data = [_]f32{ 0.5, 0.3, 0.2, 0.0, 0.02, 0.9, 0.04, 0.04, 0.0, 0.0, 0.0, 1.0 };
-    const probs = mlx.mlx_array_new_data(&p_data, &[_]c_int{ 1, 3, 4 }, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    const q0_data = [_]f32{ 0.3, 0.5, 0.2, 0.0 };
-    const q0 = mlx.mlx_array_new_data(&q0_data, &[_]c_int{ 1, 4 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(q0);
-
-    const Case = struct { tail: i32, accepted: u32 };
-    // The target's own mode clears the floor; a head argmax the target puts 0.04 on does not.
-    for ([_]Case{ .{ .tail = 1, .accepted = 2 }, .{ .tail = 2, .accepted = 1 } }) |case| {
-        const d0_id: i32 = 1;
-        const d0 = mlx.mlx_array_new_data(&d0_id, &[_]c_int{1}, 1, .int32);
-        defer _ = mlx.mlx_array_free(d0);
-        const d1 = mlx.mlx_array_new_data(&case.tail, &[_]c_int{1}, 1, .int32);
-        defer _ = mlx.mlx_array_free(d1);
-        const q1 = try lazyOneHotRow(d1, 4, s);
-        defer _ = mlx.mlx_array_free(q1);
-        var g = try Generator.mtpBatchedTypicalGraph(probs, &.{ d0, d1 }, &.{ q0, q1 }, 2, 0.2, .{}, s);
-        defer g.deinit();
-        try mlx.check(mlx.mlx_array_eval(g.accept_p));
-        try mlx.check(mlx.mlx_array_eval(g.accept_q));
-        const p = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
-        const floor = mlx.mlx_array_data_float32(g.accept_q) orelse return error.InvalidDtype;
-        try testing.expectApproxEqAbs(@as(f32, 0.0714), floor[0], 1e-3);
-        try testing.expectApproxEqAbs(@as(f32, 0.1300), floor[1], 1e-3);
-        var rng = std.Random.DefaultPrng.init(1);
-        try testing.expectEqual(case.accepted, mtp_acceptance.typicalPrefix(p[0..2], floor[0..2], null, &rng));
-    }
-}
-
-test "greedy tail: each depth's verify q is the density its draft came from" {
-    // Depth 0 of a sampled request draws from the shortlist; depth 1 takes its
-    // argmax. The rows the chain hands the verify must be exactly those
-    // proposals: a shortlist density with the draft in its support, then a
-    // one-hot at the argmax, so accept_q = [q0(d0), 1] and a reject at depth 1
-    // can never re-draw d1.
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const allocator = testing.allocator;
-    const V: c_int = 4096;
-    const N: usize = 32;
-    var ids: [N]u32 = undefined;
-    var logits: [N]f32 = undefined;
-    for (0..N) |i| {
-        ids[i] = @intCast(37 + i * 101);
-        logits[i] = @as(f32, @floatFromInt(i)) * 0.25;
-    }
-    var sl = mtp_mod.Shortlist{
-        .cands = mlx.mlx_array_new_data(&ids, &[_]c_int{@intCast(N)}, 1, .uint32),
-        .exact = mlx.mlx_array_new_data(&logits, &[_]c_int{ 1, 1, @intCast(N) }, 3, .float32),
-        .rows = V,
-    };
-    defer sl.deinit();
-
-    const target = SamplingParams{ .temperature = 1.0 };
-    var props: [2]StepProposal = undefined;
-    var built: usize = 0;
-    defer for (props[0..built]) |p| {
-        _ = mlx.mlx_array_free(p.id);
-        _ = mlx.mlx_array_free(p.q);
-    };
-    for (&props, 0..) |*p, d| {
-        const greedy = Generator.mtpDraftGreedyAt(target, true, @intCast(d));
-        p.* = try shortlistStepProposal(sl, Generator.mtpDraftSamplingFor(target, greedy, mtp_round.MTP_DRAFT_TEMP), s);
-        built += 1;
-        // Every depth drafts the same `[1]` id shape: the verify concatenates them.
-        try testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(p.id));
-    }
-
-    const q0 = try proposalTestRead(allocator, props[0].q, @intCast(V), s);
-    defer allocator.free(q0);
-    const q1 = try proposalTestRead(allocator, props[1].q, @intCast(V), s);
-    defer allocator.free(q1);
-    const id_reads = [_][]f32{
-        try proposalTestRead(allocator, props[0].id, 1, s),
-        try proposalTestRead(allocator, props[1].id, 1, s),
-    };
-    defer for (id_reads) |r| allocator.free(r);
-    const id0: usize = @intFromFloat(id_reads[0][0]);
-    const id1: usize = @intFromFloat(id_reads[1][0]);
-    var sum0: f64 = 0;
-    var support0: usize = 0;
-    for (q0) |v| {
-        sum0 += v;
-        if (v > 0) support0 += 1;
-    }
-    try testing.expect(@abs(sum0 - 1.0) < 1e-4 and support0 > 1 and q0[id0] > 0);
-    try testing.expectEqual(@as(usize, ids[N - 1]), id1);
-    for (q1, 0..) |v, i| try testing.expectEqual(@as(f32, if (i == id1) 1 else 0), v);
-
-    // Target rows: row 1 splits its mass between the argmax draft and one other id.
-    const Vu: usize = @intCast(V);
-    const other: usize = ids[0];
-    const p_data = try allocator.alloc(f32, 3 * Vu);
-    defer allocator.free(p_data);
-    @memset(p_data, 0);
-    @memcpy(p_data[0..Vu], q0);
-    p_data[Vu + id1] = 0.5;
-    p_data[Vu + other] = 0.5;
-    p_data[2 * Vu + other] = 1.0;
-    const probs = mlx.mlx_array_new_data(p_data.ptr, &[_]c_int{ 1, 3, V }, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    var g = try Generator.mtpBatchedAcceptGraph(probs, &.{ props[0].id, props[1].id }, &.{ props[0].q, props[1].q }, 2, .{}, s);
-    defer g.deinit();
-    try mlx.check(mlx.mlx_array_eval(g.accept_q));
-    try mlx.check(mlx.mlx_array_eval(g.accept_p));
-    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
-    const aq = mlx.mlx_array_data_float32(g.accept_q) orelse return error.InvalidDtype;
-    const ap = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
-    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(q0[id0], aq[0], 1e-6);
-    try testing.expectEqual(@as(f32, 1.0), aq[1]);
-    try testing.expectEqual(@as(f32, 0.5), ap[1]);
-    try testing.expectEqual(@as(i32, @intCast(other)), corr[1]);
-}
-
-test "MTP TokenV3 batched graph uses full pi for sampled and one-hot drafts" {
-    const s = mlx.gpuStream();
-    const p_data = [_]f32{ 0.8, 0.19, 0.01, 0, 0, 0, 0, 1 };
-    const p_shape = [_]c_int{ 1, 2, 4 };
-    const probs = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    const id: i32 = 2;
-    const id_shape = [_]c_int{1};
-    const draft = mlx.mlx_array_new_data(&id, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(draft);
-    const drafts = [_]mlx.mlx_array{draft};
-    const q_data = [_]f32{ 0.1, 0.2, 0.7, 0 };
-    const q_shape = [_]c_int{ 1, 4 };
-    const q = mlx.mlx_array_new_data(&q_data, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q);
-    const qs = [_]mlx.mlx_array{q};
-
-    var sampled = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, &qs, 1, 0.95, .{}, s);
-    defer sampled.deinit();
-    try mlx.check(mlx.mlx_array_eval(sampled.accept_p));
-    try mlx.check(mlx.mlx_array_eval(sampled.accept_q));
-    try mlx.check(mlx.mlx_array_eval(sampled.accept_defer));
-    const pi_draft = mlx.mlx_array_data_float32(sampled.accept_p) orelse return error.InvalidDtype;
-    const q_draft = mlx.mlx_array_data_float32(sampled.accept_q) orelse return error.InvalidDtype;
-    const deferred = mlx.mlx_array_data_bool(sampled.accept_defer) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 0.007), pi_draft[0], 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.7), q_draft[0], 1e-6);
-    try testing.expect(deferred[0]);
-    try mlx.check(mlx.mlx_array_eval(sampled.corr_samples));
-    const corr = mlx.mlx_array_data_int32(sampled.corr_samples) orelse return error.InvalidDtype;
-    try testing.expect(corr[0] == 0 or corr[0] == 1);
-    try testing.expectEqual(@as(i32, 3), corr[1]);
-
-    var onehot = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, null, 1, 0.95, .{}, s);
-    defer onehot.deinit();
-    try mlx.check(mlx.mlx_array_eval(onehot.accept_p));
-    const onehot_pi = mlx.mlx_array_data_float32(onehot.accept_p) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 0.01), onehot_pi[0], 1e-6);
-    try testing.expect(onehot.accept_q.ctx == null);
 }
 
 fn evalLazyToken(lazy: mlx.mlx_array) !u32 {
@@ -2845,6 +2503,209 @@ test "fillSuppressMask: padding rows past the tokenizer's last defined id are su
     }
 }
 
+test "suppress_mask: the mask is an array of the stream it is built for, the engine's own on the engine's" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    const on_mlx = try buildSuppressMask(&[_]u32{1}, 6, 8, mlx.gpuStream());
+    defer _ = mlx.mlx_array_free(on_mlx);
+    const calls = mlx.engine.mlxCalls();
+    const ours = try buildSuppressMask(&[_]u32{1}, 6, 8, mlx.engine.stream());
+    defer _ = mlx.mlx_array_free(ours);
+    try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
+    try std.testing.expect(mlx.engine.isOurs(ours) and !mlx.engine.isOurs(on_mlx));
+    try std.testing.expectEqualSlices(bool, mlx.mlx_array_data_bool(on_mlx).?[0..8], mlx.mlx_array_data_bool(ours).?[0..8]);
+}
+
+test "suppress_mask: a mask the engine could not apply fails the draw by its error, and the suppressed id is not drawn in its place" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const row = [_]f32{ 0, 9, 1, 2, 3, 4, 5, 6 };
+    const logits = mlx.mlx_array_new_data(&row, &[_]c_int{ 1, 1, 8 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    // Id 1, and the reserved ids from 6 up.
+    const mask = try buildSuppressMask(&[_]u32{1}, 6, 8, s);
+    defer _ = mlx.mlx_array_free(mask);
+    defer mlx.engine.fault.disarm();
+    mlx.engine.fault.arm(1);
+    const refused = sampleTokenLazy(logits, .{ .temperature = 0.0, .suppress_mask = mask }, s);
+    mlx.engine.fault.disarm();
+    if (refused) |tok| {
+        _ = mlx.mlx_array_free(tok);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expect(mlx.takeErrorIf("PoolOverBudget"));
+    const drawn = try sampleTokenLazy(logits, .{ .temperature = 0.0, .suppress_mask = mask }, s);
+    defer _ = mlx.mlx_array_free(drawn);
+    try mlx.check(mlx.mlx_array_eval(drawn));
+    try std.testing.expectEqual(@as(u32, 5), mlx.mlx_array_data_uint32(drawn).?[0]);
+}
+
+test "sampler: on the engine joined unseeded rows draw each row under its own request's key, as its one-row draw does, and a probabilities draw takes its request's key (#106)" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const V = 600;
+    const n = 3;
+    var flat: [n * V]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x106);
+    for (&flat) |*x| x.* = prng.random().floatNorm(f32) * 2;
+    var rows: [n]mlx.mlx_array = undefined;
+    for (&rows, 0..) |*r, j| r.* = mlx.mlx_array_new_data(flat[j * V ..].ptr, &[_]c_int{ 1, 1, V }, 3, .float32);
+    defer for (rows) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    // One sampler, no seed: the rows may draw as one.
+    var params: [n]SamplingParams = undefined;
+    for (&params, 0..) |*p, j| p.* = .{ .temperature = 0.6, .top_p = 0.95, .top_k = 20, .draw_root = 11 + 7 * j, .draw = 40 + j };
+    const solo = params;
+    var joined: [n]i32 = undefined;
+    try sampleRows(&joined, &rows, &params, s);
+    for (rows, solo, joined) |r, p, got| {
+        var one = [_]SamplingParams{p};
+        var want: [1]i32 = undefined;
+        try sampleRows(&want, &.{r}, &one, s);
+        try testing.expectEqual(want[0], got);
+    }
+    const probs = try probsAtLastPos(rows[0], solo[0], s);
+    defer _ = mlx.mlx_array_free(probs);
+    _ = try sampleFromProbs(probs, solo[0], s);
+}
+
+test "sampler: on the engine a draft off a shortlist holding the target's kept ids draws the target's token at its position" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const a = testing.allocator;
+    const V = 1500;
+    const rows = 4;
+    const first_draw = 40;
+    const flat = try a.alloc(f32, rows * V);
+    defer a.free(flat);
+    var prng = std.Random.DefaultPrng.init(0x5EED);
+    for (flat) |*x| x.* = prng.random().floatNorm(f32) * 2;
+    const logits = mlx.mlx_array_new_data(flat.ptr, &[_]c_int{ 1, rows, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    var sampling: SamplingParams = .{ .temperature = 0.8, .top_k = 20, .draw_root = 5, .draw = first_draw };
+    const target = try verifyDraws(logits, rows - 1, sampling, s);
+    defer _ = mlx.mlx_array_free(target);
+    try mlx.check(mlx.mlx_array_eval(target));
+    const want = mlx.mlx_array_data_uint32(target).?[0..rows];
+
+    const order = try a.alloc(u32, V);
+    defer a.free(order);
+    var drafts: [rows]u32 = undefined;
+    for (&drafts, 0..) |*d, r| {
+        // The row's 32 largest ids, the top-k's 20 among them, listed out of order as a coarse readout lists them.
+        const row: []const f32 = flat[r * V ..][0..V];
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.mem.sort(u32, order, row, struct {
+            fn above(x: []const f32, i: u32, j: u32) bool {
+                return x[i] > x[j];
+            }
+        }.above);
+        var ids: [32]u32 = order[0..32].*;
+        std.mem.reverse(u32, &ids);
+        var vals: [32]f32 = undefined;
+        for (&vals, ids) |*v, id| v.* = row[id];
+        const cands = mlx.mlx_array_new_data(&ids, &[_]c_int{32}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(cands);
+        const exact = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 32 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(exact);
+        sampling.draw = first_draw + r;
+        const id = try shortlistDraw(.{ .cands = cands, .exact = exact, .rows = V }, sampling, s);
+        defer _ = mlx.mlx_array_free(id);
+        try mlx.check(mlx.mlx_array_eval(id));
+        d.* = @intCast(mlx.mlx_array_data_int32(id).?[0]);
+    }
+    try testing.expectEqualSlices(u32, want, &drafts);
+    try testing.expect(!std.mem.allEqual(u32, want, want[0]));
+}
+
+test "sampler: on the engine a sampled step, the sync sampler and a block's rows each draw the rule's token for their position" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const a = testing.allocator;
+    const V = 1500;
+    const n = 3;
+    const first_draw = 10;
+    const flat = try a.alloc(f32, n * V);
+    defer a.free(flat);
+    var prng = std.Random.DefaultPrng.init(0x51);
+    for (flat) |*x| x.* = prng.random().floatNorm(f32) * 2;
+    // Id 7 would win every unmasked draw; it and the reserved ids from V - 4 up are suppressed.
+    for (0..n) |r| flat[r * V + 7] = 60;
+    const mask = try buildSuppressMask(&[_]u32{7}, V - 4, V, s);
+    defer _ = mlx.mlx_array_free(mask);
+    var sampling: SamplingParams = .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .draw_root = 99, .suppress_mask = mask };
+
+    const ruled = try a.alloc(f32, V);
+    defer a.free(ruled);
+    const order = try a.alloc(u32, V);
+    defer a.free(order);
+    var want: [n]u32 = undefined;
+    for (&want, 0..) |*w, r| {
+        @memcpy(ruled, flat[r * V ..][0..V]);
+        ruled[7] = -std.math.inf(f32);
+        @memset(ruled[V - 4 ..], -std.math.inf(f32));
+        const rule = sampler_draw.hostDraw(ruled, order, sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p, random.drawKey(99, first_draw + r));
+        // The data makes every call a clear one, so the rule's id is the only right answer.
+        try testing.expect(rule.gap > 1e-3 and rule.nucleus_margin > 1e-4);
+        w.* = rule.id;
+
+        const step = mlx.mlx_array_new_data(flat[r * V ..].ptr, &[_]c_int{ 1, 1, V }, 3, .float32);
+        defer _ = mlx.mlx_array_free(step);
+        sampling.draw = first_draw + r;
+        const lazy = try sampleTokenLazy(step, sampling, s);
+        defer _ = mlx.mlx_array_free(lazy);
+        try mlx.check(mlx.mlx_array_eval(lazy));
+        try testing.expectEqual(rule.id, mlx.mlx_array_data_uint32(lazy).?[0]);
+        try testing.expectEqual(rule.id, (try sampleToken(step, sampling, null, s)).token_id);
+    }
+
+    const block = mlx.mlx_array_new_data(flat.ptr, &[_]c_int{ n, V }, 2, .float32);
+    defer _ = mlx.mlx_array_free(block);
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    try applySuppressMask(&masked, block, mask, s);
+    sampling.draw = first_draw;
+    try mlx.check(mlx.mlx_array_eval(masked));
+    const calls = mlx.engine.mlxCalls();
+    const dispatched = mlx.engine.stats().dispatches;
+    const drawn = try engineDraws(masked, sampling, s);
+    defer _ = mlx.mlx_array_free(drawn);
+    try mlx.check(mlx.mlx_array_eval(drawn));
+    try testing.expectEqualSlices(u32, &want, mlx.mlx_array_data_uint32(drawn).?[0..n]);
+    // The block's rows are one launch, and the draw asks nothing of MLX: no key, no bits, no array.
+    try testing.expectEqual(dispatched + 1, mlx.engine.stats().dispatches);
+    try testing.expectEqual(calls, mlx.engine.mlxCalls());
+}
+
 test "suppress_mask: a suppressed id is unreachable from both samplers, everything else stays" {
     // A collapsed distribution can rank `<|fim_hole|>` (a reserved FIM marker) in the
     // top-5 at every degenerate position, and greedy DREW it live. A reserved
@@ -2852,13 +2713,9 @@ test "suppress_mask: a suppressed id is unreachable from both samplers, everythi
     // model-lifetime suppression mask. Contract pinned here: with the mask,
     // neither sampler can return a suppressed id on any of its paths (greedy
     // fast path, greedy general, categorical, sync sampleToken); with a null
-    // mask the same logits DO pick it (red-on-revert); and logprobs keep
-    // reporting the MODEL's raw distribution — the suppressed id still ranks
-    // where the model put it, because the field reports the model while the
-    // mask is sampling policy.
+    // mask the same logits DO pick it (red-on-revert).
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    const allocator = testing.allocator;
 
     const V: usize = 8;
     const mask = try buildSuppressMask(&[_]u32{3}, 0, V, s);
@@ -2874,22 +2731,18 @@ test "suppress_mask: a suppressed id is unreachable from both samplers, everythi
     defer _ = mlx.mlx_array_free(logits3);
     const masked_sp = SamplingParams{ .temperature = 0.0, .suppress_mask = mask };
     const open_sp = SamplingParams{ .temperature = 0.0 };
-    try testing.expectEqual(@as(u32, 5), try evalLazyToken(sampleTokenLazy(logits3, masked_sp, s)));
-    try testing.expectEqual(@as(u32, 3), try evalLazyToken(sampleTokenLazy(logits3, open_sp, s)));
+    try testing.expectEqual(@as(u32, 5), try evalLazyToken(try sampleTokenLazy(logits3, masked_sp, s)));
+    try testing.expectEqual(@as(u32, 3), try evalLazyToken(try sampleTokenLazy(logits3, open_sp, s)));
 
     // Categorical path at temp 1.0 (exercises the seq_len==1 reshape arm and
     // the sampler proper; the masked lane's probability is exactly 0 and the
     // -1000 lanes underflow, so the draw is deterministic).
     const masked_t1 = SamplingParams{ .temperature = 1.0, .suppress_mask = mask };
-    try testing.expectEqual(@as(u32, 5), try evalLazyToken(sampleTokenLazy(logits3, masked_t1, s)));
+    try testing.expectEqual(@as(u32, 5), try evalLazyToken(try sampleTokenLazy(logits3, masked_t1, s)));
 
-    // Sync sampler (logprobs/penalty path): same policy, and the reported
-    // distribution stays the model's own — rank 1 is the SUPPRESSED id.
-    const r = try sampleToken(allocator, logits3, masked_sp, null, 2, null, s);
-    const lp = r.logprob_result orelse return error.NoLogprobs;
-    defer allocator.free(lp.top_logprobs);
+    // Sync sampler (the penalty path): the same policy.
+    const r = try sampleToken(logits3, masked_sp, null, s);
     try testing.expectEqual(@as(u32, 5), r.token_id);
-    try testing.expectEqual(@as(u32, 3), lp.top_logprobs[0].token_id);
 
     // Stochastic-verify filters: a suppressed draft's acceptance probability
     // must be exactly 0 (always rejected), and the residual it corrects from
@@ -2898,86 +2751,6 @@ test "suppress_mask: a suppressed id is unreachable from both samplers, everythi
     defer _ = mlx.mlx_array_free(probs);
     try testing.expectEqual(@as(f32, 0.0), try probAt(probs, 3, s));
     try testing.expect(try probAt(probs, 5, s) > 0.99);
-}
-
-test "computeLogprobs: bf16 logits report the exact log-probability" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const raw = [_]f32{ 5, 5, 5, -20 };
-    const a32 = mlx.mlx_array_new_data(&raw, &[_]c_int{ 1, 4 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(a32);
-    var a16 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a16);
-    try mlx.check(mlx.mlx_astype(&a16, a32, .bfloat16, s));
-    const r = try computeLogprobs(testing.allocator, a16, 3, 4, s);
-    defer testing.allocator.free(r.top_logprobs);
-    // -26.0986; the bf16 grid reads -26.125 there.
-    try testing.expectApproxEqAbs(-20.0 - (5.0 + @log(@as(f32, 3.0))), r.token_logprob, 1e-3);
-}
-
-test "computeLogprobs: rank 1 is the argmax and ranks descend, under a tie-saturated distribution" {
-    // The producer used to recover token ids by scanning the whole vocab for
-    // FLOAT EQUALITY with each `mlx_topk` value. Ties make that ambiguous, and
-    // at temp 0 the post-temperature distribution saturates so ties are
-    // everywhere — measured 0/5 positions where rank 1 was the chosen token on
-    // a trivial prompt. The observable contract: with greedy sampling the
-    // chosen token IS the argmax, so rank 1 must equal it.
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const allocator = testing.allocator;
-
-    // Six exactly-tied entries, then a strict runner-up and a strict max.
-    const data = [_]f32{ 1, 1, 1, 1, 1, 1, 2, 3 };
-    const shape = [_]c_int{ 1, 8 };
-    const logits = mlx.mlx_array_new_data(&data, &shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(logits);
-
-    const chosen: u32 = 7; // argmax
-    const r = try computeLogprobs(allocator, logits, chosen, 3, s);
-    defer allocator.free(r.top_logprobs);
-
-    try testing.expectEqual(@as(usize, 3), r.top_logprobs.len);
-    try testing.expectEqual(chosen, r.top_logprobs[0].token_id);
-    try testing.expectEqual(@as(u32, 6), r.top_logprobs[1].token_id);
-    try testing.expect(r.top_logprobs[2].token_id < 6);
-    // Strictly descending, and ids distinct.
-    try testing.expect(r.top_logprobs[0].logprob > r.top_logprobs[1].logprob);
-    try testing.expect(r.top_logprobs[1].logprob > r.top_logprobs[2].logprob);
-    try testing.expect(r.top_logprobs[0].token_id != r.top_logprobs[1].token_id);
-    try testing.expect(r.top_logprobs[1].token_id != r.top_logprobs[2].token_id);
-    // The chosen token's own logprob must agree with its rank-1 entry.
-    try testing.expectApproxEqAbs(r.top_logprobs[0].logprob, r.token_logprob, 1e-6);
-}
-
-test "sampleToken: reported logprobs are the model's, not the client's temperature" {
-    // Same prompt, same chosen token, three temperatures used to report three
-    // different logprobs (-0.2129 / -0.0607 / -2.1566 at 0 / 0.6 / 2.0). The
-    // value belongs to the model, so it must not move with a sampling knob.
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const allocator = testing.allocator;
-
-    const data = [_]f32{ 0, 1, 2, 3 };
-    const shape = [_]c_int{ 1, 1, 4 };
-    const logits = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(logits);
-
-    // log_softmax([0,1,2,3])[3], computed independently.
-    var denom: f64 = 0;
-    for (data) |v| denom += @exp(@as(f64, v));
-    const expect_top: f32 = @floatCast(3.0 - @log(denom));
-
-    const temps = [_]f32{ 0.0, 0.6, 2.0 };
-    for (temps) |t| {
-        const sp = SamplingParams{ .temperature = t, .seed = 7 };
-        const r = try sampleToken(allocator, logits, sp, null, 2, null, s);
-        const lp = r.logprob_result orelse return error.NoLogprobs;
-        defer allocator.free(lp.top_logprobs);
-        try testing.expectEqual(@as(usize, 2), lp.top_logprobs.len);
-        try testing.expectEqual(@as(u32, 3), lp.top_logprobs[0].token_id);
-        try testing.expectEqual(@as(u32, 2), lp.top_logprobs[1].token_id);
-        try testing.expectApproxEqAbs(expect_top, lp.top_logprobs[0].logprob, 1e-5);
-    }
 }
 
 /// Deterministic Gaussian logits (Box-Muller over an xorshift stream): diffuse
@@ -3272,9 +3045,10 @@ test "shortlist top-p equals the whole row's ranking, ties and 248320-wide rows"
             try applyTopP(&full, masked, cfg.p, 0, s);
             try samplerTestExpectSameBits(short, full, rows * v, s);
 
-            // Same filtered logits and the same key must draw the same token.
-            for (0..8) |d| {
-                const key = seedKey(.{ .seed = 12345, .draw = @intCast(d) });
+            // Same filtered logits and the same key must draw the same token: the bits above already match, so two
+            // keys stand for the rest.
+            for (0..2) |d| {
+                const key = try seedKey(.{ .seed = 12345, .draw = @intCast(d) });
                 defer _ = mlx.mlx_array_free(key);
                 var a = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(a);
@@ -3371,18 +3145,6 @@ test "a group's joined probability block slices row-for-row into the per-row fil
     }
 }
 
-test "the group accept block declines a mixed sampler and any seeded row" {
-    const a = SamplingParams{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
-    var b = a;
-    b.top_k = 40;
-    var seeded = a;
-    seeded.seed = 7;
-    try testing.expect(Generator.mtpGroupAcceptBatchable(&.{ a, a }));
-    try testing.expect(!Generator.mtpGroupAcceptBatchable(&.{ a, b }));
-    try testing.expect(!Generator.mtpGroupAcceptBatchable(&.{ a, seeded }));
-    try testing.expect(!Generator.mtpGroupAcceptBatchable(&.{}));
-}
-
 /// The composition every sampling site ran before `filterTopKTopP`: top-k, then
 /// top-p bounded by that same k. The reference the one-pass filter is pinned to.
 fn samplerTestComposed(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
@@ -3468,7 +3230,7 @@ fn suppressedArgmaxCase(allocator: std.mem.Allocator, s: mlx.mlx_stream, v: usiz
         row[100 + r] = 7.0; // the best LEGAL id, different per position
     }
     const shape = [_]c_int{ 1, @intCast(rows), @intCast(v) };
-    const f32_block = mlx.mlx_array_new_data(host.ptr, &shape, 3, .float32);
+    const f32_block = try mlx.newData(host.ptr, &shape, .float32);
     defer _ = mlx.mlx_array_free(f32_block);
     var block = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(block);
@@ -3489,88 +3251,17 @@ fn suppressedArgmaxCase(allocator: std.mem.Allocator, s: mlx.mlx_stream, v: usiz
     for (ids, 0..) |id, r| try testing.expectEqual(@as(f32, @floatFromInt(100 + r)), id);
 }
 
-test "serial and MTP agree at the greedy temperature cutoff" {
-    const cutoff: f32 = 0.01;
-    const bits: u32 = @bitCast(cutoff);
-    for ([_]f32{ 0.0, 0.005, @bitCast(bits - 1), cutoff, @bitCast(bits + 1), 0.6 }) |temperature| {
-        const sampling = SamplingParams{ .temperature = temperature };
-        const serial_greedy = sampleRowsAllGreedy(&.{sampling});
-        const mtp_greedy = Generator.mtpDraftSamplingFor(sampling, false, 0.6).temperature == 0.0;
-        try testing.expectEqual(temperature < cutoff, serial_greedy);
-        try testing.expectEqual(serial_greedy, mtp_greedy);
-    }
-}
-
-test "upstream bugfix: constrained logprobs describe the returned token before masking" {
-    try mlx.requireGpu();
-    const a = testing.allocator;
-    const s = mlx.gpuStream();
-    // Each call is the final allowed token, so no model forward is needed.
-    var xfm: Trunk = undefined;
-    xfm.s = s;
-    var bytes = try token_mask.TokenBytes.init(std.heap.ArenaAllocator.init(a), &.{ null, "true", "false", "invalid" }, null);
-    defer bytes.deinit();
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"boolean\"}", .{});
-    defer parsed.deinit();
-    var gen = Generator{
-        .opts = .{},
-        .xfm = &xfm,
-        .ctx = undefined,
-        .tok = undefined,
-        .next_token_id = 0,
-        .step = 0,
-        .max_tokens = 1,
-        .sampling = .{ .temperature = 0 },
-        .prompt_tokens = 0,
-        .completion_tokens = 0,
-        .finish_reason = "length",
-        .done = false,
-        .eos_token_ids = &.{},
-        .generated_ids = .empty,
-        .timeout_ns = 0,
-        .timer = io_util.Stopwatch.init(testing.io),
-        .last_hidden = .{ .ctx = null },
-        .has_last_hidden = false,
-        .logprobs_n = 4,
-    };
-    defer gen.generated_ids.deinit(a);
-    defer if (gen.last_logprob) |lp| a.free(lp.top_logprobs);
-    defer if (gen.has_pending_logits) {
-        _ = mlx.mlx_array_free(gen.pending_logits);
-    };
-    for ([_][4]f32{ .{ 0, 2, 1, 4 }, .{ 0, 1, 3, 5 } }, [_]u32{ 1, 2 }) |values, want| {
-        var sc: SchemaConstraint = undefined;
-        try sc.initFromValue(a, parsed.value, &bytes);
-        defer sc.deinit();
-        gen.sampling.constraint = &sc.constraint;
-        gen.max_tokens = gen.step + 1;
-        gen.done = false;
-        gen.pending_logits = mlx.mlx_array_new_data(&values, &.{ 1, 1, 4 }, 3, .float32);
-        gen.has_pending_logits = true;
-        const expected = try computeLogprobs(a, gen.pending_logits, want, 4, s);
-        defer a.free(expected.top_logprobs);
-        try testing.expectEqual(@as(?u32, want), try gen.nextConstrained(a));
-        const got = gen.last_logprob orelse return error.NoLogprobs;
-        try testing.expectApproxEqAbs(expected.token_logprob, got.token_logprob, 1e-6);
-        try testing.expectEqual(@as(u32, 3), got.top_logprobs[0].token_id);
-        try testing.expectEqual(@as(?u32, null), try gen.nextConstrained(a));
-    }
-    try testing.expectEqualSlices(u32, &.{ 1, 2 }, gen.generated_ids.items);
-}
-
 test "argmax-only requests: greedy with nothing that reads past the argmax" {
     const greedy: SamplingParams = .{ .temperature = 0.0 };
-    try std.testing.expect(argmaxOnlyRequest(greedy, 0));
-    try std.testing.expect(argmaxOnlyRequest(.{ .temperature = 0.8, .top_k = 1 }, 0));
-    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.7 }, 0));
-    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .repeat_penalty = 1.1 }, 0));
-    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .presence_penalty = 0.5 }, 0));
-    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .think_penalty = .{ .lambda = 1 } }, 0));
-    try std.testing.expect(!argmaxOnlyRequest(greedy, 5));
+    try std.testing.expect(argmaxOnlyRequest(greedy));
+    try std.testing.expect(argmaxOnlyRequest(.{ .temperature = 0.8, .top_k = 1 }));
+    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.7 }));
+    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .repeat_penalty = 1.1 }));
+    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .presence_penalty = 0.5 }));
     var cf: CallForce = undefined;
-    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .call_force = &cf }, 0));
+    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .call_force = &cf }));
     var c: Constraint = undefined;
-    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try std.testing.expect(!argmaxOnlyRequest(.{ .temperature = 0.0, .constraint = &c }));
 }
 
 test "a lazy penalty allocation failure fails the request instead of sampling unpenalized" {
@@ -3584,18 +3275,80 @@ test "a lazy penalty allocation failure fails the request instead of sampling un
     }
 }
 
-test "logit bias CPU: rewards and penalties require the full head while zero stays off" {
-    const t = std.testing;
-    for ([_]f32{ -2, 2 }) |delta| {
-        const entries = [_]logit_bias.Bias{.{ .id = 1, .delta = delta }};
-        const sampling = SamplingParams{ .temperature = 0, .think_penalty = .{ .biases = &entries } };
-        try t.expect(!argmaxOnlyRequest(sampling, 0));
-        var from_file = sampling;
-        from_file.think_penalty.biases = &.{};
-        from_file.think_penalty.file_biases = &entries;
-        try t.expect(!argmaxOnlyRequest(from_file, 0));
+test "sampler: MLX errors in probsAllPositions, probsAtLastPos, sampleTokenLazy, sampleRowsLazy, sampleRowsLazyConcat, and seedKey propagate without clobbering the latched error" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var msg: [256]u8 = undefined;
+    defer mlx.armLatchingFaultForTest(0);
+    defer _ = mlx.takeError(&msg);
+
+    {
+        mlx.armLatchingMemoryFaultForTest(1);
+        const res = seedKey(.{ .seed = 42 });
+        const fired = mlx.latchingFaultFiredForTest();
+        mlx.armLatchingFaultForTest(0);
+        try testing.expect(fired);
+        if (res) |arr| {
+            _ = mlx.mlx_array_free(arr);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.MlxError, err);
+        }
+        const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
+        try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);
     }
-    const zero = [_]logit_bias.Bias{.{ .id = 1, .delta = 0 }};
-    try t.expect(argmaxOnlyRequest(.{ .temperature = 0, .think_penalty = .{ .biases = &zero } }, 0));
-    try t.expect(argmaxOnlyRequest(.{ .temperature = 0 }, 0));
+
+    const V: usize = 8;
+    const mask = try buildSuppressMask(&[_]u32{3}, 0, V, s);
+    defer _ = mlx.mlx_array_free(mask);
+    var data = [_]f32{ 0.1, 0.2, 0.3, 10.0, 0.4, 5.0, 0.5, 0.6 };
+    const shape3 = [_]c_int{ 1, 1, V };
+    const row0 = mlx.mlx_array_new_data(&data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(row0);
+    const row1 = mlx.mlx_array_new_data(&data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(row1);
+    const rows = [_]mlx.mlx_array{ row0, row1 };
+
+    const sp = SamplingParams{
+        .temperature = 0.7,
+        .top_k = 4,
+        .top_p = 0.9,
+        .min_p = 0.05,
+        .suppress_mask = mask,
+    };
+    const row_params = [_]SamplingParams{ sp, sp };
+    var seeded_sp = sp;
+    seeded_sp.seed = 42;
+    const seeded_row_params = [_]SamplingParams{ seeded_sp, seeded_sp };
+
+    const Case = enum { probs_all, probs_last, token_lazy, rows_lazy, rows_lazy_concat };
+    for ([_]Case{ .probs_all, .probs_last, .token_lazy, .rows_lazy, .rows_lazy_concat }) |c| {
+        var k: u64 = 1;
+        while (true) : (k += 1) {
+            mlx.armLatchingMemoryFaultForTest(k);
+            const res = switch (c) {
+                .probs_all => probsAllPositions(row0, sp, s),
+                .probs_last => probsAtLastPos(row0, sp, s),
+                .token_lazy => sampleTokenLazy(row0, seeded_sp, s),
+                .rows_lazy => sampleRowsLazy(&rows, &row_params, s),
+                .rows_lazy_concat => sampleRowsLazy(&rows, &seeded_row_params, s),
+            };
+            const fired = mlx.latchingFaultFiredForTest();
+            mlx.armLatchingFaultForTest(0);
+            if (!fired) {
+                const arr = try res;
+                _ = mlx.mlx_array_free(arr);
+                try testing.expect(k > 5);
+                break;
+            }
+            if (res) |arr| {
+                _ = mlx.mlx_array_free(arr);
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try testing.expectEqual(error.MlxError, err);
+            }
+            const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
+            try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);
+        }
+    }
 }

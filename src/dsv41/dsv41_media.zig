@@ -5,12 +5,21 @@ const arch_config = @import("../arch/config.zig");
 const chat = @import("../chat.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const arch_media = @import("../arch/media.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
 
 pub const mode = .dsv41;
 pub const Tower = dsv41_vision.Dsv41Vision;
 pub const scratchBytes = dsv41_vision.encodeScratchBytes;
+
+pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
+    if (!@import("../cooler_side.zig").onEngine(config)) return null;
+    const c = config.dsv41 orelse return null;
+    if (c.vision == null) return null;
+    return @import("dsv41_encode_plan.zig").mediaBytes(c.dim, rows) +| input_bytes;
+}
 
 pub fn claims(config: *const model.ModelConfig) bool {
     return arch_config.isOf(config, "dsv41") or config.dsv41 != null;
@@ -29,7 +38,7 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     };
 }
 
-pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     return Tower.init(allocator, config, weights);
 }
 
@@ -40,6 +49,11 @@ fn processor(vp: chat.VisionPreproc) dsv41_vision.Processor {
 pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
     const merge: u64 = @max(vp.merge, 1);
     return merge * merge * (vp.max_tokens - 2);
+}
+
+/// A span never exceeds the processor's token budget, delimiters included.
+pub fn maxImageRows(vp: chat.VisionPreproc) usize {
+    return vp.max_tokens;
 }
 
 /// An image's span: its aligner cells, a newline per row, start and end.
@@ -60,5 +74,5 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
 }
 
 pub fn testConfig() model.ModelConfig {
-    return model.parseConfigFromJson(std.testing.allocator, @import("dsv41_config.zig").release_config) catch unreachable;
+    return model_parse.parseConfigFromJson(std.testing.allocator, @import("dsv41_config.zig").release_config) catch unreachable;
 }

@@ -12,6 +12,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 
 - **QSA GATHERS selected blocks, never a dense `[S, kv]` mask** on a packed cache.
 - Selection = the exact radix-select `sushi_qsa_select` on both arms, SPLIT across 16 threadgroups at decode widths.
+- **On Sushi Cooler a block budget's first select, before the seal, makes the select at every row class**
+  (`makeSelectAhead`: each threadgroup and radix width the selectors pick, and the split): a chunk's remainder takes
+  any row count, and no warm request reaches every class.
 - Rows 1..15 (decode and verify) = the fused split-K `qsaSparseAttn` on dense and packed caches alike
   (`qsaAlignedSparseAttn`). When it declines, decode falls to
   `qsaDecodeGatherAttn` and rows 2..15 to the union gather `qsaVerifyGatherAttn`.
@@ -76,24 +79,50 @@ separate M-RoPE guard.
 
 ## Indexer history
 
-- ONE copy per (slot ∪ entry); the newest snap VIEWS the live buffer at commit (`handoffQsaHistoryToLatest`); none
+- ONE copy per (slot ∪ entry); the newest snap holds the history's own rows at commit (`commitQsaHistoryToLatest`: a view of the
+  live buffer only where it holds no more blocks than the snap keeps, else a cut copy; `handoffQsaHistoryToLatest` views
+  it while capacity slack stays within `QSA_HANDOFF_MAX_SLACK_ROWS` and copies past that; synchronous prefill
+  write-through uses `lendQsaHistoryToLatest`, which borrows a zero-copy slice view unconditionally and drops it before
+  returning); none
   after restore = MISS; the f32 score bank is billed; raw keys are a 32-row ring billed once per slot
-  (`qsaRingBytes`).
+  (`qsaRingBytes`), held at those rows from a fresh layer's first append (`qsaInstallRing`), never grown by the cache's
+  256-row step.
 - Per-request state outside conv/ssm rides `SSMCacheEntry.aux_state` + `ple_prev`, freed only through
   `ssmFreeQsaState`. Never hand a null `mlx_array` to the spec tensor-map insert (a pooled-only head arrives with
-  `aux_state.ctx == null`).
+  `aux_state.ctx == null`). `applyQsaHistoryAt`, `qsaResliceToKeep`, `qsaInstallRing`, and `qsaAppendPooled` keep
+  `qsa_key_rows` / `qsa_pooled_blocks` synced with the published view (zeroing them when truncated to null or on slice
+  failure), and `qsaBatchedAttn` only deinits the initialized prefix of its `DenseKVView` slice on error.
 - A cache keyed on a POINTER is invalidated by an ATOMIC MARK (`markQsaPooledRopeStale`), never an off-thread free.
+- The MTP head reserves its own QSA history inside `qwen4_drafter.Cache.reserve` relative to `mtp_position_base`;
+  `PrefillJob.init` reserves only `ctx.ssm_entries`, so a non-MTP slot never clobbers another slot's active head, and
+  `qwen4MtpStateNew` builds a fresh `SSMCacheEntry` carrying only `qsa_ratio` so a new slot never inherits the active
+  slot's `qsa_reserve_rows` or `qsa_end_rows`.
 
 ## Admission and load-time bills
 
-- Past 32k a request RESERVES its KV capacity up front (`KVCache.reservedTokens`).
-- A long prefill EVICTS the hot cache to be admitted on the INFERENCE thread (`evictLruToAdmit`, credits only
-  PROVABLY reclaimable bytes, refuses by NAME `PrefillDoesNotFit` → 400, defers a warm prompt to the `WarmPrefix`
-  bill); ONE `[admission]` line.
-- The prefill width is per-REQUEST and re-chosen per CHUNK (`chooseRequestPrefillChunk`, `adaptivePrefillWidth`).
-- **Load-time bills** run in the load, on the inference thread (the preflight before `Scheduler.init` returns): KV width from `configuredKvQuantFor(config)`, context from
-  `resolvedContextForLoad` with the CONSTANT `CTX_SIZING_CACHE_RESERVE`, the hot-cache clamp reserves the ladder
-  FLOOR. A KV bill is per CACHING LAYER (`kvBytesPerToken` via `attnCacheLayerCount`); `prefillStreamBytesPerToken`
-  adds the arch's own streams (GDN chunk-wide q/k/v, MoE `top_k` replication); the chunk-independent part is a
-  RUNTIME floor.
+- **Sushi Cooler (default for STQ packs and the BF16 checkpoint, `bills.ledgerArch == true`)**:
+  - **Static ledger & context**: `static_bill.seal` (`src/static_bill.zig:178-190`) solves served context on the closed-form
+    ledger (`qwen4_bill.ledgerTerms`); `resolvedContextForLoad` reads `l.context` (`src/bills.zig:2501`), and
+    `prefixCacheMemForLoad` returns `requested` (`src/bills.zig:2339-2342`).
+  - **Load-fixed chunking**: prefill width is fixed once at load (`model_load/cooler_lifecycle.zig:92` sets `static_prefill_chunk`,
+    returned directly by `bills.requestPrefillPick` at `src/bills.zig:3703`, bypassing `chooseRequestPrefillChunk` and
+    `adaptivePrefillWidth`).
+  - **Upfront KV & admission**: `prefill_plan.reservedPrefillTokens` (`src/prefill_plan.zig:411-413`) reserves
+    `KVCache.requestEnd` up front at **all** prompt lengths (`KVCache.reservedTokens` past 32k is MLX-only), and
+    `scheduler.zig:4403` admits via `static_bill.admitProtecting` (`bills.prefillFitsNow` at `src/bills.zig:4239` returns
+    `true` when `static_ledger != null`, bypassing `evictLruToAdmit` at `scheduler.zig:4756`).
+- **Legacy MLX (`--qwen-mlx-engine` / `qwen_cooler: false`, cut in Sushi 2.0, and non-STQ affine packs)**:
+  - Past 32k a request RESERVES its KV capacity up front (`KVCache.reservedTokens`).
+  - A long prefill EVICTS the hot cache to be admitted on the INFERENCE thread (`evictLruToAdmit`, credits only
+    PROVABLY reclaimable bytes, refuses by NAME `PrefillDoesNotFit` → 400, defers a warm prompt to the `WarmPrefix`
+    bill); ONE `[admission]` line.
+  - The prefill width is per-REQUEST and re-chosen per CHUNK (`chooseRequestPrefillChunk`, `adaptivePrefillWidth`).
+  - The select sheet is billed at the score-sheet budget's cells where that budget bounds its rows (`qsaBilledSheetCells`):
+    the forward's rows x blocks falls as the history grows past a row of the budget, which a bill may never do.
+  - **Load-time bills** run in the load, on the inference thread (the preflight before `Scheduler.init` returns): KV width
+    from `configuredKvQuantFor(config)`, context from `resolvedContextForLoad` with the CONSTANT
+    `CTX_SIZING_CACHE_RESERVE`, and the hot-cache clamp reserves the ladder FLOOR.
+- **Shared KV & stream rates**: a KV bill is per CACHING LAYER (`kvBytesPerToken` via `attnCacheLayerCount`);
+  `prefillStreamBytesPerToken` adds the arch's own streams (GDN chunk-wide q/k/v, MoE `top_k` replication); the
+  chunk-independent part is a RUNTIME floor.
 - The general admission and memory rules: [engine-memory-admission](engine-memory-admission.md).

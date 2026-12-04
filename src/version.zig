@@ -3,13 +3,17 @@
 //! `sushi --version` as a one-shot subprocess and parses this so Settings
 //! can show engine versions without a running server (Swift side:
 //! `EngineVersions.parse`). Keep this a pure formatter — main.zig gathers the
-//! runtime value (`mlx_version()`) and the build-time pins (`build_options`)
+//! runtime value (`mlx_version()`) and the build-time pins (`build_options`, `version_options`)
 //! and calls `writeReport`. `writeGuestManifest` is the same idea in JSON
 //! for `sushi --guest-manifest` (the release tarball's `guest.json`).
 
 const std = @import("std");
 const expert_exl3 = @import("sushi_exl3").format;
 const registry = @import("arch/registry.zig");
+
+/// Build-time SemVer string from `build.zig.zon` (or `-Dversion=`), isolated in `version_options`
+/// so bumping `.version` only invalidates targets that read it (`sushi`, `test-host`, `test-server`).
+pub const current: []const u8 = @import("version_options").version;
 
 /// A host that runs sushi as an out-of-process engine refuses a `guest_api` it does not know.
 pub const guest_api = 1;
@@ -78,7 +82,7 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 /// Every version string surfaced by `--version`. `mlx` comes from the linked
 /// library at runtime; the rest are build-time pins.
 pub const Info = struct {
-    /// sushi app version (`build_options.version`).
+    /// sushi app version (`version.current`).
     app: []const u8,
     /// MLX core, from `mlx_version()` at runtime.
     mlx: []const u8,
@@ -117,7 +121,7 @@ fn val(s: []const u8) []const u8 {
 }
 
 test "version: the vendorable module is cut at the build's version" {
-    try std.testing.expectEqualStrings(@import("build_options").version, @import("sushi_exl3").version);
+    try std.testing.expectEqualStrings(current, @import("sushi_exl3").version);
 }
 
 test "version: report renders one name-value line per component" {
@@ -270,8 +274,9 @@ test "version: the guest manifest lists exactly the (format, codebook) pairs the
         const raw = try std.fmt.bufPrint(&buf, "{{\"expert_quant\":{{\"format\":\"{s}\",\"k\":2,\"codebook\":\"{s}\"}}}}", .{ entry.format, @tagName(cb) });
         const config = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
         defer config.deinit();
-        // A table-keyed config without its table is still refused, but past the format gate.
-        const admitted = if (@import("sushi_exl3").parseExpertQuant(config.value.object)) |_| true else |err| err != error.ExpertLayoutUnsupported;
+        // A table-keyed config without its table is still refused, but past the format gate; a tabled codebook under
+        // `exl3` is refused at the gate, as a legacy config.
+        const admitted = if (@import("sushi_exl3").parseExpertQuant(config.value.object)) |_| true else |err| err != error.ExpertLayoutUnsupported and err != error.Exl3CodebookTableLegacyConfig;
         var in_manifest = false;
         if (block.get(entry.key)) |list| for (list.array.items) |name| {
             if (std.mem.eql(u8, name.string, @tagName(cb))) in_manifest = true;

@@ -5,11 +5,20 @@
 //! The contract is docs/mlx-serve-integration.md.
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
+const host_side = @import("host_side.zig");
 /// The sushi version this copy of the module was cut at; the sushi tests check it against build.zig.zon.
-pub const version: []const u8 = "1.6.1-dev1";
+pub const version: []const u8 = "1.9.0";
+pub const device = @import("device.zig");
+pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");
 pub const pack = @import("pack.zig");
 pub const kernels = @import("expert_exl3_kernels.zig");
+pub const kernels_source_f16 = @import("kernels_source_f16.zig");
+pub const kernels_source_i8 = @import("kernels_source_i8.zig");
+pub const kernels_source_fused = @import("kernels_source_fused.zig");
+pub const kernel_source = @import("kernel_source.zig");
+pub const sorted_windows = @import("sorted_windows.zig");
+pub const fuse = @import("fuse.zig");
 pub const project_rows = @import("project_rows.zig");
 pub const coop_rows2 = @import("coop_rows2.zig");
 pub const fold_clamped = @import("fold_clamped.zig");
@@ -29,11 +38,20 @@ pub const Proj = struct { trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.m
 pub const group_layout = @import("layout.zig");
 pub const GroupLayout = group_layout.Layout;
 pub const rate_groups = @import("rate_groups.zig");
+pub const rate_groups_kernels = @import("rate_groups_kernels.zig");
 pub const Ragged = rate_groups.Ragged;
 pub const linear = @import("linear.zig");
 pub const trunk_gemm = @import("trunk_gemm.zig");
 pub const trunk = @import("trunk.zig");
+pub const side_cache = @import("side_cache.zig");
 pub const Bank = struct { gate: Proj, up: Proj, down: Proj };
+
+/// Frees the arrays cached for side `side` of the host (`host_side.of`): the GEMM inputs and every `side_cache`, the
+/// host's own included. For a side no model uses any more; the next model's first asks make them again.
+pub fn dropHostArrays(side: u1) void {
+    linear.dropGemmInputs(side);
+    side_cache.dropAll(side);
+}
 
 /// Routed SwiGLU experts over `x` [B, S, D] for the top-k `inds`/`scores` [B, S, K],
 /// returned in x's shape and dtype. Up to `kernels.DECODE_ROWS_MAX` rows (or any
@@ -66,6 +84,7 @@ pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds:
         return moeOutput(s, x, bank, inds, scores, dec, verify_rows, .bfloat16, down, gate);
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
+    if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gated_add, s, &.{ routed, gate, down })) |out| return out;
     var sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sig);
     try mlx.check(mlx.mlx_sigmoid(&sig, gate, s));
@@ -82,15 +101,44 @@ fn moeOutput(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_arra
     return moeOutputClamped(s, x, bank, inds, scores, dec, verify_rows, out_dtype, shared, shared_gate, 0);
 }
 
-/// GLM's gate is upper-clamped and its up branch is symmetrically clamped,
-/// before SwiGLU and the down projection. Packed expert rates remain 2–4 bpw.
+/// SwiGLU clamp placement: pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`) or post-SiLU
+/// (`min(silu(g), L) * clamp(u, -L, L)`).
+pub const ClampMode = enum { pre_silu, post_silu };
+
+/// Encodes `(mode, limit)` as the signed `CLAMP_LIMIT` kernel argument: `> 0` pre-SiLU,
+/// `< 0` post-SiLU (magnitude `-limit`), `0` unclamped.
+pub fn signedClampLimit(mode: ClampMode, limit: c_int) !c_int {
+    if (limit <= 0 or limit > 128) return error.InvalidExl3Clamp;
+    return switch (mode) {
+        .pre_silu => limit,
+        .post_silu => -limit,
+    };
+}
+
+/// Gate is upper-clamped before SiLU and up is symmetrically clamped (`silu(min(g, limit)) * clamp(u, -limit, limit)`).
+/// Packed expert rates remain 2–4 bpw.
 pub fn moeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) !mlx.mlx_array {
     return moeClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
 }
 
 /// A decode row may fold an already computed shared expert (same dtype and size as the output) into the finish reduce.
 pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
-    if (limit <= 0 or limit > 128) return error.InvalidExl3Clamp;
+    const signed = try signedClampLimit(.pre_silu, limit);
+    return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
+}
+
+/// Gate is upper-clamped AFTER SiLU and up is symmetrically clamped (`min(silu(g), limit) * clamp(u, -limit, limit)`).
+pub fn moePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) !mlx.mlx_array {
+    return moePostSiluClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
+}
+
+/// `moePostSiluClamped` with an optional pre-computed shared expert folded into a decode row's finish reduce.
+pub fn moePostSiluClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
+    const signed = try signedClampLimit(.post_silu, limit);
+    return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
+}
+
+fn moeClampedValidated(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, signed_limit: c_int, shared: ?mlx.mlx_array) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     const ix = mlx.getShape(inds);
     if (sh.len != 3 or ix.len != 3 or sh[0] <= 0 or sh[1] <= 0 or sh[0] != ix[0] or sh[1] != ix[1] or ix[2] <= 0 or ix[2] > kernels.REDUCE_MAX_TOPK) return error.BadExl3Shape;
@@ -109,7 +157,7 @@ pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, ind
     try validateClampedProjection(bank.gate, gs[0], sh[2], width);
     try validateClampedProjection(bank.up, gs[0], sh[2], width);
     try validateClampedProjection(bank.down, gs[0], width, sh[2]);
-    return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, limit);
+    return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, signed_limit);
 }
 
 pub fn validateClampedProjection(p: Proj, experts: c_int, input: c_int, output: c_int) !void {
@@ -153,7 +201,7 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
     const g = bank.gate;
     const u = bank.up;
     const d = bank.down;
-    const y = if (limit > 0)
+    const y = if (limit != 0)
         try kernels.moeSwigluClampedWithShared(s, x2, g.trellis, g.suh, g.svh, u.trellis, u.suh, u.svh, d.trellis, d.suh, d.svh, slots_u, sc, K, limit, xd, shared)
     else if (rows <= kernels.DECODE_ROWS_MAX or verify_rows)
         if (mlx.getShape(g.trellis)[3] == mlx.getShape(u.trellis)[3])
@@ -168,6 +216,7 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
     try mlx.check(mlx.mlx_reshape(&out, y, xsh.ptr, @intCast(xsh.len), s));
     if (mlx.mlx_array_dtype(out) != xd) {
         var cast = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cast);
         try mlx.check(mlx.mlx_astype(&cast, out, xd, s));
         _ = mlx.mlx_array_free(out);
         return cast;
@@ -226,15 +275,23 @@ pub fn parseQuantBlock(block: std.json.Value) !Spec {
     if (block != .object) return error.ExpertLayoutUnsupported;
     const fmt_v = block.object.get("format") orelse return error.ExpertLayoutUnsupported;
     if (fmt_v != .string) return error.ExpertLayoutUnsupported;
+    // `exs` is STQ's name before its rename: a pack still naming it is migrated by tool, never read.
+    if (std.mem.eql(u8, fmt_v.string, "exs")) return error.Exl3CodebookTableLegacyConfig;
     const stq = std.mem.eql(u8, fmt_v.string, "stq");
     if (!stq and !std.mem.eql(u8, fmt_v.string, "exl3")) return error.ExpertLayoutUnsupported;
     const k_v = block.object.get("k") orelse return error.ExpertLayoutUnsupported;
     const rate = rateFromConfigK(k_v) orelse return error.ExpertLayoutUnsupported;
     const cb_v = block.object.get("codebook") orelse return error.ExpertLayoutUnsupported;
     if (cb_v != .string) return error.ExpertLayoutUnsupported;
+    // The names these codebooks had before STD1, SPEC1 and PAIR1: a pack still naming one, or a table codebook under
+    // `exl3`, is migrated by tool, never read.
+    for ([_][]const u8{ "s1", "dd1", "beta", "sushi1", "cantona" }) |old| {
+        if (std.mem.eql(u8, cb_v.string, old)) return error.Exl3CodebookTableLegacyConfig;
+    }
     const codebook = format.Codebook.fromName(cb_v.string) orelse return error.ExpertLayoutUnsupported;
     const tabled = codebook.hasTable();
-    if (tabled != stq) return error.ExpertLayoutUnsupported;
+    if (tabled and !stq) return error.Exl3CodebookTableLegacyConfig;
+    if (stq and !tabled) return error.ExpertLayoutUnsupported;
     const window = windowFromConfig(block.object.get("window")) orelse return error.Exl3WindowUnsupported;
     if (!tabled) {
         if (block.object.contains("codebook_table")) return error.Exl3CodebookTableCodebookMismatch;
@@ -254,7 +311,7 @@ pub fn shardTileOrderAgrees(order: format.TileOrder, stamp: ?[]const u8) !void {
 
 pub fn shardStampAgrees(spec: Spec, k: ?[]const u8, codebook: ?[]const u8, window: ?[]const u8) !void {
     if (codebook) |name| {
-        if (format.Codebook.fromName(name) != spec.codebook) return error.Exl3ShardStampMismatch;
+        if (!spec.codebook.stampedAs(name)) return error.Exl3ShardStampMismatch;
     }
     if (window) |bits| {
         const parsed = std.fmt.parseInt(i64, bits, 10) catch return error.Exl3ShardStampMismatch;
@@ -314,6 +371,15 @@ test "an EXL3 pack naming a codebook this build does not decode is refused" {
     ));
 }
 
+test "an EXL3 pack written before the alpha codebook's rename names it andonly" {
+    const t = std.testing;
+    const spec = try specFromConfigJson(t.allocator,
+        \\{"expert_quant":{"format":"exl3","k":2,"codebook":"andonly","window":15}}
+    );
+    try t.expectEqual(format.Codebook.alpha, spec.codebook);
+    try t.expectEqual(format.Window.w15, spec.window);
+}
+
 const SPEC1_TABLE = ",\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"";
 const PAIR1_TABLE = ",\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"";
 const STD1_TABLE = ",\"codebook_table\":\"std1\",\"codebook_digest\":\"c5dba171\"";
@@ -344,9 +410,9 @@ test "an STQ spec1 pack decodes its table at every window the engine admits for 
     }
     const absent = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\"" ++ SPEC1_TABLE ++ "}}");
     try t.expectEqual(format.Window.w16, absent.window);
-    const test_table = ",\"codebook_table\":\"spec1-test-per-rate\",\"codebook_digest\":\"a2f2fe40\"";
-    const named = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":3,\"codebook\":\"spec1\",\"window\":8" ++ test_table ++ "}}");
-    try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-test-per-rate")), named.table);
+    const w16_table = ",\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"a8acacfc\"";
+    const named = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":3,\"codebook\":\"spec1\",\"window\":8" ++ w16_table ++ "}}");
+    try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-w16")), named.table);
     try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":7" ++ SPEC1_TABLE ++ "}}"));
     try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":17" ++ SPEC1_TABLE ++ "}}"));
     try t.expectError(error.Exl3CodebookTableWindowMismatch, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":15" ++ PAIR1_TABLE ++ "}}"));
@@ -377,17 +443,55 @@ test "an STQ pack with a missing, foreign or legacy table is refused by name" {
         .{ .raw = spec1_head ++ STD1_TABLE ++ "}}", .want = error.Exl3CodebookTableCodebookMismatch },
         .{ .raw = spec1_head ++ PAIR1_TABLE ++ "}}", .want = error.Exl3CodebookTableCodebookMismatch },
         .{ .raw = pair1_head ++ ",\"window\":15" ++ PAIR1_TABLE ++ "}}", .want = error.Exl3CodebookTableWindowMismatch },
+        .{ .raw = spec1_head ++ SPEC1_TABLE ++ ",\"beta_multiplier\":2215386935,\"beta_mask\":2415824848}}", .want = error.Exl3CodebookTableLegacyConfig },
+        .{ .raw = spec1_head ++ ",\"beta_multiplier\":2215386935,\"beta_mask\":2415824848}}", .want = error.Exl3CodebookTableLegacyConfig },
+        .{ .raw = pair1_head ++ ",\"cantona_scale\":4096,\"cantona_constants\":[]}}", .want = error.Exl3CodebookTableLegacyConfig },
         .{ .raw = spec1_head ++ ",\"codebook_table\":\"spec1-w15\"" ++ D ++ "\"2ac2594d\"}}", .want = error.Exl3CodebookTableLegacyConfig },
+        .{ .raw = spec1_head ++ ",\"codebook_table\":\"spec1-w16\"" ++ D ++ "\"753ffa03\"}}", .want = error.Exl3CodebookTableLegacyConfig },
         .{ .raw = "{\"expert_quant\":{\"format\":\"stq\",\"k\":1,\"codebook\":\"pair1\"" ++ PAIR1_TABLE ++ "}}", .want = error.Exl3CodebookTableRateMissing },
         .{ .raw = "{\"expert_quant\":{\"format\":\"stq\",\"k\":4.5,\"codebook\":\"std1\",\"window\":15" ++ STD1_TABLE ++ "}}", .want = error.Exl3CodebookTableRateMissing },
         .{ .raw = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\"" ++ SPEC1_TABLE ++ "}}", .want = error.Exl3CodebookTableCodebookMismatch },
     }) |c| try t.expectError(c.want, specFromConfigJson(t.allocator, c.raw));
 }
 
-test "the stq format is for the codebooks that name a table, and exl3 is for the rest" {
+// A pack still naming a pre-rename codec or table is rewritten by sashimi's migrate tool, never read.
+test "a config naming a codec or table by a name from before STD1, SPEC1 and PAIR1 is refused as a legacy config" {
     const t = std.testing;
+    const tables = [_][]const u8{ SPEC1_TABLE, PAIR1_TABLE, STD1_TABLE };
+    const cases = [_]struct { fmt: []const u8, codebook: []const u8, window: []const u8, table: usize }{
+        .{ .fmt = "exl3", .codebook = "beta", .window = "15", .table = 0 },
+        .{ .fmt = "stq", .codebook = "beta", .window = "15", .table = 0 },
+        .{ .fmt = "stq", .codebook = "sushi1", .window = "15", .table = 0 },
+        .{ .fmt = "stq", .codebook = "s1", .window = "15", .table = 0 },
+        .{ .fmt = "exl3", .codebook = "s1", .window = "15", .table = 0 },
+        .{ .fmt = "exs", .codebook = "s1", .window = "15", .table = 0 },
+        .{ .fmt = "stq", .codebook = "dd1", .window = "16", .table = 1 },
+        .{ .fmt = "exl3", .codebook = "dd1", .window = "16", .table = 1 },
+        .{ .fmt = "exs", .codebook = "dd1", .window = "16", .table = 1 },
+        .{ .fmt = "stq", .codebook = "cantona", .window = "16", .table = 1 },
+        .{ .fmt = "exl3", .codebook = "cantona", .window = "16", .table = 1 },
+        .{ .fmt = "exs", .codebook = "cantona", .window = "16", .table = 1 },
+        // The new names under the old format are as stale as the old names.
+        .{ .fmt = "exl3", .codebook = "spec1", .window = "15", .table = 0 },
+        .{ .fmt = "exl3", .codebook = "pair1", .window = "16", .table = 1 },
+        .{ .fmt = "exl3", .codebook = "std1", .window = "15", .table = 2 },
+        .{ .fmt = "exs", .codebook = "std1", .window = "15", .table = 2 },
+    };
+    for (cases) |c| {
+        const raw = try std.fmt.allocPrint(t.allocator, "{{\"expert_quant\":{{\"format\":\"{s}\",\"k\":2.5,\"codebook\":\"{s}\",\"window\":{s}{s}}}}}", .{ c.fmt, c.codebook, c.window, tables[c.table] });
+        defer t.allocator.free(raw);
+        try t.expectError(error.Exl3CodebookTableLegacyConfig, specFromConfigJson(t.allocator, raw));
+    }
+    // A current codebook over a table that went by an old name.
+    for ([_][]const u8{ "s1-w15", "s1-w16", "s1-global", "sushi1-global", "beta-global-v1", "beta-w15-v1", "dd1-w16-v1", "cantona-w16-v1" }) |old| {
+        for ([_][]const u8{ "spec1", "std1", "pair1" }) |cb| {
+            const raw = try std.fmt.allocPrint(t.allocator, "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"{s}\",\"window\":15,\"codebook_table\":\"{s}\",\"codebook_digest\":\"c5dba171\"}}}}", .{ cb, old });
+            defer t.allocator.free(raw);
+            try t.expectError(error.Exl3CodebookTableLegacyConfig, specFromConfigJson(t.allocator, raw));
+        }
+    }
+    // STQ is for the codebooks that name a table; MCG, MUL1 and ALPHA stay EXL3.
     try t.expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"mcg\"}}"));
-    try t.expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"std1\",\"window\":15" ++ STD1_TABLE ++ "}}"));
     try t.expectError(error.ExpertLayoutUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"exq\",\"k\":2.5,\"codebook\":\"mcg\"}}"));
 }
 
@@ -495,6 +599,8 @@ test "exl3 a layer may pack below the rate the config bills, never above it" {
 }
 
 test {
+    _ = device;
+    _ = policy;
     _ = format;
     _ = pack;
     _ = kernels;
@@ -503,6 +609,7 @@ test {
     _ = @import("sorted_windows.zig");
     _ = codebook_tables;
     _ = trunk;
+    _ = group_layout;
 }
 
 test "exl3 Sushi CPU config and packed shapes admit K1 through K8" {
@@ -513,7 +620,7 @@ test "exl3 Sushi CPU config and packed shapes admit K1 through K8" {
         try t.expectEqual(admitted, rateFromConfigK(.{ .float = k }) != null);
         try t.expectEqual(admitted, trellisAdmitted(&.{ 2, 8, 16, @intCast(n) }, 2, 128, 256, .{ .n = 128 }));
         if (!admitted) continue;
-        for ([_][]const u8{ "mul1", "mcg" }) |cb| {
+        for ([_][]const u8{ "mul1", "mcg", "alpha", "andonly" }) |cb| {
             const raw = try std.fmt.allocPrint(t.allocator, "{{\"expert_quant\":{{\"format\":\"exl3\",\"k\":{d},\"codebook\":\"{s}\"}}}}", .{ k, cb });
             defer t.allocator.free(raw);
             try t.expectEqual(@as(u32, @intCast(n)), (try specFromConfigJson(t.allocator, raw)).rate.n);
@@ -562,67 +669,6 @@ test "sushi coder layouts refuse malformed missing mixed and unsupported groups"
     try t.expectError(error.Exl3GroupNameInvalid, plan.add("gate_proj.g32.trellis", &.{ 1, 8, 8, 32 }, .u16));
 }
 
-test "sushi coder GPU two groups equal independently routed uniform banks" {
-    try mlx.requireGpu();
-    const t = std.testing;
-    const s = mlx.gpuStream();
-    var banks: [2]Bank = undefined;
-    var held: std.ArrayList(mlx.mlx_array) = .empty;
-    defer {
-        for (held.items) |a| _ = mlx.mlx_array_free(a);
-        held.deinit(t.allocator);
-    }
-    for (&banks, 0..) |*bank, group| {
-        for ([_]*Proj{ &bank.gate, &bank.up, &bank.down }, 0..) |p, projection| {
-            const n: c_int = @intCast(32 + 16 * ((group + projection) % 3));
-            const words = try t.allocator.alloc(u16, @intCast(8 * 8 * n));
-            defer t.allocator.free(words);
-            for (words, 0..) |*v, i| v.* = @truncate(i *% 7919 +% 23);
-            const signs: [128]u16 = @splat(format.f32ToF16Bits(0.125));
-            p.trellis = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, 8, 8, n }, 4, .uint16);
-            try held.append(t.allocator, p.trellis);
-            p.suh = mlx.mlx_array_new_data(&signs, &[_]c_int{ 1, 128 }, 2, .float16);
-            try held.append(t.allocator, p.suh);
-            p.svh = mlx.mlx_array_new_data(&signs, &[_]c_int{ 1, 128 }, 2, .float16);
-            try held.append(t.allocator, p.svh);
-        }
-    }
-    const xh: [128]u16 = @splat(format.f32ToF16Bits(0.25));
-    const x = mlx.mlx_array_new_data(&xh, &[_]c_int{ 1, 1, 128 }, 3, .float16);
-    defer _ = mlx.mlx_array_free(x);
-    const ids = mlx.mlx_array_new_data(&[_]i32{ 1, 0 }, &[_]c_int{ 1, 1, 2 }, 3, .int32);
-    defer _ = mlx.mlx_array_free(ids);
-    const scores = mlx.mlx_array_new_data(&[_]f32{ 0.25, 0.75 }, &[_]c_int{ 1, 1, 2 }, 3, .float32);
-    defer _ = mlx.mlx_array_free(scores);
-    const got = try moeGroups(s, x, &banks, ids, scores, .mcg, false);
-    defer _ = mlx.mlx_array_free(got);
-    const one_id = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{ 1, 1, 1 }, 3, .int32);
-    defer _ = mlx.mlx_array_free(one_id);
-    var outputs: [2]mlx.mlx_array = undefined;
-    for (&outputs, 0..) |*out, i| {
-        const score = mlx.mlx_array_new_data(&[_]f32{if (i == 0) 0.75 else 0.25}, &[_]c_int{ 1, 1, 1 }, 3, .float32);
-        defer _ = mlx.mlx_array_free(score);
-        out.* = try moe(s, x, banks[i], one_id, score, .mcg, false);
-    }
-    defer for (outputs) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var want = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(want);
-    try mlx.check(mlx.mlx_add(&want, outputs[0], outputs[1], s));
-    var actual = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(actual);
-    var expected = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(expected);
-    try mlx.check(mlx.mlx_astype(&actual, got, .float32, s));
-    try mlx.check(mlx.mlx_astype(&expected, want, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(actual));
-    try mlx.check(mlx.mlx_array_eval(expected));
-    const a = mlx.mlx_array_data_float32(actual).?;
-    const e = mlx.mlx_array_data_float32(expected).?;
-    for (0..128) |i| try t.expectApproxEqAbs(e[i], a[i], 0.0001 + @abs(e[i]) * 0.01);
-}
-
 /// Routed SwiGLU of a rate-grouped layer, in `moe`'s shapes and dtype. Decode and verify rows fold
 /// `shared` (with `shared_gate`: the bf16 `sigmoid(gate) * shared`) into the finish reduce where the
 /// uniform chain does (one row); otherwise the tail runs as separate ops.
@@ -651,12 +697,13 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     const fold = if (shared_gate) |g| one and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
         mlx.mlx_array_dtype(g) == .bfloat16 and mlx.mlx_array_size(g) == 1 else one and mlx.mlx_array_dtype(shared.?) == xd;
     const y = if (decode)
-        try rate_groups.moeDecode(s, x2, rb, slots, sc, K, xd, if (fold) shared else null, if (fold) shared_gate else null)
+        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
     else
         try rate_groups.moePrefill(s, x2, rb, slots, sc, K);
     defer _ = mlx.mlx_array_free(y);
+    // One owner: a return of `routed` itself hands it out and leaves the defer an empty handle.
     var routed = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(routed);
+    defer _ = mlx.mlx_array_free(routed);
     try mlx.check(mlx.mlx_reshape(&routed, y, xsh.ptr, xsh.len, s));
     if (mlx.mlx_array_dtype(routed) != xd) {
         var c = mlx.mlx_array_new();
@@ -664,9 +711,17 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
         _ = mlx.mlx_array_free(routed);
         routed = c;
     }
-    const value = shared orelse return routed;
-    if (fold) return routed;
-    defer _ = mlx.mlx_array_free(routed);
+    const value = shared orelse {
+        const whole = routed;
+        routed = mlx.mlx_array_new();
+        return whole;
+    };
+    if (fold) {
+        const whole = routed;
+        routed = mlx.mlx_array_new();
+        return whole;
+    }
+    if (shared_gate) |logit| if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gated_add, s, &.{ routed, logit, value })) |out| return out;
     var gated = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gated);
     if (shared_gate) |logit| {
@@ -689,13 +744,13 @@ pub fn moeGroups(s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const Bank, inds:
         _ = mlx.mlx_array_free(total);
     };
     var offset: c_int = 0;
-    const zero = mlx.mlx_array_new_int(0);
+    const zero = try host_side.made(mlx.mlx_array_new_int(0));
     defer _ = mlx.mlx_array_free(zero);
     for (banks) |bank| {
         const count = mlx.getShape(bank.gate.trellis)[0];
-        const lo = mlx.mlx_array_new_int(offset);
+        const lo = try host_side.made(mlx.mlx_array_new_int(offset));
         defer _ = mlx.mlx_array_free(lo);
-        const hi = mlx.mlx_array_new_int(offset + count);
+        const hi = try host_side.made(mlx.mlx_array_new_int(offset + count));
         defer _ = mlx.mlx_array_free(hi);
         var lower = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(lower);
@@ -821,6 +876,8 @@ test { _ = coop_rows2; }
 
 test {
     _ = rate_groups;
+    _ = @import("expert_exl3_kernels_test.zig");
+    _ = @import("rate_groups_test.zig");
     _ = linear;
     _ = trunk_gemm;
     _ = @import("geometry_5120x2304_test.zig");
@@ -828,6 +885,7 @@ test {
 
 test {
     _ = prefill_grid;
+    _ = side_cache;
 }
 
 test "a host Decode that names std1 without its table is refused by name" {

@@ -1,8 +1,10 @@
 const std = @import("std");
+const test_note = @import("test_note.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const trunk = @import("trunk.zig");
 const attn_kernels = @import("attn_kernels.zig");
 const model_mod = @import("model.zig");
+const cooler_side = @import("cooler_side.zig");
 const SSMCheckpoint = trunk.SSMCheckpoint;
 const testing = std.testing;
 
@@ -55,11 +57,10 @@ pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32,
     // any context past ~256k — measures nothing. What still scales with the
     // chunk is the MoE gather and the ringed-SWA staging, and those are what
     // `server.resolvePrefillChunk` prices against this machine; the 4096 cap
-    // is the measured MoE lesson carried over as a ceiling only.
-    // 2048 is the default (a 64k prompt prefills within noise of 4096); an
-    // explicit `--prefill-chunk` may raise it to that ceiling.
+    // is the measured MoE lesson carried over as a ceiling only
+    // (`effectivePrefillChunk` holds the 2048 width a load takes with no bound named).
     if (head_dim == 192 and trunk.prefillHeadDimFused(head_dim)) {
-        return @min(base_chunk, @as(usize, if (settings_resolve.prefill_chunk.source == .flag) 4096 else 2048));
+        return @min(base_chunk, @as(usize, 4096));
     }
     // Non-sliding hd-256 archs under FUSED causal (the default since the
     // budgeted-dispatch flip): no score tensor exists, so the scores-budget
@@ -96,27 +97,39 @@ pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32,
     return @intCast(@min(floored, @as(u64, causal_cap)));
 }
 
-/// The prefill chunk `initWithOptions` will actually use for a request:
-/// --prefill-chunk / default, capped by boundedPrefillChunk. Exported so server.zig's admission guard
-/// (checkAttentionMemory) models the SAME chunk the prefill will run with —
+/// The prefill chunk `initWithOptions` will actually use for a request: the model's max, capped by boundedPrefillChunk.
+/// Exported so server.zig's admission guard (checkAttentionMemory) models the SAME chunk the prefill will run with —
 /// the guard and the real prefill must not drift.
-pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_chunk: usize) usize {
-    // `pinned_chunk` is the machine-sized cap frozen at load
-    // (`ModelConfig.pinned_prefill_chunk`, from `server.resolvePrefillChunk`):
-    // the widest chunk whose one-off transient reserve still leaves this box a
-    // real KV budget. It NARROWS, never raises, and an explicit
-    // `--prefill-chunk` outranks it — the operator asked for a width.
-    const base: usize = if (settings_resolve.prefill_chunk.source == .flag or pinned_chunk == 0)
-        settings_resolve.prefill_chunk.value
-    else
-        @min(settings_resolve.prefill_chunk.value, pinned_chunk);
-    return boundedPrefillChunk(base, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
+pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_chunk: usize, base: usize, max_given: bool) usize {
+    // `pinned_chunk` is the width the request or the load picked
+    // (`ModelConfig.pinned_prefill_chunk`, from `server.resolvePrefillChunk`): the widest chunk whose one-off transient
+    // reserve still leaves this box a real KV budget. It NARROWS, never raises, and never past the model's max.
+    var chunk: usize = if (pinned_chunk == 0) base else @min(base, pinned_chunk);
+    // qk 192 fused keeps the measured 2048 MoE width unless a bound named a wider max.
+    if (head_dim == 192 and !max_given and trunk.prefillHeadDimFused(head_dim)) chunk = @min(chunk, @as(usize, 2048));
+    return boundedPrefillChunk(chunk, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
 }
 
 /// The width a request forwards at, and the width its admission bills: `effectivePrefillChunk`,
-/// never wider than the width handed in (0 = none). An explicit width outranks only the load-time pin.
-pub fn requestPrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_prefill_chunk: usize) usize {
-    const width = effectivePrefillChunk(head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated, pinned_prefill_chunk);
+/// never wider than the width handed in (0 = none). A static-bill load runs the chunk it fixed (D4) whatever the prompt:
+/// its arena is planned for it.
+pub fn prefillWidth(config: *const model_mod.ModelConfig, total_ctx: usize, pinned_prefill_chunk: usize) usize {
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    const b = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| b,
+        .refused => @panic("a prefill chunk bound was refused before the load checked it"),
+    };
+    const base: usize = if (b.max_given) b.max else settings_resolve.chunk_rung_top;
+    return requestPrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, total_ctx, config.has_sliding_window, config.isMoe(), config.longCtxGated(), pinned_prefill_chunk, base, b.max_given);
+}
+
+/// The widest chunk any prefill of the load runs: its fixed chunk, else the width no context has narrowed yet.
+pub fn widestPrefillWidth(config: *const model_mod.ModelConfig) usize {
+    return prefillWidth(config, 0, config.pinned_prefill_chunk);
+}
+
+pub fn requestPrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_prefill_chunk: usize, base: usize, max_given: bool) usize {
+    const width = effectivePrefillChunk(head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated, pinned_prefill_chunk, base, max_given);
     return if (pinned_prefill_chunk == 0) width else @min(width, pinned_prefill_chunk);
 }
 
@@ -230,6 +243,84 @@ pub fn nextChunkEnd(
     return end;
 }
 
+/// `nextChunkEnd` where the load fixed its chunk (`ModelConfig.static_prefill_chunk`, D4): no tail is merged, so every
+/// forward is the chunk or the one shorter tail its arena is planned for.
+pub fn chunkEndFor(fixed: bool, pos: usize, prefix_len: usize, default_chunk: usize, want_ssm_cp: bool, ssm_cp_stride: usize, ssm_cp_offset: usize, adaptive_width: bool) usize {
+    const end = nextChunkEnd(pos, prefix_len, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width);
+    return if (fixed) @min(end, pos + default_chunk) else end;
+}
+
+/// One prefill's forwards as the chunk loop cuts them (`nextChunkEnd`), each `next` the next forward's rows.
+pub const ForwardWalk = struct {
+    pos: usize = 0,
+    loop_end: usize,
+    chunk: usize,
+    stride: usize,
+    adaptive: bool,
+
+    /// The loop of a prefill of `prefix_len` tokens at `default_chunk`; a checkpoint stride holds the snapshot backoff
+    /// out of it.
+    pub fn init(prefix_len: usize, default_chunk: usize, ssm_cp_stride: usize, adaptive_width: bool) ForwardWalk {
+        return .{
+            .loop_end = if (ssm_cp_stride > 0) prefix_len -| SSM_SNAPSHOT_BACKOFF else prefix_len,
+            .chunk = default_chunk,
+            .stride = ssm_cp_stride,
+            .adaptive = adaptive_width,
+        };
+    }
+
+    pub fn next(w: *ForwardWalk) ?struct { pos: usize, end: usize } {
+        if (w.pos >= w.loop_end) return null;
+        const pos = w.pos;
+        w.pos = nextChunkEnd(pos, w.loop_end, w.chunk, w.stride > 0, w.stride, 0, w.adaptive);
+        return .{ .pos = pos, .end = w.pos };
+    }
+};
+
+/// The widest forward any prefill of at most `prefix_len` tokens runs at `default_chunk`: the longest span a chunk
+/// absorbs whole (`nextChunkEnd`'s own merge, searched; a checkpoint boundary only cuts a chunk shorter). The rows a
+/// request's forward-width bill terms price, so its bill grows with its prompt.
+pub fn widestForward(prefix_len: usize, default_chunk: usize, adaptive_width: bool) usize {
+    if (prefix_len <= default_chunk) return prefix_len;
+    var lo: usize = default_chunk;
+    var hi: usize = prefix_len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo + 1) / 2;
+        if (nextChunkEnd(0, mid, default_chunk, false, 0, 0, adaptive_width) == mid) lo = mid else hi = mid - 1;
+    }
+    return lo;
+}
+
+/// The rows the forward a chunk of `width` starting at `pos` runs, in a loop that ends at `loop_end` (`nextChunkEnd`
+/// under the adaptive width): what the adaptive width prices a candidate at.
+pub fn adaptiveForwardRows(pos: usize, loop_end: usize, width: usize) usize {
+    if (pos >= loop_end) return width;
+    return nextChunkEnd(pos, loop_end, width, false, 0, 0, true) - pos;
+}
+
+test "the widest forward is the chunk loop's own: a tail it absorbs widens the forward before it" {
+    const t = testing;
+    // A 512-row chunk: a 1023-row prefix runs as one forward, and no prompt runs a wider one.
+    try t.expectEqual(@as(usize, 1023), widestForward(1023, 512, false));
+    try t.expectEqual(@as(usize, 1023), widestForward(100_000, 512, false));
+    // The adaptive width absorbs at most an eighth: a 575-row prefix runs as one forward.
+    try t.expectEqual(@as(usize, 512 + 63), widestForward(1023, 512, true));
+    try t.expectEqual(@as(usize, 540), widestForward(540, 512, true));
+    // A prompt under the chunk is one forward of its rows.
+    try t.expectEqual(@as(usize, 300), widestForward(300, 512, false));
+    for ([_]usize{ 513, 575, 576, 1023, 1024, 5000 }) |n| for ([_]bool{ false, true }) |adaptive| {
+        var walk = ForwardWalk.init(n, 512, 0, adaptive);
+        while (walk.next()) |f| try t.expect(f.end - f.pos <= widestForward(n, 512, adaptive));
+    };
+    var walk = ForwardWalk.init(2047, 512, 0, false);
+    var n: usize = 0;
+    while (walk.next()) |f| : (n += 1) try t.expectEqual(nextChunkEnd(f.pos, 2047, 512, false, 0, 0, false), f.end);
+    try t.expectEqual(prefillChunkCount(2047, 512, false, 0, 0, false), n);
+    // Mid-prompt a candidate runs its width; at the loop's end it absorbs the tail its width allows.
+    try t.expectEqual(@as(usize, 512), adaptiveForwardRows(0, 4096, 512));
+    try t.expectEqual(@as(usize, 560), adaptiveForwardRows(0, 560, 512));
+}
+
 /// Tokens held back from the chunked-prefill loop and forwarded together with
 /// the final (logits) forward when SSM checkpointing is active, so the
 /// always-on snapshot lands SSM_SNAPSHOT_BACKOFF tokens BEFORE the prompt end.
@@ -250,6 +341,10 @@ pub fn nextChunkEnd(
 /// Warm restores re-forward ≤ backoff+1 tokens.
 pub const SSM_SNAPSHOT_BACKOFF: usize = 30;
 
+/// The rows a prompt's final forward may run (the backoff and the logits row): a fixed chunk narrower would leave it
+/// a forward wider than the load planned and billed.
+pub const final_span_rows: u32 = SSM_SNAPSHOT_BACKOFF + 1;
+
 /// How many trailing prompt tokens the final (logits) forward covers: the
 /// held-back snapshot window plus the last token itself. Pure so the
 /// backoff/loop-bound interaction is unit-testable.
@@ -259,9 +354,21 @@ pub const SSM_SNAPSHOT_BACKOFF: usize = 30;
 /// span of the same rows: a 30 + 1 split reads different kernel tilings and
 /// greedy flips at a bf16 near-tie. No new snapshot: the restored one is it.
 pub fn ssmSnapshotBackoff(want_ssm_cp: bool, prefix_len: usize, restored: bool) usize {
+    return snapshotBackoffOf(want_ssm_cp, prefix_len, restored, SSM_SNAPSHOT_BACKOFF);
+}
+
+/// `ssmSnapshotBackoff` for an arch that says where its own template stops re-rendering: `back` tokens held back.
+pub fn snapshotBackoffOf(want_ssm_cp: bool, prefix_len: usize, restored: bool, back: usize) usize {
     if (!want_ssm_cp) return 0;
-    if (prefix_len <= SSM_SNAPSHOT_BACKOFF) return if (restored) prefix_len else 0;
-    return SSM_SNAPSHOT_BACKOFF;
+    if (prefix_len <= back) return if (restored) prefix_len else 0;
+    return back;
+}
+
+/// Whether a prefill over `span` prompt tokens takes its end-of-prompt snapshot: its chunk loop stops
+/// `snapshotBackoffOf` short of the last token and captures there, unless it ran no chunk. The bill counts it by this.
+pub fn endSnapshotTaken(span: usize, restored: bool, back: usize) bool {
+    if (span < 2) return false;
+    return span - 1 > snapshotBackoffOf(true, span - 1, restored, back);
 }
 
 /// Effective SSM-checkpoint stride for a model, given the base (configured)
@@ -290,21 +397,23 @@ pub fn effectiveSsmCheckpointStride(base: usize, prefill_chunk: usize) usize {
 
 /// Tokens of KV capacity this prefill reserves up front (#353): removes the grow transient a
 /// long prefill pays, at the price of allocating generation headroom early. Gated on
-/// `longCtxGated`; every other arch keeps proportional growth (`reserve_tokens` stays 0).
-/// `server.prefillRequestTerms` bills it.
+/// `reservesKvCapacity`; every other arch keeps proportional growth (`reserve_tokens` stays 0).
+/// `bills.requestHold` prices it. Sushi Cooler reserves the request's last row, the one `reserveRequestCapacity` binds
+/// (`KVCache.requestEnd`: `max_tokens` is the reply the context leaves), whatever the prompt, so no buffer grows after
+/// the first chunk; MLX keeps `KVCache.reservedTokens`.
 pub fn reservedPrefillTokens(
     config: *const model_mod.ModelConfig,
     seq: u64,
     max_tokens: u64,
     chunk: u64,
+    past_end: u64,
 ) u64 {
     if (!config.reservesKvCapacity()) return 0;
-    return trunk.KVCache.reservedTokens(
-        seq,
-        max_tokens,
-        chunk,
-        config.max_position_embeddings,
-    );
+    if (cooler_side.onEngine(config)) return trunk.KVCache.requestEnd(seq, max_tokens, seq +| max_tokens, past_end);
+    const long = trunk.KVCache.reservedTokens(seq, max_tokens, chunk, config.max_position_embeddings);
+    // A shorter prompt of several chunks reserves its own length, which its prefill fills anyway and the bill
+    // already floors at: else every chunk regrows each attention layer's buffers (a zero fill and a copy).
+    return if (long == 0 and seq > chunk) seq else long;
 }
 
 /// SSM checkpoints exist to feed prefix-cache reuse, and image-bearing
@@ -391,6 +500,14 @@ pub fn shouldClearAllocatorCache(step: u32, last_clear: u32, interval: u32) bool
     return step -| last_clear >= interval;
 }
 
+/// PURE: the width a prefill's first chunk runs at, from the width admission billed. A cache that reserves the request's
+/// capacity grows it inside the first chunk, so the live headroom the width hook reads does not hold it yet: that chunk
+/// runs at the billed width, and the hook may widen from the next boundary. Elsewhere it starts at the widest, `cap`.
+pub fn firstChunkWidth(config: *const model_mod.ModelConfig, billed: usize, cap: usize, adaptive: bool) usize {
+    if (!adaptive or config.reservesKvCapacity()) return billed;
+    return @max(billed, cap);
+}
+
 /// PURE: does this request return MLX's allocator pool once, between its last
 /// prefill chunk and its first decode tick?
 ///
@@ -400,6 +517,14 @@ pub fn shouldClearAllocatorCache(step: u32, last_clear: u32, interval: u32) bool
 /// arch that reserves its KV up front: every other arch keeps its call pattern exactly.
 pub fn clearsPoolAtPrefillEnd(config: *const model_mod.ModelConfig) bool {
     return config.reservesKvCapacity();
+}
+
+/// Whether the chunk loop returns the buffer pool after a chunk: MLX's, always (handing it on lost on GLM and Qwen,
+/// glm5-perf); the engine's, only after the last: each forward's cap (`engine.budget`) trims it between chunks, and a
+/// pool kept for the next chunk lets its host work start without fresh Metal buffers. Decode's bill starts from what
+/// is in use, so no prefill buffer may stay free past the last chunk.
+pub fn clearsPoolAfterChunk(on_engine: bool, last: bool) bool {
+    return !on_engine or last;
 }
 
 /// Walk a chunked prefill as `runPrefill` does, taking the width from `widths` at each boundary (the last entry repeats).
@@ -489,7 +614,7 @@ test "the held-state cap thins only states in memory: restore points already on 
 
 test "every ladder rung the adaptive width can take divides the checkpoint stride" {
     const t = testing;
-    const stride = effectiveSsmCheckpointStride(256, settings_resolve.prefill_chunk.value);
+    const stride = effectiveSsmCheckpointStride(256, settings_resolve.static_chunk_rungs[0]);
     try t.expect(stride > 0);
     for ([_]usize{ 8192, 4096, 2048, 1024, PREFILL_CHUNK_FLOOR }) |rung| {
         try t.expect(rung <= stride);
@@ -626,17 +751,13 @@ test "boundedPrefillChunk: qk 192 is fused; the kill switch restores its score b
     // formula measures nothing and the chunk keeps its default at every
     // context. Without this the formula pins the 512 floor past ~256k.
     attn_kernels.fused256_override = true;
-    const saved_source = settings_resolve.prefill_chunk.source;
-    defer settings_resolve.prefill_chunk.source = saved_source;
-    settings_resolve.prefill_chunk.source = .default;
-    try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(8192, 192, 32, 8192, false, true, false));
-    try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(8192, 192, 32, 262_144, false, true, false));
-    try testing.expectEqual(@as(usize, 2048), boundedPrefillChunk(8192, 192, 32, 1_048_576, false, true, false));
-    // An explicit `--prefill-chunk` raises it as far as the MoE ceiling.
-    settings_resolve.prefill_chunk.source = .flag;
+    try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(8192, 192, 32, 8192, false, true, false));
+    try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(8192, 192, 32, 262_144, false, true, false));
+    // A load with no bound named takes the measured 2048 MoE width; a wider max raises it to the ceiling.
+    try testing.expectEqual(@as(usize, 2048), effectivePrefillChunk(192, 32, 1_048_576, false, true, false, 0, 8192, false));
+    try testing.expectEqual(@as(usize, 4096), effectivePrefillChunk(192, 32, 1_048_576, false, true, false, 0, 8192, true));
     try testing.expectEqual(@as(usize, 4096), boundedPrefillChunk(8192, 192, 32, 262_144, false, true, false));
     try testing.expectEqual(@as(usize, 3072), boundedPrefillChunk(3072, 192, 32, 262_144, false, true, false));
-    settings_resolve.prefill_chunk.source = .default;
     // Never raises a caller-lowered base.
     try testing.expectEqual(@as(usize, 512), boundedPrefillChunk(512, 192, 32, 1_048_576, false, true, false));
     // A real hd-256 MoE keeps its own measured 4096 branch.
@@ -658,7 +779,7 @@ test "boundedPrefillChunk: qk 192 is fused; the kill switch restores its score b
 }
 
 test "boundedPrefillChunk: never raises a caller-lowered base chunk" {
-    // --prefill-chunk 1024 with headroom for 4096: the explicit lower value wins.
+    // A 1024 max with headroom for 4096: the lower bound wins.
     try testing.expectEqual(@as(usize, 1024), boundedPrefillChunk(1024, 256, 16, 32768, true, false, false));
     // Even the floor never raises a tiny explicit base.
     try testing.expectEqual(@as(usize, 256), boundedPrefillChunk(256, 256, 16, 262_144, true, false, false));
@@ -714,6 +835,18 @@ test "boundedPrefillChunk: composed-causal keeps the 2048 cap + score formula" {
     // The scores-budget formula still wins BELOW the cap: 64K on 24 heads
     // yields 1024 (measured better than 2048 there: 186 vs 182.3 tok/s).
     try testing.expectEqual(@as(usize, 1024), boundedPrefillChunk(8192, 256, 24, 65536, false, false, false));
+}
+
+test "snapshotBackoffOf: an arch's own count is held back, and a restored tail inside it is one span" {
+    try testing.expectEqual(@as(usize, 0), snapshotBackoffOf(false, 8192, false, 1));
+    // A plain turn: the opener and the think tag are the last forward, the snapshot sits before the opener.
+    try testing.expectEqual(@as(usize, 1), snapshotBackoffOf(true, 8191, false, 1));
+    try testing.expectEqual(@as(usize, 0), snapshotBackoffOf(true, 8191, false, 0));
+    // The restored tail is the cold run's last span: no chunk, no new snapshot.
+    try testing.expectEqual(@as(usize, 1), snapshotBackoffOf(true, 1, true, 1));
+    try testing.expectEqual(@as(usize, 0), snapshotBackoffOf(true, 1, false, 1));
+    try testing.expectEqual(@as(usize, 12), snapshotBackoffOf(true, 40, true, 12));
+    try testing.expectEqual(ssmSnapshotBackoff(true, 8192, false), snapshotBackoffOf(true, 8192, false, SSM_SNAPSHOT_BACKOFF));
 }
 
 test "ssmSnapshotBackoff: engages only under checkpointing and past the backoff length" {
@@ -813,6 +946,8 @@ test "clear cadence survives variable spec strides" {
 }
 
 test "the allocator pool is returned at the prefill/decode handover, on archs that reserve their KV" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // The per-chunk clear runs BEFORE the last chunks' transient is freed, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top
     // of it (measured 8.1 GB parked at the first tick of a 393k prefill; a cold
@@ -835,4 +970,20 @@ test "countSpliceRows counts image and video placeholders, video only when decla
     try testing.expectEqual(@as(usize, 2), countSpliceRows(&ids, 99, 0));
     try testing.expectEqual(@as(usize, 3), countSpliceRows(&ids, 99, 77));
     try testing.expectEqual(@as(usize, 0), countSpliceRows(ids[0..1], 99, 77));
+}
+
+test "prefill plan: the chunk loop returns MLX's pool after each chunk and the engine's after the last" {
+    for ([_]bool{ false, true }) |last| try std.testing.expect(clearsPoolAfterChunk(false, last));
+    try std.testing.expect(!clearsPoolAfterChunk(true, false));
+    try std.testing.expect(clearsPoolAfterChunk(true, true));
+}
+
+test "a given min above the model's default max raises the width the forward runs, past MiMo's qk-192 default cap" {
+    const t = testing;
+    var cfg = @import("bills_fixtures_test.zig").mimoV2BillConfig();
+    cfg.pinned_prefill_chunk = 0;
+    const saved = settings_resolve.launch;
+    defer settings_resolve.launch = saved;
+    settings_resolve.launch = .{ .prefill_chunk_min = 4096 };
+    try t.expectEqual(@as(usize, 4096), widestPrefillWidth(&cfg));
 }

@@ -10,6 +10,44 @@ const Trunk = trunk.Trunk;
 const bindLinears = @import("layer_weights.zig").bindLinears;
 
 
+/// Shallow handle clone of a `Weights` map (increments MLX array refcounts without copying buffers).
+/// Used by tests that construct multiple `Trunk` / MTP loads from one loaded checkpoint while each load
+/// drops its own consumed transformed sources. Caller must keep the returned `Weights` alive as long as
+/// any `Trunk` or head borrowing handles from it.
+pub fn cloneWeightHandles(allocator: std.mem.Allocator, src: *const @import("model_weights.zig").Weights) !@import("model_weights.zig").Weights {
+    var out = @import("model_weights.zig").Weights.init(allocator);
+    errdefer out.deinit();
+    var it = src.map.iterator();
+    while (it.next()) |entry| {
+        var ref = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_set(&ref, entry.value_ptr.*));
+        const key = try allocator.dupe(u8, entry.key_ptr.*);
+        errdefer allocator.free(key);
+        try out.map.put(key, ref);
+    }
+    return out;
+}
+
+/// The turn of a test that makes its own raw ops past a load's seal (a kernel, an input, forwards off the served path): the
+/// pool stays open, so an ask is counted, not refused as it is a served request's (D64).
+pub fn openTurn(h: ?@import("arch/handle.zig").Handle, config: *const @import("model.zig").ModelConfig) mlx.engine.Turn {
+    const turn = @import("arch/handle.zig").turnFor(h, config);
+    mlx.engine.gatePool(.open);
+    return turn;
+}
+
+/// A test gives the engine back: `enabled` returns to `was`, and with it off the arrays the EXL3 module cached go: the
+/// engine's side as a served process drops them at its last Cooler unload, MLX's so the next test finds MLX holding
+/// nothing of this one's.
+pub fn restoreEngine(was: bool) void {
+    mlx.engine.enabled = was;
+    if (!was) {
+        sushi_exl3.dropHostArrays(0);
+        if (!mlx.engine.holding()) sushi_exl3.dropHostArrays(1);
+    }
+}
+
 pub const Exl3MoeHarness = struct {
     xfm: Trunk,
     x: mlx.mlx_array,
@@ -80,9 +118,7 @@ pub const Exl3MoeHarness = struct {
             .x = x,
             .owned = .{ tr, suh, svh, router, sh_gate, sh_up, sh_down, sh_eg, x, one },
             .mw = .{
-                .router_w = router,
-                .router_s = none,
-                .router_b = none,
+                .router = .{ .dense = router },
                 .switch_gate_w = tr,
                 .switch_gate_s = suh,
                 .switch_gate_b = svh,
@@ -101,9 +137,7 @@ pub const Exl3MoeHarness = struct {
                 .shared_down_w = sh_down,
                 .shared_down_s = none,
                 .shared_down_b = none,
-                .shared_expert_gate_w = sh_eg,
-                .shared_expert_gate_s = none,
-                .shared_expert_gate_b = none,
+                .shared_expert_gate = .{ .dense = sh_eg },
             },
         };
         h.xfm.s = s;
@@ -118,12 +152,10 @@ pub const Exl3MoeHarness = struct {
             .quant_mode = .affine,
             .hidden_act = .silu,
         };
-        h.xfm.one = one;
-        h.xfm.bits_cache = null;
-        h.xfm.compiled_moe_routing = null;
-        h.xfm.compiled_gelu = null;
-        h.xfm.compiled_geglu = null;
-        h.xfm.cost_trace_active = false;
+        h.xfm.scalars = .{ .one = one };
+        h.xfm.cells = .{};
+        h.xfm.closures = .{};
+        h.xfm.spec = .{};
         if (act_dtype != .float16) {
             const dense = [_]*mlx.mlx_array{ &h.owned[3], &h.owned[4], &h.owned[5], &h.owned[6], &h.owned[7], &h.owned[8] };
             for (dense) |slot| {
@@ -133,11 +165,11 @@ pub const Exl3MoeHarness = struct {
                 slot.* = cast;
             }
             h.x = h.owned[8];
-            h.mw.router_w = h.owned[3];
+            h.mw.router = .{ .dense = h.owned[3] };
             h.mw.shared_gate_w = h.owned[4];
             h.mw.shared_up_w = h.owned[5];
             h.mw.shared_down_w = h.owned[6];
-            h.mw.shared_expert_gate_w = h.owned[7];
+            h.mw.shared_expert_gate = .{ .dense = h.owned[7] };
         }
         try bindLinears(&h.mw, &h.xfm.config);
         for (h.owned) |a| try mlx.check(mlx.mlx_array_eval(a));
@@ -152,7 +184,9 @@ pub const Exl3MoeHarness = struct {
 /// A hand-built Trunk with its config and arch state defined, which every arch dispatch reads; every other field is
 /// undefined, so a test sets what its code path reads. `arch_handle.fixtureHandle` stamps the arch.
 pub fn testTrunk(model_type: []const u8) Trunk {
+    const arch_registry = @import("arch/registry.zig");
     var xfm: Trunk = undefined;
+    xfm.arch = arch_registry.ofModelType(model_type) orelse arch_registry.default orelse std.meta.tags(arch_registry.Tag)[0];
     xfm.config = .{ .model_type = model_type };
     xfm.arch_state = .{};
     return xfm;
@@ -249,9 +283,9 @@ pub fn snapshotsBitEqual(a: *const KVCacheSnapshot, b: *const KVCacheSnapshot, s
         if (!x.initialized) continue;
         if (x.base != y.base or x.offset != y.offset) return false;
         const pairs = [_][2]mlx.mlx_array{
-            .{ x.keys, y.keys },                   .{ x.values, y.values },
-            .{ x.keys_scales, y.keys_scales },     .{ x.keys_biases, y.keys_biases },
-            .{ x.values_scales, y.values_scales }, .{ x.values_biases, y.values_biases },
+            .{ x.keys.array, y.keys.array },                   .{ x.values.array, y.values.array },
+            .{ x.keys_scales.array, y.keys_scales.array },     .{ x.keys_biases.array, y.keys_biases.array },
+            .{ x.values_scales.array, y.values_scales.array }, .{ x.values_biases.array, y.values_biases.array },
         };
         for (pairs) |p| {
             if ((p[0].ctx == null) != (p[1].ctx == null)) return false;
@@ -300,6 +334,7 @@ pub fn attn256Reference(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     var ref = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ref);
     const none = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&ref, q, k, v, scale, mode, if (mask.ctx != null) mask else none, .{ .ctx = null }, false, s));
     return ref;
@@ -314,6 +349,7 @@ pub fn attn256RandBf16(rnd: std.Random, shape: []const c_int, s: mlx.mlx_stream)
     const f32arr = mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32);
     defer _ = mlx.mlx_array_free(f32arr);
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, f32arr, .bfloat16, s));
     return out;
 }
@@ -332,6 +368,7 @@ pub fn testRandUniformBf16(rnd: std.Random, shape: []const c_int, lo: f32, hi: f
     defer _ = mlx.mlx_array_free(u);
     try mlx.check(mlx.mlx_random_uniform(&u, lo_a, hi_a, shape.ptr, shape.len, .float32, key, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, u, .bfloat16, s));
     return out;
 }
@@ -349,6 +386,7 @@ pub fn attn256RandBf16Scaled(rnd: std.Random, shape: []const c_int, scale: f32, 
     defer _ = mlx.mlx_array_free(wide);
     try mlx.check(mlx.mlx_multiply(&wide, unit, k, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, wide, .bfloat16, s));
     return out;
 }
@@ -396,6 +434,8 @@ pub fn attn256MaxDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f3
 }
 
 pub fn qwen4ReadF32(alloc: std.mem.Allocator, arr: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
+    const wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (wide) |w| w.end();
     var f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f);
     try mlx.check(mlx.mlx_astype(&f, arr, .float32, s));
@@ -417,6 +457,21 @@ pub fn mlxSettledActiveBytes(s: mlx.mlx_stream) usize {
     return active;
 }
 
+/// MLX's active bytes at the peak of `work` past what it leaves live, with MLX's pool emptied before and after.
+pub fn mlxPeakOver(s: mlx.mlx_stream, comptime Work: type, work: Work) !u64 {
+    try mlx.check(mlx.mlx_synchronize(s));
+    _ = mlx.mlx_clear_cache();
+    _ = mlx.mlx_reset_peak_memory();
+    try work.run();
+    try mlx.check(mlx.mlx_synchronize(s));
+    var peak: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    _ = mlx.mlx_clear_cache();
+    var live: usize = 0;
+    _ = mlx.mlx_get_active_memory(&live);
+    return peak -| live;
+}
+
 pub fn qsaArraysAllEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool {
     var eq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(eq);
@@ -428,4 +483,57 @@ pub fn qsaArraysAllEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) 
     var out: bool = false;
     try mlx.check(mlx.mlx_array_item_bool(&out, all));
     return out;
+}
+
+/// Every entry of `fixture` linked into `tmp`: a scratch pack a test can add a file to.
+pub fn linkPack(tmp: *testing.TmpDir, fixture: []const u8) !void {
+    return linkInto(tmp.dir, fixture, &.{});
+}
+
+/// Every entry of `fixture` but those named in `skip` linked into `dir`.
+pub fn linkInto(dir: std.Io.Dir, fixture: []const u8, skip: []const []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var src = try std.Io.Dir.openDirAbsolute(io, fixture, .{ .iterate = true });
+    defer src.close(io);
+    var it = src.iterate();
+    next: while (try it.next(io)) |entry| {
+        for (skip) |name| if (std.mem.eql(u8, name, entry.name)) continue :next;
+        var target: [1024]u8 = undefined;
+        try dir.symLink(io, try std.fmt.bufPrint(&target, "{s}/{s}", .{ fixture, entry.name }), entry.name, .{});
+    }
+}
+
+/// A scratch pack: `fixture` linked in, plus an `expert_usage.json` of `layers` rows that counts every fourth expert
+/// most used, so a drop of up to three quarters keeps experts spread over every rate group. The caller frees the path.
+pub fn usagePack(tmp: *testing.TmpDir, fixture: []const u8, layers: usize, experts: usize, top_k: usize) ![:0]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try linkPack(tmp, fixture);
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(testing.allocator);
+    var buf: [96]u8 = undefined;
+    try json.appendSlice(testing.allocator, try std.fmt.bufPrint(&buf, "{{\"version\":1,\"source\":\"unit\",\"tokens\":1,\"top_k\":{d},\"layers\":[", .{top_k}));
+    for (0..layers) |li| {
+        try json.appendSlice(testing.allocator, if (li == 0) "[" else ",[");
+        for (0..experts) |e| {
+            try json.appendSlice(testing.allocator, try std.fmt.bufPrint(&buf, "{s}{d}", .{ if (e == 0) "" else ",", if (e % 4 == 0) 100 + e else 1 }));
+        }
+        try json.appendSlice(testing.allocator, "]");
+    }
+    try json.appendSlice(testing.allocator, "]}");
+    try tmp.dir.writeFile(io, .{ .sub_path = @import("expert_usage.zig").file_name, .data = json.items });
+    return tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+}
+
+/// Empties MLX's pool, then leaves `count` (at most 64) free buffers of `bytes` in it: the pool a long-running process
+/// can hand an allocation (`mlx_pages`).
+pub fn seedMlxPool(s: mlx.mlx_stream, bytes: c_int, count: usize) !void {
+    _ = mlx.mlx_clear_cache();
+    var held: [64]mlx.mlx_array = undefined;
+    for (held[0..count]) |*h| {
+        h.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(h, &[_]c_int{bytes}, 1, .uint8, s));
+        try mlx.check(mlx.mlx_array_eval(h.*));
+    }
+    try mlx.check(mlx.mlx_synchronize(s));
+    for (held[0..count]) |h| _ = mlx.mlx_array_free(h);
 }

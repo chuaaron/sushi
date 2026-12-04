@@ -21,15 +21,16 @@ const sched_policy = @import("sched_policy.zig");
 const write_stats = @import("disk_write_stats.zig");
 const request_log = @import("request_log.zig");
 const spec_stats = @import("spec_stats.zig");
+const expert_stats = @import("expert_stats.zig");
 const cache_stats = @import("cache_stats.zig");
 
 // ---------------------------------------------------------------------------
 // Histogram bounds (comptime constants shared by Metrics.init)
 // ---------------------------------------------------------------------------
 
-/// 10 latency buckets spanning 10 ms → 10 s, stored in nanoseconds.
-/// The Prometheus renderer divides by 1e9 before emitting `le="X.XXX"`.
-const LATENCY_BOUNDS_NS: [10]u64 = .{
+/// 14 latency buckets spanning 10 ms → 300 s, stored in nanoseconds: a long-context prefill or a queued request
+/// takes minutes. The Prometheus renderer divides by 1e9 before emitting `le="X.XXX"`.
+const LATENCY_BOUNDS_NS: [14]u64 = .{
     10_000_000, // 10 ms
     25_000_000, // 25 ms
     50_000_000, // 50 ms
@@ -40,13 +41,47 @@ const LATENCY_BOUNDS_NS: [10]u64 = .{
     2_500_000_000, // 2.5 s
     5_000_000_000, // 5 s
     10_000_000_000, // 10 s
+    30_000_000_000, // 30 s
+    60_000_000_000, // 60 s
+    120_000_000_000, // 120 s
+    300_000_000_000, // 300 s
 };
 
-/// 8 token-count buckets: 32 → 8 192 (raw integers, no scaling).
-const TOKEN_BOUNDS: [8]u64 = .{ 32, 128, 256, 512, 1024, 2048, 4096, 8192 };
+/// 12 token-count buckets: 32 → 1 048 576, the widest context served (raw integers, no scaling).
+const TOKEN_BOUNDS: [12]u64 = .{ 32, 128, 256, 512, 1024, 2048, 4096, 8192, 32_768, 131_072, 524_288, 1_048_576 };
 
 /// How a request that owned a slot ended.
 pub const Outcome = enum { success, cancelled, failed };
+
+/// The requests a scheduler holds, by where each one is: queued, in its prefill pass, or decoding.
+/// Packed into one atomic u64 (21 bits per field) so concurrent scrapes never observe torn `running != prefilling + decoding`.
+pub const Phases = struct {
+    pending: u64 = 0,
+    prefilling: u64 = 0,
+    decoding: u64 = 0,
+
+    const field_bits = 21;
+    const field_mask: u64 = (@as(u64, 1) << field_bits) - 1;
+
+    pub fn running(self: Phases) u64 {
+        return self.prefilling + self.decoding;
+    }
+
+    fn pack(self: Phases) u64 {
+        const w: u64 = @min(self.pending, field_mask);
+        const p: u64 = @min(self.prefilling, field_mask);
+        const d: u64 = @min(self.decoding, field_mask);
+        return w | (p << field_bits) | (d << (2 * field_bits));
+    }
+
+    fn unpack(raw: u64) Phases {
+        return .{
+            .pending = raw & field_mask,
+            .prefilling = (raw >> field_bits) & field_mask,
+            .decoding = (raw >> (2 * field_bits)) & field_mask,
+        };
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Metrics — the single global struct allocated when --metrics is on
@@ -59,14 +94,14 @@ pub const Metrics = struct {
     finished: request_log.Ring(request_log.capacity) = .{},
 
     // Latency histograms (observe in nanoseconds; rendered as seconds)
-    ttft_ns: Histogram(10), // time to first token
-    e2e_latency_ns: Histogram(10), // end-to-end request latency
-    prefill_time_ns: Histogram(10), // prefill phase
-    decode_time_ns: Histogram(10), // decode phase
+    ttft_ns: Histogram(LATENCY_BOUNDS_NS.len), // time to first token
+    e2e_latency_ns: Histogram(LATENCY_BOUNDS_NS.len), // end-to-end request latency
+    prefill_time_ns: Histogram(LATENCY_BOUNDS_NS.len), // prefill phase
+    decode_time_ns: Histogram(LATENCY_BOUNDS_NS.len), // decode phase
 
     // Per-request token histograms (raw counts)
-    prompt_tokens_hist: Histogram(8),
-    output_tokens_hist: Histogram(8),
+    prompt_tokens_hist: Histogram(TOKEN_BOUNDS.len),
+    output_tokens_hist: Histogram(TOKEN_BOUNDS.len),
 
     // Counters
     prompt_tokens_total: Counter,
@@ -94,16 +129,15 @@ pub const Metrics = struct {
     prefix_cache_hits_total: Counter,
 
     // Gauges (sampled by the background sampler thread; single writer)
-    requests_running: Gauge,
-    requests_waiting: Gauge,
+    // Packed (pending, prefilling, decoding) snapshot; `requests_running` is derived as `prefilling + decoding` on read.
+    phases: std.atomic.Value(u64),
     gpu_utilization_pct: Gauge, // 0–100
     gpu_clock_mhz: Gauge, // active-weighted since the last sample; 0 when idle or unreadable
     gpu_clock_max_mhz: Gauge, // top P-state, 0 when the clock is unreadable
     memory_mb: Gauge, // megabytes (phys_footprint)
-    // Real-time throughput source: completed generation tokens PLUS tokens
-    // generated so far by in-flight slots. The inference thread sets it once
-    // per decode tick (`publishLiveTokens`), so a reader never sees a finished
-    // slot's tokens counted in both halves.
+    // Real-time throughput source: every token generated so far, by ended and in-flight requests alike. The
+    // inference thread adds each slot's new tokens once per decode tick (`publishLiveTokens`), so it never counts a
+    // token twice and never goes backwards; at rest it equals the two totals.
     generation_tokens_live: Gauge,
     // Tokens forwarded so far by the prefill currently running, 0 when none is.
     // The OTHER half of the live picture: `generation_tokens_live` only moves
@@ -115,12 +149,9 @@ pub const Metrics = struct {
     /// Post-cache tail the in-flight prefill will forward, same scale as
     /// `prefill_tokens_live`; 0 when idle.
     prefill_tokens_expected: Gauge,
-    // Slots currently in prefill. Flips as soon as prefill starts, so the panel
-    // can name the phase without waiting for the first chunk's token count.
-    requests_prefilling: Gauge,
-    // MLX allocator split. `memory_mb` above is the whole process footprint;
+    // GPU allocator split (`gpu_mem`: MLX's plus the engine's). `memory_mb` above is the whole process footprint;
     // these two say where it went. `mlx_active_bytes` is memory in USE,
-    // `mlx_cache_bytes` is MLX's reclaimable buffer pool — memory the process
+    // `mlx_cache_bytes` is the reclaimable buffer pool — memory the process
     // HOLDS but is not using, which MLX only returns to the OS on a
     // `mlx_clear_cache()` or when its own (enormous) GC limit trips.
     // `memory_mb - active` staying flat while `cache` climbs is the #110
@@ -136,12 +167,12 @@ pub const Metrics = struct {
 
     pub fn init() Metrics {
         return .{
-            .ttft_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
-            .e2e_latency_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
-            .prefill_time_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
-            .decode_time_ns = Histogram(10).init(LATENCY_BOUNDS_NS),
-            .prompt_tokens_hist = Histogram(8).init(TOKEN_BOUNDS),
-            .output_tokens_hist = Histogram(8).init(TOKEN_BOUNDS),
+            .ttft_ns = Histogram(LATENCY_BOUNDS_NS.len).init(LATENCY_BOUNDS_NS),
+            .e2e_latency_ns = Histogram(LATENCY_BOUNDS_NS.len).init(LATENCY_BOUNDS_NS),
+            .prefill_time_ns = Histogram(LATENCY_BOUNDS_NS.len).init(LATENCY_BOUNDS_NS),
+            .decode_time_ns = Histogram(LATENCY_BOUNDS_NS.len).init(LATENCY_BOUNDS_NS),
+            .prompt_tokens_hist = Histogram(TOKEN_BOUNDS.len).init(TOKEN_BOUNDS),
+            .output_tokens_hist = Histogram(TOKEN_BOUNDS.len).init(TOKEN_BOUNDS),
             .prompt_tokens_total = Counter.init(),
             .prefill_tokens_total = Counter.init(),
             .prefix_cache_tokens_total = Counter.init(),
@@ -153,8 +184,7 @@ pub const Metrics = struct {
             .requests_rejected_total = Counter.init(),
             .prefix_cache_queries_total = Counter.init(),
             .prefix_cache_hits_total = Counter.init(),
-            .requests_running = Gauge.init(),
-            .requests_waiting = Gauge.init(),
+            .phases = std.atomic.Value(u64).init(0),
             .gpu_utilization_pct = Gauge.init(),
             .gpu_clock_mhz = Gauge.init(),
             .gpu_clock_max_mhz = Gauge.init(),
@@ -162,13 +192,22 @@ pub const Metrics = struct {
             .generation_tokens_live = Gauge.init(),
             .prefill_tokens_live = Gauge.init(),
             .prefill_tokens_expected = Gauge.init(),
-            .requests_prefilling = Gauge.init(),
             .mlx_active_bytes = Gauge.init(),
             .mlx_cache_bytes = Gauge.init(),
             .ngram_warm_bytes = Gauge.init(),
             .batched_group_size = Gauge.init(),
             .decode_serial_total = @splat(Counter.init()),
         };
+    }
+
+    /// The queue gauges, from the scheduler's own three counts (`Scheduler.phaseCounts`): stored atomically in one
+    /// word so concurrent scrapes never observe torn `running != prefilling + decoding`.
+    pub fn setPhases(self: *Metrics, p: Phases) void {
+        self.phases.store(p.pack(), .monotonic);
+    }
+
+    pub fn loadPhases(self: *const Metrics) Phases {
+        return Phases.unpack(self.phases.load(.monotonic));
     }
 
     /// A request refused before it owned a slot (context overflow, memory preflight).
@@ -243,15 +282,6 @@ pub const Metrics = struct {
     }
 };
 
-/// Pure: the live-tokens gauge value = the generation tokens of every ended
-/// request (completed, cancelled or failed) PLUS the tokens generated so far by
-/// still-decoding slots. Kept here so the arithmetic
-/// is unit-testable and the "at rest ⇒ live == total" invariant is pinned
-/// without a running server.
-pub fn liveGenerationTokens(m: *const Metrics, inflight: u64) u64 {
-    return m.generation_tokens_total.load() + m.generation_tokens_unfinished_total.load() + inflight;
-}
-
 // ---------------------------------------------------------------------------
 // renderPrometheus — Prometheus text exposition format (OpenMetrics-compat)
 // ---------------------------------------------------------------------------
@@ -259,7 +289,7 @@ pub fn liveGenerationTokens(m: *const Metrics, inflight: u64) u64 {
 /// Write all metrics in Prometheus text format to `w`.
 /// Called only on the scrape connection thread — never on the inference path.
 pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
-    const ns_to_s = 1.0 / 1_000_000_000.0;
+    const ns_per_s = 1_000_000_000.0;
 
     // --- Counters ---
     try writeCounter(w, "vllm:prompt_tokens_total", "Total prompt tokens processed", m.prompt_tokens_total.load());
@@ -275,18 +305,20 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeCounter(w, "vllm:prefix_cache_hits_total", "Prefix cache hit count", m.prefix_cache_hits_total.load());
 
     // --- Gauges ---
-    try writeGauge(w, "vllm:num_requests_running", "Number of requests currently being processed", m.requests_running.load());
-    try writeGauge(w, "vllm:num_requests_waiting", "Number of requests waiting in the queue", m.requests_waiting.load());
+    const phases = m.loadPhases();
+    try writeGauge(w, "vllm:num_requests_running", "Number of requests currently being processed", phases.running());
+    try writeGauge(w, "vllm:num_requests_waiting", "Number of requests waiting in the queue", phases.pending);
     try writeGauge(w, "sushi:gpu_utilization_pct", "GPU utilization percentage (IOKit AGXAccelerator)", m.gpu_utilization_pct.load());
     try writeGauge(w, "sushi:gpu_clock_mhz", "GPU clock in MHz, active-weighted over the last sample (IOReport; 0 when idle or unreadable)", m.gpu_clock_mhz.load());
     try writeGauge(w, "sushi:gpu_clock_max_mhz", "Highest GPU P-state frequency in MHz (0 when unreadable)", m.gpu_clock_max_mhz.load());
     try writeGauge(w, "sushi:memory_mb", "Server physical memory footprint in megabytes (phys_footprint)", m.memory_mb.load());
-    try writeGauge(w, "sushi:generation_tokens_live", "Generation tokens of ended requests (completed, cancelled or failed) plus generated-so-far by in-flight slots (real-time tok/s source)", m.generation_tokens_live.load());
+    try writeGauge(w, "sushi:generation_tokens_live", "Generation tokens generated so far by every request, ended or in flight (real-time tok/s source)", m.generation_tokens_live.load());
     try writeGauge(w, "sushi:prefill_tokens_live", "Prompt tokens forwarded so far by the in-flight prefill (0 when idle; real-time prefill tok/s source)", m.prefill_tokens_live.load());
     try writeGauge(w, "sushi:prefill_tokens_expected", "Total tokens the in-flight prefill will forward, post-cache tail on the same scale as prefill_tokens_live (0 when idle; the bar's real target)", m.prefill_tokens_expected.load());
-    try writeGauge(w, "sushi:requests_prefilling", "Requests currently in the prefill phase", m.requests_prefilling.load());
-    try writeGauge(w, "sushi:mlx_active_bytes", "Bytes MLX's allocator currently has in use", m.mlx_active_bytes.load());
-    try writeGauge(w, "sushi:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool (held by the process, not in use)", m.mlx_cache_bytes.load());
+    try writeGauge(w, "sushi:requests_prefilling", "Requests currently in the prefill phase", phases.prefilling);
+    try writeGauge(w, "sushi:requests_decoding", "Requests currently in the decode phase", phases.decoding);
+    try writeGauge(w, "sushi:mlx_active_bytes", "Bytes MLX's allocator and the engine's pool currently have in use", m.mlx_active_bytes.load());
+    try writeGauge(w, "sushi:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool and the engine's free pool buffers (held by the process, not in use)", m.mlx_cache_bytes.load());
     try writeGauge(w, "sushi:ngram_warm_bytes", "Bytes of the qwen4 n-gram table read so far by the background page-cache warm (0 when off or done with no table resident)", m.ngram_warm_bytes.load());
     try writeGauge(w, "sushi:batched_group_size", "Slots in the last batched decode group (0 when the last tick batched nothing)", m.batched_group_size.load());
     try w.print("# HELP sushi:decode_serial_total Slot-ticks that decoded serial beside other live slots, by reason\n# TYPE sushi:decode_serial_total counter\n", .{});
@@ -298,14 +330,15 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try write_stats.writePrometheus(write_stats.process.snapshot(), w);
     try cache_stats.writePrometheus(cache_stats.process.snapshot(), w);
     try spec_stats.writePrometheus(spec_stats.process.snapshot(), w);
+    try expert_stats.writePrometheus(expert_stats.process.snapshot(), w);
 
     // --- Latency histograms (nanoseconds → seconds) ---
-    try writeHistogram(w, "vllm:time_to_first_token_seconds", "Time to first token in seconds", &m.ttft_ns, ns_to_s);
-    try writeHistogram(w, "vllm:e2e_request_latency_seconds", "End-to-end request latency in seconds", &m.e2e_latency_ns, ns_to_s);
-    try writeHistogram(w, "vllm:request_prefill_time_seconds", "Prefill phase latency in seconds", &m.prefill_time_ns, ns_to_s);
-    try writeHistogram(w, "vllm:request_decode_time_seconds", "Decode phase latency in seconds", &m.decode_time_ns, ns_to_s);
+    try writeHistogram(w, "vllm:time_to_first_token_seconds", "Time to first token in seconds", &m.ttft_ns, ns_per_s);
+    try writeHistogram(w, "vllm:e2e_request_latency_seconds", "End-to-end request latency in seconds", &m.e2e_latency_ns, ns_per_s);
+    try writeHistogram(w, "vllm:request_prefill_time_seconds", "Prefill phase latency in seconds", &m.prefill_time_ns, ns_per_s);
+    try writeHistogram(w, "vllm:request_decode_time_seconds", "Decode phase latency in seconds", &m.decode_time_ns, ns_per_s);
 
-    // --- Token-count histograms (raw counts, scale = 1.0) ---
+    // --- Token-count histograms (raw counts) ---
     try writeHistogram(w, "vllm:request_prompt_tokens", "Per-request prompt token count distribution", &m.prompt_tokens_hist, 1.0);
     try writeHistogram(w, "vllm:request_generation_tokens", "Per-request output token count distribution", &m.output_tokens_hist, 1.0);
 }
@@ -380,6 +413,11 @@ pub const Session = struct {
     /// Hot-cache entry id: the entry a live row restored from, or a cached row's own; 0 = none.
     /// Not rendered: it only lets `appendUnclaimedCached` list a conversation once.
     entry_id: u64 = 0,
+    /// The prompt-processing numbers a `prefill` row carries, in `prompt_progress`'s own terms; null on every other
+    /// phase's row, so no other row renders the member.
+    prefill: ?Prefill = null,
+
+    pub const Prefill = struct { total: u32, cache: u64, processed: u64, time_ms: u64 };
 
     pub fn init(model_id: []const u8, phase: Phase, context_tokens: u32, cached_tokens: u32, generated_tokens: u32, state_bytes: u64) Session {
         var s: Session = .{
@@ -424,8 +462,9 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
 
 /// `history` is a ready `"history":{...}` member (`metrics_history.Ring.writeSince`), appended as the last key.
 pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]const u8, w: *std.Io.Writer) !void {
-    const ns_to_s = 1.0 / 1_000_000_000.0;
+    const ns_per_s = 1_000_000_000.0;
 
+    const phases = m.loadPhases();
     try w.print(
         "{{\"counters\":{{" ++
             "\"prompt_tokens_total\":{d}," ++
@@ -450,6 +489,7 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             "\"prefill_tokens_live\":{d}," ++
             "\"prefill_tokens_expected\":{d}," ++
             "\"requests_prefilling\":{d}," ++
+            "\"requests_decoding\":{d}," ++
             "\"mlx_active_bytes\":{d}," ++
             "\"mlx_cache_bytes\":{d}," ++
             "\"ngram_warm_bytes\":{d}," ++
@@ -467,8 +507,8 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             m.requests_rejected_total.load(),
             m.prefix_cache_queries_total.load(),
             m.prefix_cache_hits_total.load(),
-            m.requests_running.load(),
-            m.requests_waiting.load(),
+            phases.running(),
+            phases.pending,
             m.gpu_utilization_pct.load(),
             m.gpu_clock_mhz.load(),
             m.gpu_clock_max_mhz.load(),
@@ -476,7 +516,8 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
             m.generation_tokens_live.load(),
             m.prefill_tokens_live.load(),
             m.prefill_tokens_expected.load(),
-            m.requests_prefilling.load(),
+            phases.prefilling,
+            phases.decoding,
             m.mlx_active_bytes.load(),
             m.mlx_cache_bytes.load(),
             m.ngram_warm_bytes.load(),
@@ -495,15 +536,17 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
     try cache_stats.writeJson(cache_stats.process.snapshot(), w);
     try w.writeAll(",");
     try spec_stats.writeJson(spec_stats.process.snapshot(), w);
+    try w.writeAll(",");
+    try expert_stats.writeJson(expert_stats.process.snapshot(), w);
     try w.print(",\"histograms\":{{", .{});
 
-    try writeHistogramJson(w, "time_to_first_token_seconds", &m.ttft_ns, ns_to_s);
+    try writeHistogramJson(w, "time_to_first_token_seconds", &m.ttft_ns, ns_per_s);
     try w.print(",", .{});
-    try writeHistogramJson(w, "e2e_request_latency_seconds", &m.e2e_latency_ns, ns_to_s);
+    try writeHistogramJson(w, "e2e_request_latency_seconds", &m.e2e_latency_ns, ns_per_s);
     try w.print(",", .{});
-    try writeHistogramJson(w, "prefill_time_seconds", &m.prefill_time_ns, ns_to_s);
+    try writeHistogramJson(w, "prefill_time_seconds", &m.prefill_time_ns, ns_per_s);
     try w.print(",", .{});
-    try writeHistogramJson(w, "decode_time_seconds", &m.decode_time_ns, ns_to_s);
+    try writeHistogramJson(w, "decode_time_seconds", &m.decode_time_ns, ns_per_s);
     try w.print(",", .{});
     try writeHistogramJson(w, "prompt_tokens", &m.prompt_tokens_hist, 1.0);
     try w.print(",", .{});
@@ -514,9 +557,11 @@ pub fn renderJsonWith(m: *const Metrics, sessions: []const Session, history: ?[]
         if (i > 0) try w.print(",", .{});
         try w.print("{{\"model\":", .{});
         try std.json.Stringify.encodeJsonString(s.model(), .{}, w);
-        try w.print(",\"request_id\":{d},\"phase\":\"{s}\",\"context_tokens\":{d},\"context_length\":{d},\"cached_tokens\":{d},\"generated_tokens\":{d},\"max_tokens\":{d},\"elapsed_seconds\":{d},\"state_bytes\":{d}}}", .{
+        try w.print(",\"request_id\":{d},\"phase\":\"{s}\",\"context_tokens\":{d},\"context_length\":{d},\"cached_tokens\":{d},\"generated_tokens\":{d},\"max_tokens\":{d},\"elapsed_seconds\":{d},\"state_bytes\":{d}", .{
             s.request_id, @tagName(s.phase), s.context_tokens, s.context_length, s.cached_tokens, s.generated_tokens, s.max_tokens, s.elapsed_seconds, s.state_bytes,
         });
+        if (s.prefill) |p| try w.print(",\"prefill\":{{\"total\":{d},\"cache\":{d},\"processed\":{d},\"time_ms\":{d}}}", .{ p.total, p.cache, p.processed, p.time_ms });
+        try w.print("}}", .{});
     }
     try w.writeAll("]");
     if (history) |h| try w.print(",{s}", .{h});
@@ -541,38 +586,39 @@ fn writeGauge(w: *std.Io.Writer, name: []const u8, help: []const u8, value: u64)
 
 /// Render a Histogram(N) in Prometheus text format.
 /// `hist` is `*const Histogram(N)` for any comptime N (accepted via anytype).
-/// `scale` converts raw units to display units (e.g. 1e-9 for ns→s, 1.0 for counts).
-fn writeHistogram(w: *std.Io.Writer, name: []const u8, help: []const u8, hist: anytype, scale: f64) !void {
+/// `per_unit` is the raw units in one display unit (1e9 for ns→s, 1.0 for counts): a bound is divided, so `le` is the
+/// decimal the bound names.
+fn writeHistogram(w: *std.Io.Writer, name: []const u8, help: []const u8, hist: anytype, per_unit: f64) !void {
     try w.print("# HELP {s} {s}\n", .{ name, help });
     try w.print("# TYPE {s} histogram\n", .{name});
 
     var cumulative: u64 = 0;
     for (hist.bounds, 0..) |bound, i| {
         cumulative += hist.buckets[i].load(.monotonic);
-        const bound_f = @as(f64, @floatFromInt(bound)) * scale;
+        const bound_f = @as(f64, @floatFromInt(bound)) / per_unit;
         try w.print("{s}_bucket{{le=\"{d}\"}} {d}\n", .{ name, bound_f, cumulative });
     }
     // +Inf bucket (index == bounds.len)
     cumulative += hist.buckets[hist.bounds.len].load(.monotonic);
     try w.print("{s}_bucket{{le=\"+Inf\"}} {d}\n", .{ name, cumulative });
 
-    const sum_f = @as(f64, @floatFromInt(hist.sum.load(.monotonic))) * scale;
+    const sum_f = @as(f64, @floatFromInt(hist.sum.load(.monotonic))) / per_unit;
     try w.print("{s}_sum {d}\n", .{ name, sum_f });
     try w.print("{s}_count {d}\n\n", .{ name, hist.count.load(.monotonic) });
 }
 
 /// Render a Histogram(N) as a JSON object with cumulative bucket counts.
-/// `scale` converts raw units to display units (1e-9 for ns→s, 1.0 for counts).
-fn writeHistogramJson(w: *std.Io.Writer, name: []const u8, hist: anytype, scale: f64) !void {
+/// `per_unit` as in `writeHistogram`.
+fn writeHistogramJson(w: *std.Io.Writer, name: []const u8, hist: anytype, per_unit: f64) !void {
     try w.print("\"{s}\":{{\"count\":{d},\"sum\":{d},\"bounds\":[", .{
         name,
         hist.count.load(.monotonic),
-        @as(f64, @floatFromInt(hist.sum.load(.monotonic))) * scale,
+        @as(f64, @floatFromInt(hist.sum.load(.monotonic))) / per_unit,
     });
 
     for (hist.bounds, 0..) |bound, i| {
         if (i > 0) try w.print(",", .{});
-        try w.print("{d}", .{@as(f64, @floatFromInt(bound)) * scale});
+        try w.print("{d}", .{@as(f64, @floatFromInt(bound)) / per_unit});
     }
 
     try w.print("],\"bucket_counts\":[", .{});
@@ -697,18 +743,6 @@ test "Gauge.set and load" {
     try testing.expectEqual(@as(u64, 0), g.load());
 }
 
-test "liveGenerationTokens = total + inflight aggregate" {
-    const testing = std.testing;
-    var m = Metrics.init();
-    m.generation_tokens_total.add(100);
-    // Live gauge = completed (100) + in-flight aggregate (37) published by the
-    // scheduler once per decode tick.
-    try testing.expectEqual(@as(u64, 137), liveGenerationTokens(&m, 37));
-    // At rest (nothing decoding ⇒ inflight aggregate 0) the live gauge must
-    // equal the completion counter — the invariant test_metrics.sh checks.
-    try testing.expectEqual(@as(u64, 100), liveGenerationTokens(&m, 0));
-}
-
 test "prefill throughput must exclude cache-restored tokens" {
     const testing = std.testing;
     // `prompt_tokens_total` counts the FULL prompt, including tokens the hot
@@ -747,7 +781,7 @@ test "prefill throughput must exclude cache-restored tokens" {
         m.prefill_tokens_total.load() + m.prefix_cache_tokens_total.load(),
     );
 
-    var buf: [16384]u8 = undefined;
+    var buf: [32 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:prefill_tokens_total 500") != null);
@@ -773,7 +807,7 @@ test "prefill progress is exposed live, not only at request completion" {
     m.prefill_tokens_live.set(16384);
     m.prefill_tokens_expected.set(48000);
 
-    var buf: [16384]u8 = undefined;
+    var buf: [32 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
     const out = w.buffered();
@@ -796,8 +830,8 @@ test "prefill progress is exposed live, not only at request completion" {
     // The phase flag is separate from the token count: it flips at prefill
     // START, so the panel isn't blind for the ~40 s a 27B takes to finish its
     // first 8192-token chunk.
-    m.requests_prefilling.set(1);
-    var b2: [16384]u8 = undefined;
+    m.setPhases(.{ .prefilling = 1 });
+    var b2: [32 * 1024]u8 = undefined;
     var w2 = std.Io.Writer.fixed(&b2);
     try renderPrometheus(&m, &w2);
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "sushi:requests_prefilling 1") != null);
@@ -808,12 +842,33 @@ test "prefill progress is exposed live, not only at request completion" {
     try testing.expect(std.mem.indexOf(u8, jw2.buffered(), "\"requests_prefilling\":1") != null);
 }
 
+test "the queue gauges are the scheduler's three counts: waiting is its pending, running its prefilling and decoding, never one that counts a queued request" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    // Seven requests on a four-row load: three queued, one in its prefill, three decoding.
+    m.setPhases(.{ .pending = 3, .prefilling = 1, .decoding = 3 });
+    try testing.expectEqual(Phases{ .pending = 3, .prefilling = 1, .decoding = 3 }, m.loadPhases());
+    try testing.expectEqual(@as(u64, 4), m.loadPhases().running());
+    var buf: [32 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try renderPrometheus(&m, &w);
+    for ([_][]const u8{ "vllm:num_requests_waiting 3\n", "vllm:num_requests_running 4\n", "sushi:requests_prefilling 1\n", "sushi:requests_decoding 3\n" }) |line| {
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), line) != null);
+    }
+    var jbuf: [16 * 1024]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&jbuf);
+    try renderJson(&m, &.{}, &jw);
+    for ([_][]const u8{ "\"requests_waiting\":3,", "\"requests_running\":4,", "\"requests_prefilling\":1,", "\"requests_decoding\":3," }) |field| {
+        try testing.expect(std.mem.indexOf(u8, jw.buffered(), field) != null);
+    }
+}
+
 test "renderPrometheus emits well-formed Prometheus text" {
     const testing = std.testing;
     var m = Metrics.init();
     m.prompt_tokens_total.add(42);
     m.generation_tokens_total.add(100);
-    m.requests_running.set(3);
+    m.setPhases(.{ .decoding = 3 });
     m.generation_tokens_live.set(137); // 100 completed + 37 in-flight
     // Observe one 50ms TTFT (50_000_000 ns) — lands in bucket for 50ms le bound
     m.ttft_ns.observe(50_000_000);
@@ -906,6 +961,32 @@ test "Metrics.recordRequest skips histograms on cancelled request" {
     try testing.expectEqual(@as(u64, 1), m.prefix_cache_queries_total.load());
     // cached_tokens=0 → no hit
     try testing.expectEqual(@as(u64, 0), m.prefix_cache_hits_total.load());
+}
+
+test "a long-context request lands in a bounded bucket: its prompt up to the 1M context, its seconds up to 300" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    // A 400k-token prompt whose first token took 100 s and whose reply took another 150 s.
+    m.recordRequest(.success, 100 * std.time.ns_per_s, 90 * std.time.ns_per_s, 150 * std.time.ns_per_s, 400_000, 20_000, 0);
+    var buf: [32 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderPrometheus(&m, &w);
+    const out = w.buffered();
+    for ([_][]const u8{
+        "vllm:request_prompt_tokens_bucket{le=\"131072\"} 0\n",
+        "vllm:request_prompt_tokens_bucket{le=\"524288\"} 1\n",
+        "vllm:request_prompt_tokens_bucket{le=\"1048576\"} 1\n",
+        "vllm:request_generation_tokens_bucket{le=\"8192\"} 0\n",
+        "vllm:request_generation_tokens_bucket{le=\"32768\"} 1\n",
+        "vllm:time_to_first_token_seconds_bucket{le=\"60\"} 0\n",
+        "vllm:time_to_first_token_seconds_bucket{le=\"120\"} 1\n",
+        "vllm:request_decode_time_seconds_bucket{le=\"120\"} 0\n",
+        "vllm:request_decode_time_seconds_bucket{le=\"300\"} 1\n",
+        "vllm:e2e_request_latency_seconds_bucket{le=\"300\"} 1\n",
+    }) |line| {
+        errdefer std.debug.print("missing: {s}", .{line});
+        try testing.expect(std.mem.indexOf(u8, out, line) != null);
+    }
 }
 
 test "Histogram.observe places values in the correct bucket" {
@@ -1017,6 +1098,26 @@ test "speculative and prefix cache tier counters are on both surfaces" {
     try testing.expect(std.mem.indexOf(u8, prom, "sushi:spec_rounds_total{mode=\"mtp\"}") != null);
     try testing.expect(std.mem.indexOf(u8, prom, "sushi:prefix_cache_tier_hits_total{tier=\"ssd\"}") != null);
     try testing.expect(std.mem.indexOf(u8, prom, "sushi:prefix_cache_hot_bytes ") != null);
+}
+
+test "the streamed-expert counters are on both surfaces" {
+    const testing = std.testing;
+    expert_stats.process.recordForward(.{ .wall_ns = 1, .routes = 8, .hits = 6, .fill_bytes = 2, .fill_ns = 1, .ssd_read_bytes = 3 });
+    var m = Metrics.init();
+
+    var jbuf: [64 * 1024]u8 = undefined;
+    var jw: std.Io.Writer = .fixed(&jbuf);
+    try renderJson(&m, &.{}, &jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, jbuf[0..jw.end], .{});
+    defer parsed.deinit();
+    const ex = parsed.value.object.get("expert_stream").?.object;
+    try testing.expect(ex.get("routes").?.integer >= 8);
+    try testing.expect(ex.get("hits").?.integer >= 6);
+
+    var pbuf: [64 * 1024]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&pbuf);
+    try renderPrometheus(&m, &pw);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "sushi:expert_stream_hits_total ") != null);
 }
 
 test "gpu clock gauges are on both surfaces" {

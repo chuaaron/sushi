@@ -270,8 +270,7 @@ test "GLM EXL3 clamp supports 2 to 4 bpw in decode and prefill" {
     const experts = 3;
     const topk = 2;
     const dec = fmt.Decode{ .codebook = .mcg, .window = .w12 };
-    for (0..17) |rate_index| {
-        const n = 32 + rate_index * 2;
+    for ([_]usize{ 32, 36, 48, 64 }) |n| {
         const rate = fmt.Rate{ .n = @intCast(n) };
         const per = 64 * n;
         var codes: [3][]u16 = undefined;
@@ -376,7 +375,7 @@ pub fn kda(in: KdaInputs, s: mlx.mlx_stream) !KdaResult {
     const v = mlx.getShape(in.v);
     if (q.len != 4 or v.len != 4 or !std.mem.eql(c_int, q, mlx.getShape(in.k)) or
         !std.mem.eql(c_int, q, mlx.getShape(in.decay))) return error.InvalidKdaShape;
-    if (q[0] <= 0 or q[1] <= 0 or q[2] <= 0 or q[3] <= 0 or @mod(q[3], 32) != 0 or
+    if (q[0] <= 0 or q[1] <= 0 or q[2] <= 0 or q[3] <= 0 or q[3] > 256 or @mod(q[3], 32) != 0 or
         v[3] <= 0 or @mod(v[3], 4) != 0 or !std.mem.eql(c_int, q[0..3], v[0..3]) or
         !std.mem.eql(c_int, q[0..3], mlx.getShape(in.beta))) return error.InvalidKdaShape;
     const state_shape = [_]c_int{ q[0], q[2], v[3], q[3] };

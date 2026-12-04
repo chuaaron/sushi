@@ -1,7 +1,8 @@
 const std = @import("std");
+const spec_cost_gate = @import("spec_cost_gate.zig");
 const testing = std.testing;
 
-pub const MAX_ROWS = 8;
+pub const MAX_ROWS = 16;
 pub const MAX_DEPTH = 16;
 pub const MIN_SAMPLES = 3;
 
@@ -40,14 +41,15 @@ pub const History = struct {
 pub const Row = struct {
     history: *const History,
     cap: u8 = 4,
-    latency_ms: f32 = 100,
+    /// The longest a round may hold this row's next token back (`sched_policy.STALL_CEILING_MS` on a served row).
+    latency_ms: f32,
 };
 
+/// A round's measured cost: its own work, never the time the scheduler spent between two rounds.
 pub const Price = struct {
     ms: f32,
     variance: f32 = 0,
     samples: u32 = MIN_SAMPLES,
-    max_gap_ms: f32 = 0,
     /// Throughput estimates the mean; variance still bounds an individual round.
     mean_upper_ms: ?f32 = null,
     mean_lower_ms: ?f32 = null,
@@ -65,11 +67,10 @@ fn validPrice(price: Price) bool {
     if (price.mean_upper_ms) |bound| if (!std.math.isFinite(bound) or bound < price.ms) return false;
     if (price.mean_lower_ms) |bound| if (!std.math.isFinite(bound) or bound > price.ms) return false;
     return price.samples >= MIN_SAMPLES and std.math.isFinite(price.ms) and price.ms > 0 and
-        std.math.isFinite(price.variance) and price.variance >= 0 and
-        std.math.isFinite(price.max_gap_ms) and price.max_gap_ms >= 0;
+        std.math.isFinite(price.variance) and price.variance >= 0;
 }
 
-fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: f32, decision: *Decision) void {
+fn consider(rows: []const Row, provider: anytype, widths: []const u8, base_ms_per_tok: f32, decision: *Decision) void {
     var tokens: f32 = 0;
     var speculative = false;
     for (rows, widths) |row, width| {
@@ -84,10 +85,18 @@ fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: 
     const price = provider.price(widths) orelse return;
     if (!validPrice(price)) return;
     const upper = price.ms + 2 * @sqrt(price.variance);
-    const delay = @max(upper, price.max_gap_ms);
-    for (rows) |row| if (delay > row.latency_ms) return;
-    const rate = 1000 * tokens / (price.mean_upper_ms orelse upper);
-    if (rate <= baseline * 1.05 or rate <= decision.rate) return;
+    var stall_ceiling: f32 = std.math.inf(f32);
+    for (rows) |row| stall_ceiling = @min(stall_ceiling, row.latency_ms);
+    const rate_ms = price.mean_upper_ms orelse upper;
+    if (!spec_cost_gate.Profitability.boundedRateBeats(
+        rate_ms / tokens,
+        base_ms_per_tok,
+        upper,
+        stall_ceiling,
+        @floatCast(spec_cost_gate.DEFAULT_MARGIN),
+    )) return;
+    const rate = 1000 * tokens / rate_ms;
+    if (rate <= decision.rate) return;
     @memcpy(decision.widths[0..rows.len], widths);
     decision.rate = rate;
     decision.upper_ms = upper;
@@ -104,18 +113,18 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
     decision.plain_rate = 1000 * @as(f32, @floatFromInt(rows.len)) / plain.ms;
     decision.rate = decision.plain_rate;
     decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
-    const baseline = 1000 * @as(f32, @floatFromInt(rows.len)) / lower;
+    const base_ms_per_tok = lower / @as(f32, @floatFromInt(rows.len));
     var max_cap: u8 = 0;
     for (rows) |row| max_cap = @max(max_cap, row.cap);
     for ([_]u8{ 1, 2, 4, 8, 16 }) |width| {
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
-        consider(rows, provider, base[0..rows.len], baseline, &decision);
+        consider(rows, provider, base[0..rows.len], base_ms_per_tok, &decision);
         for (rows, 0..) |row, i| {
             for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
                 var candidate = base;
                 candidate[i] = near;
-                consider(rows, provider, candidate[0..rows.len], baseline, &decision);
+                consider(rows, provider, candidate[0..rows.len], base_ms_per_tok, &decision);
             }
         }
         for ([_]bool{ false, true }) |drop| {
@@ -133,7 +142,7 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
             var candidate = base;
             for (order[0 .. rows.len - 1]) |i| {
                 candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
-                consider(rows, provider, candidate[0..rows.len], baseline, &decision);
+                consider(rows, provider, candidate[0..rows.len], base_ms_per_tok, &decision);
             }
         }
         if (width >= max_cap) break;
@@ -169,6 +178,9 @@ const Fixture = struct {
     }
 };
 
+/// The tests' own ceiling: the prices of `Fixture` are written against it.
+const test_ceiling: f32 = 100;
+
 fn healthy() History {
     var history: History = .{};
     for (0..100) |_| history.observe(4, 4);
@@ -188,7 +200,7 @@ test "acceptance history is per request and width zero emits one token" {
 
 test "prices a shared round once and selects a profitable narrower width" {
     const history = healthy();
-    const rows = [_]Row{ .{ .history = &history }, .{ .history = &history } };
+    const rows = [_]Row{ .{ .history = &history, .latency_ms = test_ceiling }, .{ .history = &history, .latency_ms = test_ceiling } };
     var fixture: Fixture = .{};
     const decision = choose(&rows, &fixture);
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, decision.widths[0..2]);
@@ -199,7 +211,7 @@ test "prices a shared round once and selects a profitable narrower width" {
 test "poor acceptance selects the real plain candidate" {
     var history: History = .{};
     for (0..100) |_| history.observe(4, 0);
-    const rows = [_]Row{ .{ .history = &history }, .{ .history = &history } };
+    const rows = [_]Row{ .{ .history = &history, .latency_ms = test_ceiling }, .{ .history = &history, .latency_ms = test_ceiling } };
     var fixture: Fixture = .{};
     const decision = choose(&rows, &fixture);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
@@ -208,7 +220,7 @@ test "poor acceptance selects the real plain candidate" {
 
 test "rejects a mean win inside measured noise or the switching margin" {
     const history = healthy();
-    const rows = [_]Row{ .{ .history = &history }, .{ .history = &history } };
+    const rows = [_]Row{ .{ .history = &history, .latency_ms = test_ceiling }, .{ .history = &history, .latency_ms = test_ceiling } };
     var fixture = Fixture{ .mode = .noisy };
     var decision = choose(&rows, &fixture);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
@@ -222,7 +234,7 @@ test "rejects a mean win inside measured noise or the switching margin" {
 
 test "applies each user's latency constraint to an aggregate winner" {
     const history = healthy();
-    var rows = [_]Row{ .{ .history = &history, .latency_ms = 20 }, .{ .history = &history } };
+    var rows = [_]Row{ .{ .history = &history, .latency_ms = 20 }, .{ .history = &history, .latency_ms = test_ceiling } };
     var fixture: Fixture = .{};
     var decision = choose(&rows, &fixture);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
@@ -242,7 +254,7 @@ test "mean cost confidence can confirm a win without narrowing the latency envel
         }
     };
     const history = healthy();
-    var rows = [_]Row{ .{ .history = &history }, .{ .history = &history } };
+    var rows = [_]Row{ .{ .history = &history, .latency_ms = test_ceiling }, .{ .history = &history, .latency_ms = test_ceiling } };
     var provider: Provider = .{};
     var decision = choose(&rows, &provider);
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, decision.widths[0..2]);
@@ -250,7 +262,7 @@ test "mean cost confidence can confirm a win without narrowing the latency envel
     rows[0].latency_ms = 44;
     decision = choose(&rows, &provider);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
-    rows[0].latency_ms = 100;
+    rows[0].latency_ms = test_ceiling;
     provider.samples = 2;
     decision = choose(&rows, &provider);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
@@ -272,14 +284,14 @@ test "mean cost compares against the optimistic ordinary mean rather than a sing
         }
     };
     const history = healthy();
-    var rows = [_]Row{ .{ .history = &history }, .{ .history = &history } };
+    var rows = [_]Row{ .{ .history = &history, .latency_ms = test_ceiling }, .{ .history = &history, .latency_ms = test_ceiling } };
     var provider: Provider = .{};
     var decision = choose(&rows, &provider);
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, decision.widths[0..2]);
     rows[0].latency_ms = 37;
     decision = choose(&rows, &provider);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
-    rows[0].latency_ms = 100;
+    rows[0].latency_ms = test_ceiling;
     for ([_]f32{ -1, 0, 21, std.math.nan(f32), std.math.inf(f32) }) |bad| {
         provider.lower = bad;
         decision = choose(&rows, &provider);
@@ -292,7 +304,7 @@ test "considers bounded width cohorts and zero-width members" {
     var rows: [4]Row = undefined;
     for (&histories, 0..) |*history, i| {
         for (0..100) |_| history.observe(4, if (i < 2) 1 else 4);
-        rows[i] = .{ .history = history, .cap = 2 };
+        rows[i] = .{ .history = history, .cap = 2, .latency_ms = test_ceiling };
     }
     var fixture = Fixture{ .mode = .ragged };
     var decision = choose(&rows, &fixture);
@@ -304,9 +316,9 @@ test "considers bounded width cohorts and zero-width members" {
     try testing.expect(fixture.calls <= 256);
 }
 
-test "declines unmeasured rounds and row counts above eight" {
+test "declines unmeasured rounds and row counts above MAX_ROWS" {
     const history = healthy();
-    const rows: [9]Row = @splat(.{ .history = &history });
+    const rows: [MAX_ROWS + 1]Row = @splat(.{ .history = &history, .latency_ms = test_ceiling });
     var fixture = Fixture{ .mode = .unknown };
     const decision = choose(rows[0..2], &fixture);
     try testing.expectEqualSlices(u8, &.{ 0, 0 }, decision.widths[0..2]);
@@ -321,8 +333,12 @@ pub fn action(width: u8, hidden_stale: bool) Action {
     return if (width == 0) .plain else if (hidden_stale) .prime else .speculate;
 }
 
+/// The probe count at which a row's calibration is over (`probeWidth`); a row whose probe a measured price refused
+/// is set to it.
+pub const CALIBRATION_DONE: u8 = 16;
+
 pub fn probeWidth(rounds: u8, remaining: u32, cap: u8) ?u8 {
-    if (remaining < 96 or rounds >= 16) return null;
+    if (remaining < 96 or rounds >= CALIBRATION_DONE) return null;
     const width: u8 = if (rounds < 4) 1 else if (rounds < 12) 2 else 4;
     return if (width <= cap) width else null;
 }
@@ -423,8 +439,6 @@ pub fn enabled() bool {
     return enabled_override orelse true;
 }
 
-pub const LATENCY_MS: f32 = 100;
-
 pub const Execution = struct {
     n: usize = 0,
     prime: bool = false,
@@ -471,8 +485,8 @@ test "execution primes fresh hidden before any selected row speculates" {
     try testing.expectEqual(@as(usize, 0), plan.speculative_n);
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, plan.plain[0..plan.plain_n]);
     try testing.expectEqualSlices(bool, &.{ false, true, true }, plan.capture[0..3]);
-    const overflow: [9]u8 = @splat(1);
-    const stale: [9]bool = @splat(false);
+    const overflow: [MAX_ROWS + 1]u8 = @splat(1);
+    const stale: [MAX_ROWS + 1]bool = @splat(false);
     try testing.expectEqual(@as(usize, 0), execution(&overflow, &stale).n);
 }
 

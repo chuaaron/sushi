@@ -4,7 +4,7 @@ const std = @import("std");
 const arch_chat = @import("../arch/chat.zig");
 const chat = @import("../chat.zig");
 const think_tags = @import("../think_tags.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const tool_calls = @import("../tool_calls.zig");
 const ChatConfig = chat.ChatConfig;
 const Message = chat.Message;
@@ -39,7 +39,7 @@ fn dsv41Replay(a: std.mem.Allocator, tok: *const Tokenizer, tools: ?[]const u8, 
     const gen = try tok.encode(a, raw);
     errdefer a.free(gen);
 
-    const split = splitThinkBlock(raw, true, thinking);
+    const split = splitThinkBlock(.text, raw, true, thinking);
     const parsed = if (tools != null) try parseToolCalls(a, raw) else null;
     defer if (parsed) |calls| {
         for (calls) |c| {

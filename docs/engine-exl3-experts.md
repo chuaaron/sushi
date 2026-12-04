@@ -15,12 +15,22 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.
 | `src/expert_store.zig` | Expert layout detection from PACKED shapes: `.quantized_split` (affine banks) vs `.exl3_k4` (trellis); affine (bits, group_size) solved from geometry. `src/expert_quant.zig` re-exports it |
 | `src/exl3/pack.zig` | EXL3/STQ pack reading, std only: tensor keys, bank completeness, tile order, `LayerGroups`, the span plan of a rate-grouped layer |
 | `src/exl3/root.zig` | The `sushi_exl3` module's public names ([mlx-serve-integration](mlx-serve-integration.md) lists them): `expert_quant` parse (`parseExpertQuant`), `admitTopK`, `trellisAdmitted`, `moe` (the one dispatch), `moeRagged` (a rate-grouped layer), `version` |
-| `src/exl3/host_min.zig` | The minimal host root `zig build exl3-host-check` compiles the module against: exactly `mlx`, `log`, `io_util` |
+| `src/exl3/host_min.zig`, `src/exl3/host_side.zig` | The minimal host root `zig build exl3-host-check` compiles the module against (`mlx`, `log`, `io_util`) and the module-side host bridge |
+| `src/exl3/device.zig` | GPU family/generation detection and compute-unit dispatch policy (`Unit`, `unit_rows`) |
+| `src/exl3/policy.zig` | Pure, MLX-free, host-testable policy core (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `NAX_TUNED` / `NAX_ULTRA_K6`) unifying ragged/uniform decode, shared-expert NAX/splits, grouping, prefill routing, and dense-rows launch selection |
+| `src/exl3/layout.zig` | Rate-group constants (`max_groups = 32`), `pad_prefix = "__pad__."`, `page = 16384`, and `tileMajor` layout helpers |
 | `src/exl3/codebook_tables.zig` | STQ's named codebook tables: rows, pinned digests, per-table rate range, `resolve` and its refusals |
-| `src/exl3/rate_groups.zig` | Rate-grouped layers: the ragged bank (`Ragged`), the one-dispatch mixed-rate decode kernels, the per-group prefill GEMMs |
-| `src/exl3/expert_exl3.zig` | Host reference decoders (MUL1, MCG, STD1, SPEC1, PAIR1), `Rate`, `Window`, `Decode`, fixtures |
-| `src/exl3/expert_exl3_kernels.zig` | Prefill run-aligned 32-row window GEMM (NAX body, K4 fast branch; simdgroup-matrix body off NAX; scalar body), decode chain (`moeSwigluFused`), `DECODE_ROWS_MAX` (16), `usesPrefillArm` |
+| `src/exl3/rate_groups_kernels.zig` | Pure Metal source templates, mixed-rate codegen builders (`mixedSource`, `mixedGroupedSource`, `combineSource`), and stage/slot layout constants (`MID_PLANES_INS`, `REDUCE_PLANES_INS`, `PREFILL_PAIR_PREP*_SOURCE`, `MID_PLANES_MULTI*_SOURCE`); imports only `std` and `kernels_source_*` |
+| `src/exl3/rate_groups.zig`, `src/exl3/rate_groups_test.zig` | Rate-grouped layers: the ragged bank (`Ragged`), host dispatch/planning/execution for mixed-rate decode, fused shared stages (incl. `.prep_shared_i8` / `.mid_shared_i8`), and per-group prefill GEMMs; unit & GPU parity tests in `rate_groups_test.zig` |
+| `src/exl3/expert_exl3.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `Decode`, fixtures |
+| `src/exl3/kernels_source_f16.zig`, `src/exl3/kernels_source_i8.zig`, `src/exl3/kernels_source_fused.zig` | Pure Metal codegen/source leaves (zero `mlx_host`, `expert_exl3.zig`, policy, or arch imports): F16/generic GEMM + prepare/finish/mid/reduce (`_f16`), INT8 NAX GEMM + Hadamard-to-INT8 quantization (`_i8`), and fused/grouped/lane/coop decode templates (`_fused`), locked acyclic by `scripts/lint/exl3_layer_import.zig` |
+| `src/exl3/expert_exl3_kernels.zig`, `src/exl3/expert_exl3_kernels_test.zig` | Host dispatch, PSO caches, NAX probes, tuning, and shared bench/parity fixtures for prefill GEMM (NAX f16 & INT8, simdmat, scalar) and decode chains (`moeSwigluFused`), `DECODE_ROWS_MAX` (16), `usesPrefillArm`; unit & GPU parity tests in `expert_exl3_kernels_test.zig` |
 | `src/exl3/kernel_source.zig` | Kernel source assembly: codebook and decode helpers, the slot table of built kernels, `CfgCache` |
+| `src/exl3/side_cache.zig` | Process-wide GPU/host array side cache (`dropAll`) partitioned by host vs engine side |
+| `src/exl3/linear.zig` | Dense trellis linears (`Geo`, `GemmScope`, `linearShared`, `linearSharedNormed`, `linearPair`, `linearExpanded`) over `project_rows.zig` |
+| `src/exl3/trunk.zig` | Dense STQ trunk projections (`Shared`, `matmul`, `matmulGeo`, `matmulThruBf16*`, `fuse`) over affine-triple slots |
+| `src/exl3/trunk_gemm.zig` | Wide prefill GEMM (`>= 1024` rows): decodes a one-bank trunk linear once to f16 and multiplies via MLX GEMM (`denseOrderMatches`, `DECODED_MAX_WEIGHTS`) |
+| `src/exl3/fuse.zig`, `src/exl3/shared_trellis.zig` | Two-kernel launch fusion (`fuse.zig`) and trellis-stored shared experts fused into routed decode chains (`shared_trellis.zig`) |
 | `src/exl3/project_rows.zig` | The dense multi-row projection (`projectRows`, `PROJECT_ROWS_MAX`, the per-call `Mode`) behind `linear.zig` |
 | `src/exl3/sorted_windows.zig` | The GPU window table and the sorted-inverse finish (`gpuWindowPrefillOn`) that every model's prefill rides |
 | `src/exl3/coop_rows2.zig` | Cooperative-rows kernels: the lane layout, serial reduction and grouped down for 2 to 4 verify rows (was `glm_group2`) |
@@ -34,7 +44,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [pack-format](pack-format.
 **`src/exl3` is a module** (`sushi_exl3`), so another MLX host (mlx-serve) can serve EXL3 packs through the same code.
 It reaches `mlx`, `log` and `io_util` through an `mlx_host` import whose root file exposes them as `pub const`; here that
 root is `src/main.zig` (and `src/tests.zig` for tests), and it can never import a Sushi file by path. Its tests run as
-their own artifacts (`exl3-test-1` to `-6`, balanced by `exl3_test_weights` in `build.zig`) on `zig build test`.
+their own artifacts on `zig build test`, one per area of `exl3_test_bins` in `build.zig`: `test-exl3-experts`,
+`test-exl3-trunk` and `test-exl3-format`. A new file with tests is listed there, or the build refuses it by name.
 `zig build exl3-host-check` compiles the module and walks its public declarations against `host_min.zig`, a host that
 exports exactly those three names, so a fourth `mlx_host` name is a build error. The vendorable unit, its names and its
 hidden state are [mlx-serve-integration](mlx-serve-integration.md); `root.version` is the Sushi version it was cut at
@@ -45,19 +56,30 @@ of the runtime failure latch. It deliberately latches dispatch off before
 probing the real kernel, so an earlier SIMD fallback cannot hide a broken NAX
 kernel on supported hardware.
 
+## Unified policy core (`src/exl3/policy.zig`)
+
+Every EXL3 MoE, shared-expert, and dense-rows dispatch decision lives in the pure, MLX-free `src/exl3/policy.zig`
+module (re-exported as `sushi_exl3.policy`, exercised on the host tier by both `zig build test-host` and
+`test-exl3-format`, and verified against `src/exl3/host_min.zig` by `zig build exl3-host-check`). Callers in
+`rate_groups.zig`, `expert_exl3_kernels.zig`, `sorted_windows.zig`, `project_rows.zig`, and `riders_gated.zig`
+resolve their arm purely from tensor `Geometry`, `SharedMode` (`.none`, `.ungated_fused`, `.gated_rider`), row/slot
+counts, `device.Profile`, and explicit `Overrides` — never by architecture name. Unifying `.none`, `.ungated_fused`,
+`.gated_rider`, and uniform decode under `decodePolicy` / `uniformDecodePolicy` keeps prepared-chain selection,
+`group = 2` deduplication (skipped across all modes on `2560x640`), TP1/TP2/TP4 `inter >= 512` + 128-multiple NAX
+guards, funnel/tile-major admission, and `NAX_TUNED` / `NAX_ULTRA_K6` dense-rows tuning on one single source of truth.
+
 ## Format as the engine sees it
 
 - Routed experts are stacked per layer as `[E, ...]` so gather kernels index expert e on axis 0; 16x16 tiles,
-  `suh`/`svh` with the H128 Hadamard; `config.json` carries `expert_quant = {format: exl3, k, codebook: mul1|mcg}`
-  (plus `window`), or `format: stq` with `codebook: std1|spec1|pair1` and a named table; per-tensor rate read from the
-  trellis shape. Every other module stays the affine pack's.
+  `suh`/`svh` with the H128 Hadamard; `config.json` carries `expert_quant = {format: exl3, k, codebook: mul1|mcg|alpha}`, or `format: stq` with `codebook: std1|spec1|pair1` and a
+  named table (plus `window`); per-tensor rate read from the trellis shape. Every other module stays the affine pack's.
 - **A rate is K = n/16**, n the packed halfwords per 256-weight tile (36 = K2.25, 48 = K3, 64 = K4): weight t's
   codeword is the 16-bit window ending at `((t+1)*n)>>4`, so its fresh bits follow from n and the pattern is never
   stored. Even n in [16, 128] admits (K1 to K8); `expert_quant.k` may be fractional JSON.
 - **Every reader keys on n, never on an integer K** (`exl3.Rate`, kernel template `NHW`, cache keys,
   `exl3ExpertBytes`); a K printed anywhere reads 2.25, not 36.
-- **Every fast path serves every admitted n; a guard test enumerates them** (`every admitted rate takes the fast
-  arms`). The funnel readers take their word indices and shifts from n at compile time: eight weights span n/2 whole
+- **Every fast path serves every admitted n; a guard test enumerates them** (`every admitted rate reads exactly on
+  every reader, and the sorted GEMM takes the fast arms`). The funnel readers take their word indices and shifts from n at compile time: eight weights span n/2 whole
   bits, and 16 weights span n. The decode GEMVs read every n through them; the prefill readers every n below 64,
   where a packed K4 branch does the same reads at a word-aligned rate:
   - decode GEMV lane: 64 bits ending at the lane's last bit (at n64, two whole words). A third word is read only
@@ -66,10 +88,17 @@ kernel on supported hardware.
     ([perf-baselines](perf-baselines.md#exl3-lane-third-word)). The decode GEMVs are ALU-bound, so the third word
     is merged as two 32-bit funnels of adjacent words, never OR-ed into a 64-bit shift (10% of the one-row chain at
     n42); a register shuffle, selects or a branch to save the load cost more than the load
-    ([perf-baselines](perf-baselines.md#exl3-lane-funnel)).
+    ([perf-baselines](perf-baselines.md#exl3-lane-funnel)). PAIR1 at n56 (K3.5) is the exception: there the bits under
+    a lane's window are the preceding lane's, and a shuffle of them beats the loads
+    ([perf-baselines](perf-baselines.md#m5u-stq27)).
   - simdgroup-matrix group: one or two 32-bit funnels, split at the widest weight whose first codeword still fits.
   - NAX fragment: one funnel per quad of weights; above n50 a quad's codewords pass 32 bits, and the funnel reads 64
-    bits from three words.
+    bits from three words. PAIR1 at every 4-multiple rate `(N & 3) == 0` (`n = 28, 36, 40, 44, 48, 52, 56, 60`, since
+    `W = N/2` is even and each tile is 8-byte aligned) loads its three words via a **branch-free** aligned `uint2` +
+    scalar `uint` load (`nax_wfrag_k` / `nax_wfrag_fc`) rather than a lane-divergent `if (prev_i > 0u)` branch (which
+    serialized device loads and cut `n = 40/48/56` NAX throughput ~2.1x on M5 Ultra; the branch-free form recovers
+    2.08x–2.26x and shrinks `sushi.metallib` by `-7,568 B`), and n80 builds its four pairs from four adjacent words,
+    one funnel each (`nax_k5_frag`: the sorted prefill and the K5 trunk rows; [perf-baselines](perf-baselines.md#m5u-stq27)).
 - **The window is a pack field** (`expert_quant.window`, absent = 16, 8..16 admitted): the codeword is masked to the
   window in the one helper every weight kernel inlines, and kernel slots are keyed by codebook AND window. A w16
   bitstream decodes to different weights at every other window, so a window can never come from a flag.
@@ -78,6 +107,14 @@ kernel on supported hardware.
   inlines `exl3_pairh` from `codebookHelpers`, built per (codebook, window). A codebook name this build does not decode is refused at load
   ([pack-format](pack-format.md#configjson)). A/B lever:
   `sushi-ubench run shared.exl3_moe_layer` (every codebook on one layer, and MLX's affine-4 `gather_qmm` as the reference).
+- **`alpha` is an accepted codebook** (`andonly` is its earlier name), one `HashMask` pair (multiply, mask, scale)
+  that the host decoder and the kernel helpers take as a parameter. Its 2^12 rescale is folded out of the
+  GEMV decode: `exl3_decode2` is the weight over `foldScale`, and every kernel that reads it passes each stored f32
+  sum through `exl3_out`. A power of two, so the bytes are the unfolded ones (`unfolded_for_test` is the
+  reference). Never fold after an f16 store (into `svh` or `suh`): the unscaled inner sum underflows f16.
+  `exl3_pairh`, the MMA operand, keeps the 2^12, so the matrix units never see a subnormal weight.
+  GLM's lane, one-row, group2 and prefill-grid kernels serve the codebooks `Codebook.servesGlmFastPaths` names: MCG,
+  alpha, std1, spec1 and pair1, each held to its own bytes.
 - **`std1` and `spec1` decode through a (multiplier, mask) row of the pack's table** (`Decode.table`;
   [pack-format](pack-format.md#stq)). The kernels take the row as `exl3_hash_row_at(N)`, a constexpr lookup on the
   kernel's rate `N` placed ahead of the helpers, so each row is an immediate of its own pipeline and a new table needs
@@ -85,11 +122,11 @@ kernel on supported hardware.
   in: a decode without a table row panics on the host and a pack naming no table is refused at load.
   - The 2^12 scale is folded out of the GEMV decode: `exl3_decode2` is the weight over `foldScale`, and every kernel
     that reads it passes each stored f32 sum through `exl3_out`. A power of two, so the bytes are the unfolded ones
-    (`unfolded_for_test` is the reference). Never fold after an f16 store (into `svh` or `suh`): the unscaled inner
+    (proven against `unfolded_for_test`; the f32-truth bars hold the folded kernels now). Never fold after an f16 store (into `svh` or `suh`): the unscaled inner
     sum underflows f16. `exl3_pairh`, the MMA operand, keeps the 2^12, so the matrix units never see a subnormal weight.
   - The halves are often subnormal and the half sum rounds on some codewords, the same way on the host and in Metal
     (held over every codeword).
-  - The test-only `spec1-test-per-rate` (a different pair at every rate) holds every reader to its own row.
+  - The shipping per-rate `spec1-w15` and `spec1-w16` tables (including cross-window tests) hold every reader to its own row.
 - **`pair1` decodes a pair from one window.** Weights 2j and 2j+1 both come from the window of weight 2j+1 (`cw.y`;
   `cw.x` is never read), so the bitstream and every reader's codeword reads are the scalar ones. The constants are one
   row per rate (`exl3.pair1Pair`); the kernel header is generated from those rows and the kernel's own `N` picks one at
@@ -100,7 +137,7 @@ kernel on supported hardware.
 - **The lane, one-row, cooperative-rows and prefill-grid kernels serve the codebooks `Codebook.servesLaneFastPaths` names**
   (MCG, std1, spec1, pair1), each held to its own bytes.
 - **A shard's `__metadata__` stamp is CHECKED against `expert_quant` before upload**
-  (`mimo_source.validateShardStamps`): see [pack-format](pack-format.md#the-shard-stamp).
+  (`mimo_source.validateShardStamps` delegates to shared `pack_index.validateShardStamps`, also called by `pack_index.validateExl3Catalog` for `PackLayout.stamped` layouts such as `mimo_v2` and `glm5_next`, while `pack_index.validateTileOrderCatalog` validates `tile_order` across all `.exl3_k4` packs): see [pack-format](pack-format.md#the-shard-stamp).
 - `num_experts_per_tok` above 32 refuses by name (`Exl3TopKExceedsReduceBank`).
 
 <a id="mimo"></a>
@@ -125,8 +162,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   builds the table on the host (a sync) and un-sorts with a copy ([perf-baselines](qwen4-perf.md#exl3-gpu-routing-meta)).
 - **The NAX body's x loads carry no bounds branch**: a lane's row pointers are clamped into the input once per run
   (a padded row reads a live neighbour whose product is never stored), the k loop is unswitched on the window's
-  second 16-row block and unrolled by two. Every row's products are the branch-guarded body's, so its bytes are
-  `GEMM_NAX_REFERENCE_SOURCE`'s at every admitted rate (the test's reference); -25% per GEMM at MiMo geometry
+  second 16-row block and unrolled by two. Every row's products are the branch-guarded body's, so its bytes were
+  `GEMM_NAX_REFERENCE_SOURCE`'s at every admitted rate when proven; -25% per GEMM at MiMo geometry
   ([perf-baselines](mimo2-perf.md#mimo-prefill-nax-body)).
 - **Prefill off NAX** (M1–M4, or NAX declined): the 8x8 `simdgroup_matrix` body computes D = W^T X^T so each lane's
   eight-weight slot group lands straight in its A fragments (the tile layout is the MMA fragment layout). f16 x and
@@ -145,7 +182,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   (`Exl3MtpRowsExceedDecode`).
 - **The prepared pair input is stored in GEMV lane order** (`LANE_ORDER_SLOT`: each 16-row tile keeps rows 2q,
   2q+1, 2q+8, 2q+9 at 4q..4q+3), so a lane reads its four as one half4 (`laneQuadReads`). Same values in the same
-  order: the pair planes keep the self-preparing kernel's bytes. The same layout for the prepared middle measured no
+  order: the pair planes kept the self-preparing kernel's bytes when proven. The same layout for the prepared middle measured no
   gain on the down (mid + down 52.1 vs 51.7 us at 1 row, 145.1 vs 145.9 at 4) and is not taken.
 - **Streamed serial decode** can add its already gated shared expert in the finish reduce, removing a dependent
   elementwise dispatch. The routed sum is rounded to its output dtype before the shared addition, matching the
@@ -158,8 +195,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **The decode GEMVs are bound by fixed per-tile work, not DRAM** (64-bit index math, two word loads and a 64-bit
   shift, four input reads, loop control). The lane-funnel arms (`gemvLayout`: every n) carry two output
   tiles per threadgroup, load both k-tiles of an iteration before decoding, and bump pointers; the per-tile
-  accumulation order is unchanged, so the bytes equal the one-tile generic reader's (`FUNNEL=0`, the test's
-  reference). A layout that changes which simdgroup sums which k-tile (8 simdgroups) is NOT bit-identical.
+  accumulation order is unchanged, so the bytes equalled the one-tile generic reader's (`FUNNEL=0`) when proven. A layout that changes which simdgroup sums which k-tile (8 simdgroups) is NOT bit-identical.
 - A rate on the generic reader decodes ~40% slower per GEMV than on the funnel, with no other symptom. The engagement
   line `[exl3] n<n> funnel engaged arm=<arm>` names the rate and arm in a live log.
 - A decode rate kept off the lane layout keeps every byte and loses its speed: n64's own packed branch (one tile and
@@ -183,15 +219,24 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
     | K6 | 1.21 | 1.15-1.23 | 1.27-1.29 |
     | K7 | 1.56 | 1.55-1.61 | 1.26-1.27 |
     | K8 | 1.56 | 1.29-1.60 | 1.06-1.17 |
+  - A DeepSeek trunk at K5 (`--trunk-k 5`, n80) runs on the same compiled rows kernels as K4 and K6 (the rate is a template
+    argument), not a fallback: a tiny pack converted at n80 loads and decodes through the engine (`dsv41 convert`, the rates a run
+    names). Its speed is timed by `sushi-ubench run shared.exl3_trunk_rows` (`wq_b_k5`, `wo_a_k5`, `wo_b_k5` beside the n64 shapes).
 - **Verify rows share an expert's weight reads** (`pairGroupedSource`, `downGroupedSource`; prepared-mid geometry,
   2+ rows): among an expert's slots, each slot whose rank is a multiple of the bucket leads itself and the next
   bucket - 1, decodes each weight once and feeds every member in the single-slot order, so every row's bytes are its
-  one-row decode tick's. Served: buckets of 2 on MiMo only. Built and byte-tested at 2, 4, 8 and 16 members for any
-  slot count up to 512 (one ballot per 32 slots), on every codec: a bucket above 2 runs one output tile per
+  one-row decode tick's. Served: buckets of 2, on MiMo and on DeepSeek's rate-grouped chain (`rate_groups.groupFor`;
+  the load logs `[exl3-decode] expert-grouped rows engaged group=2`). Built for 2, 4, 8 and 16 members for any slot count up to
+  512 (one ballot per 32 slots), on every codec, and byte-tested at the served 2 (MCG, MUL1, PAIR1, SPEC1): a bucket above 2 runs one output tile per
   threadgroup, a block of `m` members takes the smallest rung (1, 2, 3, 4, 6, 8, 12, 16) that holds it, and rungs
   above 8 decode a weight once and sweep the members over it. `sushi-ubench run shared.exl3_grouped_decode` times
   ungrouped, prepared, pairs and the member capacity sized to the rows in one process at 1-8 rows on Flash-Next and
   DeepSeek geometry.
+  DeepSeek geometry, `stq36`, `e27483db`, us a call (ungrouped fused / prepared / pairs / sized): 4 rows with half the
+  picks shared 555 / 476 / 458 / 455, 6 rows 813 / 692 / 641 / 622, 8 rows 1,076 / 912 / 823 / 1,014; with no pick
+  shared pairs lead sized at every width (683 against 720 at 6 rows, 891 against 932 at 8). Pairs stay: a wider bucket
+  wins 3% at one rung and loses 23% at the next. On the release bench's code rounds a pass applies 69% as many distinct
+  experts as picks at 5 to 6 rows and 49 to 60% at 8 to 15.
 - **A decode GEMV slot is bound by its own FMA and input path**, not the weight decode or DRAM, so deduplicating
   shared experts recovers only 4-7% of the expert kernels at 3-4 rows.
 - **GLM's one-row decode GEMVs are latency-bound, not ALU-bound**: two tiles per group and two k-tiles per iteration
@@ -251,8 +296,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **Decode and verify rows are ONE pair GEMV and ONE fused-mid down** over the layer's rate classes. Each is the
   served body with N constant per `case`, the rate read per threadgroup from the table. The served finish reduce
   follows, folding the shared tail where a uniform layer does.
-  - Every slot's planes are the served kernels' bytes at its own rate.
-  - So a layer whose groups share one rate is the uniform layer to the byte.
+  - Every slot's planes were the served kernels' bytes at its own rate, and a layer whose groups share one rate the
+    uniform layer to the byte, when proven; the f32-truth bar holds them now, per codebook.
   - The served body is taken verbatim apart from N and the trellis offset, and the layout comes from `gemvLayout`,
     so a change to the uniform decode GEMVs (e.g. K4 onto the lane funnel) reaches every class with no edit here.
 - **The pair kernel switches ONCE, on the expert's (gate n, up n) class, with both projections unrolled in a case.**
@@ -263,23 +308,39 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **Prefill runs each GEMM once per group** over the group's bank view at local expert ids and its own segment of a
   GPU-built window table (`C + E_g` windows from `g * C + base_g`, C = ceil(rows * topk / WIN)). A combine dispatch
   (24 planes at most) joins the planes. N stays compile-time in the NAX body. Prepare, mid and the inverse-indexed
-  finish run once over the concatenated scales. Bytes equal the uniform prefill when the groups share one rate. Up to
+  finish run once over the concatenated scales. Bytes equalled the uniform prefill when the groups share one rate (proven, then cut). Up to
   512 experts (one window threadgroup). The folded DeepSeek chain (`moePrefillSharedFusedEarly`, up to 6 groups) skips the
   combine: its mid and finish kernels take every group's plane and read a row from the plane of its expert's group
   (`meta[eid * 8 + 3]`), the bytes the combine copied.
-- **`moeGroups` is the test reference, not a served path**: it decodes every out-of-group slot at local expert 0
+- **Zero-bloat `9..16`-row routed-MoE BF16 NAX path (`policy.routedNaxPrefillOn`)**: on matrix-unit GPUs (`matrix_g17`),
+  `rate_groups.moeDecodeClampedWith` and `moeDecodeClampedSharedFusedWith` redirect `rows = 9..16` (strictly past the
+  `1..8` verify window) whenever `nslots = rows * topk >= 96`, `(hidden, inter)` are 128-multiples, and `experts <= 512`
+  directly onto the existing precompiled sorted BF16 NAX prefill chain (`force_bf16 = true` for both routed and shared,
+  keeping `< 0.5%` relative RMS parity and **0 new `sushi.metallib` functions**). Exactness and fused-tail guards keep
+  SIMD decode whenever `routed_nax_off`, `shared_nax_off`, `keep != null`, `expand != null`, `limit < 0`
+  (`moeDecodePostSiluClamped`), `funnel_off`, `prepared_force`, or `group_force` is set; `root.moeRagged` stays on SIMD
+  decode (`routed_nax_off = true`) so `verify_rows` and separate-shared callers keep one-row exactness, `dsv41_stream.warmDecodeFallback` warms
+  `rows = DECODE_ROWS_MAX` before Cooler seals, and Hy4-Flash joined ticks (`hy4_joined.zig`) opt in on unseeded
+  non-greedy batches (`rows_lm_head_nax = true`) while exact/greedy joined ticks keep byte-identical SIMD decode.
+  On M5 Ultra (`tile_major = true`, Cooler stream, `zipf_8agent`, post-`PAIR1` branch-free fix): BF16 NAX beats `group=2`
+  SIMD decode by **-13.5% to -37.0%** on Hy4-Flash latent (`1536x1536, E=512, k=16`, `r=9..16`: `346.5->299.9`,
+  `464.8->353.7`, `565.0->355.8 us`), **-8.5% to -22.7%** on `3072x1536, k=8` (`r=12..16`), **-8.1% to -23.2%** on
+  DSv4.1-256 (`5120x1536, k=8`, `r=12..16`), and **-11.2% to -12.2%** on DSv4.1-Flash (`5120x2304, k=6`, `r=16`), while
+  also cutting `rows = 24..32` by **-26% to -64.6%** vs SIMD (`INT8` sorted NAX is +28%–43% slower than BF16 NAX across
+  `rows = 8..32` because `BM=64` idles 3/4 simdgroups).
+- **`moeGroups` is not a served path (ubench only)**: it decodes every out-of-group slot at local expert 0
   with weight 0, sums each group's slots in f32 and adds the group totals in f32. Its output differs from the
   served path by at most one rounding of the output dtype; a KLD gate judges that.
-- **SSD streaming of a grouped layer** (Flash-Next) keeps one slot pool per rate group and builds this `Ragged` bank
+- **SSD streaming of a grouped layer** (Flash-Next, DeepSeek-V4.1, and Hy4-Flash) keeps one slot pool per rate group and builds this `Ragged` bank
   over the slabs (`Ragged.initPools`); MiMo and GLM refuse it ([engine-expert-streaming](engine-expert-streaming.md#rate-groups)).
   A wide route through an overflowing group gets a prefill-only bank (`Ragged.initSplit`): the group's cache pool
   and its spill in the union workspace as two pools, scales concatenated per route; the decode kernels refuse it.
-- **Tile-major pools** (`Ragged.tile_major`, DeepSeek-V4.1 STQ streaming only): the fill lands each trellis projection
+- **Tile-major pools** (`Ragged.tile_major`, DeepSeek-V4.1 and Hy4-Flash STQ): the fill lands each trellis projection
   of an expert as `[OT/2][IT][2][n]` (`layout.tileMajor`) instead of the pack's `[IT][OT][n]`, so an output tile pair's
   whole K range is one run. Only the first tile and the k stride of a reader change (`retile` over the decode funnel
   arms, `GEMM_NAX_TM_SOURCE`, `GEMM_SIMDMAT_TM_SOURCE`, `GEMM_SORTED_TM_SOURCE`, `TileOrder`); the words, the decode and
-  the FMA order are the pack order's, so every plane is the same bytes (held at 1-16 and 256 rows, every body, PAIR1
-  and SPEC1). The pack on disk is unchanged; the DSpark stage's resident bank and every other pack keep the pack order.
+  the FMA order are the pack order's, so every plane is the same bytes (proven at 1-16 and 256 rows, every body, PAIR1
+  and SPEC1; the decode and prefill f32-truth bars now run a tile-major copy too). A pair-major pack ([pack-format](pack-format.md#tile-order)) is stored in that order, and Hy4-Flash reads only such packs (resident banks too, `owned_weights.raggedOwned(.pair_major)`); the DSpark stage's resident bank and every other arch's pack keep the pack order.
   A kernel keyed on a tile-major bank carries a `_tm` name. The non-funnel decode arms and a bank made by `Ragged.init`
   stay in pack order; `moeDecodeClamped` refuses a tile-major bank when the funnel is off (`Exl3TileMajorNeedsFunnel`).
 - Timing: `sushi-ubench run shared.exl3_rate_groups` (decode rows 1 and 4, prefill chunks, against uniform n32 and the
@@ -311,14 +372,22 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   two or more take NAX, so a row beside others need not equal itself alone. The
   Flash-Next trunk passes it on each trellis projection (`exl3/trunk.zig`); DeepSeek's scopes carry it through its
   DSpark verify. No launch mode is a process global: a host running several models cannot leak one into another.
+- **NAX holds every exact width on DeepSeek's trunk, though it loses at one row** (M5 Max, `shared.exl3_trunk_rows`
+  simd arm, 057a5b52): one row costs 5-35% more per shape on NAX, while SIMD loses 12-90% at 5 to 8 rows. Weighted by a
+  served DSpark request's widths (one row in 8 of 26 forwards), the best arm per shape saves 1.0% of the trunk's
+  projection time and changes bytes, so it is dropped. Only a joined-rows load without a drafter is mostly one row.
+- Qwen trunk per token against MLX affine-8, independent calls (f8657939, w15, M5 Max, quiet):
+  - Multi-row MCG K6/K7/K8: 0.83/0.96/1.05 at 1 row, 0.95/1.04/1.10 at 3, 0.95/1.03/1.09 at 4.
+  - `projectIndexed`: 1.25/1.40/1.45, 2.42/2.56/2.19, 2.90/3.08/2.58.
+  - Chained, multi-row K7: 1.00/1.05/1.05 at 1/3/4 rows.
 - The parity bar scores each 128-wide output block in inner space: its error L2 (divided by svh) against the L2 of the
   block's summand magnitudes. The output transform is an orthonormal rotation, so this keeps the inner GEMV bar's
   scale. The composite is `projectIndexed` per row, which shares the bitstream, so it cannot convict a codeword flip;
   the host decode tests own that.
 
-- **Clamped SwiGLU**: `moeDecodeClamped` / `moePrefillClamped` cap the gate at the limit and clip the up branch to
-  ±limit after their output scales (DeepSeek-V4.1); the clamp is spliced into the down kernel's fused mid, and the
-  prefill mid takes `CLAMP_LIMIT`. The plain entry points pass 0 and keep their kernels.
+- **Clamped SwiGLU (pre-SiLU and post-SiLU)**:
+  - **Pre-SiLU (`limit > 0`, `1..128`):** `moeDecodeClamped` / `moePrefillClamped` cap the gate at `limit` before SiLU and clip the up branch to `±limit` after their output scales (DeepSeek-V4.1, GLM-5.3, Hy4-Flash at `limit = 10`); the clamp is spliced into the down kernel's fused mid and the prefill mid takes `CLAMP_LIMIT`. The plain entry points pass `0` and keep their kernels untouched.
+  - **Post-SiLU (`limit < 0`, `|limit| in 1..128`):** encoded on the `S_CLAMP_LIMIT` function constant (`FC_I41`) as `POST_SILU_CLAMP_BIAS + |limit| = 256 + L` (zero extra `.ct_*` metallib functions; resolves `sushi_exl3_rg_mid_pclamp<L>` across `DECODE_MID`, `DOWN_FUSED`, and `DECODE_MID_LINEAR`), computing `min(silu(gate), L) * clamp(up, -L, L)` (Step-5 at `L = 7`, `signedClampLimit(.post_silu)`). Non-whole limits are refused (`SwigluLimitNotWhole`) and out-of-range limits fail with `InvalidExl3Clamp`. Distinct limits per process are capped at 8 (`mid_kernels`).
 
 <a id="dense-linears"></a>
 ## Dense trellis linears (`linear.zig`)
@@ -340,6 +409,17 @@ or from 1024 rows the decoded path below.
   seam, an empty geo, a NAX launch once `gemm_nax_failed` is set) runs `matmul` / `linearSharedWith` as before, with the
   same bytes (`project_rows.projectRowsWith` is `launchRows` after it reads the shapes). The geometry follows
   `gemmNaxOn()` as read when the bank was bound; the latch is checked again on every launch.
+- **On a stream with a counter page a through launch of up to three rows finishes its own partials**
+  (`trunk.matmulThruBf16`, `matmulThruBf16Normed`, `matmulThruBf16Stored`, `linear.linearCounted`,
+  `project_rows.launchRowsCounted`, `COUNTED_ROWS_MAX`): the k-split partials leave by
+  relaxed device atomics and each 128-wide output block's last threadgroup to count in finishes it as `rows_finish_thru`
+  does (f32 rows), as `rows_finish` does (bf16 rows of f32 rows read through bf16), or then, normed, the launch's last
+  block to finish norms each row as `rows_finish_rms_thru` does: the same bytes in one dispatch. Past three rows the
+  finisher's tail outweighs the finish launch; 4..8-row blocks, MLX's stream (no page) and a launch with more blocks
+  than the page's counters (the head) keep the finish. Only Hy4 reads its trunk through bf16; DeepSeek's and Qwen's
+  `matmul` keep their launch and finish. A SwiGLU's gate and up of one shape over one input are one counted launch
+  (`trunk.matmulThruBf16Swiglu`, `project_rows.launchRowsPair`): grid z picks the bank, each at one bank's geometry,
+  and a block's last of both banks' threadgroups finishes both and leaves `silu(g) · u`.
 
 - **From 1024 rows a billed one-bank linear decodes its bank once to f16 and runs MLX's GEMM** (`trunk_gemm`, Flash-Next's
   `trunk.matmul` passes `Opts.decoded_billed`). The sorted GEMM decodes the whole bank again for each 32-row window. MLX's
@@ -348,8 +428,9 @@ or from 1024 rows the decoded path below.
   4096 rows) and `a billed one-bank linear past the decoded width ...`. MLX splits K when K is large against the output
   (K >= 3 max(M, N), or max(M, N) <= 1024 with K > 2 max(M, N); mlx 0.32.3). That changes the order, so
   `denseOrderMatches` keeps those shapes on the sorted GEMM, as it does the lm_head (`DECODED_MAX_WEIGHTS`) and rows under
-  1024, where the decode pass does not pay. The f16 bank and the previous one MLX's cache may hold are billed
-  (`trunkDecodeScratchBytes`, 128 MB). An MLX bump re-runs these tests.
+  1024, where the decode pass does not pay. On MLX (`--qwen-mlx-engine` / off-ledger), the f16 bank and the previous one MLX's cache may hold are billed
+  (`bills.trunkDecodeScratchBytes`, 128 MB); on Qwen4 Cooler (`ledgerArch`), the legacy `forwardMomentsBilled` estimator was removed (`1442db7e`) and wide decoded-trunk scratch is measured via `qwen4_plan.zig` D97 dry probes inside `linear.GemmScope`. An MLX
+  bump re-runs these tests.
   - `sushi-ubench run shared.exl3_trunk_prefill --rungs k=6`, 5481a90e, GPU lock, QUIET, fans max, AC, `taskpolicy -a`, 7 rounds
     x 4 steps, us a call at 4096 rows. Columns: sorted / decoded / affine-8 `quantized_matmul` / dense bf16 ceiling.
 
@@ -370,6 +451,43 @@ or from 1024 rows the decoded path below.
   threadgroup never straddles two. A threadgroup shifts `suh` to its linear's row (`SB1..SB3`), and the output is
   segment-major: each linear's `[rows, width]` contiguous. Its k split follows the stacked width, so a row's sum order
   may differ from the linear's own launch; each holds its own f32-truth bar (`linears sharing their input`).
+- The plain, RoPE and RMS/KV-ring split-K finishes read four consecutive f32 columns per lane. The first two H128
+  butterfly stages run in registers and the next five exchange lanes. The ring finish keeps those four values for
+  the RMS sum of squares, so each SIMD group shares only its norm subtotal.
+- **A stacked launch can leave its first linear rms-normed** (`linearSharedNormed`, `project_rows.launchRowsNormed`,
+  kernel `sushi_exl3_rows_finish_rms`): one threadgroup a row finishes the row and norms its first segment as MLX's
+  `rms_norm` does, sum for sum, so the finish and the norm are one dispatch. Bytes equal the launch, its finish and
+  `mlx_fast_rms_norm` in bf16 and in f32, on MLX's stream, the engine's and the SIMD arm (`a stacked launch whose
+  first linear leaves rms-normed`). It serves a one-bank launch with a finish whose row is at most 4096 wide.
+- **A launch can take f32 rows and give f32 rows through bf16** (`project_rows.Mode.thru_bf16`, `trunk.matmulThruBf16`;
+  kernels `sushi_exl3_rows_thru`, `_rows_nax_thru`, `_rows_finish_thru`): each input element is rounded to bf16 where the
+  prepare reads it, and each output is stored f32 as its bf16 rounding (OutT bf16 into f32 rows). Bytes equal casting
+  the rows to bf16, the bf16 launch and casting its rows back, with no cast dispatch (`a launch through bf16 ...`).
+  Past the rows arm the call is those casts around the GEMM. With a norm (`trunk.matmulThruBf16Normed`,
+  `sushi_exl3_rows_finish_rms_thru`) the finish rounds each output to bf16, widens it and norms the row in f32 over the
+  weight widened as stored: MLX's f32 `rms_norm` after the through launch (`... whose rows leave rms-normed ...`).
+  Hy4-Flash's trunk takes both ([hy4-flash-arch](hy4-flash-arch.md#decode-on-cooler)).
+- **A kernel's 0-d input arrives as a scalar, not a pointer**: an `eps[0]` read of a shape-`[]` array fails the Metal
+  compile ("subscripted value is not an array"). A constant a kernel indexes is a one-element array.
+- **MLX's compiled `rms_norm` fuses its multiply-add** (`acc += x * x` is one `fma`). A kernel that repeats it writes
+  `fma`; with a separate multiply the sum is an ulp off, which an f32 output shows and a bf16 output rounds away. A
+  byte test of a norm needs its f32 arm.
+- **A launch can read the launch before it as partials** (`linearPair`, `launchRowsParts`, `launchRowsFrom`, kernels
+  `sushi_exl3_rows_pend` and `_rows_nax_pend`): where it reads its input it sums that launch's k-split partials,
+  applies the output H128 and svh and rounds, as `rows_finish` does, so the finish dispatch (and the transpose of a
+  grouped bank) is gone at equal bytes (`a pair whose second launch sums the first's partials`). The finish then runs
+  again in every threadgroup of the reader: it pays at one row only ([perf-baselines](perf-baselines.md#decode-fusions)).
+  On M5 Max and Ultra, the one-row K5 scalar reader for 2048 or 4096 inputs and 5120 outputs prepares the eight
+  input partials once per four output tile pairs. Its K split and the order of the four K phases stay fixed.
+- **A one-bank launch through bf16 can leave its partials to another kernel** (`linearParts`, `trunk.matmulThruBf16Parts`):
+  `[rows * nsplit, out]` f32, for a reader that finishes them in `rows_finish_thru`'s order; null where the launch folds
+  its finish. Hy4-Flash's route launch finishes its latent down this way.
+- **A launch's finish can do the small step after it.** `linearExpanded` (and `linearPair` with an expand; kernel
+  `sushi_exl3_rows_finish_expand`) leaves a one-bank launch's rows as `hc` streams,
+  `fma(post[i], y, sum over j of fma(comb[j][i], x[j], acc))`, `y` rounded to the dtype first: the hyper-connection
+  expand of a block's last projection, at no dispatch (`a launch whose finish expands its rows into streams`, against
+  a host oracle, bf16 and f32). `linearGroupedRows` (`sushi_exl3_rows_finish_row_major`) leaves a bank launch as
+  `[rows, G * out]`, the transposed copy without the copy. Each is its own kernel: the plain finish's text is unchanged.
 - The rows kernel takes a bank `[G, in/16, out/16, n]` with `x` `[G * rows, in]` (the grouped `wo_a`): groups ride
   grid z (`GROUPS`), each shifting its own `x`, trellis, `suh`, `svh` and output. `x` is f16, bf16 or f32 (the load is
   `float(x[..])`, the output f16).
@@ -382,27 +500,29 @@ or from 1024 rows the decoded path below.
   input, so each row keeps its one-row decode tick's bytes. Before, a 9-row verify (an 8-draft prompt lookup) took the
   sorted GEMM, one launch per projection and another sum order. Prefill chunks of 9 to 16 rows keep the GEMM. Tests: `at 9
   to 16 rows every row equals the one-row launch`, `a 9- to 16-row spec verify keeps each row's decode tick bytes`.
+  DeepSeek's lm_head (5120 x 129280) keeps the SIMD arm in exact mode, whose launch holds 8 rows: `projectRows` sends
+  its 9 to 16 rows in two halves, each row still its one-row launch (`at the lm_head's shape a wide exact verify ...`).
   Meter: [qwen4-perf](qwen4-perf.md#verify-rows9).
 - A row's bytes are the same at widths 2 to 8 (NAX); the one-row SIMD kernel and the GEMM differ from them in sum order
   only. All three hold the f32-truth bar 1.5e-3 past the output dtype's own rounding of the truth, added in quadrature
-  (worst kernel error measured 4.1e-4: spec1 n64/n96, pair1 n32, mcg, G 1/2/8, rows 1 to 70, f16/bf16/f32).
+  (worst kernel error measured 4.1e-4: spec1 n64/n96, pair1 n32, mcg, G 1/2/8, rows 1 to 70, f16/bf16/f32; the test
+  now holds each codebook and dtype on its served arm).
 - Both arms store bf16 and f32 rows as such: an f16 store capped an output at 65504 and cost a cast dispatch per
   linear. Two f16 stores remain: the prepared input (`H128(suh * x) / sqrt(128)`; real trunk suh is 0.005 to 0.4) and,
   on the GEMM arm only (prefill), the inner products before the output H128 + svh (shared with the expert prefill
   kernels; real trunk svh is 0.1 to 5, so an output saturates there only past about 6500 to 3e5). The multi-row
   kernel sums in f32 to the end. No real-magnitude capture of the trunk activations exists yet.
 - The SIMD arm (no NAX) decodes each k-tile into registers once and loops the rows over it in groups of at most four
-  (a longer row loop compiles 2-3x slower); from two rows a threadgroup spans two output tile pairs. Its bytes are the
-  pre-split kernel's at every width, and a row equals the one-row launch bit for bit; the tests keep the old loop as
-  their oracle. Timings: [perf-baselines](perf-baselines.md#simd-rows).
+  (a longer row loop compiles 2-3x slower); from two rows a threadgroup spans two output tile pairs. Its bytes were the
+  pre-split kernel's at every width when proven, and a row equals the one-row launch bit for bit. Timings: [perf-baselines](perf-baselines.md#simd-rows).
 - DeepSeek shapes at 2 to 8 rows (a launch-geometry sweep, chained, on a loaded box so +-50% noise): the NAX policy is within noise of the best geometry at every shape and width; the SIMD kernel wins only some
   two-row cells, by less than the noise. The policy stands.
 
 <a id="nax-rows-walk"></a>
 - **The NAX rows walk reads two k-tiles' fragments ahead of their MMAs, on 32-bit funnels** (`RowsGeom.unr` 2 at kph 1,
   `r32` on every NAX launch; `rows_wfrag` takes `nax_win2`'s two 32-bit funnels where a quad's codewords fit them, n62 to
-  n102 but n64, else `nax_wfrag_k`). The MMAs run in the one-tile walk's order into the same accumulator, so every byte is the
-  old walk's (`the unrolled 32-bit walk writes the one-tile walk's bytes`, `the 32-bit funnel reader ... at every rate`).
+  n102 but n64, else `nax_wfrag_k`). The MMAs run in the one-tile walk's order into the same accumulator, so every byte was the
+  old walk's when proven; the multi-row truth tests now run the served geometries and readers at every rate.
   At n96 (`RowsGeom.sw`) a lane loads the four words its 112 bits span once (`wm`, `w0`..`w2`; only the first group wraps)
   and cuts its four windows from them with 64-bit funnels, where two `nax_win2` calls loaded six words: the windows ending
   at `end` and `end + 32` share one shift, those ending at `end - 16` and `end + 48` the next.
@@ -477,12 +597,23 @@ or from 1024 rows the decoded path below.
     (+8 us), the finish folded into the launch (the last threadgroup of an output block sums its partials in split order,
     arrival counters in a persistent buffer: 0 of 9e7 values differ, `wq_b` -1.1 / -2.6 us at 2 / 8 rows, `wo_b` ±1,
     `wq_a`+`wkv` +2.4 us at 8 rows with 40 splits).
+- **Share prep across 256 output columns on one-row NAX trunk shards.** TP2/TP4 `wq_b` and split-input `wo_b`
+  use eight simdgroups on their measured K5 shapes. They stage at most 512 halves and keep the original K splits
+  and FP32 partials. On M5 Max (TP4 dimensions, `taskpolicy -a`, GPU lock, 16 ABBA blocks), the generated TP4
+  kernels save 2.89 µs for `wq_b` and 3.30 µs for `wo_b` per dispatch, with 16 out of 16 paired blocks faster
+  in each case. On M5 Ultra (`taskpolicy -a`, GPU lock, 16 ABBA blocks), the TP4 `wq_b` arm lost 0.740 µs in
+  all 16 blocks, so it keeps four simdgroups; TP4 `wo_b` saves 0.071 µs, and the TP2 `wq_b` and `wo_b` shapes
+  save 0.148 µs and 0.799 µs per dispatch. All partial bytes matched over 12 seeded banks per shape. A separate
+  prep dispatch lost on all four TP4 trunk shapes, and folding the original K splits into one threadgroup kept
+  the bytes and lost time.
 - **k sliced across the simdgroups of a threadgroup (sum order changes).** The NAX rows kernel takes `kph` slices of
   four simdgroups each: slice j walks the k-tiles with `(tk - tk0) % kph == j`, the slices sum in threadgroup memory in
   slice order, and `nsplit` 1 folds the finish into the launch (one dispatch, no partials). A row's bytes still do not
   depend on the row count: the geometry reads the shape alone (`NAX_TUNED`: wq_a+wkv k4 s5, wq_b k4 s1, wo_a k4 s8,
   wo_b k2 s4, head k1 s2; other shapes keep one slice and the split policy). Test: a row has the same bytes at widths 2
-  to 8 under kph 1/2/3/4/8 (kph 3 convicted a slice assignment read from the row-dependent chunk).
+  to 8 under kph 1/2/3/4/8 (kph 3 convicted a slice assignment read from the row-dependent chunk). On the widest
+  desktop class (M5 Ultra) a K5 bank takes its own split (`ultra_k5`: wq_b k2 s1, wo_a k4 s2, wo_b k2 s8), which sums
+  in another order: an owner-approved output change ([perf-baselines](perf-baselines.md#m5u-stq27)).
   Sweep (`SUSHI_DSV41_TRUNK_UBENCH`, 642d8ba6, `MLX_MAX_OPS_PER_BUFFER=16`, GPU lock, QUIET, fans max, `kph` 1/2/4/8 x
   every divisor `nsplit`, 7-12 rounds, same session as the "before"): the spread inside a shape is
   2 to 3 us at the top, so only the shapes below move.
@@ -504,9 +635,11 @@ or from 1024 rows the decoded path below.
 <a id="dsv41-stq"></a>
 ## DeepSeek-V4.1 STQ pack: shapes, arms, status
 
-An STQ pack of the release: routed experts PAIR1 (`pair1-w16-v1`, window 16) at K1.5/1.625/2/2.5 = n24/26/32/40,
+`dsv41-stq-d4` (plan `d4-four-2.5`): routed experts PAIR1 (`pair1-w16-v1`, window 16) at K1.5/1.625/2/2.5 = n24/26/32/40,
 four groups per layer (five where one expert's down sits below its gate/up: layer 23 has gate/up n32, down n26), streamed;
 trunk SPEC1 (`spec1-w15`) n64, head n96, DSpark stage experts PAIR1 n32 resident, embedding affine 4/64.
+
+The one-row 640- and 512-wide FFN shards schedule all shared gate/up and down groups first. A 16-block interleaved M5 Max microbenchmark found median gate/up time reductions of 9.22% and 17.57% at those widths and down reductions of 3.53% and 4.06%, with all ten mixed-rate banks matching byte for byte.
 
 | tensor (per layer) | codec, n | in -> out | 1 row | verify 2-8 | prefill |
 |---|---|---|---|---|---|
@@ -524,7 +657,7 @@ trunk SPEC1 (`spec1-w15`) n64, head n96, DSpark stage experts PAIR1 n32 resident
 chain's). A pair threadgroup re-derived its K span of x (the Hadamard) and a down threadgroup the whole SwiGLU mid and
 its Hadamard, 72 and 160 times a slot; the chain now runs `pairPrepare` and a mid kernel (`midMixed`, the clamp in it)
 once per slot and the pair and down GEMVs read them through the same rate-class switch. Chain per layer, interleaved
-in one process (`sushi-ubench run dsv41.experts`, QUIET, lock): rows 2/3/4/5/6/16 =
+in one process (`sushi-ubench run dsv41.experts`, commit 301fb175, QUIET, lock): rows 2/3/4/5/6/16 =
 285/413/544/672/798/2286 us self-preparing, 241/348/456/561/665/1878 prepared (0.82-0.85x) on layers 2, 5 and 23 and
 the DSpark stage bank; about 5 ms off a 6-row verify. Live, interleaved per sweep cycle in one boot (idle box, 180 s fans-max idle, ~1250 rounds), the verify ms are 2 to 7 ms lower at rows 2..8 (1k context: 2-row 53 -> 50, 4-row 75 -> 72, 6-row 103 -> 97; 16k inside noise). A repeated expert costs the same as a new one (the `shared` mode of
 the ubench, every row picks the same six: 273/395/515/734/1065 us at rows 2..6, level with distinct experts), so the slot
@@ -538,20 +671,25 @@ threadgroup that leads them reads and decodes each weight once and feeds every m
 (bucket 2, two output tiles per threadgroup): an expert picked by three rows is led twice. Buckets 4 and 8 halve the
 tiles per threadgroup and measured live (real pack, DSpark sweep, median verify ms, grouped / per-slot) 5 / 7 / 14%
 slower at 5 / 6 / 8 rows, level at 2 to 4, so they are built and byte-tested but not served.
-Tested bit-exact against the one-slot chain (`group_force = 0`) at 2 to 16 rows, random, all-rows-equal, disjoint and
-core-plus-private routes, PAIR1 and SPEC1, four rate groups with a mixed gate/up/down class, every bucket forced.
+Decoding each distinct expert once for all its members (upstream mlx-serve's affine shape) cannot keep the byte bar:
+a member's per-lane sums live across the threadgroup's whole k span (8 KiB a member), so caching the decoded span
+(~320 KiB at DeepSeek's shapes) overflows threadgroup memory; a two-tile register arm of up to four members was level
+at 2 to 3 rows and 8-24% slower at 4 to 8 (M5 Max, `shared.exl3_grouped_decode`, c5e46626), so it is not kept.
+Tested bit-exact against the one-slot chain (`group_force = 0`) at 2, 9 and 16 rows, random, all-rows-equal, disjoint
+and core-plus-private routes, PAIR1, four rate groups with a mixed gate/up/down class, on the served bucket.
 The saving is the weight
 decode and trellis read of the repeats, bounded by the unit measurement above (decode is about 1.6 us of a ~26 us pick).
 
-Every row has a kernel; nothing falls to a generic reader (`every admitted rate takes the fast arms` covers n26). The
+Every row has a kernel; nothing falls to a generic reader (`every K1.5 to K2 rate decodes exactly on every reader at the window ends, and the sorted GEMM
+takes the fast arms` covers n26). The
 indexer's `weights_proj` (32 x 5120) stays FP8 off the 128 grid.
 
 Parity at the pack's geometry: `dsv41 geometry` (5120/2304 PAIR1 n24/26/32/40 and the mixed class, rows 1, 5, 16, 33;
 the shared expert chain at 5120/2304 and the tiny pack's 256/128, bytes equal across widths 1 to 16) and, with
-`DSV41_RT_PACK=<pack>`, `dsv41 real` (every trunk linear of layers 0 and 2 of an STQ pack on their own bytes, two experts of
+`DSV41_RT_PACK=<pack>`, `dsv41 real` (every trunk linear of converted layers 0 and 2 on their own bytes, two experts of
 every rate group of layer 2): all against a dense f64 product of the host tile decode, bar 2e-3 / 5e-3.
 
-Timing, on a loaded box (best of 40 four-step dependent chains per cell, link floor removed, no GPU lock;
+Timing, beside the running conversion (best of 40 four-step dependent chains per cell, link floor removed, no GPU lock;
 ratios and orderings are usable, absolute microseconds are not; commit and settings in
 [perf-baselines](perf-baselines.md#dsv41-stq)): `sushi-ubench run shared.exl3_trunk_rows` (trunk linears over distinct banks: the
 served arm, NAX at every width, the indexed GEMV, mxfp8, affine-4 and a streaming floor; `--rungs shape=`, `--steps`,
@@ -567,6 +705,8 @@ helpers renamed `s_`, `S_`, `sx_exl3_`, so SPEC1's decoder lives beside PAIR1's)
 simdgroup per threadgroup for the shared down finish and adds its bf16 result, rounded as the shared chain's own reduce
 rounded it. Every part runs its own statements and its own K split, so the output is the bytes of the shared chain folded
 into `moeDecodeClamped`'s reduce.
+On the native one-row 5120×1152, top-6 PAIR1 gate/up path, the default grid places a shared threadgroup before each of the first pairs of routed threadgroups. The remaining routed groups retain their original order.
+At width 1152 the shared down projection also runs first. In the six-expert reduction, four SIMD groups each finish 32 columns of the H128 block, preserving the routed summation order. On the M5 Max the dependent down/reduce pair saved a median 1.181 µs per layer (2.77%, 15 of 16 interleaved blocks), with all 18 reduction dtype variants matching byte for byte over 72 configurations.
 - **Proof** (`exl3 rate groups: the shared expert riding ...`): bytes equal to `moeClamped` plus the folded reduce at 1
   to 16 rows (512/256 over four rate groups with a mixed class), a DSpark stage's one group at top-3, and the real
   5120/2304 geometry at 1, 2, 4 and 6 rows, with either part's threadgroups first, and five launches per layer.
@@ -582,7 +722,7 @@ into `moeDecodeClamped`'s reduce.
   against the one-slot chain already pins), and `sushi_exl3_down_reduce_fused_shared_redo` (the plain reduce's source with
   the plane's row source switched by `redo[slot]`) sums the kept and new planes in the plain reduce's order. A queue that
   folds the stream (`...FusedExpand`) keeps the same planes; the settle returns the sum as before. Proof: `exl3 rate
-  groups: a settle recomputing only the picks that missed ...` (1, 2, 4 and 16 rows; one, two, three and every pick
+  groups: a settle recomputing only the picks that missed ...` (1 and 16 rows; one, two, three and every pick
   stale; mixed rate groups at 512/256 and the real 5120/2304; with and without the folded queue), `dsv41 stq: a settle that
   recomputes only the picks off the map ...` (through the stream hook, forced off the cache map). Ubench
   `dsv41.settle_redo` (layer 2 and 23 plans, `c8543034`, ReleaseFast, GPU lock, QUIET, `taskpolicy -a`, AC, fans max, die 49 C,
@@ -621,19 +761,21 @@ into `moeDecodeClamped`'s reduce.
 width, bf16 `x`, SPEC1 n64 shared bank). Three launches carry its threadgroups after the routed ones: the token pair prepare
 (w1 and w3 inputs), the SwiGLU middle and the finish. The middle is one kernel for what the forward builds as two finishes,
 f32 op chain and a down prepare: the routed `MID_SOURCE` with the shared linears' bf16 rounding of gate and up, and one more
-bf16 rounding of the SwiGLU before the down prepare. The finish (`PREFILL_REDUCE_SOURCE`, one more simdgroup per threadgroup)
-stores the f32 sum of the routed bf16 sum and the shared bf16 down result, the add the forward made after both. The grid split
+bf16 rounding of the SwiGLU before the down prepare. The finish (`PREFILL_REDUCE_PLANES_SOURCE`, one more simdgroup per
+threadgroup) stores the f32 sum of the routed bf16 sum and the shared bf16 down result, the add the forward made after
+both, and zeroes sentinel slots (`eid >= svh_shape[0]`) before the barrier so masked picks never read `meta`/`svh` OOB
+or propagate `NaN * 0` from untouched planes. The grid split
 rides an input array (`fuse.sourceRuntime`), so a chunk of another width reuses the compiled kernel. The shared expert's
 three GEMMs stay launches of their own, on the trunk's window table; riding the routed GEMM launches is not built: what
 the fold leaves of the shared stage is those GEMMs (2.2 to 2.6 ms of a 2048-row layer against the routed chain alone).
 - **Proof** (`exl3 rate groups: the shared expert riding the prefill launches ...`): bytes equal to `moePrefillClampedSharedSeparate`
-  (the forward's two-step sum: `moePrefillClamped`, `sharedPrefillSeparate`, f32 add) at 17, 33, 128 and 600 rows (512/256,
-  four groups with a mixed class, x scaled to engage and to stay under the clamp) and at 17, 128, 512 and 2048 rows on the
+  (the forward's two-step sum: `moePrefillClamped`, `sharedPrefillSeparate`, f32 add) at 17 and 600 rows (512/256,
+  four groups with a mixed class, x scaled to engage and to stay under the clamp) and at 17 and 2048 rows on the
   release geometry (5120/2304, 384 experts in five groups, SPEC1 n64 shared). A deliberately wrong arm (the SwiGLU rounding
   left out of one lane) fails both tests.
-- **Served path** (`dsv41 stq: a wide chunk's shared expert riding the routed prefill launches ...`, `DSV41_STQ_TINY`): the tiny STQ pack's two
-  wide chunks (20 rows, then the rest) run with `Model.shared_fold` off and on; the fold is taken on the second arm only
-  (`rate_groups.prefillFoldedCount`), and the logits and the captured state are byte-equal. The wrong-arm SwiGLU fails it.
+- **Served path** (proven at 0e709341, then the test went): the tiny STQ pack's two wide chunks (20 rows, then the rest)
+  ran with `Model.shared_fold` off and on; the fold was taken on the second arm only (`rate_groups.prefillFoldedCount`),
+  and the logits and the captured state were byte-equal; the wrong-arm SwiGLU failed it.
 - **Per layer** (`sushi-ubench run dsv41.shared_prefill`, 73aac2a9, ReleaseFast, GPU lock, QUIET, `taskpolicy -a`, AC, fans
   auto, die 49 C at start, median of 7 interleaved rounds of 16 steps, synthetic uniform top-6 routes, us; the L5 and L23
   2048-row rungs ran at 80+ C):

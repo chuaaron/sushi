@@ -5,8 +5,8 @@ const std = @import("std");
 const registry = @import("registry.zig");
 const effort = @import("../effort.zig");
 
-/// A chat template the arch serves instead of the one in the checkpoint (its encoder is not jinja.cpp-parseable),
-/// and the atom an image becomes when that template reads `content` as a string.
+/// A chat template the arch serves instead of the one in the checkpoint (which does not parse in the engine), and the
+/// atom an image becomes when that template reads `content` as a string.
 pub const Pin = struct { template: []const u8, image_placeholder: ?[]const u8 = null };
 
 fn faceOf(comptime tag: registry.Tag) type {
@@ -59,15 +59,70 @@ pub fn thinkOffRefusal(model_type: []const u8) ?[]const u8 {
     }
 }
 
-/// The template with a late system turn rendered in place, when a built arch recognises it as its stock template
-/// (`lateSystemTemplate` of its chat face); null leaves the template and the fold to the caller. The caller frees it.
-pub fn lateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
-    inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (comptime @hasDecl(faceOf(t), "lateSystemTemplate")) {
-            if (try faceOf(t).lateSystemTemplate(allocator, tpl)) |adapted| return adapted;
-        }
+/// The role `model_type`'s template renders a standing reminder under, when its chat face declares one
+/// (`reminder_role`); null where the arch has no such turn, and the render refuses the role by name.
+pub fn reminderRole(model_type: []const u8) ?[]const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "reminder_role")) faceOf(t).reminder_role else null,
     }
-    return null;
+}
+
+/// The six quick instructions an encoder writes as a token of their own (a message's `task`). The vocabulary is the
+/// encoder's, so the request reader refuses a name outside it on every surface; an arch that renders none of them has
+/// no `tasks` declaration and the render refuses the field itself, by name.
+pub const task_names = [_][]const u8{ "action", "query", "authority", "domain", "title", "read_url" };
+
+/// The `task` names `model_type`'s template renders, when its chat face declares them (`tasks`); null where the arch
+/// has no such field, and the render refuses it by name.
+pub fn taskNames(model_type: []const u8) ?[]const []const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "tasks")) &faceOf(t).tasks else null,
+    }
+}
+
+/// The template with a late system turn rendered in place, when `model_type`'s own face edits it (`lateSystemTemplate`
+/// of its chat face); null leaves the template and the fold to the caller. No arch's edit reaches another's template.
+/// The caller frees it.
+pub fn lateSystemTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "lateSystemTemplate")) faceOf(t).lateSystemTemplate(allocator, tpl) else null,
+    }
+}
+
+/// The template with video content parts emitting the arch's visual placeholder, when `model_type`'s chat face
+/// declares `videoTemplate`; null leaves the template unmodified. Caller frees.
+pub fn videoTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "videoTemplate")) faceOf(t).videoTemplate(allocator, tpl) else null,
+    }
+}
+
+/// Whether `model_type`'s chat face edits its template so a late system turn renders in place.
+pub fn editsLateSystem(model_type: []const u8) bool {
+    const tag = registry.ofModelType(model_type) orelse return false;
+    switch (tag) {
+        inline else => |t| return @hasDecl(faceOf(t), "lateSystemTemplate"),
+    }
+}
+
+/// Puts `messages` in the order `model_type`'s own encoder renders them in, where its chat face has one
+/// (`orderMessages`), in place; no other arch's messages move. A request is ordered once, before its render and
+/// before its media are collected, so both read one order.
+pub fn orderMessages(model_type: []const u8, messages: anytype) void {
+    const tag = registry.ofModelType(model_type) orelse return;
+    switch (tag) {
+        inline else => |t| if (@hasDecl(faceOf(t), "orderMessages")) faceOf(t).orderMessages(messages),
+    }
+}
+
+/// The first `model_type` the arch `name` serves, or null when the build leaves it out (tests of shared code).
+pub fn modelTypeOf(comptime name: []const u8) ?[]const u8 {
+    if (comptime !@hasField(registry.Tag, name)) return null;
+    return faceOf(@field(registry.Tag, name)).model_types[0];
 }
 
 pub fn pinOf(model_type: []const u8) ?Pin {
@@ -80,9 +135,15 @@ pub fn pinOf(model_type: []const u8) ?Pin {
 fn pretokNames() []const []const u8 {
     comptime var names: []const []const u8 = &.{"gpt2"};
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (@hasDecl(faceOf(t), "pretokenizer")) names = names ++ &[_][]const u8{faceOf(t).pretokenizer.name};
+        // Archs whose tokenizer.json spells one grammar share its face (DeepSeek's: DeepSeek-V4.1 and Hy4-Flash).
+        if (@hasDecl(faceOf(t), "pretokenizer") and !hasName(names, faceOf(t).pretokenizer.name)) names = names ++ &[_][]const u8{faceOf(t).pretokenizer.name};
     }
     return names;
+}
+
+fn hasName(names: []const []const u8, name: []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
 }
 
 /// The pre-tokenizer grammars: `gpt2` (the shared rules in tokenizer.zig) and one per arch that brings its own.

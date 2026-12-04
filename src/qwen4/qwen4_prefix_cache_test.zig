@@ -1,7 +1,8 @@
 const pc = @import("../prefix_cache.zig");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const safetensors = @import("../safetensors.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -43,7 +44,7 @@ fn testFillHeadCache(cache: *KVCache, s: mlx.mlx_stream, layer: u32, tokens: u32
     while (written < tokens) {
         const step: u32 = @min(64, tokens - written);
         try testWriteCacheLayer(cache, s, layer, written, step);
-        qwen4_forward.qwen4MtpAdvance(cache, seq_offset, @intCast(step));
+        qwen4_mtp.qwen4MtpAdvance(cache, seq_offset, @intCast(step));
         written += step;
     }
 }
@@ -148,8 +149,8 @@ fn pcSsmDiffField(s: mlx.mlx_stream, a: []const SSMCacheEntry, b: []const SSMCac
         if (!std.mem.eql(u32, &la.ple_prev, &lb.ple_prev)) return "ple_prev";
         if (la.qsa_ratio != lb.qsa_ratio) return "qsa_ratio";
         if (la.qsa_hist_rows != lb.qsa_hist_rows) return "qsa_hist_rows";
-        if (la.qsa_key_rows != lb.qsa_key_rows) return "qsa_key_rows";
-        if (la.qsa_pooled_blocks != lb.qsa_pooled_blocks) return "qsa_pooled_blocks";
+        if (qwen4_qsa_state.qsaAccelConst(la).key_rows != qwen4_qsa_state.qsaAccelConst(lb).key_rows) return "qsa_key_rows";
+        if (qwen4_qsa_state.qsaAccelConst(la).pooled_blocks != qwen4_qsa_state.qsaAccelConst(lb).pooled_blocks) return "qsa_pooled_blocks";
         pcArrEqual(s, la.conv_state, lb.conv_state) catch return "conv_state";
         pcArrEqual(s, la.ssm_state, lb.ssm_state) catch return "ssm_state";
         pcArrEqual(s, la.qsa_pooled, lb.qsa_pooled) catch return "qsa_pooled";
@@ -181,6 +182,45 @@ fn pcQsaFeed(xfm: *trunk_mod.Trunk, entry: *SSMCacheEntry, keys: mlx.mlx_array, 
     const chunk = try pcQsaSliceAxis1(s, keys, 0, n);
     defer _ = mlx.mlx_array_free(chunk);
     try qwen4_qsa_state.qsaTestAppendPool(xfm, entry, chunk, 0, s);
+}
+
+test "Qwen SSD-only: a prefill chunk written before any SSM restore point leaves no SSD entry, and the chunk after one writes them both" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var tokens: [1024]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 3, 1024);
+    var live = pcBuildHybrid(s, 100.0, 500.0);
+    defer pcFreeHybrid(&live);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-qwen-wt-nocp", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.ssm_max_per_entry = kv_disk_cache.SSM_DISK_MAX_PER_ENTRY;
+    hc.disk.?.armTestSpace(256 << 30, 1 << 40);
+    hc.disk.?.enableBackgroundWriter();
+
+    // A first chunk below the restore-point grid: no checkpoint yet, so a cancel here must not leave a record.
+    hc.writeThroughHybrid(cache.entries, cache.config, tokens[0..512], false, .{}, null, &.{}, &live, std.math.maxInt(u64), s);
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entries.items.len);
+
+    var cp = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 1024, s);
+    defer cp.deinit(testing.allocator);
+    var cps = [_]SSMCheckpoint{cp};
+    hc.writeThroughHybrid(cache.entries, cache.config, tokens[0..1024], false, .{}, null, &cps, &live, std.math.maxInt(u64), s);
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entries.items.len);
+    try testing.expectEqual(@as(usize, 1024), hc.disk.?.entries.items[0].tokens.len);
 }
 
 test "Qwen SSD-only: a prefill holds at most two checkpoint states, lists every position, and any of them restores from SSD exactly" {
@@ -380,12 +420,9 @@ test "HotPrefixCache: restore dump writes named tensors and is a no-op when unse
         const jf = std.c.fopen(json_path, "r") orelse return error.TestExpectedEqual;
         _ = std.c.fclose(jf);
     }
-    var tmap = mlx.mlx_map_string_to_array_new();
-    defer _ = mlx.mlx_map_string_to_array_free(tmap);
-    var mmap = mlx.mlx_map_string_to_string_new();
-    defer _ = mlx.mlx_map_string_to_string_free(mmap);
-    try mlx.check(mlx.mlx_load_safetensors(&tmap, &mmap, st_path, s));
-    const names = [_][:0]const u8{
+    var loaded = try safetensors.loadFile(testing.allocator, testing.io, st_path, s);
+    defer loaded.deinit();
+    const names = [_][]const u8{
         "pos",
         "layers.0.aux_state",
         "layers.0.qsa_pooled",
@@ -398,10 +435,7 @@ test "HotPrefixCache: restore dump writes named tensors and is a no-op when unse
         "kv.0.v_tail",
     };
     for (names) |name| {
-        var got = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(got);
-        try mlx.check(mlx.mlx_map_string_to_array_get(&got, tmap, name));
-        try testing.expect(got.ctx != null);
+        try testing.expect(loaded.get(name) != null);
     }
 }
 
@@ -597,7 +631,7 @@ test "HotPrefixCache: a handed-off QSA history commits, restores and bills exact
         try testing.expectEqual(@as(usize, 4), r.matched);
         try testing.expect(target[0].aux_state.ctx == null);
         try testing.expectEqual(@as(c_int, 4), target[0].qsa_hist_rows);
-        try testing.expectEqual(@as(c_int, 1), target[0].qsa_pooled_blocks);
+        try testing.expectEqual(@as(c_int, 1), qwen4_qsa_state.qsaAccelConst(&target[0]).pooled_blocks);
         restored_val[arm] = 0;
     }
     try testing.expectEqual(restored_val[0], restored_val[1]);
@@ -1025,12 +1059,22 @@ test "HotPrefixCache: shed rescues an interior QSA bank" {
     _ = try hc.commitWithState(&probe, &toks, false, 0, cps, null, null);
     const before = hc.current_kv_bytes;
     const listed = hc.entries.items[0].ssm_checkpoints.?;
-    hc.max_kv_bytes = before - ssmCheckpointBytes(&listed[1]) + 1;
+    // One checkpoint over, less the bank a shed of the interior one moves onto the one below (at most all of it).
+    var bank: u64 = 0;
+    for (listed[1].layers) |l| {
+        if (l.qsa_pooled.ctx != null) bank += @as(u64, mlx.mlx_array_size(l.qsa_pooled)) * mlx.mlx_array_itemsize(l.qsa_pooled);
+    }
+    hc.max_kv_bytes = before - ssmCheckpointBytes(&listed[1]) + bank + 1;
     hc.shedCheckpointsToFit();
     try testing.expect(hc.entryCount() == 1);
     const kept = hc.entries.items[0].ssm_checkpoints.?;
     try testing.expect(kept.len >= 1);
     try testing.expect(qwen4_qsa_state.checkpointListHasQsaPooled(kept));
+    // The bank the shed moved onto the checkpoint below is billed.
+    var held: u64 = 0;
+    for (kept) |*cp| held += ssmCheckpointBytes(cp);
+    try testing.expectEqual(held, hc.entries.items[0].ssm_bytes);
+    try testing.expectEqual(hc.entries.items[0].kv_bytes, hc.current_kv_bytes);
 }
 
 test "HotPrefixCache: dropLastRestored removes the restored entry so the next lookup is cold" {
@@ -1333,7 +1377,7 @@ test "HotPrefixCache: sliced qsa bank apply at backoff matches the full bank at 
 
     var from_full = pcEmptySsm();
     defer pcFreeQsaHybrid(&from_full);
-    try trunk_mod.restoreSsmCheckpoint(&from_full, &cps[0]);
+    try trunk_mod.restoreSsmCheckpoint(&from_full, &cps[0], s);
     qwen4_qsa_state.applyQsaHistoryAt(&from_full, &cps[1], B, s, false) catch |err| {
         std.debug.print("sliced-apply residue fail K=full field=apply {s}\n", .{@errorName(err)});
         return err;
@@ -1341,8 +1385,8 @@ test "HotPrefixCache: sliced qsa bank apply at backoff matches the full bank at 
     pcQsaExpectViewEqual(s, &from_full[0], &cold[0], @intCast(B)) catch {
         std.debug.print("sliced-apply residue fail K=full field=cold_view hist={d}/{d} blocks={d}\n", .{
             from_full[0].qsa_hist_rows,
-            from_full[0].qsa_key_rows,
-            from_full[0].qsa_pooled_blocks,
+            qwen4_qsa_state.qsaAccelConst(&from_full[0]).key_rows,
+            qwen4_qsa_state.qsaAccelConst(&from_full[0]).pooled_blocks,
         });
         return error.TestExpectedEqual;
     };
@@ -1356,7 +1400,7 @@ test "HotPrefixCache: sliced qsa bank apply at backoff matches the full bank at 
 
         var from_sliced = pcEmptySsm();
         defer pcFreeQsaHybrid(&from_sliced);
-        try trunk_mod.restoreSsmCheckpoint(&from_sliced, &cps[0]);
+        try trunk_mod.restoreSsmCheckpoint(&from_sliced, &cps[0], s);
         qwen4_qsa_state.applyQsaHistoryAt(&from_sliced, &sliced, B, s, false) catch |err| {
             std.debug.print("sliced-apply residue fail K={d} field=apply {s}\n", .{ K, @errorName(err) });
             return err;
@@ -1368,11 +1412,11 @@ test "HotPrefixCache: sliced qsa bank apply at backoff matches the full bank at 
                 K,
                 field,
                 from_full[0].qsa_hist_rows,
-                from_full[0].qsa_key_rows,
+                qwen4_qsa_state.qsaAccelConst(&from_full[0]).key_rows,
                 from_sliced[0].qsa_hist_rows,
-                from_sliced[0].qsa_key_rows,
-                from_full[0].qsa_pooled_blocks,
-                from_sliced[0].qsa_pooled_blocks,
+                qwen4_qsa_state.qsaAccelConst(&from_sliced[0]).key_rows,
+                qwen4_qsa_state.qsaAccelConst(&from_full[0]).pooled_blocks,
+                qwen4_qsa_state.qsaAccelConst(&from_sliced[0]).pooled_blocks,
             });
             return error.TestExpectedEqual;
         }
@@ -1481,9 +1525,9 @@ test "HotPrefixCache: heir restore at backoff matches the donor bit for bit" {
             donor_hit.matched,
             heir_hit.matched,
             heir_restored[0].qsa_hist_rows,
-            heir_restored[0].qsa_key_rows,
+            qwen4_qsa_state.qsaAccelConst(&heir_restored[0]).key_rows,
             donor_restored[0].qsa_hist_rows,
-            donor_restored[0].qsa_key_rows,
+            qwen4_qsa_state.qsaAccelConst(&donor_restored[0]).key_rows,
         });
         return error.TestExpectedEqual;
     }
@@ -1550,7 +1594,85 @@ test "HotPrefixCache: a hybrid full-prefix extend checks out under SSD-first" {
     const r = try hc.lookupAndRestoreForSlot(&slot, &moe_off, &target, s, &prompt, false, 0, null, null, null, 0xA11CE);
     try testing.expect(r.matched > 0);
     try testing.expect(r.checked_out);
-    try testing.expectEqual(@as(?usize, 0xA11CE), hc.entries.items[0].checked_out_by);
+    try testing.expectEqual(@as(usize, 0xA11CE), hc.entries.items[0].checkout.?.slot);
+}
+
+test "HotPrefixCache: a partial takeover whose QSA slice fails, at any of its calls or at the kept list's copy, bills what its checkpoints hold" {
+    try mlx.requireGpu();
+    const Take = struct {
+        /// Fail the kept list's copy, `truncateCheckpoints`' allocation after the keep's tokens.
+        fail_copy: bool = false,
+
+        fn go(self: @This()) anyerror!void {
+            try self.donate(null);
+        }
+
+        /// A 1024-token hybrid entry with four checkpoints, the QSA bank on the newest, restored by a slot at 512 of a
+        /// prompt that shares 600 and taken over: its donation keeps the two checkpoints below the share and slices
+        /// the bank onto the second, refused at the `at`-th checked call. A sweep records the donation's calls alone.
+        fn donate(self: @This(), at: ?u64) !void {
+            const s = mlx.gpuStream();
+            const rec = &mlx.fault.sites;
+            const recording = rec.list != null;
+            if (recording) rec.paused = true;
+            pc.restore_move_override = true;
+            defer pc.restore_move_override = null;
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+            const a = failing.allocator();
+            var toks: [1024]u32 = undefined;
+            for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+            var prompt = toks;
+            prompt[600] = 999_999;
+            var live = pcBuildQsaHybrid(s, 1024, 100.0);
+            defer pcFreeQsaHybrid(&live);
+            var cache = try KVCache.init(testing.allocator, 3);
+            defer cache.deinit();
+            try testFillCache(&cache, s, 3, toks.len);
+            const cps = try a.alloc(SSMCheckpoint, 4);
+            for (cps, 0..) |*cp, i| cp.* = try trunk_mod.captureSsmCheckpoint(a, &live, (i + 1) * 256, s);
+            try qwen4_qsa_state.attachQsaHistoryToLatest(cps, &live, s);
+            var hc = HotPrefixCache.initWithMem(a, 4, 0);
+            defer hc.deinit();
+            hc.qsa_history_required = true;
+            _ = try hc.commitWithState(&cache, &toks, false, 0, cps, null, null);
+            var slot = try KVCache.init(testing.allocator, 3);
+            defer slot.deinit();
+            var target = pcEmptySsm();
+            defer pcFreeQsaHybrid(&target);
+            var moe_off: usize = 0;
+            const r = try hc.lookupAndRestoreForSlot(&slot, &moe_off, &target, s, &prompt, false, 0, null, null, null, 7);
+            try testing.expectEqual(@as(usize, 512), r.matched);
+            try testing.expect(hc.checkoutRestored(7, true, &.{}));
+            const e = &hc.entries.items[0];
+            const rest = e.kv_bytes - e.ssm_bytes;
+            if (self.fail_copy) failing.fail_index = failing.alloc_index + 1;
+            if (recording) rec.paused = false;
+            if (at) |k| mlx.fault.arm(k);
+            hc.donateCheckout(7);
+            if (recording) rec.paused = true;
+            if (at != null) {
+                try testing.expect(mlx.fault.didFire());
+                mlx.fault.disarm();
+            }
+            try testing.expectEqual(self.fail_copy, failing.has_induced_failure);
+            var held: u64 = 0;
+            for (e.ssm_checkpoints.?) |*cp| held += ssmCheckpointBytes(cp);
+            try testing.expectEqual(held, e.ssm_bytes);
+            try testing.expectEqual(rest + held, e.kv_bytes);
+            try testing.expectEqual(e.kv_bytes, hc.current_kv_bytes);
+            hc.releaseCheckout(7, "finished");
+        }
+    };
+    try (Take{ .fail_copy = true }).donate(null);
+    mlx.fault.sites = .{ .lasts = false };
+    defer mlx.fault.sites = .{};
+    const points = try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, Take{}, Take.go);
+    defer testing.allocator.free(points);
+    try testing.expect(points.len > 0);
+    for (points) |k| {
+        errdefer std.debug.print("the donation's slice refused at its checked call {d} of {d} sites\n", .{ k, points.len });
+        try (Take{}).donate(k);
+    }
 }
 
 test "HotPrefixCache: walk-down restores the higher covering checkpoint, not a lower one" {
@@ -1871,7 +1993,7 @@ test "spec snap bytes: the qwen4 head's QSA half is billed into the entry" {
     entry.aux_state = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&entry.aux_state, &shape, 3, .bfloat16, s));
     entry.qsa_ratio = 4;
-    snap.head_aux = trunk_mod.ssmSnapshot(&entry);
+    snap.head_aux = trunk_mod.ssmSnapshot(&entry, s);
     const with_head = HotPrefixCache.specSnapBytes(&snap);
     try testing.expectEqual(kv_only + 16 * 128 * 2, with_head);
 }
@@ -1985,4 +2107,177 @@ test "an image turn on a QSA hybrid persists the indexer history its checkpoint 
     var moe: usize = 0;
     const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, &ssm, s, &tokens, false, 0x1234, 600, &.{}, null, null, null, false);
     try testing.expectEqual(@as(usize, 512), res.matched);
+}
+
+test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
+    const s = mlx.gpuStream();
+    var live = pcBuildQsaHybrid(s, 25, 100.0);
+    defer pcFreeQsaHybrid(&live);
+    var src = [1]SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 25, s)};
+    defer src[0].deinit(testing.allocator);
+    try qwen4_qsa_state.attachQsaHistoryToLatest(&src, &live, s);
+
+    var rec: std.ArrayList(u64) = .empty;
+    defer rec.deinit(testing.allocator);
+    var probe_dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
+    defer probe_dst.deinit(testing.allocator);
+    mlx.fault.sites.list = &rec;
+    mlx.fault.sites.gpa = testing.allocator;
+    mlx.fault.sites.paused = false;
+    defer {
+        mlx.fault.sites.list = null;
+        mlx.fault.sites.paused = false;
+    }
+    try sliceQsaHistoryOntoCheckpoint(&probe_dst, &src[0], 17, s);
+    mlx.fault.sites.list = null;
+    const eval_call: u64 = rec.items.len;
+    try testing.expect(eval_call > 0);
+
+    var k: u64 = 1;
+    while (k < 400) : (k += 1) {
+        var dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
+        defer dst.deinit(testing.allocator);
+        mlx.fault.arm(k);
+        const r = sliceQsaHistoryOntoCheckpoint(&dst, &src[0], 17, s);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        mlx.dropLatchedErrorUnless(false);
+        if (!fired) {
+            try r;
+            try testing.expect(checkpointHasQsaPooled(&dst));
+            break;
+        }
+        try testing.expectError(error.MlxError, r);
+        try testing.expect(!checkpointHasQsaPooled(&dst));
+        try testing.expect(dst.layers[1].conv_state.ctx != null);
+        if (k == eval_call) {
+            try testing.expect(!qwen4_qsa_state.checkpointHasQsaHistory(&dst));
+            try testing.expectEqual(@as(c_int, 0), dst.layers[0].qsa_rows);
+        }
+    }
+}
+
+test "attach/handoff/commit QSA history fail whole when any of their MLX calls fails" {
+    const s = mlx.gpuStream();
+    var live = pcBuildQsaHybridUneven(s, 24, 6);
+    defer pcFreeQsaHybrid(&live);
+    const modes = .{
+        qwen4_qsa_state.attachQsaHistoryToLatest,
+        qwen4_qsa_state.handoffQsaHistoryToLatest,
+        qwen4_qsa_state.commitQsaHistoryToLatest,
+    };
+    inline for (modes) |f| {
+        var k: u64 = 1;
+        while (k < 400) : (k += 1) {
+            var cps = [1]SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 24, s)};
+            defer cps[0].deinit(testing.allocator);
+            mlx.fault.arm(k);
+            const r = f(&cps, &live, s);
+            const fired = mlx.fault.didFire();
+            mlx.fault.disarm();
+            mlx.dropLatchedErrorUnless(false);
+            if (!fired) {
+                try r;
+                try testing.expect(checkpointHasQsaPooled(&cps[0]));
+                break;
+            }
+            try testing.expectError(error.MlxError, r);
+            try testing.expect(!checkpointHasQsaPooled(&cps[0]));
+        }
+    }
+}
+
+test "Cooler writeThroughHybrid avoids full pooled copy and trims pool across write-through and restore" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const pos: usize = 2048;
+    const ratio: c_int = 4;
+    const blocks: c_int = @intCast(pos / @as(usize, @intCast(ratio)));
+    const hd: c_int = 256;
+    const reserve: usize = 2 * @as(usize, @intCast(qwen4_qsa_state.QSA_HANDOFF_MAX_SLACK_ROWS));
+
+    var tokens: [pos]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 17);
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try testWriteCacheLayer(&cache, s, 0, 0, @intCast(pos));
+    cache.step = pos;
+
+    var xfm: trunk_mod.Trunk = undefined;
+    xfm.s = s;
+    xfm.allocator = testing.allocator;
+
+    var live = pcEmptySsm();
+    defer for (&live) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+    live[1] = .{ .conv_state = pcArange(s, &conv_shape_pc, 100.0), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+    qwen4_qsa_state.reserveQsaHistory(&live, .{ .reserve = reserve, .end = reserve });
+    for ([_]usize{ 0, 2 }) |li| {
+        live[li].initialized = true;
+        live[li].qsa_ratio = ratio;
+        const ring_keys = try pcQsaArangeKeys(s, qwen4_qsa_state.QSA_RING_ROWS, hd);
+        defer _ = mlx.mlx_array_free(ring_keys);
+        try qwen4_qsa_state.qsaAppendKeys(&xfm, &live[li], ring_keys, 0);
+        const pooled_in = try pcQsaArangeKeys(s, blocks, hd);
+        defer _ = mlx.mlx_array_free(pooled_in);
+        try qwen4_qsa_state.qsaAppendPooled(&xfm, &live[li], pooled_in, 0);
+        try mlx.check(mlx.mlx_array_eval(live[li].aux_state));
+        try mlx.check(mlx.mlx_array_eval(live[li].qsa_pooled));
+    }
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-cooler-wt-lend", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.ssm_max_per_entry = kv_disk_cache.SSM_DISK_MAX_PER_ENTRY;
+    hc.disk.?.armTestSpace(256 << 30, 1 << 40);
+
+    var cps = [_]SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, pos, s)};
+    defer cps[0].deinit(testing.allocator);
+
+    mlx.engine.close();
+    mlx.engine.trim();
+    const base_total = mlx.engine.poolTotal();
+    const pooled_two_layers: u64 = 2 * @as(u64, @intCast(blocks * hd * 2));
+    mlx.engine.resetPoolPeak(.phase);
+
+    hc.writeThroughHybrid(cache.entries, cache.config, &tokens, false, .{}, null, &cps, &live, std.math.maxInt(u64), s);
+    const peak_wt = mlx.engine.poolHeldPeak(.phase);
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    // Lending `qsa_pooled` as a slice view must not copy the 2-layer pooled bank during write-through.
+    try testing.expect(peak_wt -| base_total < pooled_two_layers);
+
+    var dst_cache = try KVCache.init(testing.allocator, 3);
+    defer dst_cache.deinit();
+    var dst_ssm = pcEmptySsm();
+    defer for (&dst_ssm) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+    const restored = try hc.disk.?.restoreIntoHybrid(&dst_cache, &dst_ssm, 0, pos, s);
+    try testing.expectEqual(@as(u32, pos), restored);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    try pcArrEqual(s, live[0].qsa_pooled, dst_ssm[0].qsa_pooled);
+    try pcArrEqual(s, live[2].qsa_pooled, dst_ssm[2].qsa_pooled);
 }

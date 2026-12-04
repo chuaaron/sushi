@@ -1,12 +1,16 @@
 //! A pack's safetensors index read from its shard headers (every tensor's dtype, shape and byte range, and each
 //! shard's converter stamp), and the checks an EXL3 pack's routed banks take at load, before anything is read.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const model = @import("model.zig");
 const arch_config = @import("arch/config.zig");
+const safetensors = @import("safetensors.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 const Allocator = std.mem.Allocator;
 
-pub const MAX_HEADER_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_HEADER_BYTES: u64 = safetensors.MAX_HEADER_BYTES;
 
 pub const MAX_JSON_BYTES: usize = 512 * 1024 * 1024;
 
@@ -19,6 +23,18 @@ pub const DType = enum {
     fp8_e4m3,
     unknown,
 };
+
+pub fn dtypeFromWire(w: safetensors.WireDtype) DType {
+    return switch (w) {
+        .bf16 => .bf16,
+        .f16 => .f16,
+        .f32 => .f32,
+        .u16 => .u16,
+        .u32 => .u32,
+        .f8_e4m3 => .fp8_e4m3,
+        else => .unknown,
+    };
+}
 
 pub const TensorMeta = struct {
     dtype: DType,
@@ -64,140 +80,22 @@ pub fn readFileAlloc(
 }
 
 pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const got = std.c.pread(
-            fd,
-            dst[done..].ptr,
-            dst.len - done,
-            @intCast(offset + done),
-        );
-        if (got < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-            return error.PackSourceRead;
-        }
-        if (got == 0) return error.SafetensorsUnexpectedEof;
-        done += @intCast(got);
-    }
+    io_util.readExact(fd, dst, offset) catch |err| return switch (err) {
+        error.FillReadFailed => error.PackSourceRead,
+        error.FillShortRead => error.SafetensorsUnexpectedEof,
+    };
 }
 
 pub fn shardPath(allocator: Allocator, model_dir: []const u8, file: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, file }, 0);
 }
 
-pub const HeaderBytes = struct {
-    bytes: []u8,
-    data_base: u64,
-};
-
-pub fn readShardHeader(
-    allocator: Allocator,
-    model_dir: []const u8,
-    file: []const u8,
-) !HeaderBytes {
-    const path = try shardPath(allocator, model_dir, file);
-    defer allocator.free(path);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.MissingPackShard;
-    defer _ = std.c.close(fd);
-
-    var header_len_bytes: [8]u8 = undefined;
-    try preadExact(fd, &header_len_bytes, 0);
-    const header_len = std.mem.readInt(u64, &header_len_bytes, .little);
-    if (header_len > MAX_HEADER_BYTES) return error.SafetensorsHeaderTooLarge;
-    const header_len_usize = std.math.cast(usize, header_len) orelse
-        return error.SafetensorsHeaderTooLarge;
-    const header = try allocator.alloc(u8, header_len_usize);
-    errdefer allocator.free(header);
-    try preadExact(fd, header, 8);
-    const data_base = std.math.add(u64, 8, header_len) catch
-        return error.InvalidSafetensorsHeader;
-    return .{ .bytes = header, .data_base = data_base };
-}
-
-pub fn parseDType(name: []const u8) DType {
-    if (std.mem.eql(u8, name, "BF16")) return .bf16;
-    if (std.mem.eql(u8, name, "F16")) return .f16;
-    if (std.mem.eql(u8, name, "F32")) return .f32;
-    if (std.mem.eql(u8, name, "U16")) return .u16;
-    if (std.mem.eql(u8, name, "U32")) return .u32;
-    if (std.mem.eql(u8, name, "F8_E4M3") or std.mem.eql(u8, name, "F8_E4M3FN"))
-        return .fp8_e4m3;
-    return .unknown;
-}
-
-pub fn parseShape(allocator: Allocator, value: std.json.Value) ![]u64 {
-    if (value != .array) return error.InvalidSafetensorsHeader;
-    const shape = try allocator.alloc(u64, value.array.items.len);
-    errdefer allocator.free(shape);
-    for (value.array.items, 0..) |dim, i| {
-        if (dim != .integer or dim.integer < 0) return error.InvalidSafetensorsHeader;
-        shape[i] = std.math.cast(u64, dim.integer) orelse
-            return error.InvalidSafetensorsHeader;
-    }
-    return shape;
-}
-
-pub fn parseOffsets(value: std.json.Value) ![2]u64 {
-    if (value != .array or value.array.items.len != 2) return error.InvalidSafetensorsHeader;
-    var offsets: [2]u64 = undefined;
-    for (value.array.items, 0..) |v, i| {
-        if (v != .integer or v.integer < 0) return error.InvalidSafetensorsHeader;
-        offsets[i] = std.math.cast(u64, v.integer) orelse
-            return error.InvalidSafetensorsHeader;
-    }
-    if (offsets[1] < offsets[0]) return error.InvalidSafetensorsHeader;
-    return offsets;
-}
-
-pub fn parseTensorMeta(
-    allocator: Allocator,
-    value: std.json.Value,
-    file: []const u8,
-    data_base: u64,
-) !TensorMeta {
-    if (value != .object) return error.InvalidSafetensorsHeader;
-    const dtype_value = value.object.get("dtype") orelse return error.InvalidSafetensorsHeader;
-    if (dtype_value != .string) return error.InvalidSafetensorsHeader;
-    const shape_value = value.object.get("shape") orelse return error.InvalidSafetensorsHeader;
-    const offsets_value = value.object.get("data_offsets") orelse
-        return error.InvalidSafetensorsHeader;
-    const shape = try parseShape(allocator, shape_value);
-    errdefer allocator.free(shape);
-    const offsets = try parseOffsets(offsets_value);
-    _ = std.math.add(u64, data_base, offsets[1]) catch
-        return error.InvalidSafetensorsHeader;
-    return .{
-        .dtype = parseDType(dtype_value.string),
-        .shape = shape,
-        .data_start = offsets[0],
-        .data_end = offsets[1],
-        .data_base = data_base,
-        .file = file,
-    };
-}
-
-pub fn loadSourceIndex(io: std.Io, allocator: Allocator, model_dir: []const u8) !SourceIndex {
-    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir))
-        return error.InvalidPackModelPath;
-
-    const index_path = try std.fmt.allocPrint(
-        allocator,
-        "{s}/model.safetensors.index.json",
-        .{model_dir},
-    );
-    const index_bytes = try readFileAlloc(io, allocator, index_path, MAX_JSON_BYTES);
-    const parsed = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        allocator,
-        index_bytes,
-        .{},
-    ) catch return error.InvalidSafetensorsIndex;
-    if (parsed != .object) return error.InvalidSafetensorsIndex;
-    const weight_map_value = parsed.object.get("weight_map") orelse
-        return error.InvalidSafetensorsIndex;
-    if (weight_map_value != .object or weight_map_value.object.count() == 0)
-        return error.InvalidSafetensorsIndex;
+/// Builds a `SourceIndex` view purely in memory from an already-opened `CheckpointCatalog` (zero syscalls).
+/// Caller owns the returned allocations (typically an arena).
+pub fn sourceIndexFromCatalog(allocator: Allocator, catalog: *const CheckpointCatalog) !SourceIndex {
+    if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.PackSourceFileMissing;
+    if (catalog.weight_map.count() == 0) return error.InvalidSafetensorsIndex;
+    if (catalog.missing_shards.len > 0) return error.MissingPackShard;
 
     var source = SourceIndex{
         .weight_map = std.StringHashMap([]const u8).init(allocator),
@@ -205,77 +103,53 @@ pub fn loadSourceIndex(io: std.Io, allocator: Allocator, model_dir: []const u8) 
         .tensors = std.StringHashMap(TensorMeta).init(allocator),
         .stamps = std.StringHashMap(ShardStamp).init(allocator),
     };
-    var it = weight_map_value.object.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* != .string or entry.value_ptr.string.len == 0)
-            return error.InvalidSafetensorsIndex;
-        if (source.weight_map.contains(entry.key_ptr.*))
-            return error.AmbiguousSafetensorsIndex;
-        try source.weight_map.put(entry.key_ptr.*, entry.value_ptr.string);
-        try source.files.put(entry.value_ptr.string, {});
+
+    for (catalog.shards) |shard| {
+        const fname = try allocator.dupe(u8, shard.name);
+        try source.files.put(fname, {});
+        const stamp = ShardStamp{
+            .k = if (shard.metaValue("k")) |v| try allocator.dupe(u8, v) else null,
+            .codebook = if (shard.metaValue("codebook")) |v| try allocator.dupe(u8, v) else null,
+            .window = if (shard.metaValue("window")) |v| try allocator.dupe(u8, v) else null,
+        };
+        try source.stamps.put(fname, stamp);
     }
 
-    var files = source.files.iterator();
-    while (files.next()) |file_entry| {
-        const filename = file_entry.key_ptr.*;
-        var header_arena = std.heap.ArenaAllocator.init(allocator);
-        defer header_arena.deinit();
-        const header_scratch = header_arena.allocator();
-        const header = try readShardHeader(header_scratch, model_dir, filename);
-        const header_root = std.json.parseFromSliceLeaky(
-            std.json.Value,
-            header_scratch,
-            header.bytes,
-            .{},
-        ) catch return error.InvalidSafetensorsHeader;
-        if (header_root != .object) return error.InvalidSafetensorsHeader;
-        try source.stamps.put(filename, try readShardStamp(allocator, header_root.object));
-
-        // Index iteration is deliberate. It leaves all header-name slices in
-        // the short-lived arena and copies only shapes for indexed tensors.
-        var indexed = source.weight_map.iterator();
-        while (indexed.next()) |indexed_entry| {
-            if (!std.mem.eql(u8, indexed_entry.value_ptr.*, filename)) continue;
-            const tensor_value = header_root.object.get(indexed_entry.key_ptr.*) orelse
-                continue;
-            if (source.tensors.contains(indexed_entry.key_ptr.*))
-                return error.AmbiguousSafetensorsTensor;
-            const meta = try parseTensorMeta(
-                header_scratch,
-                tensor_value,
-                filename,
-                header.data_base,
-            );
-            const shape = try allocator.dupe(u64, meta.shape);
-            try source.tensors.put(indexed_entry.key_ptr.*, .{
-                .dtype = meta.dtype,
-                .shape = shape,
-                .data_start = meta.data_start,
-                .data_end = meta.data_end,
-                .data_base = meta.data_base,
-                .file = filename,
-            });
-        }
-    }
-
-    var indexed = source.weight_map.iterator();
-    while (indexed.next()) |entry| {
-        if (!source.tensors.contains(entry.key_ptr.*))
-            return error.MissingIndexedSafetensorsTensor;
+    var wm_it = catalog.weight_map.iterator();
+    while (wm_it.next()) |wm_entry| {
+        const key = try allocator.dupe(u8, wm_entry.key_ptr.*);
+        const file_name = try allocator.dupe(u8, wm_entry.value_ptr.*);
+        try source.weight_map.put(key, file_name);
+        const entry = catalog.get(wm_entry.key_ptr.*) orelse return error.MissingIndexedSafetensorsTensor;
+        const shard = catalog.shardOf(entry);
+        if (!std.mem.eql(u8, shard.name, wm_entry.value_ptr.*)) return error.MissingIndexedSafetensorsTensor;
+        const shape = try allocator.dupe(u64, entry.shapeSlice());
+        try source.tensors.put(key, .{
+            .dtype = dtypeFromWire(entry.wire_dtype),
+            .shape = shape,
+            .data_start = entry.rel_offset,
+            .data_end = entry.rel_offset + entry.nbytes,
+            .data_base = shard.data_start,
+            .file = file_name,
+        });
     }
     return source;
 }
 
-pub fn readShardStamp(allocator: Allocator, header: std.json.ObjectMap) !ShardStamp {
-    const meta = header.get("__metadata__") orelse return .{};
-    if (meta != .object) return .{};
-    var out: ShardStamp = .{};
-    inline for (.{ "k", "codebook", "window" }) |field| {
-        if (meta.object.get(field)) |v| {
-            if (v == .string) @field(out, field) = try allocator.dupe(u8, v.string);
-        }
+pub fn loadSourceIndex(io: std.Io, allocator: Allocator, model_dir: []const u8) !SourceIndex {
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir))
+        return error.InvalidPackModelPath;
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return sourceIndexFromCatalog(allocator, cat);
     }
-    return out;
+    var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
+        error.FileNotFound => error.PackSourceFileMissing,
+        error.FillOpenFailed => error.MissingPackShard,
+        error.FillReadFailed => error.PackSourceRead,
+        else => err,
+    };
+    defer cat.deinit();
+    return sourceIndexFromCatalog(allocator, &cat);
 }
 
 pub fn validateShardStamps(source: *const SourceIndex, config: *const model.ModelConfig) !void {
@@ -315,12 +189,13 @@ pub fn payloadBytes(meta: TensorMeta, expected_dtype: ?DType) !u64 {
 }
 
 pub fn validateExl3Layer(source: *const SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
-    var plan = @import("sushi_exl3").GroupLayout.init(config.hidden_size, config.moe_intermediate_size, config.expert_quant_rate);
+    // The experts' own width (`expertGeometry`): Hy4-Flash's run in a latent narrower than the model.
+    var plan = @import("sushi_exl3").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
     plan.rates = config.expert_quant_rates;
     const layout = arch_config.packLayout(config);
     plan.streams_groups = layout.streams_groups;
     const prefix = try std.fmt.allocPrint(allocator, "{s}.mlp.switch_mlp.", .{layer_prefix});
-    const router = source.tensors.get(try std.fmt.allocPrint(allocator, "{s}.mlp.gate.weight", .{layer_prefix})) orelse return error.MissingPackRequiredTensor;
+    const router = source.tensors.get(try std.fmt.allocPrint(allocator, "{s}.{s}", .{ layer_prefix, layout.router_suffix })) orelse return error.MissingPackRequiredTensor;
     if (router.shape.len != 2 or router.shape[0] > std.math.maxInt(u32)) return error.Exl3RouterWidthMismatch;
     var it = source.tensors.iterator();
     while (it.next()) |entry| {
@@ -466,7 +341,79 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
     }
 }
 
+test "pack_index preadExact rejects off_t overflows and maps short reads" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shard.bin", .data = "01234567" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const path = try shardPath(t.allocator, root, "shard.bin");
+    defer t.allocator.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+
+    var ok: [4]u8 = undefined;
+    try preadExact(fd, &ok, 2);
+    try t.expectEqualStrings("2345", &ok);
+
+    var dst: [16]u8 = undefined;
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, max_off));
+    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, max_off - 4));
+    try t.expectError(error.SafetensorsUnexpectedEof, preadExact(fd, &dst, 0));
+}
+
+/// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its
+/// projection's, or a shard's `tile_order` stamp missing or another order. Pure in-memory over `catalog`.
+pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @import("sushi_exl3").format.TileOrder, hidden: u32, inter: u32) !void {
+    const exl3 = @import("sushi_exl3");
+    const marker = ".mlp.switch_mlp.";
+    var seen_pack = false;
+    var seen_major = false;
+    for (catalog.shards, 0..) |shard, si| {
+        var holds = false;
+        for (catalog.shardTensors(@intCast(si))) |entry| {
+            const key = entry.name;
+            const at = std.mem.indexOf(u8, key, marker) orelse continue;
+            const parsed = exl3.group_layout.Name.parse(key[at + marker.len ..]) catch continue;
+            if (parsed.part != 0) continue;
+            holds = true;
+            if (parsed.pair_major) seen_major = true else seen_pack = true;
+            if (seen_major and seen_pack) return error.Exl3TileOrderMixed;
+            if (parsed.tileOrder() != order) return error.Exl3TileOrderMismatch;
+            if (entry.ndim > 5) return error.Exl3GroupGeometry;
+            _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
+        }
+        if (holds) try exl3.shardTileOrderAgrees(order, shard.metaValue("tile_order"));
+    }
+}
+
+/// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its
+/// projection's, or a shard's `tile_order` stamp missing or another order.
+pub fn validateTileOrder(io: std.Io, allocator: Allocator, dir_path: []const u8, order: @import("sushi_exl3").format.TileOrder, hidden: u32, inter: u32) !void {
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+        return validateTileOrderCatalog(cat, order, hidden, inter);
+    }
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, dir_path, .{ .scan_subdirs = true });
+    defer cat.deinit();
+    return validateTileOrderCatalog(&cat, order, hidden, inter);
+}
+
+pub fn validateExl3Catalog(catalog: *const CheckpointCatalog, allocator: Allocator, config: *const model.ModelConfig) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source = try sourceIndexFromCatalog(alloc, catalog);
+    try validateExl3Source(&source, alloc, config);
+}
+
 pub fn validateExl3Pack(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const model.ModelConfig) !void {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return validateExl3Catalog(cat, allocator, config);
+    }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -478,7 +425,8 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
     const layout = arch_config.packLayout(config);
     if (layout.stamped) try validateShardStamps(source, config);
     const prefix = layout.prefix;
-    for (config.first_k_dense_replace..config.num_hidden_layers) |layer| {
+    const geo = config.expertGeometry();
+    for (geo.first_moe_layer..geo.moeEnd()) |layer| {
         const base = try std.fmt.allocPrint(alloc, "{s}.layers.{d}", .{ prefix, layer });
         _ = try validateExl3Layer(source, alloc, config, base);
     }
@@ -512,7 +460,8 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
             var it = source.tensors.keyIterator();
             while (it.next()) |key| {
                 if (std.mem.startsWith(u8, key.*, probe)) {
-                    _ = try validateExl3Layer(source, alloc, config, head);
+                    const head_cfg = config.withMtpExpertQuant();
+                    _ = try validateExl3Layer(source, alloc, &head_cfg, head);
                     break;
                 }
             }

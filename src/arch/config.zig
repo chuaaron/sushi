@@ -2,6 +2,7 @@
 //! about its arch without loading it. An arch declares its part in the `slot:config` lines of its `arch.zig`.
 const std = @import("std");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const registry = @import("registry.zig");
 
 pub const Tag = registry.Tag;
@@ -17,7 +18,9 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 
 /// How a pack stores the routed experts the streamed loader reads; the layout probe of its weight map follows it. The
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123 };
+/// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
+/// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {
@@ -25,8 +28,13 @@ pub const Facts = struct {
     thinks_by_default: bool = false,
     /// Its packs may store pair-major expert tiles.
     reads_pair_major: bool = false,
+    /// Its packs may store the pack-order expert tiles; false: a pack-order pack is refused (`sushi repack` migrates it).
+    reads_pack_order: bool = true,
     /// The routed layers start here until the config's own dense prefix is read.
     stub_first_moe: u16 = 0,
+    /// Tensor-name fragments of the tables it reads from the SSD, never loads (Engram): a shard holding only these is
+    /// not counted as weights the model holds in memory (`bytes_on_disk`).
+    ssd_tables: []const []const u8 = &.{},
     /// The config's `moe_layer_freq` names the dense prefix.
     dense_prefix_in_layer_freq: bool = false,
     /// Video input is wired.
@@ -50,6 +58,13 @@ pub const Facts = struct {
     streams_rate_groups: bool = false,
     /// The width its prefill starts at, resolved per request by the admission bill; 0 = not a per-request arch of this kind.
     prefill_start_width: u32 = 0,
+    /// `prefill_start_width` by the GPU's name (`chip.chipBrand()`), where it is set.
+    prefill_start_width_of: ?*const fn (chip: []const u8) u32 = null,
+    /// A load on the static bill fixes its prefill chunk once, within `--prefill-chunk-min`/`--prefill-chunk-max` (D4):
+    /// this is the widest forward it runs, in rows. 0 = not on the static bill (its chunk is chosen as before).
+    static_chunk_max: u32 = 0,
+    /// The chunk a static-bill load fixes at most when no bound names its max; 0: `static_chunk_max`.
+    static_chunk_default: u32 = 0,
     /// The MLX buffer pool its streamed decode holds, billed in the SSD-budget ledger.
     expert_pool_bytes: u64 = 0,
     /// Its routed experts always stream.
@@ -98,8 +113,6 @@ pub const Facts = struct {
     own_kv_state: bool = false,
     /// Attention scores only each row's picked keys, billed in its own transient: no dense score sheet narrows its prefill chunk.
     scores_picked_keys: bool = false,
-    /// Its resident pack fills the machine: the wired ceiling is the declared limit, not what other apps leave free.
-    declared_wired_ceiling: bool = false,
     /// Its DFlash2 assistant is billed by the arch's own bill, not the shared sliding-assistant terms.
     own_dflash_bill: bool = false,
     /// Streamed experts fill preallocated slabs in place: the fill stages nothing beyond the workspace and bounce.
@@ -110,7 +123,15 @@ pub const Facts = struct {
     /// Its weight loader reads and checks the pack itself; the shared EXL3 pack index check does not apply.
     reads_own_source: bool = false,
     /// Its RoPE reads `rope_parameters` of type yarn, so a per-model `yarn_factor` reaches it.
+    /// A request's decode owns state the whole model shares, so the model serves one request at a time.
+    exclusive_decode: bool = false,
+    /// `exclusive_decode` read from the config, where the arch's answer depends on it (a streamed load).
+    exclusive_decode_of: ?*const fn (*const model.ModelConfig) bool = null,
     reads_yarn: bool = false,
+    ssd_first_capable: bool = false,
+    /// The widest prefill chunk beside a decoding request on Sushi Cooler (`ModelConfig.interleave_prefill_chunk`):
+    /// one chunk is how long those streams wait. One fact per arch, never sized in flight. 0 = a chunk keeps its width.
+    interleave_chunk: u32 = 0,
 };
 
 /// The config data only `name`'s arch reads, parsed once with the config: its `OwnConfig`, or an empty struct where the
@@ -148,6 +169,47 @@ pub fn hyperConnected(config: *const model.ModelConfig) bool {
 pub fn fact(config: *const model.ModelConfig, comptime name: []const u8) bool {
     return if (facts(config)) |f| @field(f, name) else false;
 }
+
+/// Whether a request of this model owns decode state the whole model shares, so it serves one request at a time.
+pub fn exclusiveDecode(config: *const model.ModelConfig) bool {
+    const f = facts(config) orelse return false;
+    if (f.exclusive_decode_of) |of| return of(config);
+    return f.exclusive_decode;
+}
+
+/// Whether `config`'s arch declares `bill.ledgerTerms` (static-bill ledger arch).
+pub fn hasLedgerTerms(config: *const model.ModelConfig) bool {
+    const tag = tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| @hasDecl(registry.Mod(t).bill, "ledgerTerms"),
+    };
+}
+
+/// The widest chunk a load of the config's arch may fix when it is on the static bill (`Facts.static_chunk_max`); 0 when
+/// it is not, or the config is unclaimed.
+pub fn staticChunkMax(config: *const model.ModelConfig) u32 {
+    return if (facts(config)) |f| f.static_chunk_max else 0;
+}
+
+/// The arch's `Facts.interleave_chunk`; 0 for an unclaimed config.
+pub fn interleaveChunk(config: *const model.ModelConfig) u32 {
+    return if (facts(config)) |f| f.interleave_chunk else 0;
+}
+
+/// The widest chunk a static-bill load of the config's arch fixes when no bound names its max.
+pub fn staticChunkDefault(config: *const model.ModelConfig) u32 {
+    const f = facts(config) orelse return 0;
+    return if (f.static_chunk_default != 0) f.static_chunk_default else f.static_chunk_max;
+}
+
+/// The model types whose loads are on the static bill, for the refusal of their flags elsewhere.
+pub const static_bill_types = blk: {
+    var out: []const u8 = "";
+    for (std.meta.tags(Tag)) |t| if (registry.Mod(t).config_facts.static_chunk_max != 0) {
+        out = out ++ (if (out.len == 0) "" else ", ") ++ registry.Mod(t).model_types[0];
+    };
+    break :blk out;
+};
 
 /// The `mtp_head_marker` of every built arch that has one.
 pub const mtp_head_markers = blk: {
@@ -204,6 +266,31 @@ pub fn discovers(model_type: []const u8) bool {
     return false;
 }
 
+/// `model_type` as the enabled arch that discovers it spells it, a slice of that arch's own constant: static, never
+/// allocated or freed, so a holder keeps it across anything. Null when no enabled arch discovers it.
+pub fn discoveredType(model_type: []const u8) ?[]const u8 {
+    inline for (comptime std.enums.values(Tag)) |tag| {
+        inline for (registry.Mod(tag).discovery_types) |t| if (std.mem.eql(u8, t, model_type)) return t;
+    }
+    return null;
+}
+
+/// What `sushi repack` needs of an arch whose STQ packs can be pair-major; the arch declares `repack` in its `arch.zig`.
+pub const Repack = struct {
+    /// The key text between a routed layer's prefix (a trunk layer's or a head's) and its `<proj>.g<N>.trellis`.
+    routed_marker: []const u8 = ".mlp.switch_mlp.",
+    /// The `text_config` key of the width a routed expert takes in and gives out; its other width is `moe_intermediate_size`.
+    hidden_key: []const u8 = "hidden_size",
+};
+
+/// The `repack` declaration of the enabled arch that serves `model_type`; null when it declares none or no arch serves it.
+pub fn repackOf(model_type: []const u8) ?Repack {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(registry.Mod(t), "repack")) registry.Mod(t).repack else null,
+    }
+}
+
 /// The facts of the arch that serves `model_type`; null when no enabled arch does.
 pub fn factsOfType(model_type: []const u8) ?Facts {
     const tag = registry.ofModelType(model_type) orelse return null;
@@ -218,6 +305,51 @@ fn factsOf(tag: Tag) Facts {
 
 pub fn facts(config: *const model.ModelConfig) ?Facts {
     return factsOf(tagOf(config) orelse return null);
+}
+
+/// The pool the ledger bills beside the model: the arch's own answer for this config where it has one, else its fact.
+pub fn expertPoolBytes(config: *const model.ModelConfig) u64 {
+    const tag = tagOf(config) orelse return 0;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(registry.Mod(t), "expertPoolBytes")) registry.Mod(t).expertPoolBytes(config) else registry.Mod(t).config_facts.expert_pool_bytes,
+    }
+}
+
+/// Whether the arch's load keeps its streamed experts' scale vectors in host memory; an arch that says nothing keeps none.
+pub fn expertKeepsScales(config: *const model.ModelConfig) bool {
+    const tag = tagOf(config) orelse return false;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(registry.Mod(t), "expertKeepsScales")) registry.Mod(t).expertKeepsScales(config) else false,
+    }
+}
+
+/// Concrete special-token lookup interface used by `snapshotBackoff` so `arch/config.zig` stays free of `tokenizer.zig`.
+pub const TokenLookup = struct {
+    ctx: *const anyopaque,
+    special_token_id: *const fn (*const anyopaque, []const u8) ?u32,
+
+    pub fn specialTokenId(self: TokenLookup, name: []const u8) ?u32 {
+        return self.special_token_id(self.ctx, name);
+    }
+
+    pub fn from(comptime T: type, tok: *const T) TokenLookup {
+        const Adapter = struct {
+            fn call(ctx: *const anyopaque, name: []const u8) ?u32 {
+                const ptr: *const T = @ptrCast(@alignCast(ctx));
+                return ptr.specialTokenId(name);
+            }
+        };
+        return .{ .ctx = @ptrCast(tok), .special_token_id = Adapter.call };
+    }
+};
+
+/// Tokens the prompt's chunk loop holds back for its last forward, from an arch that places the prompt-end snapshot
+/// by its own template (`tok` looks its markers up); null is the shared `prefill_plan.SSM_SNAPSHOT_BACKOFF`.
+pub fn snapshotBackoff(config: *const model.ModelConfig, tok: TokenLookup, prompt_ids: []const u32) ?usize {
+    const tag = tagOf(config) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(registry.Mod(t), "snapshotBackoff")) registry.Mod(t).snapshotBackoff(tok, prompt_ids) else null,
+    }
 }
 
 /// The arch's part of the parse, on top of the fields every arch shares.
@@ -236,11 +368,27 @@ pub fn parseDir(config: *model.ModelConfig, allocator: std.mem.Allocator, model_
     }
 }
 
-/// What the arch changes once the pack's expert layout is known.
+/// What the arch changes once the pack's expert layout and its rate groups are known.
 pub fn adoptLayout(config: *model.ModelConfig) void {
     const tag = tagOf(config) orelse return;
     switch (tag) {
         inline else => |t| if (@hasDecl(registry.Mod(t), "adoptLayout")) registry.Mod(t).adoptLayout(config),
+    }
+}
+
+/// What the arch changes once the expert plan is known (`expert_resident` and the cache the plan made).
+pub fn adoptPlan(config: *model.ModelConfig) void {
+    const tag = tagOf(config) orelse return;
+    switch (tag) {
+        inline else => |t| if (@hasDecl(registry.Mod(t), "adoptPlan")) registry.Mod(t).adoptPlan(config),
+    }
+}
+
+/// What the arch's load decided that its bills read, from the loaded trunk's config onto `config`, the caller's copy.
+pub fn adoptLoaded(config: *model.ModelConfig, loaded: *const model.ModelConfig) void {
+    const tag = tagOf(config) orelse return;
+    switch (tag) {
+        inline else => |t| if (@hasDecl(registry.Mod(t), "adoptLoaded")) registry.Mod(t).adoptLoaded(config, loaded),
     }
 }
 
@@ -268,16 +416,55 @@ pub fn kvBytesPerToken(config: *const model.ModelConfig) ?u64 {
     };
 }
 
+/// A Sushi Cooler arch's opt-out to MLX, declared once in its `cooler.opt_out`: the launch flag that keeps its loads
+/// on MLX (parsed from here, `arch_flags.options`) and its model-settings key.
+pub const CoolerOptOut = struct { flag: []const u8, setting: []const u8 };
+
+/// Who asked a load onto MLX instead of Sushi Cooler: nobody, the launch flag, or the model setting.
+pub const CoolerAsk = enum { none, flag, setting };
+
+/// How an arch stands on Sushi Cooler, declared by its arch module as `cooler`; an arch that declares none runs on
+/// MLX. `opt_out` keeps a load on MLX by the user's ask; null runs every load on Sushi Cooler (there is no MLX route).
+pub const Cooler = struct { opt_out: ?CoolerOptOut };
+
+/// The Sushi Cooler declaration of the arch `t`; null for an arch on MLX only.
+pub fn cooler(comptime t: Tag) ?Cooler {
+    return if (@hasDecl(registry.Mod(t), "cooler")) registry.Mod(t).cooler else null;
+}
+
+/// The opt-out of the arch `t`; null for an arch without Sushi Cooler or without an opt-out.
+pub fn coolerOptOut(comptime t: Tag) ?CoolerOptOut {
+    return if (cooler(t)) |c| c.opt_out else null;
+}
+
+comptime {
+    for (std.meta.tags(Tag)) |t| if (cooler(t)) |c| {
+        const M = registry.Mod(t);
+        if (!@hasDecl(M, "cooler_contract")) @compileError(@tagName(t) ++ " is on Sushi Cooler without cooler_contract");
+        // Every drafter kind a Cooler load serves (DFlash2 runs on MLX only) is held to the contract, greedy and sampled.
+        if (@hasDecl(M, "drafter")) for (M.drafter.kinds) |k| if (k != .dflash2) {
+            for ([_][]const u8{ "specTokens", "specTokensWith" }) |decl| {
+                if (!@hasDecl(M.cooler_contract, decl)) @compileError(@tagName(t) ++ " serves " ++ @tagName(k) ++ " drafts on Sushi Cooler without cooler_contract." ++ decl);
+            }
+        };
+        // The rows one forward of its Cooler load carries, or why one: never a silent default (`arch/sched.coolerRows`).
+        if (!@hasDecl(M.sched, "coolerRows")) @compileError(@tagName(t) ++ " is on Sushi Cooler without sched.coolerRows");
+        if (c.opt_out) |o| {
+            if (@import("../model_settings.zig").findKey(&@import("../model_settings.zig").model_keys, o.setting) == null) @compileError(o.flag ++ " names no model setting " ++ o.setting);
+        }
+    };
+}
+
 /// Whether this load keeps the arch's DSpark drafter stages resident.
-pub fn dsparkOn(config: *const model.ModelConfig) bool {
+pub fn drafterOn(config: *const model.ModelConfig) bool {
     const tag = tagOf(config) orelse return false;
     return switch (tag) {
-        inline else => |t| if (@hasDecl(registry.Mod(t), "dsparkOn")) registry.Mod(t).dsparkOn(config) else false,
+        inline else => |t| if (@hasDecl(registry.Mod(t), "drafterOn")) registry.Mod(t).drafterOn(config) else false,
     };
 }
 
 /// What a streamed load keeps resident when the arch reads its own source layout; null takes the indexed scan.
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const model.ModelConfig) !?model.ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const model.ModelConfig) !?model_weights.ResidentSplit {
     const tag = tagOf(config) orelse return null;
     return switch (tag) {
         inline else => |t| if (@hasDecl(registry.Mod(t), "streamedResidentSplit"))
@@ -301,6 +488,8 @@ pub fn trailingPackLayers(config: *const model.ModelConfig) u32 {
 pub const PackLayout = struct {
     /// Key prefix of the trunk's layers.
     prefix: []const u8 = "language_model.model",
+    /// Router weight suffix under `<prefix>.layers.<L>.` (`moe.gate.weight` on Step-5, `mlp.gate.weight` elsewhere).
+    router_suffix: []const u8 = "mlp.gate.weight",
     /// Every shard's codebook stamp must agree with the config.
     stamped: bool = false,
     /// The MTP head's routed layer: a key prefix of its own, the `trailingPackLayers` under `prefix`, or none.
@@ -370,6 +559,13 @@ test "the arch gate text keeps the order its refusal has always listed" {
 test "a per-request-prefill arch states its start width and the others state none" {
     if (factsOfType("glm5_next")) |f| try std.testing.expectEqual(@as(u32, 2048), f.prefill_start_width);
     if (factsOfType("qwen4_exp")) |f| try std.testing.expectEqual(@as(u32, 0), f.prefill_start_width);
+    // DeepSeek's is the GPU's: its config reads it per chip and prices every request from it.
+    if (factsOfType("deepseek_v41")) |f| {
+        try std.testing.expect(f.prefill_start_width_of != null);
+        const c = model.ModelConfig{ .model_type = "deepseek_v41" };
+        try std.testing.expect(c.perRequestPrefillChunk());
+        try std.testing.expectEqual(f.prefill_start_width_of.?(@import("../chip.zig").chipBrand()), c.prefillStartWidth());
+    }
 }
 
 test "a config takes its arch's pack layout; an unclaimed one the default" {

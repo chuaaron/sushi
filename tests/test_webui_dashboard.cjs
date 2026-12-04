@@ -15,7 +15,8 @@ function loadPlaywright() {
   return null;
 }
 
-const html = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const html = assembleWebuiHtml();
 const ORIGIN = 'http://sushi.test';
 
 // Runs in the page before its own scripts: every endpoint the page calls is answered here, and the chat
@@ -163,7 +164,7 @@ function specFixture() {
   const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
   return {
     speculative: { mtp: { requests: 4, rounds: 40, drafted: 120, accepted: 84, plain_rounds: 3 }, dflash: zero, dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } } },
-    prefix_cache_tiers: { hits: { hot: 3, ssd: 9 }, evictions: { hot: 1, ssd: 2 }, evicted_bytes: { hot: 2 ** 20, ssd: 8 * 2 ** 20 }, hot_bytes: 2 ** 30 },
+    prefix_cache_tiers: { hits: { hot: 3, held: 2, ssd: 9 }, evictions: { hot: 1, ssd: 2 }, evicted_bytes: { hot: 2 ** 20, ssd: 8 * 2 ** 20 }, hot_bytes: 2 ** 30 },
     requests: [{ request_id: 1, model: 'org/test-model', t_ms: Date.now() - 3000, prompt_tokens: 100, cached_tokens: 40, prefill_seconds: 0.1, generated_tokens: 50, decode_seconds: 1, outcome: 'ok', spec: { mode: 'mtp', rounds: 10, drafted: 30, accepted: 21 } }],
   };
 }
@@ -528,7 +529,7 @@ async function chartPicker(browser) {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced' });
     await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
     const all = await shown(page);
-    assert.equal(all.length, 13, 'Advanced shows all but the DSpark-only chart until a choice is made');
+    assert.equal(all.length, 14, 'Advanced shows all but the DSpark-only chart until a choice is made');
     const widths = await page.evaluate(() => {
       const grid = document.getElementById('dashCharts').getBoundingClientRect(), gap = parseFloat(getComputedStyle(document.getElementById('dashCharts')).columnGap);
       return { half: (grid.width - gap) / 2, cards: [...document.querySelectorAll('#dashCharts .chart:not([hidden])')].map((c) => [c.dataset.chart, c.getBoundingClientRect().width]) };
@@ -725,11 +726,24 @@ async function chartExtras(browser) {
     assert.ok(axis.includes('100%') && axis.includes('0%'), `the acceptance chart is a percentage (${axis})`);
     const reuse = await textOf(page, 'dashReuse');
     assert.match(reuse, /Reused from memory\s*3/);
+    assert.match(reuse, /Reused from a held point\s*2/);
     assert.match(reuse, /Reused from SSD\s*9/);
     const tiers = await textOf(page, 'dashTiers');
     assert.match(tiers, /Dropped from memory\s*1 \(1\.0 MiB\)/);
     assert.match(tiers, /Dropped from SSD\s*2 \(8\.0 MiB\)/);
     assert.match(tiers, /In memory/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    // A Hy4-Flash server drafts with DFly2, its own drafter: its rows name DFly2, never DSpark.
+    const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
+    const specData = { speculative: { mtp: zero, dflash: zero, dspark: zero, dfly2: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 4: 15 } } } };
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData, storage: ALL_ON });
+    await page.waitForFunction(() => document.getElementById('dashSpecModes').textContent.includes('DFly2'), null, { timeout: 15000 });
+    const rows = (id) => page.evaluate((i) => [...document.querySelectorAll(`#${i} .hb`)].map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]), id);
+    assert.deepEqual(await rows('dashSpecModes'), [['DFly2', '60%, 3.0 per round'], ['DFly2 rounds without a draft', '25%']], 'DFly2 acceptance under its own name');
+    assert.deepEqual(await rows('dashSpecRows'), [['1 token (no draft)', '5'], ['4 tokens', '15']], 'DFly2 rounds by tokens verified');
     assert.deepEqual(errors, []);
     await context.close();
   }
@@ -750,7 +764,7 @@ async function chartExtras(browser) {
     const { page, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { speculative: { mtp: zero, dflash: zero, dspark: zero } }, storage: ALL_ON });
     await page.waitForFunction(() => (window.__axis.dashCSpec ?? []).some((t) => /No request used speculative decoding/.test(t)));
     assert.equal(await textOf(page, 'dashSpecModes'), '', 'and draws no empty method rows');
-    assert.match(await textOf(page, 'dashSpecRows'), /No DSpark round yet/);
+    assert.match(await textOf(page, 'dashSpecRows'), /No DSpark or DFly2 round yet/);
     await context.close();
   }
 }
@@ -791,7 +805,7 @@ async function chartAudit(browser) {
     assert.match(await textOf(page, 'dashHLen'), /Not reported by this server/, 'a histogram the server does not export says so instead of drawing nothing');
     assert.equal(await page.getByRole('group', { name: 'Prompt cache reuse' }).count(), 1, 'each chart card is a named group');
     const named = await page.$$eval('#dashCharts .chart[role="group"]', (cards) => cards.map((c) => [c.getAttribute('aria-label'), c.querySelector('h2 [data-tip]').textContent.replace(/ \([^)]*\)$/, '')]));
-    assert.equal(named.length, 14, 'chart cards');
+    assert.equal(named.length, 15, 'chart cards');
     assert.deepEqual(named.filter(([a, t]) => a !== t), [], 'a chart has one name: the picker, the card and its title agree');
     assert.deepEqual(errors, []);
     await context.close();
@@ -801,7 +815,7 @@ async function chartAudit(browser) {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: specFixture() });
     await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
     const titles = await page.$$eval('#dashCharts .chart', (cards) => cards.map((c) => { const a = c.querySelector('h2 [data-tip]'); return { id: c.dataset.chart, tip: a?.dataset.tip ?? '', tab: a?.tabIndex }; }));
-    assert.equal(titles.length, 14, 'every chart was checked');
+    assert.equal(titles.length, 15, 'every chart was checked');
     for (const t of titles) assert.ok(t.tip.length > 20 && t.tab === 0, `${t.id}: its title has a focusable tooltip`);
     const heads = await page.$$eval('table.sessions thead th', (ths) => ths.filter((th) => th.textContent.trim()).map((th) => ({ text: th.textContent, tip: th.querySelector('[data-tip]')?.dataset.tip ?? '' })));
     for (const h of heads) assert.ok(h.tip.length > 10, `Sessions column ${h.text} has a tooltip`);
@@ -841,7 +855,7 @@ async function chartAudit(browser) {
     const charts = await page.$$eval('#dashCharts .chart', (cards) => Object.fromEntries(cards.map((c) => [c.dataset.chart, c.querySelector('h2 [data-tip]')?.dataset.term ?? ''])));
     const chartTerms = { prefill: /prefill/, decode: /decode/, requests: /prefill.*batched/, gpu: /utilization/, memory: /footprint.*MLX active.*MLX cache/, specaccept: /draft acceptance.*MTP.*DFlash2.*DSpark/,
       specrows: /verifier rows/, cachereuse: /prefix cache.*hit.*computed/, cachetiers: /evict/, cachewrites: /prefix cache/, outcomes: /requests_/, latency: /TTFT.*prefill.*decode.*e2e/,
-      length: /prompt_tokens.*output_tokens/, serial: /decode_serial/ };
+      length: /prompt_tokens.*output_tokens/, serial: /decode_serial/, experts: /expert cache/ };
     assert.equal(Object.keys(charts).length, Object.keys(chartTerms).length, 'every chart title was checked');
     for (const [id, term] of Object.entries(chartTerms)) assert.match(charts[id] ?? '', term, `chart ${id}: its title names the technical term`);
     const rowTerms = (id) => page.$$eval(`#${id} .hb`, (rows) => rows.map((r) => [r.querySelector('span').textContent, r.dataset.term ?? '']));
@@ -926,14 +940,71 @@ const RETIRED_REPLY = /\\brepl(?:y|ies)\\s+(?:speed|length|tok|done|[\\d-])|\\br
 const ALL_ON = { 'sushi-dash:charts': JSON.stringify({ order: [], hidden: [] }) };
 // The merged cards: a saved choice that names the cards they replaced migrates, motion honours reduced motion and a
 // hidden tab, and an empty server gets a readable note in every card.
-const MERGED_IDS = ['prefill', 'decode', 'requests', 'latency', 'gpu', 'memory', 'cachereuse', 'cachetiers', 'specaccept', 'length', 'outcomes', 'serial', 'cachewrites', 'specrows'];
+const MERGED_IDS = ['prefill', 'decode', 'requests', 'latency', 'gpu', 'memory', 'cachereuse', 'cachetiers', 'specaccept', 'length', 'outcomes', 'serial', 'cachewrites', 'specrows', 'experts'];
+// The Expert streaming card: hits and SSD reads as bars of the routes, the rates between polls in its foot, and a line
+// saying why it is empty on a server that streams nothing.
+async function expertCard(browser) {
+  const GiB = 2 ** 30;
+  const counters = (routes, hits, read) => ({ engines: 1, cache_bytes: 12 * GiB, forwards: 9, forward_ns: 4e9, routes, hits, fill_bytes: GiB, fill_ns: 1e9, ssd_read_bytes: read });
+  {
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { expert_stream: counters(1000, 800, 4 * GiB) } });
+    await page.waitForSelector('#dashExperts .hb');
+    const rows = await page.$$eval('#dashExperts .hb', (r) => r.map((x) => [x.querySelector('span').textContent, x.querySelector('b').textContent]));
+    assert.deepEqual(rows, [['In memory', '80% · 800'], ['Read from the SSD', '20% · 200']]);
+    await page.evaluate((c) => { window.__stub.specData = { expert_stream: c }; }, counters(1400, 1100, 6 * GiB));
+    await page.waitForFunction(() => /lately/.test(document.getElementById('dashExpertsFoot').textContent));
+    const foot = await page.textContent('#dashExpertsFoot');
+    assert.match(foot, /75% in memory lately/, `the hit rate between polls: ${foot}`);
+    assert.match(foot, /SSD reads [\d.,]+ (GiB|MiB)\/s/);
+    assert.match(foot, /25% of forward time waiting on the SSD/);
+    assert.match(foot, /cache 12\.00 GiB/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    // L-98: the 15s pollServer refresh must pass lastData.experts to renderCards so the card never flickers to "Not reported".
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { expert_stream: counters(1000, 800, 4 * GiB) } }, true);
+    await adv(page, 2500, 500);
+    await page.waitForSelector('#dashExperts .hb');
+    await page.evaluate(() => {
+      window.__expertSawNotReported = false;
+      const el = document.getElementById('dashExperts');
+      const obs = new MutationObserver(() => {
+        if (/Not reported/.test(el.textContent)) window.__expertSawNotReported = true;
+      });
+      obs.observe(el, { childList: true, subtree: true, characterData: true });
+    });
+    const propsBefore = await page.evaluate(() => window.__stub.calls.filter((c) => c.path === '/props').length);
+    await adv(page, 16000, 1000);
+    const propsAfter = await page.evaluate(() => window.__stub.calls.filter((c) => c.path === '/props').length);
+    assert.ok(propsAfter > propsBefore, `pollServer ran after 15s (${propsBefore} -> ${propsAfter})`);
+    assert.equal(await page.evaluate(() => window.__expertSawNotReported), false, 'expert streaming card must never flicker to "Not reported" on 15s pollServer refresh');
+    assert.match(await page.textContent('#dashExperts'), /In memory/, 'expert streaming bars stayed rendered');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    const off = { engines: 0, cache_bytes: 0, forwards: 0, forward_ns: 0, routes: 0, hits: 0, fill_bytes: 0, fill_ns: 0, ssd_read_bytes: 0 };
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { expert_stream: off } });
+    await page.waitForFunction(() => /streams its experts/.test(document.getElementById('dashExperts').textContent));
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced' });
+    await page.waitForFunction(() => /Not reported/.test(document.getElementById('dashExperts').textContent));
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+}
+
 async function dashboardV2(browser) {
   const shown = (page) => page.evaluate(() => [...document.querySelectorAll('#dashCharts .chart:not([hidden])')].map((c) => c.dataset.chart));
   const live = (page) => page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
   {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced' });
     await live(page);
-    assert.deepEqual(await page.$$eval('#dashCharts .chart', (c) => c.map((x) => x.dataset.chart)), MERGED_IDS, 'fourteen cards, two per row in this order');
+    assert.deepEqual(await page.$$eval('#dashCharts .chart', (c) => c.map((x) => x.dataset.chart)), MERGED_IDS, 'fifteen cards, two per row in this order');
     assert.deepEqual(await shown(page), MERGED_IDS.filter((id) => id !== 'specrows'), 'Advanced shows all but the DSpark-only card until a choice is made');
     const wrapped = await page.$$eval('section.adv.tiles .tile .k', (ks) => ks.filter((k) => k.offsetHeight > 1.5 * parseFloat(getComputedStyle(k).lineHeight)).map((k) => k.textContent));
     assert.deepEqual(wrapped, [], 'every eight-tile label fits on one line (the short form where the full one wraps)');
@@ -948,9 +1019,9 @@ async function dashboardV2(browser) {
     const hidden = ['ttft', 'e2e', 'latency', 'memsplit', 'memory', 'otok', 'specrows', 'cachewrites'];
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', storage: { 'sushi-dash:charts': JSON.stringify({ order: old, hidden }) } });
     await live(page);
-    assert.deepEqual(await shown(page), ['prefill', 'decode', 'requests', 'gpu', 'specaccept', 'cachereuse', 'cachetiers', 'outcomes', 'length', 'serial'], 'merged cards take the first place of any part; one hides only when every part was hidden');
+    assert.deepEqual(await shown(page), ['prefill', 'decode', 'requests', 'gpu', 'specaccept', 'cachereuse', 'cachetiers', 'outcomes', 'length', 'serial', 'experts'], 'merged cards take the first place of any part; one hides only when every part was hidden');
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('sushi-dash:charts')));
-    assert.deepEqual([...saved.order].sort(), [...MERGED_IDS].sort(), 'the stored order is rewritten with the merged ids only');
+    assert.deepEqual([...saved.order].sort(), MERGED_IDS.filter((id) => id !== 'experts').sort(), 'the stored order is rewritten with the merged ids only (a card added since is shown, not stored)');
     assert.deepEqual([...saved.hidden].sort(), ['cachewrites', 'latency', 'memory', 'specrows'], 'and so is the hidden list');
     const blanks = await page.$$eval('#dashCharts .chart:not([hidden])', (cards) => cards.filter((c) => !c.querySelector('h2 [data-tip]')?.textContent || c.getBoundingClientRect().height < 150).map((c) => c.dataset.chart));
     assert.deepEqual(blanks, [], 'no migrated card is blank');
@@ -1060,6 +1131,66 @@ async function dashboardV2(browser) {
   }
 }
 
+// Each prefilling row draws its own read when the server reports one, and the global percentage only where it has none.
+async function prefillRows(browser) {
+  const gauges = { requests_running: 2, requests_prefilling: 2, prefill_tokens_live: 25, prefill_tokens_expected: 100, gpu_utilization_pct: 55, memory_mb: 4096 };
+  {
+    const sessions = [
+      { request_id: 21, model: 'org/m', phase: 'prefill', context_length: 8192, prefill: { total: 12000, cache: 0, processed: 3000, time_ms: 3000 } },
+      { request_id: 22, model: 'org/m', phase: 'prefill', context_length: 8192, prefill: { total: 4000, cache: 1000, processed: 2000, time_ms: 2000 } },
+      { request_id: 23, model: 'org/m', phase: 'prefill', context_length: 8192, prefill: { total: 31000, cache: 0, processed: 1000, time_ms: 10000 } },
+      { request_id: 24, model: 'org/m', phase: 'prefill', context_length: 8192, prefill: { total: 400000, cache: 0, processed: 1000, time_ms: 10000 } },
+      { request_id: 25, model: 'org/m', phase: 'prefill', context_length: 8192, prefill: { total: 5000, cache: 0, processed: 5000, time_ms: 2500 } },
+    ];
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', sessions, specData: { gauges } }, true);
+    await adv(page, 1000);
+    await page.waitForFunction(() => document.querySelectorAll('#dashSessions tr').length === 5);
+    const readRows = () => page.$$eval('#dashSessions tr', (trs) => trs.map((tr) => {
+      const cell = tr.children[2], fill = cell.querySelector('.pbar-fill');
+      return {
+        chip: cell.querySelector('.phase')?.textContent ?? '',
+        fill: fill ? parseFloat(fill.style.width) : null,
+        left: cell.querySelector('.pbar-left')?.textContent ?? '',
+        global: !!cell.querySelector('.d-left'),
+      };
+    }));
+    const rows = await readRows();
+    assert.deepEqual(rows.map((r) => r.chip), Array(5).fill('Reading prompt'), 'every row is reading');
+    // The measured percentage of the work, then the estimate: seconds under a minute, minutes and seconds under an
+    // hour, past an hour as > 1 h, and none once read.
+    assert.deepEqual(rows.map((r) => r.left), ['25% (est. 9 s)', '33% (est. 4 s)', '3% (est. 5:00)', '0% (est. > 1 h)', '100%'], 'each row gives its own percentage and time left');
+    assert.ok(Math.abs(rows[0].fill - 25) < 0.2, `the first bar fills to what it read (${rows[0].fill})`);
+    assert.ok(Math.abs(rows[1].fill - 100 / 3) < 0.2, `the second fills by its own work, not counting its cache (${rows[1].fill})`);
+    assert.deepEqual(rows.map((r) => r.global), Array(5).fill(false), 'a row with its own numbers shows no global percentage');
+    // Polled again with the same report two seconds on, a bar moves on at its own rate (a token a ms for the first),
+    // never past where the next report can land: one step (its 3,000 tokens read so far) further.
+    await adv(page, 2000);
+    const later = await readRows();
+    assert.ok(Math.abs(later[0].fill - 41.7) < 0.2, `the first bar moved on two seconds at its rate (${later[0].fill})`);
+    assert.equal(later[0].left, '25% (est. 7 s)', 'its estimate counts down with it, its percentage stays the report\'s');
+    await adv(page, 60_000);
+    const held = await readRows();
+    assert.ok(Math.abs(held[0].fill - 50) < 0.2, `it stops one step on, where the next report lands (${held[0].fill})`);
+    // The chip keeps its fly-over help.
+    await page.hover('#dashSessions [data-phase="prefill"]');
+    await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block');
+    assert.match(await page.textContent('#dashTip'), /Technical name:\s*prefill/);
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    // A row without the server's own numbers keeps today's display: the global percentage when it is the only read.
+    const sessions = [{ request_id: 31, model: 'org/m', phase: 'prefill', context_length: 8192 }];
+    const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', sessions, specData: { gauges: { ...gauges, requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 50 } } });
+    await page.waitForFunction(() => document.querySelector('#dashSessions tr')?.children[2]?.textContent.includes('%'));
+    const cell = await page.$eval('#dashSessions tr', (tr) => ({ text: tr.children[2].textContent, bars: tr.children[2].querySelectorAll('.pbar').length }));
+    assert.match(cell.text, /50\s*%/, 'the global percentage is today\'s display');
+    assert.equal(cell.bars, 0, 'and there is no bar to draw it with');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+}
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI dashboard: skipped (Playwright is not installed)'); return; }
@@ -1070,7 +1201,9 @@ async function main() {
   }
   try {
     await dashboardV2(browser);
+    await expertCard(browser);
     await dashboardBugs(browser);
+    await prefillRows(browser);
     await chartPicker(browser);
     await chartExtras(browser);
     await chartAudit(browser);
@@ -1638,6 +1771,150 @@ async function main() {
       await page.goto(`${ORIGIN}/dashboard`);
       const seen = await page.evaluate(() => { const probe = document.createElement('i'); probe.style.color = 'var(--c1)'; document.getElementById('dashPanel').append(probe); return { bg: getComputedStyle(document.body).backgroundColor, chart: getComputedStyle(probe).color, meta: document.querySelector('meta[name=theme-color]').content }; });
       assert.deepEqual(seen, { bg, chart, meta: bg }, `${theme} theme under a ${scheme} system`);
+      await context.close();
+    }
+
+    {
+      // R3W-04: absent total_bytes with available_bytes=0, memory_mb=0 must not produce NaN canvas coords or NaN% width.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        window.__nanCanvasCalls = [];
+        const origMoveTo = CanvasRenderingContext2D.prototype.moveTo;
+        CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+          if (this.canvas.id === 'dashCMem' && (Number.isNaN(x) || Number.isNaN(y))) window.__nanCanvasCalls.push({ x, y });
+          return origMoveTo.call(this, x, y);
+        };
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props')) return Promise.resolve(new Response(JSON.stringify({ memory: { available_bytes: 0, peak_bytes: 0 }, settings: { version: '1.9.0' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/metrics.json')) return Promise.resolve(new Response(JSON.stringify({
+            history: { started_ms: now - 5000, samples: [[now, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] },
+            gauges: { memory_mb: 0, mlx_active_bytes: 0, mlx_cache_bytes: 0, requests_running: 0, requests_waiting: 0 },
+            counters: {}, histograms: {}, requests: [], sessions: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(250);
+      const state = await page.evaluate(() => ({
+        memBarWidth: document.getElementById('dashCmMemBar').style.width,
+        nanCalls: window.__nanCanvasCalls.length,
+      }));
+      assert.equal(state.nanCalls, 0, `R3W-04: dashCMem received NaN moveTo calls (${state.nanCalls})`);
+      assert.equal(state.memBarWidth, '0%', `R3W-04: expected 0% bar width, got ${JSON.stringify(state.memBarWidth)}`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    {
+      // R3W-05: stale in-flight /props?model=model-A response dropped after model-A is unloaded.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        window.__models = [{ id: 'model-A', state: 'ready', context_length: 8192 }];
+        window.__resolvers = [];
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: window.__models }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props?model=model-A')) {
+            return new Promise((resolve) => {
+              window.__resolvers.push(() => resolve(new Response(JSON.stringify({
+                memory: { available_bytes: 10 * 1024 ** 3, total_bytes: 64 * 1024 ** 3 },
+                settings: { prefix_cache: { disk_bytes: 20 * 1024 ** 3, disk_used_bytes: 4 * 1024 ** 3, disk_entries: 9 } },
+              }), { status: 200, headers: { 'content-type': 'application/json' } })));
+            });
+          }
+          if (url === '/props') {
+            return Promise.resolve(new Response(JSON.stringify({
+              memory: { available_bytes: 50 * 1024 ** 3, total_bytes: 64 * 1024 ** 3 },
+              settings: { version: '1.9.0' },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (url.startsWith('/metrics.json')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              history: { started_ms: now - 5000, samples: [[now, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0]] },
+              gauges: { memory_mb: 1024, requests_running: 0, requests_waiting: 0 },
+              counters: {}, histograms: {}, requests: [], sessions: [],
+              prefix_cache_writes: { written_bytes: { kv: 8 * 1024 ** 3 }, failed_bytes: 0 },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => window.__resolvers.length >= 2);
+      await page.click('#dashPause');
+      await page.evaluate(async () => {
+        window.__models = [{ id: 'model-A', state: 'unloaded', context_length: 8192 }];
+        await modelStore.refresh();
+        for (const r of window.__resolvers) r();
+      });
+      await page.waitForTimeout(80);
+      const stale = await page.evaluate(() => ({
+        memSub: document.getElementById('dashCmMemS').textContent,
+        ssdText: document.getElementById('dashCmSsd').textContent,
+      }));
+      assert.notEqual(stale.memSub, '10.00 GiB available', `R3W-05: stale /props?model=model-A overwrote serverInfo: ${JSON.stringify(stale)}`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    {
+      // R3W-08b & R3W-08c: reordered history.fields computes decode rate accurately, and prefill pbar-fill clamps >= 0%.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        localStorage.setItem('sushi-ui-mode', 'advanced');
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) return Promise.resolve(new Response(JSON.stringify({ data: [{ id: 'm', state: 'ready' }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/props')) return Promise.resolve(new Response(JSON.stringify({ settings: { version: '1.9.0' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          if (url.startsWith('/metrics.json')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              history: {
+                started_ms: now - 10000,
+                fields: ['running', 'waiting', 'prefilling', 'batched', 't_ms', 'gen_tokens', 'prefill_tokens', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache'],
+                samples: [
+                  [1, 0, 0, 1, now - 2000, 100, 500, 50, 1024, 0, 0],
+                  [1, 0, 0, 1, now, 300, 500, 50, 1024, 0, 0],
+                ],
+              },
+              gauges: { requests_running: 1, requests_waiting: 0, memory_mb: 1024 },
+              counters: {}, histograms: {}, requests: [],
+              sessions: [{
+                request_id: 'r1', model: 'm', phase: 'prefill', context_length: 8192, context_tokens: 1000,
+                cached_tokens: 800, generated_tokens: 0, elapsed_seconds: 1, state_bytes: 0,
+                prefill: { total: 1000, cache: 800, processed: 0, time_ms: 100 },
+              }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(250);
+      const out = await page.evaluate(() => ({
+        decText: document.getElementById('dashCmDec').textContent,
+        pbarWidth: document.querySelector('#dashSessions .pbar-fill')?.style.width || '',
+      }));
+      assert.match(out.decText, /^100\.0\s*tok\/s$/, `R3W-08b: expected 100.0 tok/s, got ${JSON.stringify(out.decText)}`);
+      assert.equal(out.pbarWidth, '0%', `R3W-08c: expected clamped 0% pbar-fill, got ${JSON.stringify(out.pbarWidth)}`);
+      assert.deepEqual(errors, []);
       await context.close();
     }
     console.log('Web UI dashboard: passed');

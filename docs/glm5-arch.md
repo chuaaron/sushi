@@ -10,6 +10,11 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-memory-admission](
 
 ## Scope
 
+> [!NOTE]
+> **Runtime backend (`legacy MLX`):** `glm5_next` currently executes on the **legacy MLX** backend (`src/glm5/arch.zig`
+> declares no `cooler` hook, so `cooler_side.sideOf` resolves to `.mlx_no_engine`); this path is slated to be cut off or
+> migrated for Sushi 2.0.
+
 - Concurrent requests batch as plain rows, up to four ([concurrency](#concurrency)). MTP is off: the checkpoint's MTP
   layer is not integrated.
 - Prefix reuse, RAM, SSD and SSD-only: KDA checkpoints on the prefill chunk grid and at the prompt end, MLA rows below them, the
@@ -68,7 +73,7 @@ private converter repo.
   expansion beyond it (billed for the widest pending layer: 576 MiB at two pending layers).
 - The BF16 source checkpoint is the KLD teacher, run with SSD-streamed experts
   ([engine-expert-streaming](engine-expert-streaming.md)).
-- `--ssd-budget-gb` streams any pack's EXL3 experts, or the BF16 source's, through the same engine
+- `--ssd-budget-gb` (deprecated and removed in Sushi 2.0 in favor of `--memory-budget-gb`) streams any pack's EXL3 experts, or the BF16 source's, through the same engine
   for `serve`, `run` and `kld compare`: DFlash2 off, image and video only with `--vision`, output identical to the
   resident load.
 - The FP8 release (E4M3FN block-128 trunk and experts) streams its experts as stored and runs its trunk on `fp8_block`
@@ -128,15 +133,14 @@ target layers 5, 14, 24, 33 and 42, before the final norm.
   are unchanged.
 - **Decisions**: greedy follows the target argmax; sampled requests draw only the visited target path with the
   request's sampling parameters, advancing the RNG exactly as serial decoding does (budgets and EOS included). Both
-  verify through the same batched rows, whose logits equal per-row serial projections bit for bit.
-  Logit biases (`logit_bias`, the `tool_choice: "none"` call-opener ban, `logit_bias_file`) and the think penalty
-  shift each tree row at the span state its own ancestry reaches, before the reserved-id mask, as serial sampling does
-  (`Generator.glmPenalty`); greedy output stays byte-identical to `--no-drafter`. Constrained, forced-tool-call,
-  repeat/presence-penalized, logprobs or explicitly budgeted-thinking requests decode serially.
+  verify through the same batched rows, whose logits equal per-row serial projections bit for bit; greedy output stays
+  byte-identical to `--no-drafter`. Constrained, forced-tool-call,
+  repeat/presence-penalized or explicitly budgeted-thinking requests decode serially.
 - **A round's tree is cut to `min(output budget, positions left)` rows deep** (`proposeRoundAdaptive`): the verifier refuses an
   ancestry past the context, so a two-token tail never carries a three-row chain.
 - **Bills**: assistant weights at load; per request the sliding window ×4, captures per prefill row, three recurrent
-  checkpoints, the 256 MiB verification-scratch cap and 64 MiB. The MLA reservation is input + max_tokens + 3 rows:
+  checkpoints, the 256 MiB verification-scratch cap and 64 MiB. The MLA reservation is input + max_tokens + 3 rows
+  (`dflash_rows_past_end`, which the cache term `glmCacheRows` prices too):
   a request without max_tokens reserves its whole context window (946K rows: 11.3 GB BF16, 6.3 GB kv8).
   The reserve gate's budget sizes the cache from the request's own clamped rows, never from the generator's config
   copy (unpinned, it resolves a smaller auto context and under-budgets the reservation).
@@ -182,7 +186,9 @@ inside 1.46% drift) because verification per round grew 20.6%. The verify now ru
 
 - Load bill: text weights, the enabled tower, the selected assistant and warmup. Request bill: BF16 latent 11,264
   plus pooled-index 704 bytes per token (11,968); under kv8 the latent is 5,984 (11 × 512 codes + 8 BF16 scale/bias
-  pairs, 6,688 per token). Then capacity growth (256-row rounding, at the stored row width), the raw key/gate ring
+  pairs, 6,688 per token). Then capacity growth (256-row steps on which every latent part past a 16 KB page is whole
+  pages, `mlx_pages.pagedRows`: a kv8 or kv6 latent past 1,024 rows steps by 1,024, its 16-byte scale and bias rows
+  being 1,024 to a page; the bill takes those rows, at least 1,024-row steps, at the stored row width), the raw key/gate ring
   and FP32 KDA state (147,619,840 bytes), plus native kernel transients at two pending layers: A6 expansion 512 MiB,
   B1/B3 decode attention 128 MiB, KDA cluster 1.25 MiB per pending layer. The MLA-only terms are held by the one MLA
   layer a two-layer pending window can contain (`glmMlaLayersPending`): head-batched MLA copies 384 MiB, packed
@@ -192,7 +198,7 @@ inside 1.46% drift) because verification per round grew 20.6%. The verify now ru
   prefill also holds up to 9 KDA checkpoints (141 MiB each) and one assistant window, fewer where they do not fit;
   under SSD-only storage the prefill writes each checkpoint through and frees its RAM copy, so it holds 2
   ([prefix cache](glm5-prefix-cache.md#glm)).
-- Advertised context: billed at the widest rung up to 2048 that advertises as much as 512 (`glmPrefillChunk`), with
+- Advertised context: billed at the widest rung up to 2048 that advertises as much as 512 (`contextNeutralChunk`), with
   the engine's 93% margin: GLM's admission bills each request exactly and refuses past it. Sushi-2.5bpw +
   vision + A4 at its measured 104.35 GB active advertises 1,048,576 at a 2048 bill (1,144,691 tokens by the bill).
   The prefix cache reserves nothing here: admission evicts its RAM tier and bills a request's checkpoints, keeping

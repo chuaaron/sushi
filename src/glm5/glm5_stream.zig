@@ -3,16 +3,18 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const expert_plan = @import("../expert_plan.zig");
 const stream = @import("../expert_stream.zig");
 const imatrix_capture = @import("../imatrix.zig");
 const exl3 = @import("sushi_exl3");
 const fp8_block = @import("../fp8_block.zig");
-const Ops = @import("glm5_model.zig").Ops;
+const glm5_model = @import("glm5_model.zig");
+const Ops = glm5_model.Ops;
 const Arr = mlx.mlx_array;
 
 pub const Budget = struct { total: u64, trunk: u64, reserve: u64, cache: u64, fixed: u64, carried: u64 = 0 };
-fn bytesPerExpert(g: stream.Geometry) !u64 {
-    return stream.expertBytes(try std.math.mul(u32, 2, g.intermediate), g.hidden, g.intermediate);
+fn bytesPerExpert(g: expert_plan.Geometry) !u64 {
+    return expert_plan.expertBytes(try std.math.mul(u32, 2, g.intermediate), g.hidden, g.intermediate);
 }
 
 /// Retained lazy trunk metadata must fit this bound before tensor evaluation.
@@ -24,14 +26,14 @@ pub fn trunkLimit(cfg: *const model.ModelConfig, total: u64, reserve: u64) !u64 
     return total - base.fixed - minimum_cache;
 }
 
-pub fn plan(total: u64, trunk: u64, reserve: u64, geometry: stream.Geometry, expert_bytes: u64) !Budget {
+pub fn plan(total: u64, trunk: u64, reserve: u64, geometry: expert_plan.Geometry, expert_bytes: u64) !Budget {
     if (geometry.layers <= geometry.first_moe_layer or geometry.experts == 0 or expert_bytes == 0 or reserve == 0) return error.InvalidGlmStreamBudget;
     const layers: u64 = geometry.layers - geometry.first_moe_layer;
     const workspace = std.math.mul(u64, geometry.experts, expert_bytes) catch return error.InvalidGlmStreamBudget;
     // Covers page rounding, imported-array metadata and prepared trunk copies.
     const overhead = 64 * 1024 * 1024;
     var fixed = std.math.add(u64, trunk, reserve) catch return error.InvalidGlmStreamBudget;
-    for ([_]u64{ workspace, stream.BOUNCE_BYTES, overhead }) |n| fixed = std.math.add(u64, fixed, n) catch return error.InvalidGlmStreamBudget;
+    for ([_]u64{ workspace, expert_plan.BOUNCE_BYTES, overhead }) |n| fixed = std.math.add(u64, fixed, n) catch return error.InvalidGlmStreamBudget;
     if (fixed >= total) return error.SsdBudgetBelowResident;
     const per_slot = std.math.mul(u64, layers, expert_bytes) catch return error.InvalidGlmStreamBudget;
     const slots = @min((total - fixed) / per_slot, geometry.experts);
@@ -41,10 +43,10 @@ pub fn plan(total: u64, trunk: u64, reserve: u64, geometry: stream.Geometry, exp
 
 test "GLM stream CPU budget refuses underfunding and includes every resident slab" {
     const t = std.testing;
-    const g = stream.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
+    const g = expert_plan.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
     const b = try plan(1024 * 1024 * 1024, 100, 200, g, 3072);
     try t.expectEqual(@as(u64, 4 * 3072), b.cache);
-    try t.expect(b.fixed >= 100 + 200 + stream.BOUNCE_BYTES + 4 * 3072);
+    try t.expect(b.fixed >= 100 + 200 + expert_plan.BOUNCE_BYTES + 4 * 3072);
     try t.expect(b.fixed + b.cache <= b.total);
     try t.expectError(error.SsdBudgetBelowResident, plan(100, 100, 200, g, 3072));
     try t.expectError(error.InvalidGlmStreamBudget, plan(std.math.maxInt(u64), std.math.maxInt(u64), 1, g, 3072));
@@ -55,7 +57,7 @@ test "GLM stream CPU trunk bound admits one slot before trunk materialization" {
     const total = 1024 * 1024 * 1024;
     const reserve = 128 * 1024 * 1024;
     const max_trunk = try trunkLimit(&cfg, total, reserve);
-    const g = stream.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
+    const g = expert_plan.Geometry{ .layers = 4, .first_moe_layer = 3, .experts = 4, .hidden = 32, .intermediate = 16 };
     const b = try plan(total, max_trunk, reserve, g, 3072);
     try std.testing.expectEqual(@as(u64, 3072), b.cache);
     try std.testing.expectEqual(total, b.fixed + b.cache);
@@ -92,7 +94,7 @@ pub fn armsReserve(cfg: *const model.ModelConfig, chunk: usize) !u64 {
     const layers = cfg.num_hidden_layers;
     const mla_layers = layers / cfg.full_attention_interval;
     const resident = if (cluster.enabled()) (layers - mla_layers) * cluster.weight_bytes else 0;
-    const scratch = (try @import("glm5_a6_dense_once.zig").transientBudget(chunk, 1)) +
+    const scratch = (try @import("glm5_bill.zig").glm5AffinePrefillTransientBytes(cfg, chunk, 1)) +
         (try @import("glm5_mla_prefill_batch.zig").transientBudget(chunk, 1)) +
         (try @import("glm5_attention_nax_packed.zig").transientBudget(chunk, 1)) +
         (try attention.packedCadenceTransientBudget(chunk, 1)) +
@@ -130,20 +132,17 @@ pub fn layerMajorWindows(cfg: *const model.ModelConfig, total: u64, trunk: u64, 
 
 test "GLM teacher reserve bills the NAX arms it takes and nothing under the reference arms" {
     const base = @import("glm5_model.zig");
-    const nax_gate = @import("../nax_gate.zig");
-    const gate = nax_gate.vqmm_nax_probe_override;
-    defer {
-        nax_gate.vqmm_nax_probe_override = gate;
-        base.leaveTeacher();
-    }
+    defer base.leaveTeacher();
     const cfg = model.ModelConfig{ .model_type = "glm5_next", .num_hidden_layers = 45, .full_attention_interval = 4 };
-    nax_gate.vqmm_nax_probe_override = true;
+    var matrix = @import("sushi_exl3").device.forceMatrix(true);
+    defer matrix.end();
     base.enterTeacher();
     const on = try armsReserve(&cfg, 512);
     // 34 KDA layers keep a prepared 320x4096 BF16 cluster bank; the 512-row MLA head batches and B1 decode scratch are live.
     try std.testing.expect(on >= 34 * 320 * 4096 * 2 + 512 * 196608 + (32 << 20));
     try std.testing.expectEqual(on, try armsReserve(&cfg, 512));
-    nax_gate.vqmm_nax_probe_override = false;
+    matrix.end();
+    matrix = @import("sushi_exl3").device.forceMatrix(false);
     base.enterTeacher();
     try std.testing.expectEqual(@as(u64, 0), try armsReserve(&cfg, 512));
 }
@@ -180,7 +179,7 @@ test "GLM layer-major CPU budget bills every batch window's HC residual and refu
     try t.expectEqual(@as(u64, 501 * 4 * 4096 * 2), one.carried);
     try t.expectEqual(128 * one.carried, many.carried);
     try t.expectEqual(@as(u64, 42) * expert, many.cache);
-    try t.expect(many.fixed >= trunk + reserve + many.carried + 288 * expert + @import("../expert_stream.zig").BOUNCE_BYTES);
+    try t.expect(many.fixed >= trunk + reserve + many.carried + 288 * expert + expert_plan.BOUNCE_BYTES);
     try t.expect(many.fixed + many.cache <= many.total);
     try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 40 * GiB, trunk, reserve, 501, 501, 1));
     try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, 10_000));
@@ -297,6 +296,91 @@ fn exl3Bank(raw: *const [stream.quant.component_count]Arr) exl3.Bank {
     return .{ .gate = proj(raw, .gate_w, .gate_s, .gate_b), .up = proj(raw, .up_w, .up_s, .up_b), .down = proj(raw, .down_w, .down_s, .down_b) };
 }
 
+fn fp8RoutedInt8(
+    ops: *Ops,
+    a: std.mem.Allocator,
+    x: Arr,
+    bank: *const [stream.quant.component_count]Arr,
+    pick: Arr,
+    contiguous: bool,
+    n: c_int,
+    dense: []const u32,
+    ids_shape: []const c_int,
+    scores: Arr,
+    limit: f32,
+) !?Arr {
+    const C = stream.quant.Component;
+    const fp8_int8 = @import("../fp8_int8_nax.zig");
+    const xs = mlx.getShape(x);
+    const bs_b = xs[0];
+    const bs_s = xs[1];
+    const hidden = xs[2];
+    const topk: usize = @intCast(ids_shape[2]);
+    const total: usize = dense.len;
+
+    const gate_full = bank[@backingInt(C.gate_w)];
+    const inter = mlx.getShape(gate_full)[1];
+    if (@mod(inter, 128) != 0) return null;
+
+    var parts: [6]Arr = undefined;
+    for ([_]C{ .gate_w, .gate_s, .up_w, .up_s, .down_w, .down_s }, &parts) |c, *part| {
+        const all = bank[@backingInt(c)];
+        part.* = if (contiguous) try ops.slice(all, 0, 0, n) else try ops.take(all, pick, 0);
+    }
+
+    const order = try a.alloc(u32, total);
+    defer a.free(order);
+    for (order, 0..) |*v, i| v.* = @intCast(i);
+    const Ctx = struct { d: []const u32 };
+    std.mem.sort(u32, order, Ctx{ .d = dense }, struct {
+        fn lt(ctx: Ctx, lhs: u32, rhs: u32) bool {
+            const dl = ctx.d[lhs];
+            const dr = ctx.d[rhs];
+            return if (dl != dr) dl < dr else lhs < rhs;
+        }
+    }.lt);
+
+    const lhs_tok = try a.alloc(u32, total);
+    defer a.free(lhs_tok);
+    const sorted_exp = try a.alloc(u32, total);
+    defer a.free(sorted_exp);
+    const inv_order = try a.alloc(u32, total);
+    defer a.free(inv_order);
+    for (order, 0..) |pos, i| {
+        lhs_tok[i] = @intCast(pos / topk);
+        sorted_exp[i] = dense[pos];
+        inv_order[pos] = @intCast(i);
+    }
+
+    const total_i: c_int = @intCast(total);
+    const lhs_arr = try ops.own(mlx.mlx_array_new_data(lhs_tok.ptr, &.{total_i}, 1, .uint32));
+    const sorted_arr = try ops.own(mlx.mlx_array_new_data(sorted_exp.ptr, &.{total_i}, 1, .uint32));
+    const inv_arr = try ops.own(mlx.mlx_array_new_data(inv_order.ptr, &.{total_i}, 1, .uint32));
+
+    const x_flat = try ops.reshape(x, &.{ bs_b * bs_s, hidden });
+    const x_rep = try ops.reshape(try ops.take(x_flat, lhs_arr, 0), &.{ total_i, 1, hidden });
+
+    const offsets = try fp8_int8.gatherOffsets(ops.s, sorted_arr, total_i, n);
+    defer _ = mlx.mlx_array_free(offsets);
+    const qa_act = blk: {
+        const qa_x = (try fp8_int8.quantizeRowsGs(ops.s, x_rep, true, 128)) orelse return null;
+        defer qa_x.deinit();
+        const g_raw = (try fp8_int8.blockGatherPreQuant(ops.s, qa_x, offsets, parts[0], parts[1])) orelse return null;
+        defer _ = mlx.mlx_array_free(g_raw);
+        const u_raw = (try fp8_int8.blockGatherPreQuant(ops.s, qa_x, offsets, parts[2], parts[3])) orelse return null;
+        defer _ = mlx.mlx_array_free(u_raw);
+        const clamp_opt: ?f32 = if (limit > 0 and std.math.isFinite(limit)) limit else null;
+        break :blk (try fp8_int8.quantizeSwigluRowsGs(ops.s, g_raw, u_raw, true, 128, clamp_opt)) orelse return null;
+    };
+    defer qa_act.deinit();
+
+    const y_sorted = try ops.own((try fp8_int8.blockGatherPreQuant(ops.s, qa_act, offsets, parts[4], parts[5])) orelse return null);
+    const y_unsorted = try ops.take(try ops.reshape(y_sorted, &.{ total_i, hidden }), inv_arr, 0);
+    const y4 = try ops.reshape(y_unsorted, &.{ bs_b, bs_s, @intCast(topk), hidden });
+    const weights = try ops.reshape(scores, &.{ bs_b, bs_s, @intCast(topk), 1 });
+    return try ops.cast(try ops.reduce(try ops.binary(.mul, y4, weights), -2, false, false), .bfloat16);
+}
+
 /// FP8 experts by the bf16-dequant route: the routed slots' `[out, in]` e4m3 weights become
 /// bf16(code * block scale) (`fp8_block.dequantize`), then the BF16 routed composite. `slots`
 /// index `bank`'s leading axis; only the distinct routed slots are dequantized.
@@ -321,6 +405,13 @@ pub fn fp8Routed(ops: *Ops, a: std.mem.Allocator, x: Arr, bank: *const [stream.q
     // A union slab holds exactly its routed experts in slots 0..n-1: no gather copy.
     const contiguous = used[used.len - 1] == used.len - 1;
     const pick = try ops.own(mlx.mlx_array_new_data(used.ptr, &.{n}, 1, .uint32));
+    const xs = mlx.getShape(x);
+    if (!fp8_block.reference_route and !glm5_model.reference_numerics and !glm5_model.teacher and
+        mlx.streamIsGpu(ops.s) and xs.len == 3 and ids_shape.len == 3 and
+        @import("../fp8_int8_nax.zig").takesBlockGather(slots.len, used.len, true) and @mod(xs[2], 64) == 0)
+    {
+        if (try fp8RoutedInt8(ops, a, x, bank, pick, contiguous, n, dense, ids_shape, scores, limit)) |y| return y;
+    }
     var views: [3]Arr = undefined;
     for ([_][2]C{ .{ .gate_w, .gate_s }, .{ .up_w, .up_s }, .{ .down_w, .down_s } }, &views) |pair, *view| {
         var parts: [2]Arr = undefined;
@@ -385,7 +476,7 @@ test "GLM stream GPU BF16 routed output matches resident through eviction union 
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path);
     const cpu = mlx.gpuStream();
-    const geometry = stream.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
+    const geometry = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
     var engine = try stream.Engine.initWithOptions(t.allocator, path[0..n], geometry, 2 * 3072, cpu, .{ .layout = .bf16_individual, .bounce_size = 4096, .io_workers = 1 });
     defer engine.deinit();
     var store = Stream{ .engine = &engine, .max_tokens = 16, .max_chunk = 3 };
@@ -449,7 +540,7 @@ test "GLM stream imatrix tap keys the MLP input and the SwiGLU activation on the
     try fixture.write(t.allocator, tmp.dir, .none);
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path);
-    const geometry = stream.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
+    const geometry = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 32, .intermediate = 16, .first_moe_layer = 3 };
     var engine = try stream.Engine.initWithOptions(t.allocator, path[0..n], geometry, 2 * 3072, s, .{ .layout = .bf16_individual, .bounce_size = 4096, .io_workers = 1 });
     defer engine.deinit();
     const col = try imatrix_capture.Collector.init(t.allocator, s, "/dev/null", 4, 4, @import("glm5_kld_capture.zig").imatrix_naming);
@@ -527,8 +618,8 @@ test "GLM stream GPU FP8 routed output matches the resident FP8 bank through evi
     try @import("glm_stream_fixture.zig").writeStorage(t.allocator, tmp.dir, .none, 128, 128, .fp8);
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &path);
-    const geometry = stream.Geometry{ .layers = 4, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 3 };
-    const per_expert = try stream.expertBytesFor(t.allocator, path[0..n], geometry, .fp8_individual);
+    const geometry = expert_plan.Geometry{ .layers = 4, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 3 };
+    const per_expert = try expert_plan.expertBytesFor(t.allocator, path[0..n], geometry, .fp8_individual);
     var engine = try stream.Engine.initWithOptions(t.allocator, path[0..n], geometry, 2 * per_expert, s, .{ .layout = .fp8_individual, .bounce_size = 1 << 20, .io_workers = 1 });
     defer engine.deinit();
     var store = Stream{ .engine = &engine, .max_tokens = 16, .max_chunk = 3 };
@@ -598,6 +689,126 @@ test "GLM FP8 expert dequant is bf16 of the e4m3 code times its block scale, aga
         const want: u16 = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
         try t.expectEqual(want, got[(e * 256 + r) * 256 + col]);
     };
+}
+
+test "GLM stream GPU FP8 routed INT8 NAX path matches bf16-dequant routed at >= 64 rows" {
+    try mlx.requireGpu();
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    if (!@import("../nax_gate.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+
+    const a = t.allocator;
+    const rows: c_int = 72;
+    const topk: c_int = 2; // 144 slots across 4 experts (avg=36 >= 16)
+    const experts: usize = 4;
+    const hidden: c_int = 128;
+    const inter: c_int = 128;
+
+    var prng = std.Random.DefaultPrng.init(0x9157);
+    const rnd = prng.random();
+
+    const gw = try a.alloc(u8, experts * @as(usize, @intCast(inter)) * @as(usize, @intCast(hidden)));
+    defer a.free(gw);
+    const uw = try a.alloc(u8, experts * @as(usize, @intCast(inter)) * @as(usize, @intCast(hidden)));
+    defer a.free(uw);
+    const dw = try a.alloc(u8, experts * @as(usize, @intCast(hidden)) * @as(usize, @intCast(inter)));
+    defer a.free(dw);
+    for ([_][]u8{ gw, uw, dw }) |buf| for (buf) |*c| {
+        c.* = rnd.int(u8) & 0xbf;
+        if (c.* & 0x7f == 0x7f) c.* ^= 1;
+    };
+    var gs: [experts]f32 = undefined;
+    var ds: [experts]f32 = undefined;
+    for (&gs) |*v| v.* = (0.5 + rnd.float(f32)) * 4.0e-4;
+    for (&ds) |*v| v.* = (0.5 + rnd.float(f32)) * 4.0e-4;
+
+    var bank: [stream.quant.component_count]Arr = @splat(.{ .ctx = null });
+    defer for (bank) |b| if (b.ctx != null) {
+        _ = mlx.mlx_array_free(b);
+    };
+    const C = stream.quant.Component;
+    bank[@backingInt(C.gate_w)] = mlx.mlx_array_new_data(gw.ptr, &.{ @intCast(experts), inter, hidden }, 3, .uint8);
+    bank[@backingInt(C.up_w)] = mlx.mlx_array_new_data(uw.ptr, &.{ @intCast(experts), inter, hidden }, 3, .uint8);
+    bank[@backingInt(C.down_w)] = mlx.mlx_array_new_data(dw.ptr, &.{ @intCast(experts), hidden, inter }, 3, .uint8);
+    bank[@backingInt(C.gate_s)] = mlx.mlx_array_new_data(&gs, &.{ @intCast(experts), 1, 1 }, 3, .float32);
+    bank[@backingInt(C.up_s)] = mlx.mlx_array_new_data(&gs, &.{ @intCast(experts), 1, 1 }, 3, .float32);
+    bank[@backingInt(C.down_s)] = mlx.mlx_array_new_data(&ds, &.{ @intCast(experts), 1, 1 }, 3, .float32);
+
+    const x_host = try a.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(hidden)));
+    defer a.free(x_host);
+    for (x_host) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) - 0.5) * 2.0)) >> 16);
+    const x = mlx.mlx_array_new_data(x_host.ptr, &.{ 1, rows, hidden }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+
+    const slots = try a.alloc(u32, @intCast(rows * topk));
+    defer a.free(slots);
+    const scores_host = try a.alloc(f32, @intCast(rows * topk));
+    defer a.free(scores_host);
+    for (0..@intCast(rows)) |r| {
+        slots[r * 2] = @intCast((r * 2) % experts);
+        slots[r * 2 + 1] = @intCast((r * 2 + 1) % experts);
+        scores_host[r * 2] = 0.6;
+        scores_host[r * 2 + 1] = 0.4;
+    }
+    const scores = mlx.mlx_array_new_data(scores_host.ptr, &.{ 1, rows, topk }, 3, .float32);
+    defer _ = mlx.mlx_array_free(scores);
+
+    var ops = Ops{ .s = s };
+    defer ops.deinit();
+
+    const prev_ref = fp8_block.reference_route;
+    const prev_ref_num = glm5_model.reference_numerics;
+    const prev_teacher = glm5_model.teacher;
+    defer {
+        fp8_block.reference_route = prev_ref;
+        glm5_model.reference_numerics = prev_ref_num;
+        glm5_model.teacher = prev_teacher;
+    }
+
+    fp8_block.reference_route = true;
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = false;
+    const ref = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+
+    // Reference-numerics and teacher modes must also bypass INT8 NAX routed MoE.
+    fp8_block.reference_route = false;
+    glm5_model.reference_numerics = true;
+    const before_ref_num = fp8_int8_nax.block_gather_engaged;
+    _ = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+    try t.expectEqual(before_ref_num, fp8_int8_nax.block_gather_engaged);
+
+    glm5_model.reference_numerics = false;
+    glm5_model.teacher = true;
+    const before_teacher = fp8_int8_nax.block_gather_engaged;
+    _ = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+    try t.expectEqual(before_teacher, fp8_int8_nax.block_gather_engaged);
+
+    glm5_model.teacher = false;
+    const before = fp8_int8_nax.block_gather_engaged;
+    const got = try fp8Routed(&ops, a, x, &bank, slots, &.{ 1, rows, topk }, scores, 10.0);
+    try t.expect(fp8_int8_nax.block_gather_engaged >= before + 3);
+
+    const total_elems: usize = @intCast(rows * hidden);
+    var ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_f);
+    var got_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got_f);
+    try mlx.check(mlx.mlx_astype(&ref_f, ref, .float32, s));
+    try mlx.check(mlx.mlx_astype(&got_f, got, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(ref_f));
+    try mlx.check(mlx.mlx_array_eval(got_f));
+    const rp = mlx.mlx_array_data_float32(ref_f).?;
+    const gp = mlx.mlx_array_data_float32(got_f).?;
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (0..total_elems) |i| {
+        const d: f64 = @as(f64, gp[i]) - @as(f64, rp[i]);
+        num += d * d;
+        den += @as(f64, rp[i]) * @as(f64, rp[i]);
+    }
+    try t.expect(@sqrt(num / den) < 2.0e-2);
 }
 
 test "GLM stream CPU only one request holds the admitted cache reserve" {

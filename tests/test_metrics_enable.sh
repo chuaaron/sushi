@@ -136,9 +136,9 @@ if boot; then
     check "and /metrics" "$(is "$(code "$BASE/metrics")" 200)"
     sleep 3
     check "/metrics.json carries the speculative and prefix cache tier counters, all zero on a server that served nothing" \
-        "$(curl -s "$BASE/metrics.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d["speculative"])=={"mtp","dflash","dspark"} and d["speculative"]["mtp"]["rounds"]==0 and d["prefix_cache_tiers"]["hits"]=={"hot":0,"ssd":0} and "hot_bytes" in d["prefix_cache_tiers"]' 2>/dev/null && echo 1 || echo 0)"
+        "$(curl -s "$BASE/metrics.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); spec=d["speculative"]; assert set(spec)=={"mtp","dflash","dspark","dfly2"} and all(set(m)=={"requests","rounds","drafted","accepted","plain_rounds"} for m in spec.values()) and all(m["rounds"]==0 and m["requests"]==0 for m in spec.values()) and d["prefix_cache_tiers"]["hits"]=={"hot":0,"ssd":0,"held":0} and "hot_bytes" in d["prefix_cache_tiers"]' 2>/dev/null && echo 1 || echo 0)"
     check "/metrics names them" \
-        "$(curl -s "$BASE/metrics" | grep -q 'sushi:spec_rounds_total{mode="dspark"} 0' && curl -s "$BASE/metrics" | grep -q 'sushi:prefix_cache_tier_hits_total{tier="ssd"} 0' && echo 1 || echo 0)"
+        "$(curl -s "$BASE/metrics" | grep -q 'sushi:spec_rounds_total{mode="dspark"} 0' && curl -s "$BASE/metrics" | grep -q 'sushi:prefix_cache_tier_hits_total{tier="ssd"} 0' && curl -s "$BASE/metrics" | grep -q 'sushi:prefix_cache_tier_hits_total{tier="held"} 0' && echo 1 || echo 0)"
     check "?since=0 carries the server's history ring with a sample" \
         "$(curl -s "$BASE/metrics.json?since=0" | python3 -c 'import json,sys; h=json.load(sys.stdin)["history"]; assert h["interval_ms"]==2000 and len(h["samples"])>=1 and len(h["samples"][0])==len(h["fields"])' 2>/dev/null && echo 1 || echo 0)"
     check "?since=<future> returns no samples" \
@@ -176,16 +176,14 @@ HOSTILE='org/q"b\c'
 mkdir -p "$STUB_DIR/$HOSTILE"
 echo '{"model_type":"qwen4_exp"}' > "$STUB_DIR/$HOSTILE/config.json"
 echo "stub" > "$STUB_DIR/$HOSTILE/transformer.safetensors"
-if MODEL_DIR="$STUB_DIR" boot --mtp-tokenv3 0.5 --mtp-greedy-tail; then
+if MODEL_DIR="$STUB_DIR" boot --ctx-size 4096; then
     check "/v1/models parses and names the folder exactly" \
         "$(curl -s "$BASE/v1/models" | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"][0]["id"]==sys.argv[1]' "$HOSTILE" 2>/dev/null && echo 1 || echo 0)"
     SETTINGS="$(curl -s "$BASE/v1/settings")"
     check "/v1/settings parses and names the folder exactly" \
         "$(echo "$SETTINGS" | python3 -c 'import json,sys; assert json.load(sys.stdin)["models"][0]["id"]==sys.argv[1]' "$HOSTILE" 2>/dev/null && echo 1 || echo 0)"
-    check "the acceptance lock reports --mtp-tokenv3 0.5 as typed" \
-        "$(echo "$SETTINGS" | python3 -c 'import json,sys; assert json.load(sys.stdin)["models"][0]["settings"]["mtp_acceptance"]["flag"]=="--mtp-tokenv3 0.5"' 2>/dev/null && echo 1 || echo 0)"
-    check "the greedy-tail lock reports --mtp-greedy-tail" \
-        "$(echo "$SETTINGS" | python3 -c 'import json,sys; assert json.load(sys.stdin)["models"][0]["settings"]["mtp_greedy_tail"]["flag"]=="--mtp-greedy-tail"' 2>/dev/null && echo 1 || echo 0)"
+    check "the ctx_size lock reports --ctx-size 4096 as typed" \
+        "$(echo "$SETTINGS" | python3 -c 'import json,sys; assert json.load(sys.stdin)["models"][0]["settings"]["ctx_size"]["flag"]=="4096"' 2>/dev/null && echo 1 || echo 0)"
     check "/v1/prefix-cache parses" \
         "$(curl -s "$BASE/v1/prefix-cache" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && echo 1 || echo 0)"
 else

@@ -9,9 +9,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related:
 [encoder](encoder.md), [engine-exl3-experts](engine-exl3-experts.md), [quality-kld](quality-kld.md),
 [qwen4-arch](qwen4-arch.md), [mimo2-arch](mimo2-arch.md).
 
-Readers in this repo: `src/expert_store.zig` and `src/exl3/pack.zig` (layout), `src/exl3/root.zig`
-(`expert_quant` parse), `src/exl3/codebook_tables.zig` (STQ tables), `src/exl3/expert_exl3.zig` (decode), `src/mimo2/mimo_source.zig` (`validateShardStamps`),
-`src/model.zig` (weight loading).
+Readers in this repo: `src/expert_store.zig`, `src/pack_index.zig` (`validateShardStamps`, `validateExl3Catalog`, `validateTileOrderCatalog`), `src/pack_stamp.zig` (pack revision), and `src/exl3/pack.zig` (layout), `src/exl3/root.zig`
+(`expert_quant` parse), `src/exl3/codebook_tables.zig` (STQ tables), `src/exl3/expert_exl3.zig` (decode), `src/mimo2/mimo_source.zig` (`validateShardStamps` delegation), `src/dsv41/dsv41_source.zig`, `src/qwen4/qwen4_load.zig`, `src/hy4flash/hy4_load.zig` / `hy4_census.zig` / `hy4_stq.zig`,
+`src/model_weights.zig` (weight loading).
 
 ## Routed-expert tensors
 
@@ -64,23 +64,33 @@ names it; absent is the pack order.
   and every `trellis_pm` starts on a 16 KiB page of the file. Where the previous tensor does not end on a page, a
   zero-filled `__pad__.<shard stem>.<i>` tensor (`U8`, 1-D, under 16384 bytes) fills the gap and is listed in the index
   (safetensors readers reject gaps). The engine skips every `__pad__.` key: it is not loaded, billed or validated.
+  The index's `total_size` counts the tensors, never the pads.
   The published DeepSeek revision 2.0 starts 43 of its `trellis_pm` tensors on a 4 KiB block rather than a 16 KiB
   page; the loader accepts any start, and only the direct-read share depends on it.
-- Only `deepseek_v41` reads `pair_major` (its `config_facts.reads_pair_major`; the parse refuses the order under any other arch). Its streaming engine lands the bytes in the slot pools unchanged: no CPU
+- Only `deepseek_v41`, `hy_v4_flash`, and `step5_vl` read `pair_major` (their `config_facts.reads_pair_major`; the parse refuses the order under any other arch). `hy_v4_flash` and `step5_vl` read nothing else (`reads_pack_order` false): a pack-order pack is refused at parse, `Exl3TileOrderUnsupported`, and migrated by `sushi repack <pack>`. The refusal keys on the routed experts: dense trunk or drafter banks stay in the pack order. A load skips every `__pad__.` key. The streaming engine lands the bytes in the slot pools unchanged: no CPU
   reshuffle, and a read whose file offset, length and destination lie on pages goes straight into the slab. A
   pair-major pack's rate-group pools always start on pages (the layer's bill grows by under one page per pool, per
   projection), so a trellis that is off its page costs only its own reads their direct path.
-- Refused by name: `Exl3TileOrderUnsupported` (a value other than `pair_major`, or `pair_major` under another
-  architecture), `Exl3TileOrderMixed` (both keys in one pack or layer), `Exl3TileOrderMismatch` (the index names the
+- Refused by name: `Exl3TileOrderUnsupported` (a value other than `pair_major`, `pair_major` under another
+  architecture, or the pack order under Hy4-Flash), `Exl3TileOrderMixed` (both keys in one pack or layer), `Exl3TileOrderMismatch` (the index names the
   other order than the config), `Exl3GroupGeometry` (a `trellis_pm` shape that is not its projection's grid),
   `Exl3ShardStampMismatch` (a shard of routed trellis tensors whose stamp is not the config's order),
   `Exl3TileOrderNeedsGroups` (a `pair_major` layer that is not rate-grouped).
+- `model.loadWeightsForConfig` checks every routed shard's order, grid and stamp (`pack_index.validateTileOrder`) for every
+  EXL3/STQ pack, resident or streamed, whatever the arch, before any weight is read.
 
 <a id="repack"></a>
 #### `sushi repack <pack>`
 
 `sushi repack <pack>` (one positional; options below; a path, relative directory or known alias, never downloaded) turns a
-pack-order `deepseek_v41` STQ pack into the pair-major one, in place. It is the one repacker.
+pack-order STQ pack into the pair-major one, in place. It is the one repacker, and shared: an arch whose packs can be
+pair-major (`deepseek_v41`, `hy_v4_flash`, `step5_vl`) declares `repack` in its `arch.zig` (the key text before a routed
+projection, `.mlp.switch_mlp.` for each, and the `text_config` key of the expert's hidden width: `hidden_size` for
+DeepSeek and Step-5, `routed_expert_hidden_size` for Hy4, whose experts are narrower than its trunk), any other arch is `RepackArchitectureUnsupported`.
+
+- It repacks every routed rate group (`<layer>.mlp.switch_mlp.<proj>.g<N>.trellis`, a trunk layer's or a head's) and
+  nothing else: a dense trellis bank (a SPEC1 trunk matrix, a DFly2 drafter layer) has no pair-major form and its shard
+  is left byte for byte. Qwen3.8-Flash-Next STQ packs stay in the pack order, the one exemption.
 
 - It writes the shard layout above (trellis, scales, pads; `__metadata__` keeps its source fields and adds `tile_order`).
 - Refusals before any write: `RepackNotDownloaded`, `RepackArchitectureUnsupported`, `Exl3TileOrderUnsupported` (not
@@ -94,7 +104,9 @@ pack-order `deepseek_v41` STQ pack into the pair-major one, in place. It is the 
   count), `F_FULLFSYNC`, re-read it with `F_NOCACHE` and compare with the original (every `trellis_pm` expert through
   `layout.tileMajorInverse`, every other tensor byte for byte, pads zero, header equal to the plan), rename over the
   shard, fsync the directory. Peak extra disk is one shard. Then the index (renamed keys, pads), then `config.json`
-  (`tile_order` inserted into `expert_quant`, every other byte unchanged), then the loader's own pre-load checks.
+  (`tile_order` inserted into `expert_quant`, every other byte unchanged), then a check of the result as a loader reads it
+  (config and index name pair-major, every routed shard passes the structure check, each grid is a pair-major grid of
+  the pack's hidden and expert widths).
 - A run cut short leaves shards in both orders under a pack-order index and config, which the loader refuses
   (`Exl3TileOrderMixed` / `Exl3TileOrderMismatch`); repeating the command skips the pair-major shards that pass the
   structure check and finishes. The output is byte-identical run to run and box to box.
@@ -113,7 +125,7 @@ pack-order `deepseek_v41` STQ pack into the pair-major one, in place. It is the 
   read from page-aligned offsets); any other shard stays 8-byte aligned.
 - `--shards <name-or-glob>` (repeatable; `*` and `?`) stamps only the matching shards, so a revision can land in steps;
   `config.json` is written last, and a loader refuses the pack until every shard not in `unstamped` carries the id. A
-  pattern that matches nothing is `RepackNoShardMatch`, before a write. On a pack-order DeepSeek-V4.1 STQ pack the whole
+  pattern that matches nothing is `RepackNoShardMatch`, before a write. On a pack-order STQ pack of an arch that declares `repack` the whole
   pack is repacked first (a partial repack is no pack); `--shards` narrows only the stamping.
 - A symlinked shard is never rewritten through the link: `--unstamped <shard>` (repeatable) lists it, and an unlisted
   one is `RepackShardIsLink` naming it; a listed name that is no shard is `RepackUnknownShard`.
@@ -142,25 +154,26 @@ converter's per-expert global codebook scale is **folded into `suh`** — it is
 divided out there and never stored as a separate field, so the engine applies
 one scale vector per side and nothing else.
 
+<a id="rate-groups"></a>
 ### Rate groups (per-expert rates, uneven expert counts)
 
 A layer's routed experts may be split into **rate groups**: contiguous runs of experts, each group an ordinary
 stacked bank per projection with its own rate, read from its own trellis shape.
-- Names: `<prefix>.<gate|up|down>_proj.gN.<trellis|suh|svh>`, `N` from 0 with no gaps, at most 32 groups;
+- Names: `<prefix>.<gate|up|down>_proj.gN.<trellis|trellis_pm|suh|svh>`, `N` from 0 with no gaps, at most 32 groups;
   `<prefix>` is `language_model.model.layers.L.mlp.switch_mlp` (Qwen), `language_model.mtp.layers.0.mlp.switch_mlp`
-  (Qwen MTP) or `model.layers.L.mlp.switch_mlp` (MiMo). A layer without `.gN` names is one group, as before; a layer
+  (Qwen MTP), `model.layers.L.mlp.switch_mlp` (MiMo, DeepSeek-V4.1, Hy4-Flash), or `mtp.i.mlp.switch_mlp` (DSpark). A layer without `.gN` names is one group, as before; a layer
   never mixes the two.
-- Each group holds all nine tensors: U16 trellis `[E_g, in/16, out/16, n]`, F16 `suh` `[E_g, in]`, F16 `svh`
+- Each group holds all nine tensors: U16 trellis `[E_g, in/16, out/16, n]` (or `[E_g, OT/2, IT, 2, n]` `trellis_pm`), F16 `suh` `[E_g, in]`, F16 `svh`
   `[E_g, out]`. Gate, up and down may each have their own n.
-- The layer's expert count is the sum of its group sizes and must equal the router's rows; router rows (and MiMo's
+- The layer's expert count is the sum of its group sizes and must equal the router's rows; router rows (and MiMo's / Hy4's
   correction bias) follow the concatenated group order, so router index e is (group, local) by cumulative sizes.
   Pruned experts are simply absent. Top-k must fit the layer.
 - No new config field: `expert_quant.k` stays the ceiling every group's rate must fit under.
 - Refused by name: `Exl3GroupNameInvalid`, `Exl3GroupMissing`, `Exl3GroupGeometry`, `Exl3GroupDtype`,
   `Exl3MixedGroupLayout`, `Exl3TrellisGeometry` (a rate this build cannot decode), `Exl3RouterWidthMismatch`,
-  `Exl3TopKExceedsExperts`, `Exl3RaggedStreamingUnsupported` (SSD streaming of a rate-grouped layer is Flash-Next only,
+  `Exl3TopKExceedsExperts`, `Exl3RaggedStreamingUnsupported` (SSD streaming of a rate-grouped layer is supported on Flash-Next, DeepSeek-V4.1, and Hy4-Flash; pruned expert layers and other archs' rate groups require resident loading,
   [engine-expert-streaming](engine-expert-streaming.md#rate-groups)) and `Exl3RateGroupsUnsupported` (a GLM layer cannot
-  be grouped: Qwen and MiMo serve groups resident).
+  be grouped: Qwen, MiMo, DeepSeek-V4.1, and Hy4-Flash serve groups).
 - A group's rates are checked against the pack's codebook table like any bank (`Exl3CodebookTableRateMissing`).
 - The engine serves any group count with one decode dispatch per projection stage and each GEMM once per group at
   prefill ([engine-exl3-experts](engine-exl3-experts.md#rate-groups)): the decode cost is the rate mix, not the count.
@@ -171,12 +184,33 @@ stacked bank per projection with its own rate, read from its own trellis shape.
 "expert_quant": { "format": "exl3", "k": 3, "codebook": "mcg", "window": 15 }
 ```
 
-- `format` — `exl3` for the `mul1` and `mcg` codebooks, `stq` for the ones that name a table (`std1`, `spec1`,
-  `pair1`; see [STQ](#stq)). Any other string, or a codebook under the other format, is `ExpertLayoutUnsupported`.
+- `format` — `exl3` for MUL1, MCG and alpha; `stq` for the codebooks that name a table (`std1`, `spec1`, `pair1`). Any other
+  string, or a table codebook under `exl3` or MCG/MUL1/alpha under `stq`, is refused (`ExpertLayoutUnsupported`; a
+  config naming a name from before STD1, SPEC1 and PAIR1 (codebook `s1`, `dd1`, `beta`, `sushi1` or `cantona`, a table `s1-*`, `sushi1-*`, `beta-*`,
+  `dd1-*` or `cantona-*`, format `exs`, a table codebook under `exl3`) is `Exl3CodebookTableLegacyConfig`: migrate its config by tool).
 - `k` — the rate, a JSON number and possibly fractional. It names the WIDEST
   rate a layer packs and is what the engine bills.
-- `codebook` — `mul1` or `mcg` under `exl3`; MCG is the codebook for new packs; MUL1 serves
-  turboderp's packs. `std1`, `spec1` and `pair1` go under `stq`. Any other name is `ExpertLayoutUnsupported` (in a shard
+- `codebook` — `mul1` or `mcg`. MCG is the codebook for new packs; MUL1 serves
+  turboderp's packs; `alpha` (`andonly`, its earlier name) is accepted too and decodes as `decodeHashMask(cw, ALPHA)` says;
+  `std1` and `spec1` (together: the codebooks called `s1`, `beta` and `sushi1` before STD1, SPEC1 and PAIR1) decode the same way
+  with one `(multiplier, mask)` row per bank rate and must name their codebook table (`codebook_table`, `codebook_digest`). `std1` is the
+  standardized codec: its one table `std1` holds the pair `0x840C1F37`/`0x8FFE8FD0` at every rate, the pair every pack used before the
+  per-rate tables, and decodes at every `window` 8..16. `spec1` is the special per-rate, per-window codec: `spec1-w15`
+  (digest `37f72431`, every even n 16..128, so K1 to K8) or `spec1-w16` (digest `a8acacfc`, every even n 16..128, so K1 to K8), the table's window being where it
+  was tuned, so a SPEC1 pack may use any `window` 8..16. Each table holds one row per even n of its own run; a bank
+  rate outside it is `Exl3CodebookTableRateMissing`. `spec1-w15` grew from n 24..64 (digest `2ac2594d`) and `spec1-w16`
+  grew from n 24..64 (digest `753ffa03`) with those rows unchanged: a config still stamped with either superseded digest
+  is `Exl3CodebookTableLegacyConfig`, re-stamped by sashimi's
+  `codebook_table_migrate.py` (config only, no shard is touched). A pack that names no table
+  is refused, a table's old name (`s1-w15`, `s1-w16`, `s1-global`, `sushi1-*`, `beta-*`) is `Exl3CodebookTableLegacyConfig`,
+  a config carrying the global pair as `beta_multiplier` and `beta_mask` is `Exl3CodebookTableLegacyConfig` too: sashimi's
+  `codebook_table_migrate.py` rewrites them (the global pair to `std1`). The window-15 partial table (`s1-w15-partial`) was removed and is an unknown
+  table (`Exl3CodebookTableUnknown`): such a pack is reconverted;
+  `pair1` (`dd1` before) is the pair-wise codec at window 16: weight t reads the window of weight `t | 1`, and one product decodes
+  both weights of the pair with its rate's row (`pair1Pair`). The config names its table (`pair1-w16-v1`)
+  and digest and only holds at window 16. An unknown table, a digest, window (PAIR1) or codebook mismatch, a legacy `cantona_constants` or `beta_multiplier` config or a
+  bank at a rate the table has no row for is refused by name (`Exl3CodebookTable*`; `src/exl3/codebook_tables.zig`);
+  any other name is `ExpertLayoutUnsupported` (in a shard
   stamp, `Exl3ShardStampMismatch`). The codebook and window follow the MODEL: `exl3.moe` sets them
   (`expert_exl3_kernels.setDecodeParams`) before every dispatch, so packs with
   different codebooks can be resident together, and every weight kernel
@@ -207,7 +241,7 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
 |---|---|---|---|---|
 | `std1` | `std1` | any 8..16 | 24..64 | `c5dba171` |
 | `spec1-w15` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `37f72431` |
-| `spec1-w16` | `spec1` | any 8..16 | 24..64 | `753ffa03` |
+| `spec1-w16` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `a8acacfc` |
 | `pair1-w16-v1` | `pair1` | 16 only | 24..64 | `c089b4eb` |
 
 - A table holds one row of constants per even n of its own range; a bank at a rate outside it is
@@ -224,8 +258,8 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
   `Exl3CodebookTableDigestMismatch`, `Exl3CodebookTableWindowMismatch`, `Exl3CodebookTableCodebookMismatch` (the table
   is for another codebook), `Exl3CodebookTableRateMissing`, `Exl3CodebookTableUndecodable` (a PAIR1 table whose
   rows the kernels have not compiled), and `Exl3CodebookTableLegacyConfig`: a digest this build retired. `spec1-w15`
-  held n24..64 under digest `2ac2594d` before it grew to n16..128; its rows at n24..64 are unchanged, and only the
-  config's digest field changes for a pack to load.
+  held n24..64 under digest `2ac2594d` and `spec1-w16` held n24..64 under digest `753ffa03` before growing to n16..128;
+  their rows at n24..64 are unchanged, and only the config's digest field changes for a pack to load.
 
 The parser trusts no field: a wrong JSON type or a value outside its field's range is `InvalidConfigField`
 (`cfgField`/`cfgInt`/`cfgF32`), a JSON `null` leaves the default (`sliding_window: null` still disables), and a
@@ -257,6 +291,10 @@ A `qwen4_exp` pack may store dense trunk projections as trellis banks, the DeepS
 A pack without `trunk_quant` is read exactly as before.
 - `trunk_quant`: an STQ block (a tabled codebook; EXL3 codebooks are `InvalidQwen4ConfigField`). Its table must hold a row
   for every bank's rate (`Exl3CodebookTableRateMissing`: STD1 stops at K4); `k` is the widest bank, the head included.
+- `mtp_quant` (optional): an STQ block describing `language_model.mtp.layers.0.mlp.switch_mlp.*` when the MTP head's
+  routed experts use a different codebook, window, or rate ceiling than `expert_quant` (for example, a K=4 `spec1-w15`
+  MTP head shipped beside K=2.5 `pair1-w16-v1` routed layers). Omitted inherits `expert_quant`. Non-STQ codebooks are
+  `InvalidQwen4ConfigField`; `tile_order: "pair_major"` is `Exl3TileOrderUnsupported`.
 - A projection `<base>` stored as `<base>.trellis` U16 `[in/16, out/16, n]`, `<base>.suh` F16 `[in]`, `<base>.svh` F16
   `[out]` replaces `<base>.weight`, `.scales` and `.biases`, which the index must not list beside it. Each bank's rate is its
   own `n`; both sides on the 128 grid. The choice is per tensor:
@@ -275,6 +313,79 @@ A pack without `trunk_quant` is read exactly as before.
 - The decode widths (up to eight rows) stack the projections that share an input into one launch (q/k/v, GDN qkv/z, shared
   expert gate/up, dense gate/up) when all are trellis banks of one input width and one rate: give those the same rate.
 - The bill is the stored bytes; a trellis head keeps no coarse rerank copy ([engine-memory-admission](engine-memory-admission.md)).
+
+<a id="hy4-stq"></a>
+### Hy4-Flash STQ packs (`hy_v4_flash`)
+
+Written by `sushi convert exl3` ([encoder](encoder.md#hy4-flash)) and loaded by `src/hy4flash/hy4_load.zig`, `hy4_census.zig`, `hy4_stq.zig`, `hy4_model.zig`, and `hy4_vision.zig`. Every tensor keeps the release's own name unless a line below renames it.
+- **Routed experts**, `model-layer-LL.safetensors` per MoE layer: rate groups under the routed nesting,
+  `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pair-major `[E_g, OT/2, IT, 2, n]`; `hy4_census.zig` refuses pack-order `.trellis`), `expert_quant` an STQ PAIR1 block
+  (`pair1-w16-v1`, window 16). The fused `mlp.experts.gate_up_proj` `[E, 2I, L]` is split: gate is rows `0..I`, up rows
+  `I..2I`, each a bank `[E_g, L/16, I/16, n]` (in = the 1,536-wide latent `L`, out = `I`); down is `[E_g, I/16, L/16, n]`. The
+  fused source names are not in the pack. The router's `mlp.gate.weight` and `mlp.gate.e_score_correction_bias` rows follow group
+  order (row i is the source's row `perm[i]`, the groups' ids concatenated); a uniform layer is one group `g0` in source order.
+  `swiglu_limit` 10 is whole, as the clamped chain needs.
+- **Trunk banks**, `trunk_quant` an STQ SPEC1 block (`spec1-w15`, `k` 6): every BF16 `<base>.weight` on the 128 grid of the
+  attention (`q_a_proj`, `q_b_proj`, `kv_b_proj`, `o_proj`, `linear_gate`), the dense layer's MLP, the shared expert, the latent
+  `routed_expert_{down,up}_proj` and the DFly2 drafter (its layers' attention and MLP, `hidden_correction.{gate,up,down}_proj`,
+  `mtp_fusion.eh_proj`) is `<base>.trellis` U16 `[in/16, out/16, n]` (n 96 at K6; the drafter's banks at `drafter_quant`'s `k`),
+  `<base>.suh` F16 `[in]`, `<base>.svh` F16 `[out]` in place of `<base>.weight`, as DeepSeek's trunk. The loader reads each
+  bank's rate from its shape. `kv_a_proj_with_mqa` (576 rows) is off the grid and stays BF16; so do the
+  `confidence_head` and every 1-D tensor.
+- **Head**: `lm_head.{trellis,suh,svh}`, a K6 bank `[3072/16, 120832/16, 96]` (in 3072, out the vocabulary), computed in f32.
+- **Embedding**: `model.embed_tokens.{trellis,suh,svh}`, the same K6 bank form and orientation as the head: the stored
+  `[vocab, dim]` weight read as a linear with in = dim and out = vocab. Token t's row is column t of the decoded `[dim, vocab]`
+  matrix. The output-side Hadamard mixes 128 consecutive vocabulary ids, so a gather decodes the 128-id block holding t: the
+  tiles of output-tile columns `8b .. 8b+7` (b = t / 128) over all `dim/16` input tiles, the input side's Hadamard and `suh`, the
+  output side's Hadamard over the block and its 128 `svh`, then takes column t mod 128.
+- **Kept as stored**: norms, sinks, the iHC `fn`/`base`/`scale` (f32), the router bias (f32, reordered as above), the whole
+  compressed indexer, Engram's projections, norms, scales and `lookup_table`, the drafter's 1-D tensors and confidence head,
+  and the vision tower (BF16 as the encode writes it; the shipped pack's is affine 8, [below](#hy4-vision-affine8)).
+- **Engram tables** (`engram_layer.multi_head_embedding.embedding.weight`): BF16 as stored, in the source's own shards cloned as
+  `engram-<shard>` (copy-on-write; the clone's other tensors are not indexed). `config.json` says `"engram_tables": "bf16"`.
+- **Shards**: `model-trunk-LL` (layer LL's trunk banks and every other `model.layers.LL.` tensor), `model-dfly`,
+  `model-globals` (embedding, head, final norm, `hc_head`), each stamped `format` stq, `codebook` spec1, `codebook_table`
+  spec1-w15, `window` 15, `k` 6 (`model-dfly`: the drafter's rate); the expert shards carry the routed stamp. Every shard but the clones carries `pack_revision`,
+  `synthetic` and `hessian` (`none` for random codes, `identity` for a pack rounded with no calibration capture, `capture` for
+  one rounded from a calibration capture's Hessians).
+- **`config.json`**: the release's config plus top-level `expert_quant`, `trunk_quant` and, with a drafter, `drafter_quant`
+  (the same SPEC1 block at the drafter's `k`; each naming its `hessian`),
+  `engram_tables`, `synthetic` (true for a `--synthetic-codes` pack, whose codes are random: the format is real, the weights
+  are not) and `pack_revision` (`{"id": "synthetic-<12 hex>"` or `"identity-<12 hex>", "unstamped": [the clones]}`). `hy4_model.zig` logs a warning when reading `"synthetic": true`.
+
+<a id="hy4-vision-affine8"></a>
+#### Hy4-Flash vision tower at affine 8
+
+Written by `sushi convert vision-affine8 --model <pack> --out <dir>` over an encoded pack ([encoder](encoder.md#hy4-flash)).
+- **`model-vision.safetensors`** holds every `vit.*` tensor; the shard that held them (`model-globals`) is written again
+  without them, its stamp and other tensors' bytes unchanged, and every other file is the pack's, cloned.
+- **Affine matrices** (`hy4_census.visionAffine`): each block's `self_attn.{q,k,v,o}_proj` and `mlp.dense_h_to_4h`,
+  `mlp.dense_4h_to_h` where the group divides its input, and the merger's `perceive.proj.0` / `proj.2` (convolutions read
+  as `[out, C·kh·kw]`). Each is MLX's affine triple under its name: `<base>.weight` U32 `[out, in/4]`, `<base>.scales` and
+  `<base>.biases` BF16 `[out, in/group]`, as `mx.quantize(w, group, 8)` gives them.
+- **Group**: the widest of 128, 64 and 32 dividing the tower's width (the release's 1152: 128; the tiny's 32: 32).
+- **Kept BF16, by name**: a matrix no MLX group divides. On the release, the 27 `vit.layers.N.mlp.dense_4h_to_h.weight`
+  (4304 = 16 × 269 inputs, 267,743,232 bytes). The patch embedding, position table, norms, biases and `image_newline` are
+  not matrices of this list and stay as stored.
+- **Bytes**: the release's tower is 933,258,720 bytes BF16 and 630,438,816 at affine 8.
+- **`config.json`** `vision_quant`: `{"format": "affine", "bits": 8, "group_size": <group>, "bf16_kept": [{"tensor": <name>,
+  "reason": <why>}, ...], "encoder": <version>}`. A stamp whose format or bits differ, whose group is not the rule's,
+  or whose `bf16_kept` is not exactly the matrices no group fits (missing, extra, twice, no reason) is
+  `UnsupportedHy4Config`. The shard stamps `format` affine, `bits` 8, `group_size` and the pack's `pack_revision`.
+- **Loader** (`hy4_vision.Tower.init`): under `vision_quant` each affine matrix must be the triple at the stamped group;
+  every other matrix, and every matrix without `vision_quant`, BF16 or f32. Codes the config does not state, a stamped
+  matrix stored as a float, grids beside a float weight or beside no tower matrix, or any other dtype is
+  `Hy4VisionTensorFormat`, naming the tensor. The codes multiply through `quantized_matmul`, BF16 rows in and out as the
+  BF16 weight's.
+
+<a id="step5-stq"></a>
+### Step-5 STQ packs (`step5_vl` / `step5`)
+
+Written by `sushi convert exl3` ([encoder](encoder.md#step5)) and `sushi convert vision-affine8`, and loaded by `src/step5/{step5_load,step5_census,step5_stq,step5_model,step5_mtp,step5_vision}.zig`.
+- **Routed experts** (`model-layer-LL.safetensors`, MoE layers `3..90`, skipping dense prefix `0..2` and trailing dense `91`): `pair_major`-only PAIR1 (or SPEC1) rate groups under `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pack-order `.trellis` is refused by name). Source 3D `bf16_split` banks (`model.layers.{L}.moe.{gate,up,down}_proj.weight`) are split into group order with `moe.gate.weight` and `moe.router_bias` rows permuted to match. Uses post-SiLU clamped SwiGLU (`limit = 7`, `min(silu(g), 7) * clamp(u, -7, 7)`).
+- **Trunk banks** (`trunk_quant` SPEC1 `spec1-w15`): large 128-grid trunk projections (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are stored at `--trunk stq --trunk-k N` (default K6, or K5/K4) in `model-trunk-LL.safetensors`; `lm_head` and `model.embed_tokens` stay at K6 (`n = 96`) in `model-globals.safetensors`, with `trunk_quant.k` stamped to the ceiling `max(trunk_k, head_k)`.
+- **Kept BF16 / F32 & optional MTP-3**: `self_attn.{k,v}_proj`, all DSA indexer tensors (`sparse_indexer_{q,k,z}` BF16, `sparse_indexer_w` and `sparse_indexer_{q,k}_norm` F32), `self_attn.g_proj`, `moe.gate`, `moe.router_bias`, `ssmax_s`, off-grid trunk linears, and all norms stay as stored. When MTP-3 layers (`92..94`) are present, each layer is written into `model-mtp-LL.safetensors` (`eh_proj`, `self_attn.{q,o}_proj`, and `mlp.{gate,up,down}_proj` as STQ at `trunk_rate`, untied `shared_head.output` at K6, and `k/v/g_proj` + norms kept BF16/F32) and loaded when `--mtp` is enabled.
+- **Vision tower at affine 8**: `sushi convert vision-affine8 --model <pack> --out <dir>` moves `vision_model.*` and `vit_large_projector.weight` into `model-vision.safetensors`, quantizing all 191 affine-eligible matrices (47×4 resblock linears, 2 3×3 downsamplers flattened `[out, C*9]`, and projector) at group `visionGroup(width)` (`128` on release, `0` matrices kept BF16; `conv1`, positional embedding, norms, biases, and LayerScale gammas stay BF16) and stamping `vision_quant` in `config.json`.
 
 ### Stored-affine trunk linears (`mimo_v2`)
 
@@ -318,10 +429,20 @@ revision beside files of another, which `sushi pull` once left when a file kept 
   `unstamped` names. Another revision or no stamp is `PackRevisionMixed` (503 `pack_revision_mixed`; `--model` exits),
   and the log names each file: `model-trunk-03.safetensors is pack revision 1.0 (unstamped), the pack is 2.0: the folder
   mixes two revisions; run `sushi pull <name>` again or re-download it`. An unstamped shard reads as revision 1.0.
+- A shard the check cannot open is left to the loader, whose every shard open (`expert_io.openHinted`) logs the path and
+  errno, and for a link to nothing its target: `cannot open <pack>/engram-model-00047-of-00048.safetensors: a link to
+  <target>, which does not exist` (a folder copied from another Mac with its unstamped links pointing into that Mac's).
 - `/v1/models` loaded rows carry `meta.pack_revision` and `/props` carries `pack_revision`: the id, or `null` for a pack
   that names none.
 - `sushi pull` leaves `.sushi-pull.json` in the folder (not a pack file; discovery ignores it) so the next pull compares
-  contents ([usage](usage.md#sushi-pull-and-sushi-list)).
+  contents ([usage](usage.md#sushi-pull-and-sushi-list)). The record (v2) holds the repo, the commit and per file its
+  size and content id; every file but the small hand-edited text ones (`config.json`, `generation_config.json`,
+  `tokenizer*.json`, `special_tokens_map.json`, `chat_template*`, `*.jinja`, `*.md`, `*.txt`) also holds the stat
+  (inode, mtime in ns) taken right after its content check passed. The engine loads a pulled pack only when that record
+  seals it (every sealed file still stats as recorded); a record it cannot read, or from a newer sushi, refuses the
+  folder; a folder with no record keeps the content rule (`config.json`, every file the index names or a `.safetensors`,
+  no `.partial` of a file it needs). A v1 record, with no stats, seals nothing: the next pull hashes each file once and
+  rewrites it as v2. [Pack state](server-lifecycle.md#pack-state).
 
 Writers: `sushi repack <pack> --pack-revision <id>` ([writer side](#pack-revision-writer)); the private converter
 stack writes the same format, keeping a page-aligned data start page-aligned.
@@ -335,19 +456,19 @@ string, because that is all safetensors stores. The engine reads these keys:
 |---|---|
 | `format` | `exl3`, or `stq` for `std1`, `spec1` and `pair1` |
 | `k` | the rate as written, e.g. `2.25` or `4` |
-| `codebook` | `mul1` \| `mcg` \| `std1` \| `spec1` \| `pair1` |
+| `codebook` | `mul1` \| `mcg` \| `alpha` \| `std1` \| `spec1` \| `pair1` (a shard stamped before the rename says `s1`, `beta` or `sushi1`: read as `spec1` (and accepted by a `std1` pack, the global pair having been stamped so), or `dd1` or `cantona`: read as `pair1`) |
 | `window` | the codeword width, e.g. `12` |
 | `tile_order` | `pair_major` on a shard holding `trellis_pm` tensors ([tile order](#tile-order)); absent otherwise |
 
 A converter adds its own provenance keys beside them; the engine reads none of
-those. `sushi convert exl3` writes `encoder`, `quantizer`, `global_scale_search`, `calib_sha256`, `calib_tokens` and
-`hessian_min_rows` ([encoder](encoder.md#what-is-written)).
+those. `sushi convert exl3` writes `encoder`, `quantizer`, `global_scale_search`, `calib_sha256` (generic driver), `calib_tokens` and
+`hessian_min_rows` (own-writer STQ drivers like Hy4-Flash and Step-5 stamp `pack_revision`, `hessian`, `synthetic`, `pin_pass`, `calib_tokens`, `hessian_min_rows`, and `quantizer`; [encoder](encoder.md#what-is-written)).
 
 A stored-affine trunk shard stamps `format: affine` with its `bits` and
 `group_size`, and carries no `k`, `codebook` or `window`, so the load check
 below has nothing to compare on it.
 
-**Load (`mimo_source.validateShardStamps`, the MiMo loader only — Flash-Next packs are not stamp-checked today).**
+**Load (`pack_index.validateShardStamps`, called via `mimo_source.validateShardStamps` and `pack_index.validateExl3Catalog` for `PackLayout.stamped` architectures `mimo_v2` and `glm5_next`; `pack_index.validateTileOrderCatalog` runs for all `.exl3_k4` packs, while `qwen4_exp`, `hy_v4_flash`, `deepseek_v41`, and `step5_vl` validate tile order/census/revision instead of legacy EXL3 shard stamps).**
 Before any bytes are uploaded, a stamped shard's `codebook`, `window` and `k` are checked against `expert_quant`.
 A disagreement is `Exl3ShardStampMismatch` — a named refusal, never garbage
 weights. An **unstamped** shard is legacy and is admitted. `k` is compared as
@@ -375,7 +496,9 @@ How a load uses it:
 <a id="expert-usage"></a>
 ## Optional: `expert_usage.json`
 
-A DeepSeek-V4.1 pack may carry the routing counts `--drop-expert n` ranks ([dsv41-arch](dsv41-arch.md#drop-expert)).
+A DeepSeek-V4.1 pack or a Qwen3.8 quantized pack may carry the routing counts `--drop-expert n` ranks
+([dsv41-arch](dsv41-arch.md#drop-expert), [qwen4-arch](qwen4-arch.md#drop-expert)). The counts are in the pack's own expert
+order: an STQ pack reorders experts into rate groups, so a list taken in the source's order is mapped by router rows.
 
 Format: `{"version": 1, "source": "...", "tokens": N, "top_k": K, "layers": [[count per expert id], ...]}`.
 - One row per routed layer, in layer order, one count per expert id in the router's numbering (the shard order).
@@ -430,7 +553,7 @@ composite.
   SIZE decision (our packs quantize it).
 - A component pack's shared files are immutable: a converter replaces a
   hard-linked file, never modifies it in place.
-- **A tensor two shards carry loads from the shard the index names** (`ShardOwners`): the MiMo 2.3bpw pack's
+- **A tensor two shards carry loads from the shard the index names** (`CheckpointCatalog`): the MiMo 2.3bpw pack's
   source shard still holds bf16 `o_proj`, `embed_tokens` and `lm_head` beside the affine ones, and the generic loader
   kept whichever file the directory listed last and leaked the other's name. An owner shard that is not on disk
   claims nothing (a partly stale index); without an owner the later file stands and the earlier is released. The

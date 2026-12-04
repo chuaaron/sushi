@@ -2,7 +2,7 @@
 //! so a streamed layer's experts are read once per batch. Each window keeps its own [1, t] forwards and state.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const forward = @import("glm5_forward.zig");
 const Arr = mlx.mlx_array;
 
@@ -21,7 +21,7 @@ pub const Stats = struct { fill_bytes: u64 = 0, fill_ns: u64 = 0, wall_ns: u64 =
 /// state and kernels, so every output is the same bytes.
 pub fn prefill(a: std.mem.Allocator, net: *const forward.Model, windows: []const []const u32, chunk: usize, sink: Sink) !Stats {
     if (windows.len == 0 or chunk == 0) return error.InvalidGlmLayerMajorBatch;
-    const clock_start = @import("../expert_stream.zig").Clock.init();
+    const clock_start = @import("../expert_stream/metrics.zig").Clock.init();
     const engine = if (net.expert_stream) |store| store.engine else null;
     const fill_bytes = if (engine) |e| e.fill_bytes_total else 0;
     const fill_ns = if (engine) |e| e.fill_ns_total else 0;
@@ -178,13 +178,14 @@ test "GLM layer-major prefill writes window-major's logits and every boundary by
     try fixture.writeCheckpoint(a, tmp.dir, 0x5eed);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    var cfg = try model.parseConfig(testing.io, a, path);
+    var cfg = try model_parse.parseConfig(testing.io, a, path);
     defer cfg.deinit(a);
     const s = mlx.gpuStream();
     var weights = try @import("glm5_diagnostic.zig").loadWeightsBounded(testing.io, a, path, s, true, std.math.maxInt(u64));
     defer weights.deinit();
     const stream = @import("../expert_stream.zig");
-    var engine = try stream.Engine.initWithOptions(a, path, cfg.expertGeometry(), 2 * (cfg.num_hidden_layers - cfg.first_k_dense_replace) * try stream.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual), s, .{ .layout = .bf16_individual });
+    const expert_plan = @import("../expert_plan.zig");
+    var engine = try stream.Engine.initWithOptions(a, path, cfg.expertGeometry(), 2 * (cfg.num_hidden_layers - cfg.first_k_dense_replace) * try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual), s, .{ .layout = .bf16_individual });
     defer engine.deinit();
     var net = try forward.Model.loadStreamed(a, cfg, &weights, s, .{ .engine = &engine, .max_tokens = 64, .max_chunk = 12 });
     defer net.deinit();

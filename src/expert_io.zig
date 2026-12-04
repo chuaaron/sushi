@@ -2,6 +2,9 @@ const std = @import("std");
 const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
+const fill_marks = @import("fill_marks.zig");
+const safetensors = @import("safetensors.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
 const layout = @import("sushi_exl3").group_layout;
 
 pub const align_bytes: usize = std.heap.page_size_max;
@@ -34,7 +37,7 @@ pub fn applyReadHints(fd: std.c.fd_t, hints: ReadHints) void {
     if (hints.readahead_off and std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0)) != 0) failed = true;
     if (failed and !hint_failure_logged) {
         hint_failure_logged = true;
-        log.warn("[expert-io] read hints declined (fd {d})", .{fd});
+        log.warn("[expert-io] read hints declined (fd {d})\n", .{fd});
     }
 }
 
@@ -108,15 +111,20 @@ pub const FileCache = struct {
         const zpath = buf[0..path.len :0];
         const fresh = try identityOf(zpath);
         self.tick += 1;
-        for (self.entries.items) |*e| {
+        for (self.entries.items, 0..) |*e, idx| {
             if (!std.mem.eql(u8, e.path, path)) continue;
             if (sameIdentity(e.*, fresh)) {
                 e.clock = self.tick;
                 self.hits += 1;
                 return e.fd;
             }
+            const fd = openHinted(zpath, self.hints) catch |err| {
+                _ = std.c.close(e.fd);
+                self.allocator.free(e.path);
+                _ = self.entries.swapRemove(idx);
+                return err;
+            };
             _ = std.c.close(e.fd);
-            const fd = try openHinted(zpath, self.hints);
             e.fd = fd;
             e.dev = fresh.dev;
             e.ino = fresh.ino;
@@ -158,13 +166,30 @@ pub const FileCache = struct {
 
 pub fn openHinted(path: [:0]const u8, hints: ReadHints) !std.c.fd_t {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.FillOpenFailed;
+    if (fd < 0) {
+        var buf: [2 * std.fs.max_path_bytes + 128]u8 = undefined;
+        log.err("{s}\n", .{openFailureLine(&buf, path, std.posix.errno(fd))});
+        return error.FillOpenFailed;
+    }
     applyReadHints(fd, hints);
     return fd;
 }
 
+/// The log line of a failed open: the path and errno, and the target when the path is a link to nothing (a pack copied
+/// from another Mac whose shard links point into that Mac's folders).
+pub fn openFailureLine(buf: []u8, path: [:0]const u8, e: std.posix.E) []const u8 {
+    var target: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.c.readlink(path.ptr, &target, target.len);
+    if (n > 0 and e == .NOENT)
+        return std.fmt.bufPrint(buf, "cannot open {s}: a link to {s}, which does not exist", .{ path, target[0..@intCast(n)] }) catch "cannot open a shard";
+    return std.fmt.bufPrint(buf, "cannot open {s}: {s}", .{ path, @tagName(e) }) catch "cannot open a shard";
+}
+
 /// A trellis span's tile grid: the fill lands it in `layout.tileMajor` order instead of the file's.
 pub const TileShape = struct { it: u32, ot: u32, n: u32 };
+
+/// Strided intra-span slice for on-the-fly TP slicing (`outer` strips of `piece` bytes spaced by `stride` bytes).
+pub const Strided = @import("sushi_exl3").pack.Strided;
 
 pub const FillSpan = struct {
     file: u16,
@@ -172,7 +197,16 @@ pub const FillSpan = struct {
     len: u64,
     dst: [*]u8,
     tile: ?TileShape = null,
+    strided: ?Strided = null,
 };
+
+fn spanFileLen(s: FillSpan) u64 {
+    if (s.strided) |st| {
+        if (st.outer == 0) return 0;
+        return (@as(u64, st.outer) - 1) * st.stride + st.piece;
+    }
+    return s.len;
+}
 
 pub const ReadJob = struct {
     file: u16,
@@ -227,19 +261,20 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
         const first = i;
         const file = spans[i].file;
         const offset = spans[i].offset;
-        var len = spans[i].len;
+        var len = spanFileLen(spans[i]);
         if (len == 0 or len > max_bytes) return error.InvalidFillSpan;
         i += 1;
         while (i < spans.len) : (i += 1) {
             const next = spans[i];
             if (next.len == 0) return error.InvalidFillSpan;
-            if (next.file != file or next.offset != offset + len) break;
-            if (next.tile != null or spans[first].tile != null) break;
+            const span_end = std.math.add(u64, offset, len) catch null;
+            if (next.file != file or span_end == null or next.offset != span_end.?) break;
+            if (next.tile != null or spans[first].tile != null or next.strided != null or spans[first].strided != null) break;
             // A page-aligned span whose neighbour in the file lands elsewhere reads alone, straight into its slot,
             // instead of inside a bounced run.
             const prev = spans[i - 1];
             if (next.dst != prev.dst + @as(usize, @intCast(prev.len)) and (onPages(prev) or onPages(next))) break;
-            if (len + next.len > max_bytes) break;
+            if (next.len > max_bytes - len) break;
             len += next.len;
         }
         try jobs.append(allocator, .{ .file = file, .offset = offset, .len = len, .first = first, .count = i - first });
@@ -252,7 +287,7 @@ fn jobIsDirect(spans: []const FillSpan, job: ReadJob, page: u64) bool {
     var k: usize = 0;
     while (k < job.count) : (k += 1) {
         const s = spans[job.first + k];
-        if (s.tile != null) return false;
+        if (s.tile != null or s.strided != null) return false;
         if (s.dst != expect) return false;
         expect = s.dst + @as(usize, @intCast(s.len));
     }
@@ -573,9 +608,14 @@ pub const FillPool = struct {
     const ReadResult = struct { done: usize, reason: ?FailureReason };
 
     fn preadInto(fd: std.c.fd_t, dst: []u8, offset: u64, required: usize) ReadResult {
+        if (required > 0 and io_util.checkedOffT(offset, required) == null) {
+            return .{ .done = 0, .reason = .read_failed };
+        }
         var done: usize = 0;
         while (done < dst.len) {
-            const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
+            const off = io_util.checkedOffT(offset, done) orelse
+                return .{ .done = done, .reason = if (done < required) .read_failed else null };
+            const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
             if (got < 0) {
                 if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
                 return .{ .done = done, .reason = if (done < required) .read_failed else null };
@@ -631,6 +671,25 @@ pub const FillPool = struct {
             while (k < job.count and written < delivered) : (k += 1) {
                 const s1 = plan.spans[job.first + k];
                 const sl: usize = @intCast(s1.len);
+                const fl: usize = @intCast(spanFileLen(s1));
+                if (s1.strided) |st| {
+                    if (delivered - written >= fl) {
+                        const src_base = target[head + written ..];
+                        const p: usize = @intCast(st.piece);
+                        const stride: usize = @intCast(st.stride);
+                        for (0..st.outer) |o| {
+                            @memcpy(s1.dst[o * p ..][0..p], src_base[o * stride ..][0..p]);
+                        }
+                        if (s1.tile) |tile| {
+                            const bytes = 2 * @as(usize, tile.n);
+                            @memcpy(target[head + written ..][0..sl], s1.dst[0..sl]);
+                            layout.tileMajor(u8, s1.dst[0..sl], target[head + written ..][0..sl], tile.it, tile.ot, bytes);
+                            reshuffled += sl;
+                        }
+                    }
+                    written += fl;
+                    continue;
+                }
                 const take = @min(sl, delivered - written);
                 if (s1.tile) |tile| if (take == sl) {
                     const bytes = 2 * @as(usize, tile.n);
@@ -745,6 +804,7 @@ pub var slab_bytes: std.atomic.Value(u64) = .init(0);
 pub const PageSlab = struct {
     allocator: std.mem.Allocator,
     bytes: []align(align_bytes) u8,
+    owns_mapping: bool = true,
     state: SlabState = .free,
     epoch: u64 = 0,
     next_id: u64 = 1,
@@ -769,11 +829,22 @@ pub const PageSlab = struct {
         return slab;
     }
 
+    /// Wraps a caller-owned page-aligned slice without mmap/munmap or counting it in `slab_bytes`.
+    pub fn createAliased(allocator: std.mem.Allocator, backing: []align(align_bytes) u8) !*PageSlab {
+        if (backing.len == 0) return error.SlabEmpty;
+        const slab = try allocator.create(PageSlab);
+        slab.* = .{ .allocator = allocator, .bytes = backing, .owns_mapping = false };
+        return slab;
+    }
+
     pub fn destroy(self: *PageSlab) void {
         const allocator = self.allocator;
+        fill_marks.remove(@intFromPtr(self.bytes.ptr));
         self.live.deinit(allocator);
-        _ = slab_bytes.fetchSub(self.bytes.len, .monotonic);
-        std.posix.munmap(self.bytes);
+        if (self.owns_mapping) {
+            _ = slab_bytes.fetchSub(self.bytes.len, .monotonic);
+            std.posix.munmap(self.bytes);
+        }
         allocator.destroy(self);
     }
 
@@ -793,6 +864,7 @@ pub const PageSlab = struct {
 
     fn startFillLocked(self: *PageSlab) u64 {
         self.state = .filling;
+        fill_marks.add(@intFromPtr(self.bytes.ptr), self.bytes.len);
         self.epoch += 1;
         return self.epoch;
     }
@@ -807,6 +879,12 @@ pub const PageSlab = struct {
             .ready, .readers_complete => return error.SlabPublished,
             .leased => return error.SlabLeased,
         }
+    }
+
+    /// The fill goes on but the slab as a whole is no longer marked: the caller marks the ranges still being written, so a
+    /// pass may bind the rest.
+    pub fn dropMark(self: *PageSlab) void {
+        fill_marks.remove(@intFromPtr(self.bytes.ptr));
     }
 
     pub fn beginFillTimeout(self: *PageSlab, nanoseconds: u64) !u64 {
@@ -849,6 +927,7 @@ pub const PageSlab = struct {
         switch (self.state) {
             .filling => {
                 self.state = .ready;
+                fill_marks.remove(@intFromPtr(self.bytes.ptr));
                 self.cv.broadcast(io);
                 return self.epoch;
             },
@@ -963,6 +1042,12 @@ fn dataPointerOf(array: mlx.mlx_array, dtype: mlx.mlx_dtype) ?*const anyopaque {
 
 pub const ImportOptions = struct {
     copy: bool = false,
+    /// The engine of our own wraps the bytes as its buffer, and MLX never sees them.
+    engine: bool = false,
+    /// Backing pages are already owned and accounted for under another Metal buffer (e.g. a `PageSlab.createAliased`
+    /// slice of the static arena's tail); on the engine path, wraps via `wrapMappedAliased` so Metal double-counting is
+    /// tracked separately.
+    aliased: bool = false,
 };
 
 pub fn importHostBytes(
@@ -979,8 +1064,18 @@ pub fn importHostBytes(
         elements *= @intCast(d);
     }
     if (elements * try dtypeBytes(dtype) != bytes.len) return error.ImportShapeMismatch;
+    if (opts.engine) {
+        if (opts.copy) return error.ImportFailed;
+        const array = if (opts.aliased)
+            mlx.engine.wrapMappedAliased(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+        else
+            mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease);
+        if (array.ctx == null) return error.ImportFailed;
+        _ = aliased_imports.fetchAdd(1, .monotonic);
+        return .{ .array = array, .aliased = true, .data_ptr = @ptrCast(bytes.ptr), .host_ptr = @ptrCast(bytes.ptr) };
+    }
     const array = if (opts.copy)
-        mlx.mlx_array_new_data(@ptrCast(bytes.ptr), shape.ptr, @intCast(shape.len), dtype)
+        try mlx.newData(@ptrCast(bytes.ptr), shape, dtype)
     else
         mlx.mlx_array_new_data_managed_payload(
             @ptrCast(bytes.ptr),
@@ -1020,7 +1115,9 @@ pub fn importSlab(
     const needed = elements * try dtypeBytes(dtype);
     if (needed > slab.bytes.len) return error.ImportShapeMismatch;
     payload.epoch = slab.currentEpoch();
-    return importHostBytes(slab.bytes[0..needed], shape, dtype, payload, opts);
+    var import_opts = opts;
+    if (!slab.owns_mapping) import_opts.aliased = true;
+    return importHostBytes(slab.bytes[0..needed], shape, dtype, payload, import_opts);
 }
 
 const TestFile = struct {
@@ -1060,6 +1157,41 @@ fn alignedDest(allocator: std.mem.Allocator, len: usize) ![]align(align_bytes) u
     const buf = try allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), pageRoundUp(len));
     @memset(buf, 0);
     return buf;
+}
+
+test "a shard that cannot be opened is named, with the missing target of a dangling link" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.symLink(io, "/nonexistent-sushi-test/model-00047.safetensors", "engram.safetensors", .{});
+    const link = try std.fmt.allocPrintSentinel(a, "{s}/engram.safetensors", .{root}, 0);
+    defer a.free(link);
+    try std.testing.expectError(error.FillOpenFailed, openHinted(link, .{}));
+    var buf: [2 * std.fs.max_path_bytes + 128]u8 = undefined;
+    const dangling = openFailureLine(&buf, link, .NOENT);
+    try std.testing.expect(std.mem.indexOf(u8, dangling, link) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dangling, "a link to /nonexistent-sushi-test/model-00047.safetensors, which does not exist") != null);
+    const plain = try std.fmt.allocPrintSentinel(a, "{s}/absent.safetensors", .{root}, 0);
+    defer a.free(plain);
+    const missing = openFailureLine(&buf, plain, .NOENT);
+    try std.testing.expect(std.mem.indexOf(u8, missing, plain) != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "NOENT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "a link") == null);
+}
+
+test "a shard index whose weight_map is not an object fails at open, by name" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    for ([_][]const u8{ "{\"weight_map\": 5}", "{\"weight_map\": []}", "{\"weight_map\": \"m\"}" }) |body| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = body });
+        try std.testing.expectError(error.InvalidSafetensorsIndex, ShardIndex.open(std.testing.allocator, root));
+    }
 }
 
 test "expert io fill reads identical bytes for aligned and unaligned spans" {
@@ -1381,10 +1513,23 @@ test "expert io file cache reopens a replaced shard and reuses a stable one" {
 
 pub const Dtype = enum { bf16, f16, u8, u16, u32, f32, f8e4m3, other };
 
+pub fn dtypeFromWire(w: safetensors.WireDtype) Dtype {
+    return switch (w) {
+        .bf16 => .bf16,
+        .f16 => .f16,
+        .u16 => .u16,
+        .u8, .i8, .f8_e8m0 => .u8,
+        .u32 => .u32,
+        .f32 => .f32,
+        .f8_e4m3 => .f8e4m3,
+        else => .other,
+    };
+}
+
 /// One byte per element, moved as opaque bytes: unsigned, signed (packed e2m1 pairs) or e8m0 scales.
 pub fn isByteDtype(name: []const u8) bool {
-    for ([_][]const u8{ "U8", "UINT8", "I8", "F8_E8M0" }) |n| if (std.mem.eql(u8, name, n)) return true;
-    return false;
+    const w = safetensors.WireDtype.fromName(name) orelse return false;
+    return w.isRawByte();
 }
 
 pub const TensorRegion = struct {
@@ -1396,25 +1541,44 @@ pub const TensorRegion = struct {
     dtype: Dtype,
 };
 
+pub fn tensorRegionFromEntry(shard: *const catalog_mod.ShardMeta, entry: *const catalog_mod.TensorEntry) !TensorRegion {
+    if (entry.ndim < 2 or entry.ndim > 5) return error.InvalidSafetensorsTensor;
+    var dims: [5]u64 = .{ 0, 0, 0, 0, 0 };
+    for (0..entry.ndim) |i| {
+        if (entry.shape[i] == 0) return error.InvalidSafetensorsTensor;
+        dims[i] = entry.shape[i];
+    }
+    return .{
+        .data_offset = shard.data_start,
+        .tensor_offset = entry.rel_offset,
+        .tensor_bytes = entry.nbytes,
+        .shape = dims,
+        .rank = entry.ndim,
+        .dtype = dtypeFromWire(entry.wire_dtype),
+    };
+}
+
 pub const readExact = io_util.readExact;
 
 /// A shard's parsed safetensors header; tensor payloads start at `data_start`.
+/// Framing and bounds validation delegate to `safetensors.readHeaderJsonFd`.
 pub const SafetensorsHeader = struct {
     parsed: std.json.Parsed(std.json.Value),
     data_start: u64,
 
     pub fn read(allocator: std.mem.Allocator, fd: std.c.fd_t) !SafetensorsHeader {
-        var len_bytes: [8]u8 = undefined;
-        try readExact(fd, &len_bytes, 0);
-        const header_len = std.mem.readInt(u64, &len_bytes, .little);
-        if (header_len == 0 or header_len > 128 * 1024 * 1024) return error.InvalidSafetensorsHeader;
-        const header = try allocator.alloc(u8, @intCast(header_len));
-        defer allocator.free(header);
-        try readExact(fd, header, 8);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, header, .{ .allocate = .alloc_always }) catch return error.InvalidSafetensorsHeader;
+        const raw = safetensors.readHeaderJsonFd(allocator, fd) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FillReadFailed => error.FillReadFailed,
+            error.SafetensorsUnexpectedEof => error.FillShortRead,
+            else => error.InvalidSafetensorsHeader,
+        };
+        defer allocator.free(raw.bytes);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw.bytes, .{ .allocate = .alloc_always }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSafetensorsHeader;
         errdefer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-        return .{ .parsed = parsed, .data_start = 8 + header_len };
+        return .{ .parsed = parsed, .data_start = raw.data_start };
     }
 
     pub fn deinit(self: *SafetensorsHeader) void {
@@ -1430,167 +1594,227 @@ pub fn metadataString(header: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else "";
 }
 
-/// Fills `window` (page-aligned, starting at the page-aligned file offset `start`) until file
-/// offset `end` is covered; the read may stop short of the last page at end of file.
-pub fn fillWindow(fd: std.c.fd_t, window: []u8, start: u64, end: u64) !void {
-    var done: usize = 0;
-    while (start + done < end) {
-        const got = std.c.pread(fd, window[done..].ptr, window.len - done, @intCast(start + done));
-        if (got < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-            return error.FillReadFailed;
-        }
-        if (got == 0) return error.FillShortRead;
-        done += @intCast(got);
-    }
+/// One contiguous positioned read target for `IoPool` and `preadBatch`.
+pub const BatchRead = struct {
+    fd: std.c.fd_t,
+    offset: u64,
+    dst: []u8,
+};
+pub const ReadOp = BatchRead;
+
+fn readOpLess(_: void, a: ReadOp, b: ReadOp) bool {
+    if (a.fd != b.fd) return a.fd < b.fd;
+    return a.offset < b.offset;
 }
 
-/// Reads byte ranges around the file cache (aligned `F_NOCACHE` reads into page-aligned scratch)
-/// and copies them out. A range longer than one chunk is split over `workers` threads, each
-/// reading its next chunk into its own scratch and copying it into place, so the SSD and the
-/// copies run in parallel. One instance per load: scratch is allocated on first use and reused.
-pub const ParallelReader = struct {
+/// Persistent worker pool for sequential offset-sorted direct `pread` batches (`io_util.readExact`).
+/// Sorts jobs by `(fd, offset)` for NVMe throughput, splits reads larger than `chunk_bytes` so huge
+/// tensors parallelize across workers, and reuses persistent helper threads across repeated batches
+/// with zero bounce copies and zero per-tensor thread spawning.
+/// Must not move in memory once `readBatch` / `readOne` has been called; call `deinit` to join workers.
+pub const IoPool = struct {
     pub const default_chunk: usize = 16 << 20;
-    pub const default_workers: usize = 4;
-    const max_workers = 8;
+    pub const default_workers: usize = 8;
+    pub const max_workers: usize = 8;
 
     allocator: std.mem.Allocator,
-    /// A multiple of the page size.
-    chunk: usize,
-    workers: usize,
-    scratch: [max_workers][]align(align_bytes) u8 = @splat(&.{}),
+    max_threads: usize,
+    chunk_bytes: usize,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    threads: [max_workers - 1]std.Thread = undefined,
+    spawned: usize = 0,
+    quit: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, chunk: usize, workers: usize) ParallelReader {
-        return .{ .allocator = allocator, .chunk = chunk, .workers = std.math.clamp(workers, 1, max_workers) };
+    generation: u64 = 0,
+    active_helpers: usize = 0,
+    done_helpers: usize = 0,
+    items: []const ReadOp = &.{},
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    err: anyerror = error.FillReadFailed,
+
+    chunks: std.ArrayList(ReadOp) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, workers_in: usize) IoPool {
+        return initWithChunk(allocator, workers_in, default_chunk);
     }
 
-    pub fn deinit(self: *ParallelReader) void {
-        for (&self.scratch) |*w| if (w.len != 0) {
-            self.allocator.free(w.*);
-            w.* = &.{};
+    pub fn initWithChunk(allocator: std.mem.Allocator, workers_in: usize, chunk_bytes_in: usize) IoPool {
+        const clamped = std.math.clamp(workers_in, 1, max_workers);
+        return .{
+            .allocator = allocator,
+            .max_threads = clamped - 1,
+            .chunk_bytes = @max(chunk_bytes_in, 1),
         };
     }
 
-    fn window(self: *ParallelReader, slot: usize) ![]align(align_bytes) u8 {
-        if (self.scratch[slot].len == 0) self.scratch[slot] = try self.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(align_bytes), self.chunk);
-        return self.scratch[slot];
-    }
-
-    /// `dst.len` bytes of `fd` at `offset` into `dst`.
-    pub fn fill(self: *ParallelReader, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
-        if (dst.len == 0) return;
-        var job: Job = .{ .reader = self, .fd = fd, .dst = dst, .offset = offset, .start = pageRoundDown(offset), .end = offset + dst.len };
-        job.aligned_end = pageRoundUp(job.end);
-        job.chunks = std.math.divCeil(u64, job.aligned_end - job.start, self.chunk) catch unreachable;
-        const workers: usize = @intCast(@min(self.workers, job.chunks));
-        for (0..workers) |slot| _ = try self.window(slot);
-        var threads: [max_workers]std.Thread = undefined;
-        var spawned: usize = 0;
-        defer for (threads[0..spawned]) |th| th.join();
-        for (1..workers) |slot| {
-            threads[spawned] = std.Thread.spawn(.{}, Job.run, .{ &job, slot }) catch break;
-            spawned += 1;
+    pub fn deinit(self: *IoPool) void {
+        if (self.spawned > 0) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            self.quit = true;
+            self.cv.broadcast(io);
+            self.mu.unlock(io);
+            for (self.threads[0..self.spawned]) |th| th.join();
+            self.spawned = 0;
         }
-        job.run(0);
-        for (threads[0..spawned]) |th| th.join();
-        spawned = 0;
-        if (job.failed.load(.acquire)) return job.failure;
+        self.chunks.deinit(self.allocator);
     }
 
-    const Job = struct {
-        reader: *ParallelReader,
-        fd: std.c.fd_t,
-        dst: []u8,
-        offset: u64,
-        start: u64,
-        end: u64,
-        aligned_end: u64 = 0,
-        chunks: u64 = 0,
-        next: std.atomic.Value(u64) = .init(0),
-        failed: std.atomic.Value(bool) = .init(false),
-        failure: anyerror = error.FillReadFailed,
+    /// Reads `dst.len` bytes from `fd` at `offset` directly into `dst`, splitting huge reads across workers.
+    pub fn readOne(self: *IoPool, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+        if (dst.len == 0) return;
+        return self.readBatch(&.{.{ .fd = fd, .offset = offset, .dst = dst }});
+    }
 
-        /// Claims chunks until none are left or a worker failed; `slot` is this worker's scratch.
-        fn run(self: *Job, slot: usize) void {
-            const scratch = self.reader.scratch[slot];
-            while (!self.failed.load(.acquire)) {
-                const k = self.next.fetchAdd(1, .monotonic);
-                if (k >= self.chunks) return;
-                const lo = self.start + k * self.reader.chunk;
-                const hi = @min(lo + self.reader.chunk, self.aligned_end);
-                fillWindow(self.fd, scratch[0..@intCast(hi - lo)], lo, @min(hi, self.end)) catch |err| {
-                    if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.failure = err;
-                    return;
-                };
-                const a = @max(lo, self.offset);
-                const b = @min(hi, self.end);
-                const n: usize = @intCast(b - a);
-                @memcpy(self.dst[@intCast(a - self.offset)..][0..n], scratch[@intCast(a - lo)..][0..n]);
+    /// Validates all `(offset, dst.len)` via `io_util.checkedOffT`, splits reads > `chunk_bytes`,
+    /// sorts all chunks by `(fd, offset)`, and reads directly into destination buffers across persistent workers.
+    pub fn readBatch(self: *IoPool, reads: []const ReadOp) !void {
+        if (reads.len == 0) return;
+        self.chunks.clearRetainingCapacity();
+        try self.chunks.ensureTotalCapacity(self.allocator, reads.len);
+        for (reads) |r| {
+            if (r.dst.len == 0) continue;
+            _ = io_util.checkedOffT(r.offset, r.dst.len) orelse return error.FillReadFailed;
+            var pos: usize = 0;
+            while (pos < r.dst.len) {
+                const take = @min(r.dst.len - pos, self.chunk_bytes);
+                try self.chunks.append(self.allocator, .{
+                    .fd = r.fd,
+                    .offset = r.offset + pos,
+                    .dst = r.dst[pos .. pos + take],
+                });
+                pos += take;
             }
         }
-    };
+        if (self.chunks.items.len == 0) return;
+
+        if (self.chunks.items.len > 1) {
+            std.mem.sort(ReadOp, self.chunks.items, {}, readOpLess);
+        }
+
+        if (self.chunks.items.len == 1 or self.max_threads == 0) {
+            for (self.chunks.items) |item| {
+                try readExact(item.fd, item.dst, item.offset);
+            }
+            return;
+        }
+
+        const want_helpers = @min(self.max_threads, self.chunks.items.len - 1);
+        const start_gen = self.generation;
+        while (self.spawned < want_helpers) {
+            const id = self.spawned;
+            self.threads[id] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, workerMain, .{ self, id, start_gen }) catch break;
+            self.spawned += 1;
+        }
+
+        const helpers = @min(self.spawned, want_helpers);
+        if (helpers == 0) {
+            for (self.chunks.items) |item| {
+                try readExact(item.fd, item.dst, item.offset);
+            }
+            return;
+        }
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.items = self.chunks.items;
+        self.next.store(0, .monotonic);
+        self.failed.store(false, .monotonic);
+        self.err = error.FillReadFailed;
+        self.active_helpers = helpers;
+        self.done_helpers = 0;
+        self.generation += 1;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+
+        self.claimAndRun();
+
+        self.mu.lockUncancelable(io);
+        while (self.done_helpers < helpers) {
+            self.cv.waitUncancelable(io, &self.mu);
+        }
+        self.active_helpers = 0;
+        self.items = &.{};
+        const failed = self.failed.load(.acquire);
+        const first_err = self.err;
+        self.mu.unlock(io);
+        if (failed) return first_err;
+    }
+
+    fn claimAndRun(self: *IoPool) void {
+        const items = self.items;
+        while (!self.failed.load(.acquire)) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= items.len) return;
+            const item = items[idx];
+            readExact(item.fd, item.dst, item.offset) catch |e| {
+                if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.err = e;
+                return;
+            };
+        }
+    }
+
+    fn workerMain(self: *IoPool, id: usize, start_gen: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var seen_gen: u64 = start_gen;
+        while (true) {
+            self.mu.lockUncancelable(io);
+            while (!self.quit and (self.generation == seen_gen or id >= self.active_helpers)) {
+                self.cv.waitUncancelable(io, &self.mu);
+            }
+            if (self.quit) {
+                self.mu.unlock(io);
+                return;
+            }
+            seen_gen = self.generation;
+            self.mu.unlock(io);
+
+            self.claimAndRun();
+
+            self.mu.lockUncancelable(io);
+            self.done_helpers += 1;
+            if (self.done_helpers == self.active_helpers) {
+                self.cv.broadcast(io);
+            }
+            self.mu.unlock(io);
+        }
+    }
 };
 
+/// One-shot convenience wrapper over `IoPool` for callers without a long-lived pool instance.
+pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, workers_in: usize) !void {
+    if (reads.len == 0) return;
+    var pool = IoPool.init(allocator, workers_in);
+    defer pool.deinit();
+    return pool.readBatch(reads);
+}
+
 pub fn tensorRegion(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8) !TensorRegion {
-    var len_bytes: [8]u8 = undefined;
-    try readExact(fd, &len_bytes, 0);
-    const header_len = std.mem.readInt(u64, &len_bytes, .little);
-    if (header_len == 0 or header_len > 128 * 1024 * 1024) return error.InvalidSafetensorsHeader;
-    const header = try allocator.alloc(u8, @intCast(header_len));
-    defer allocator.free(header);
-    try readExact(fd, header, 8);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, header, .{}) catch return error.InvalidSafetensorsHeader;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-    const value = parsed.value.object.get(key) orelse return error.MissingSafetensorsTensor;
-    if (value != .object) return error.InvalidSafetensorsTensor;
-    const object = value.object;
-    const dtype = object.get("dtype") orelse return error.InvalidSafetensorsTensor;
-    if (dtype != .string) return error.InvalidSafetensorsTensor;
-    const dt: Dtype = if (std.mem.eql(u8, dtype.string, "BF16"))
-        .bf16
-    else if (std.mem.eql(u8, dtype.string, "F16"))
-        .f16
-    else if (std.mem.eql(u8, dtype.string, "U16"))
-        .u16
-    else if (isByteDtype(dtype.string))
-        .u8
-    else if (std.mem.eql(u8, dtype.string, "U32") or std.mem.eql(u8, dtype.string, "UINT32"))
-        .u32
-    else if (std.mem.eql(u8, dtype.string, "F32"))
-        .f32
-    else if (std.mem.eql(u8, dtype.string, "F8_E4M3") or std.mem.eql(u8, dtype.string, "F8_E4M3FN"))
-        .f8e4m3
-    else
-        .other;
-    const shape = object.get("shape") orelse return error.InvalidSafetensorsTensor;
-    if (shape != .array or shape.array.items.len < 2 or shape.array.items.len > 5) return error.InvalidSafetensorsTensor;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const header = safetensors.readHeaderFd(arena.allocator(), fd) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FillReadFailed => error.FillReadFailed,
+        error.SafetensorsUnexpectedEof => error.FillShortRead,
+        error.SafetensorsTensorOutOfBounds => error.SafetensorsTensorOutOfBounds,
+        else => error.InvalidSafetensorsHeader,
+    };
+    const entry = header.find(key) orelse return error.MissingSafetensorsTensor;
+    if (entry.shape.len < 2 or entry.shape.len > 5) return error.InvalidSafetensorsTensor;
     var dimensions: [5]u64 = .{ 0, 0, 0, 0, 0 };
-    var elements: u64 = 1;
-    for (shape.array.items, 0..) |dim, i| {
-        if (dim != .integer or dim.integer <= 0) return error.InvalidSafetensorsTensor;
-        dimensions[i] = @intCast(dim.integer);
-        elements = std.math.mul(u64, elements, dimensions[i]) catch return error.InvalidSafetensorsTensor;
+    for (entry.shape, 0..) |dim, i| {
+        if (dim <= 0) return error.InvalidSafetensorsTensor;
+        dimensions[i] = @intCast(dim);
     }
-    const offsets = object.get("data_offsets") orelse return error.InvalidSafetensorsTensor;
-    if (offsets != .array or offsets.array.items.len != 2) return error.InvalidSafetensorsTensor;
-    const start = offsets.array.items[0];
-    const end = offsets.array.items[1];
-    if (start != .integer or end != .integer or start.integer < 0 or end.integer < start.integer) return error.InvalidSafetensorsTensor;
-    const start_u: u64 = @intCast(start.integer);
-    const end_u: u64 = @intCast(end.integer);
-    const bytes = end_u - start_u;
-    const data_offset = std.math.add(u64, 8, header_len) catch return error.InvalidSafetensorsTensor;
-    var st: std.c.Stat = undefined;
-    const absolute_end = std.math.add(u64, data_offset, end_u) catch return error.InvalidSafetensorsTensor;
-    if (std.c.fstat(fd, &st) != 0 or st.size < 0 or absolute_end > @as(u64, @intCast(st.size))) return error.SafetensorsTensorOutOfBounds;
     return .{
-        .data_offset = data_offset,
-        .tensor_offset = start_u,
-        .tensor_bytes = bytes,
+        .data_offset = header.data_start,
+        .tensor_offset = entry.offset,
+        .tensor_bytes = entry.nbytes,
         .shape = dimensions,
-        .rank = @intCast(shape.array.items.len),
-        .dtype = dt,
+        .rank = @intCast(entry.shape.len),
+        .dtype = dtypeFromWire(entry.wire_dtype),
     };
 }
 
@@ -1622,7 +1846,8 @@ pub const ShardIndex = struct {
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidSafetensorsIndex;
         errdefer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSafetensorsIndex;
-        if (parsed.value.object.get("weight_map") == null) return error.InvalidSafetensorsIndex;
+        const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
+        if (map != .object) return error.InvalidSafetensorsIndex;
         return .{ .allocator = allocator, .model_dir = model_dir, .parsed = parsed };
     }
 
@@ -1673,226 +1898,16 @@ fn fileIndex(allocator: std.mem.Allocator, files: *std.ArrayList(std.c.fd_t), fd
 
 extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_int;
 
-fn processDiskBytesRead() u64 {
+pub fn processDiskBytesRead() u64 {
     var buf: [1024]u8 align(8) = @splat(0);
     if (proc_pid_rusage(std.c.getpid(), 2, @ptrCast(&buf)) != 0) return 0;
     return std.mem.readInt(u64, buf[144..152], .little);
 }
 
-const BenchArm = struct {
-    workers: usize,
-    force_bounce: bool,
-    nocache: bool,
-};
-
 fn benchPrint(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
     _ = std.c.write(2, line.ptr, line.len);
-}
-
-fn unixSeconds() f64 {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const ts = std.Io.Timestamp.now(io, .real);
-    return @as(f64, @floatFromInt(@as(i64, @intCast(@divTrunc(ts.nanoseconds, 1000))))) / 1_000_000.0;
-}
-
-const LayerPlan = struct {
-    gate_path: usize,
-    down_path: usize,
-    gate: TensorRegion,
-    down: TensorRegion,
-};
-
-test "expert io ssd microbench" {
-    const model_dir = std.mem.span(std.c.getenv("QWEN4_BF16_STREAM_MODEL") orelse return error.SkipZigTest);
-    const allocator = std.heap.page_allocator;
-    const arm_bytes: u64 = 8 * 1024 * 1024 * 1024;
-    const layer_count: u16 = 48;
-
-    var index = try ShardIndex.open(allocator, model_dir);
-    defer index.deinit();
-
-    var paths: std.ArrayList([]u8) = .empty;
-    defer {
-        for (paths.items) |x| allocator.free(x);
-        paths.deinit(allocator);
-    }
-    const pathIndex = struct {
-        fn call(a: std.mem.Allocator, list: *std.ArrayList([]u8), path: []const u8) !usize {
-            for (list.items, 0..) |p, i| {
-                if (std.mem.eql(u8, p, path)) return i;
-            }
-            try list.append(a, try a.dupe(u8, path));
-            return list.items.len - 1;
-        }
-    }.call;
-
-    var probe_cache = FileCache.initCapacity(allocator, .{}, 256);
-    defer probe_cache.deinit();
-    var layer_plans: [64]LayerPlan = undefined;
-    var key_buf: [192]u8 = undefined;
-    var l: u16 = 0;
-    while (l < layer_count) : (l += 1) {
-        const gate_key = try std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{l});
-        const gate_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, try index.shardOf(gate_key) });
-        defer allocator.free(gate_path);
-        const gate_fd = try probe_cache.get(gate_path);
-        const gate = try tensorRegion(allocator, gate_fd, gate_key);
-        var down_buf: [192]u8 = undefined;
-        const down_key = try std.fmt.bufPrint(&down_buf, "model.language_model.layers.{d}.mlp.experts.down_proj", .{l});
-        const down_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, try index.shardOf(down_key) });
-        defer allocator.free(down_path);
-        const down_fd = try probe_cache.get(down_path);
-        const down = try tensorRegion(allocator, down_fd, down_key);
-        layer_plans[l] = .{
-            .gate_path = try pathIndex(allocator, &paths, gate_path),
-            .down_path = try pathIndex(allocator, &paths, down_path),
-            .gate = gate,
-            .down = down,
-        };
-    }
-
-    const experts: u64 = layer_plans[0].gate.shape[0];
-    const gate_bytes = layer_plans[0].gate.tensor_bytes / experts;
-    const down_bytes = layer_plans[0].down.tensor_bytes / experts;
-    const pair_bytes = gate_bytes + down_bytes;
-    benchPrint("[ssd-bench] experts={d} layers={d} shards={d} gate_up={d} down={d} pair={d} page={d}\n", .{ experts, layer_count, paths.items.len, gate_bytes, down_bytes, pair_bytes, pageSize() });
-
-    var arms: std.ArrayList(BenchArm) = .empty;
-    defer arms.deinit(allocator);
-    for ([_]bool{ false, true }) |bounce| {
-        for ([_]usize{ 1, 2, 4, 8, 16 }) |w| {
-            try arms.append(allocator, .{ .workers = w, .force_bounce = bounce, .nocache = true });
-        }
-    }
-    try arms.append(allocator, .{ .workers = 8, .force_bounce = false, .nocache = false });
-    try arms.append(allocator, .{ .workers = 8, .force_bounce = true, .nocache = false });
-
-    var prng = std.Random.DefaultPrng.init(@intCast(@as(i64, @intCast(@divTrunc(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real).nanoseconds, 1)))));
-    const rand = prng.random();
-    const Pick = struct { layer: u16, expert: u16 };
-    var pool_picks: std.ArrayList(Pick) = .empty;
-    defer pool_picks.deinit(allocator);
-    l = 0;
-    while (l < layer_count) : (l += 1) {
-        var e: u16 = 0;
-        while (e < experts) : (e += 1) try pool_picks.append(allocator, .{ .layer = l, .expert = @intCast(e) });
-    }
-    rand.shuffle(Pick, pool_picks.items);
-    const pairs_per_arm: usize = @intCast(arm_bytes / pair_bytes);
-    if (pool_picks.items.len < pairs_per_arm * arms.items.len) return error.NotEnoughDistinctExperts;
-
-    const dest_len: usize = @intCast(pageRoundUp(arm_bytes + pair_bytes));
-    const dest = try std.posix.mmap(null, dest_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    defer std.posix.munmap(dest);
-    @memset(dest[0..1], 0);
-
-    var cursor: usize = 0;
-    for (arms.items) |arm| {
-        var cache = FileCache.initCapacity(allocator, .{ .nocache = arm.nocache, .readahead_off = arm.nocache }, paths.items.len);
-        defer cache.deinit();
-        var files = try allocator.alloc(std.c.fd_t, paths.items.len);
-        defer allocator.free(files);
-        for (paths.items, 0..) |p, i| files[i] = try cache.get(p);
-
-        var spans: std.ArrayList(FillSpan) = .empty;
-        defer spans.deinit(allocator);
-        var dst_off: usize = 0;
-        var requested: u64 = 0;
-        var i: usize = 0;
-        while (i < pairs_per_arm) : (i += 1) {
-            const pick = pool_picks.items[cursor + i];
-            const lp = layer_plans[pick.layer];
-            const g = try expertSpanOf(lp.gate, pick.expert);
-            const d = try expertSpanOf(lp.down, pick.expert);
-            const g_off = if (arm.force_bounce) g.offset else pageRoundDown(g.offset);
-            const d_off = if (arm.force_bounce) d.offset else pageRoundDown(d.offset);
-            try spans.append(allocator, .{ .file = @intCast(lp.gate_path), .offset = g_off, .len = g.len, .dst = dest.ptr + dst_off });
-            dst_off += @intCast(g.len);
-            try spans.append(allocator, .{ .file = @intCast(lp.down_path), .offset = d_off, .len = d.len, .dst = dest.ptr + dst_off });
-            dst_off += @intCast(d.len);
-            requested += g.len + d.len;
-        }
-        cursor += pairs_per_arm;
-
-        var plan = try FillPlan.init(allocator, spans.items, 64 * 1024 * 1024, arm.workers, arm.force_bounce);
-        defer plan.deinit();
-        var direct_jobs: usize = 0;
-        for (plan.jobs) |j| {
-            if (j.direct) direct_jobs += 1;
-        }
-        const pool = try FillPool.create(allocator, .{ .workers = arm.workers, .force_bounce = arm.force_bounce });
-        defer pool.destroy();
-        pool.resetStats();
-        const phys0 = processDiskBytesRead();
-        const t0 = unixSeconds();
-        try pool.run(files, &plan);
-        const t1 = unixSeconds();
-        const phys1 = processDiskBytesRead();
-        const st = pool.stats();
-        const secs = t1 - t0;
-        const phys = phys1 - phys0;
-        benchPrint("[ssd-bench] arm workers={d} mode={s} nocache={d} jobs={d} direct_jobs={d} bytes={d} secs={d:.3} app_GBs={d:.2} phys_bytes={d} phys_GBs={d:.2} pread_ms={d:.1} reads={d} imbalance={d:.2} t0={d:.3} t1={d:.3}\n", .{
-            arm.workers,
-            if (arm.force_bounce) "bounce" else "direct",
-            @as(u8, if (arm.nocache) 1 else 0),
-            plan.jobs.len,
-            direct_jobs,
-            requested,
-            secs,
-            @as(f64, @floatFromInt(requested)) / secs / 1_000_000_000.0,
-            phys,
-            @as(f64, @floatFromInt(phys)) / secs / 1_000_000_000.0,
-            @as(f64, @floatFromInt(st.pread_ns)) / 1_000_000.0,
-            st.reads_issued,
-            st.imbalance(arm.workers),
-            t0,
-            t1,
-        });
-    }
-
-    var seq_cache = FileCache.init(allocator, .{});
-    defer seq_cache.deinit();
-    const seq_fd = try seq_cache.get(paths.items[paths.items.len - 1]);
-    var seq_st: std.c.Stat = undefined;
-    _ = std.c.fstat(seq_fd, &seq_st);
-    const shard_size: u64 = @intCast(seq_st.size);
-    const run_bytes: u64 = 64 * 1024 * 1024;
-    if (shard_size > run_bytes * 4) {
-        const runs: usize = @intCast(@min(arm_bytes, shard_size - run_bytes) / run_bytes);
-        var seq_spans: std.ArrayList(FillSpan) = .empty;
-        defer seq_spans.deinit(allocator);
-        var used: u64 = 0;
-        var r: usize = 0;
-        while (r < runs) : (r += 1) {
-            try seq_spans.append(allocator, .{ .file = 0, .offset = used, .len = run_bytes, .dst = dest.ptr + @as(usize, @intCast(used)) });
-            used += run_bytes;
-        }
-        var seq_plan = try FillPlan.init(allocator, seq_spans.items, run_bytes, 8, false);
-        defer seq_plan.deinit();
-        const seq_pool = try FillPool.create(allocator, .{ .workers = 8 });
-        defer seq_pool.destroy();
-        seq_pool.resetStats();
-        const phys0 = processDiskBytesRead();
-        const t0 = unixSeconds();
-        try seq_pool.run(&.{seq_fd}, &seq_plan);
-        const t1 = unixSeconds();
-        const phys1 = processDiskBytesRead();
-        const st = seq_pool.stats();
-        benchPrint("[ssd-bench] arm workers=8 mode=seq64 nocache=1 jobs={d} bytes={d} secs={d:.3} app_GBs={d:.2} phys_bytes={d} phys_GBs={d:.2} pread_ms={d:.1} reads={d} t0={d:.3} t1={d:.3}\n", .{
-            seq_plan.jobs.len,
-            used,
-            t1 - t0,
-            @as(f64, @floatFromInt(used)) / (t1 - t0) / 1_000_000_000.0,
-            phys1 - phys0,
-            @as(f64, @floatFromInt(phys1 - phys0)) / (t1 - t0) / 1_000_000_000.0,
-            @as(f64, @floatFromInt(st.pread_ns)) / 1_000_000.0,
-            st.reads_issued,
-            t0,
-            t1,
-        });
-    }
 }
 
 test "expert io slab blocks a refill while a reader holds the epoch" {
@@ -2114,35 +2129,144 @@ test "expert io import active memory counts an aliased slab once" {
     try t.expect(delta < 2 * bytes);
 }
 
-test "parallel reader fills any range, across many chunks and workers and up to a partial last page" {
+test "IoPool reads out-of-order multi-shard jobs, splits large reads across persistent workers, and propagates errors cleanly" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const page = pageSize();
-    const size = 9 * page + 123;
-    const bytes = try t.allocator.alloc(u8, size);
-    defer t.allocator.free(bytes);
-    for (bytes, 0..) |*byte, i| byte.* = @truncate(i *% 11 +% i / 263);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "shard.safetensors", .data = bytes });
+    const size_a = 9 * page + 123;
+    const size_b = 5 * page + 77;
+    const bytes_a = try t.allocator.alloc(u8, size_a);
+    defer t.allocator.free(bytes_a);
+    const bytes_b = try t.allocator.alloc(u8, size_b);
+    defer t.allocator.free(bytes_b);
+    for (bytes_a, 0..) |*byte, i| byte.* = @truncate(i *% 11 +% i / 263);
+    for (bytes_b, 0..) |*byte, i| byte.* = @truncate(i *% 29 +% i / 131 +% 7);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.safetensors", .data = bytes_a });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.safetensors", .data = bytes_b });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);
-    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/shard.safetensors", .{path_buf[0..path_len]}, 0);
-    defer t.allocator.free(path);
-    const fd = try openHinted(path, .{ .readahead_off = false });
-    defer _ = std.c.close(fd);
-    // One-page chunks: a 9-page file splits into up to ten chunks over the workers.
-    for ([_]usize{ 1, 3 }) |workers| {
-        var reader = ParallelReader.init(t.allocator, page, workers);
-        defer reader.deinit();
-        for ([_][2]usize{ .{ 0, 10 }, .{ 5, page }, .{ page - 4, 20 }, .{ 1, size - 1 }, .{ 3 * page + 7, 5 * page }, .{ 9 * page + 50, 73 } }) |case| {
+    const path_a = try std.fmt.allocPrintSentinel(t.allocator, "{s}/a.safetensors", .{path_buf[0..path_len]}, 0);
+    defer t.allocator.free(path_a);
+    const path_b = try std.fmt.allocPrintSentinel(t.allocator, "{s}/b.safetensors", .{path_buf[0..path_len]}, 0);
+    defer t.allocator.free(path_b);
+    const fda = try openHinted(path_a, .{ .readahead_off = false });
+    defer _ = std.c.close(fda);
+    const fdb = try openHinted(path_b, .{ .readahead_off = false });
+    defer _ = std.c.close(fdb);
+
+    // One-page chunks force splitting large reads across persistent workers and test reuse across batches.
+    for ([_]usize{ 1, 4 }) |workers| {
+        var pool = IoPool.initWithChunk(t.allocator, workers, page);
+        defer pool.deinit();
+
+        // Single-range reads of various sizes & alignments (including > chunk split reads).
+        for ([_][2]usize{ .{ 0, 10 }, .{ 5, page }, .{ page - 4, 20 }, .{ 1, size_a - 1 }, .{ 3 * page + 7, 5 * page }, .{ 9 * page + 50, 73 } }) |case| {
             const dst = try t.allocator.alloc(u8, case[1]);
             defer t.allocator.free(dst);
-            try reader.fill(fd, dst, case[0]);
-            try t.expectEqualSlices(u8, bytes[case[0]..][0..case[1]], dst);
+            try pool.readOne(fda, dst, case[0]);
+            try t.expectEqualSlices(u8, bytes_a[case[0]..][0..case[1]], dst);
         }
+
+        // Multi-shard deliberately out-of-order batch (both fds interleaved, descending offsets).
+        const d0 = try t.allocator.alloc(u8, 3 * page + 19);
+        defer t.allocator.free(d0);
+        const d1 = try t.allocator.alloc(u8, 2 * page + 5);
+        defer t.allocator.free(d1);
+        const d2 = try t.allocator.alloc(u8, 517);
+        defer t.allocator.free(d2);
+        const d3 = try t.allocator.alloc(u8, page + 33);
+        defer t.allocator.free(d3);
+        const ops = [_]ReadOp{
+            .{ .fd = fdb, .offset = 2 * page + 9, .dst = d1 },
+            .{ .fd = fda, .offset = 5 * page + 3, .dst = d0 },
+            .{ .fd = fdb, .offset = 17, .dst = d3 },
+            .{ .fd = fda, .offset = 0, .dst = d2 },
+        };
+        try pool.readBatch(&ops);
+        try t.expectEqualSlices(u8, bytes_a[5 * page + 3 ..][0..d0.len], d0);
+        try t.expectEqualSlices(u8, bytes_b[2 * page + 9 ..][0..d1.len], d1);
+        try t.expectEqualSlices(u8, bytes_a[0..d2.len], d2);
+        try t.expectEqualSlices(u8, bytes_b[17..][0..d3.len], d3);
+
+        // Verify sorting was applied internally to `pool.chunks`.
+        for (1..pool.chunks.items.len) |i| {
+            const prev = pool.chunks.items[i - 1];
+            const cur = pool.chunks.items[i];
+            try t.expect(prev.fd < cur.fd or (prev.fd == cur.fd and prev.offset <= cur.offset));
+        }
+
+        // Smaller batch after larger batch (exercises idle persistent workers staying asleep cleanly).
+        var tiny: [16]u8 = undefined;
+        try pool.readBatch(&.{ .{ .fd = fda, .offset = 0, .dst = tiny[0..8] }, .{ .fd = fdb, .offset = 0, .dst = tiny[8..16] } });
+        try t.expectEqualSlices(u8, bytes_a[0..8], tiny[0..8]);
+        try t.expectEqualSlices(u8, bytes_b[0..8], tiny[8..16]);
+
+        // Short read / EOF propagates cleanly without leaving the pool poisoned for subsequent reads.
         const past = try t.allocator.alloc(u8, 3 * page);
         defer t.allocator.free(past);
-        try t.expectError(error.FillShortRead, reader.fill(fd, past, size - page));
+        try t.expectError(error.FillShortRead, pool.readOne(fda, past, size_a - page));
+
+        // Pool remains healthy after an error.
+        try pool.readOne(fdb, tiny[0..16], 10);
+        try t.expectEqualSlices(u8, bytes_b[10..26], &tiny);
+    }
+}
+
+test "IoPool handles zero-length reads, exact chunk boundaries, dynamic worker growth, and safe error unwinding" {
+    const t = std.testing;
+    const chunk: usize = 4096;
+    var file = try TestFile.make(t.allocator, "edge.bin", chunk * 4 + 17, 0x3C);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+
+    var pool = IoPool.initWithChunk(t.allocator, 6, chunk);
+    defer pool.deinit();
+
+    // 1. Empty batch and all-zero-length reads spawn 0 workers and succeed.
+    var empty: [0]u8 = .{};
+    try pool.readBatch(&.{});
+    try pool.readBatch(&.{ .{ .fd = fd, .offset = 0, .dst = &empty }, .{ .fd = fd, .offset = 999999999, .dst = &empty } });
+    try t.expectEqual(@as(usize, 0), pool.spawned);
+
+    // 2. Exact chunk boundary (== chunk) stays 1 chunk; chunk + 1 splits into 2 chunks and grows helpers incrementally.
+    const exact = try t.allocator.alloc(u8, chunk);
+    defer t.allocator.free(exact);
+    try pool.readOne(fd, exact, 0);
+    try t.expectEqual(@as(usize, 1), pool.chunks.items.len);
+    try t.expectEqual(@as(usize, 0), pool.spawned);
+    try t.expectEqualSlices(u8, file.bytes[0..chunk], exact);
+
+    const plus1 = try t.allocator.alloc(u8, chunk + 1);
+    defer t.allocator.free(plus1);
+    try pool.readOne(fd, plus1, 5);
+    try t.expectEqual(@as(usize, 2), pool.chunks.items.len);
+    try t.expectEqual(@as(usize, 1), pool.spawned);
+    try t.expectEqualSlices(u8, file.bytes[5..][0 .. chunk + 1], plus1);
+
+    // 3. Grow worker pool to full width (5 helpers) then shrink active helpers then fail mid-batch and free dst immediately.
+    var bufs: [8][1024]u8 = undefined;
+    var ops: [8]ReadOp = undefined;
+    for (0..8) |i| {
+        ops[i] = .{ .fd = fd, .offset = i * 1024, .dst = &bufs[i] };
+    }
+    try pool.readBatch(&ops);
+    try t.expectEqual(@as(usize, 5), pool.spawned);
+    for (bufs, 0..) |b, i| try t.expectEqualSlices(u8, file.bytes[i * 1024 ..][0..1024], &b);
+
+    // Trigger an error alongside valid reads across all helpers and free destination buffers immediately on return
+    // (verifying caller waited for every worker before returning error).
+    for (0..16) |_| {
+        const scratch = try t.allocator.alloc(u8, chunk * 4);
+        defer t.allocator.free(scratch);
+        const fail_ops = [_]ReadOp{
+            .{ .fd = fd, .offset = 0, .dst = scratch[0..chunk] },
+            .{ .fd = fd, .offset = chunk, .dst = scratch[chunk .. 2 * chunk] },
+            .{ .fd = fd, .offset = 2 * chunk, .dst = scratch[2 * chunk .. 3 * chunk] },
+            .{ .fd = fd, .offset = 4 * chunk, .dst = scratch[3 * chunk .. 4 * chunk] }, // past EOF -> FillShortRead
+        };
+        try t.expectError(error.FillShortRead, pool.readBatch(&fail_ops));
     }
 }
 
@@ -2152,4 +2276,167 @@ test "a PageSlab counts its mapped bytes while it lives" {
     try std.testing.expectEqual(before + pageRoundUp(5000), slab_bytes.load(.monotonic));
     slab.destroy();
     try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
+}
+
+test "preadBatch reads multiple files and unaligned offsets in parallel and reports short reads" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const a_bytes = try t.allocator.alloc(u8, 65536 + 77);
+    defer t.allocator.free(a_bytes);
+    const b_bytes = try t.allocator.alloc(u8, 49152 + 13);
+    defer t.allocator.free(b_bytes);
+    for (a_bytes, 0..) |*v, i| v.* = @truncate(i *% 13 +% 7);
+    for (b_bytes, 0..) |*v, i| v.* = @truncate(i *% 29 +% 3);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.bin", .data = a_bytes });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.bin", .data = b_bytes });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(t.io, &path_buf);
+    const pa = try std.fmt.allocPrintSentinel(t.allocator, "{s}/a.bin", .{path_buf[0..dir_len]}, 0);
+    defer t.allocator.free(pa);
+    const pb = try std.fmt.allocPrintSentinel(t.allocator, "{s}/b.bin", .{path_buf[0..dir_len]}, 0);
+    defer t.allocator.free(pb);
+    const fda = try openHinted(pa, .{ .readahead_off = false });
+    defer _ = std.c.close(fda);
+    const fdb = try openHinted(pb, .{ .readahead_off = false });
+    defer _ = std.c.close(fdb);
+
+    var dst0: [17]u8 = undefined;
+    var dst1: [19000]u8 = undefined;
+    var dst2: [4096]u8 = undefined;
+    var dst3: [25000]u8 = undefined;
+    const batch = [_]BatchRead{
+        .{ .fd = fda, .offset = 3, .dst = &dst0 },
+        .{ .fd = fdb, .offset = 1111, .dst = &dst1 },
+        .{ .fd = fda, .offset = 40960, .dst = &dst2 },
+        .{ .fd = fdb, .offset = 24000, .dst = &dst3 },
+    };
+    try preadBatch(t.allocator, &batch, 4);
+    try t.expectEqualSlices(u8, a_bytes[3..][0..dst0.len], &dst0);
+    try t.expectEqualSlices(u8, b_bytes[1111..][0..dst1.len], &dst1);
+    try t.expectEqualSlices(u8, a_bytes[40960..][0..dst2.len], &dst2);
+    try t.expectEqualSlices(u8, b_bytes[24000..][0..dst3.len], &dst3);
+
+    var past: [64]u8 = undefined;
+    try t.expectError(error.FillShortRead, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = a_bytes.len - 10, .dst = &past }}, 2));
+    try t.expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = std.math.maxInt(u64) - 4, .dst = &past }}, 2));
+    try t.expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = @intCast(std.math.maxInt(std.c.off_t)), .dst = &past }}, 2));
+}
+
+test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {
+    const before = slab_bytes.load(.monotonic);
+    const backing = try std.posix.mmap(
+        null,
+        align_bytes,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(backing);
+    const slab = try PageSlab.createAliased(std.testing.allocator, @alignCast(backing));
+    try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
+    @memset(slab.bytes, 0xA5);
+    slab.destroy();
+    try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, 0xA5), backing[0]);
+}
+
+test "expert io preadInto, FillPool, and IoPool reject off_t overflows" {
+    const t = std.testing;
+    var file = try TestFile.make(t.allocator, "bounds.bin", 4096, 0x42);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    var dst: [64]u8 = @splat(0);
+
+    // 1. FillPool.preadInto direct bounds checks.
+    for ([_]u64{ std.math.maxInt(u64) - 4, max_off, max_off - 4 }) |bad_off| {
+        const res = FillPool.preadInto(fd, &dst, bad_off, dst.len);
+        try t.expectEqual(@as(?FailureReason, .read_failed), res.reason);
+        try t.expectEqual(@as(usize, 0), res.done);
+    }
+
+    // 2. FillPool.run rejects overflowing offsets via FillReadFailed (and coalesceSpans does not overflow).
+    const pool = try FillPool.create(t.allocator, .{ .workers = 1 });
+    defer pool.destroy();
+    for ([_]u64{ std.math.maxInt(u64) - 4, max_off, max_off - 4 }) |bad_off| {
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = bad_off, .len = dst.len, .dst = &dst },
+            .{ .file = 0, .offset = 0, .len = 8, .dst = &dst },
+        };
+        var plan = try FillPlan.init(t.allocator, &spans, 64 * 1024 * 1024, 1, false);
+        defer plan.deinit();
+        try t.expectError(error.FillReadFailed, pool.run(&.{fd}, &plan));
+    }
+
+    // 3. IoPool rejects u64 and off_t overflows cleanly (single and batched).
+    var io_pool = IoPool.initWithChunk(t.allocator, 2, pageSize());
+    defer io_pool.deinit();
+    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off));
+    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off - 4));
+    try t.expectError(error.FillReadFailed, io_pool.readBatch(&.{
+        .{ .fd = fd, .offset = 0, .dst = dst[0..8] },
+        .{ .fd = fd, .offset = max_off - 4, .dst = &dst },
+    }));
+
+    // 4. coalesceSpans directly handles offset+len u64 overflow and next.len overflow without panicking.
+    {
+        const overflow_off = [_]FillSpan{
+            .{ .file = 0, .offset = std.math.maxInt(u64) - 4, .len = 8, .dst = &dst },
+            .{ .file = 0, .offset = std.math.maxInt(u64) - 2, .len = 2, .dst = dst[8..].ptr },
+        };
+        const jobs = try coalesceSpans(t.allocator, &overflow_off, 4096);
+        defer t.allocator.free(jobs);
+        try t.expectEqual(@as(usize, 2), jobs.len);
+
+        const overflow_len = [_]FillSpan{
+            .{ .file = 0, .offset = 0, .len = 8, .dst = &dst },
+            .{ .file = 0, .offset = 8, .len = std.math.maxInt(u64), .dst = dst[8..].ptr },
+        };
+        try t.expectError(error.InvalidFillSpan, coalesceSpans(t.allocator, &overflow_len, 4096));
+    }
+}
+
+test "R4M-01: FileCache.get does not leave closed fd in cache after revalidation open failure" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "innocent.bin", .data = "bbbb" });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const shard_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/shard.bin", .{root}, 0);
+    defer t.allocator.free(shard_path);
+    const innocent_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/innocent.bin", .{root}, 0);
+    defer t.allocator.free(innocent_path);
+
+    var cache = FileCache.init(t.allocator, .{ .nocache = false, .readahead_off = false });
+    const fd1 = try cache.get(shard_path);
+    try t.expect(fd1 >= 0);
+
+    // Mutate file size so sameIdentity() returns false on revalidation, then strip read permission
+    // so stat() succeeds while open(O_RDONLY) fails with EACCES.
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.bin", .data = "aaaaaaaa" });
+    try t.expectEqual(@as(c_int, 0), std.c.chmod(shard_path.ptr, 0));
+    defer _ = std.c.chmod(shard_path.ptr, 0o644);
+
+    try t.expectError(error.FillOpenFailed, cache.get(shard_path));
+
+    // Reopen an unrelated file: POSIX assigns the lowest available fd (reusing fd1 that FileCache evicted).
+    const unrelated_fd = std.c.open(innocent_path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(unrelated_fd >= 0);
+    defer _ = std.c.close(unrelated_fd);
+
+    // Destroying FileCache must NOT close unrelated_fd.
+    cache.deinit();
+
+    var st: std.c.Stat = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.fstat(unrelated_fd, &st));
 }

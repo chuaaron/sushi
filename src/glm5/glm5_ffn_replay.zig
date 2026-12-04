@@ -1,8 +1,9 @@
 //! Offline GLM frozen-prefix extraction for verified independent-window boundaries.
 const std = @import("std");
+const io_util = @import("../io_util.zig");
 const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
-const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const forward = @import("glm5_forward.zig");
 const base = @import("glm5_model.zig");
 const native = @import("glm5_diagnostic.zig");
@@ -49,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
     const windows = try std.fmt.parseInt(usize, iterator.next() orelse return error.ExpectedWindows, 10);
     const length = try std.fmt.parseInt(usize, iterator.next() orelse return error.ExpectedWindowLength, 10);
     if (iterator.next() != null or windows == 0 or length == 0 or length > 512) return error.InvalidReplayArguments;
-    var cfg = try model.parseConfig(io, a, pack);
+    var cfg = try model_parse.parseConfig(io, a, pack);
     defer cfg.deinit(a);
     if (!arch_config.isOf(cfg, "glm5") or cfg.hc_count != 4 or index < cfg.first_k_dense_replace) return error.InvalidGlmConfig;
     const stream = mlx.gpuStream();
@@ -70,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
     const window_bytes = try std.math.mul(usize, elements, 2);
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0 or !std.c.S.ISREG(@intCast(st.mode)) or st.size != try std.math.mul(usize, window_bytes, windows)) return error.InvalidBoundaryLength;
-    try std.Io.Dir.cwd().createDirPath(io, out);
+    try io_util.makeDirPath(io, out);
     var fds: [7]std.c.fd_t = @splat(-1);
     defer for (fds) |handle| {
         if (handle >= 0) _ = std.c.close(handle);

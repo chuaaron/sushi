@@ -7,6 +7,8 @@ const mlx = @import("../mlx.zig");
 const transformer_mod = @import("../trunk.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -14,33 +16,39 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
+const dsv41_model = @import("dsv41_model.zig");
+const dsv41_store = @import("dsv41_store.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const Trunk = transformer_mod.Trunk;
 const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
-const mtp_plan = @import("../mtp_plan.zig");
+const decode_constraints = @import("../text/decode_constraints.zig");
 const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
-const model_load = @import("../model_load.zig");
+const bills_policy = @import("../bills_policy.zig");
+const model_load_settings = @import("../model_load/settings.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
+const streaming_budget = @import("../streaming_budget.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
-const SpecTickMode = sched_policy.SpecTickMode;
-const billedFillPeakBytes = model_load.billedFillPeakBytes;
-const coldLoadVision = model_load.coldLoadVision;
+const SpecParadigm = sched_policy.SpecParadigm;
+const billedFillPeakBytes = bills_policy.billedFillPeakBytes;
+const coldLoadVision = model_load_settings.coldLoadVision;
 const commitCancelledAtCleanup = scheduler_mod.commitCancelledAtCleanup;
 const cullDecodingWith = scheduler_mod.cullDecodingWith;
-const loadStagingBytes = model_load.loadStagingBytes;
-const planExpertStreaming = model_load.planExpertStreaming;
-const resolveExpertCache = model_load.resolveExpertCache;
-const resolveStreamedVision = model_load.resolveStreamedVision;
+const loadStagingBytes = bills_policy.loadStagingBytes;
+const planExpertStreaming = model_load_streaming.planExpertStreaming;
+const resolveExpertCache = streaming_budget.resolveExpertCache;
+const resolveStreamedVision = streaming_budget.resolveStreamedVision;
 const slotStateBytes = scheduler_mod.slotStateBytes;
-const specTickMode = sched_policy.specTickMode;
+const specParadigm = sched_policy.specParadigm;
 const thinkBoundForcesPlain = scheduler_mod.thinkBoundForcesPlain;
-const visionChoiceFor = model_load.visionChoiceFor;
+const visionChoiceFor = model_load_settings.visionChoiceFor;
 
 test "a DeepSeek ledger carries the MLX pool and gives that many bytes up from the expert cache" {
     const GiB: u64 = 1 << 30;
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .num_experts = 384, .num_experts_per_tok = 6 };
-    const split = model_mod.ResidentSplit{ .trunk = 5_350_000_000, .mtp = 3_920_000_000 };
+    const split = model_weights.ResidentSplit{ .trunk = 5_350_000_000, .mtp = 3_920_000_000 };
     const before = try resolveExpertCache(108 * GiB, &cfg, split, true, 8_100_000);
     cfg.expert_shape.pool_bytes = cfg.expertPoolBytes();
     const after = try resolveExpertCache(108 * GiB, &cfg, split, true, 8_100_000);
@@ -65,7 +73,7 @@ test "a default-on DeepSeek-V4.1 tower is billed in the ssd budget exactly as a 
         .moe_intermediate_size = 640,
         .has_vision = true,
     };
-    const split = model_mod.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 970_000_000 };
+    const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 0, .vision = 970_000_000 };
     const GiB: u64 = 1 << 30;
     const by_default = try resolveStreamedVision(60 * GiB, &cfg, split, 9_830_400, coldLoadVision(&cfg, true));
     model_settings.vision_flag = true;
@@ -92,13 +100,13 @@ test "visionChoiceFor: DeepSeek-V4.1 loads its tower by default streamed or resi
     try std.testing.expect(!visionChoiceFor(&ds, true).on);
     try std.testing.expect(!coldLoadVision(&ds, true));
     model_settings.vision_flag = null;
-    ds.vision_override = false;
+    ds.overrides.vision = false;
     try std.testing.expect(!visionChoiceFor(&ds, true).on);
     try std.testing.expectEqualStrings("model-settings.json", visionChoiceFor(&ds, true).sourceName());
     model_settings.vision_flag = true;
     try std.testing.expect(visionChoiceFor(&ds, true).on);
     try std.testing.expectEqualStrings("--vision", visionChoiceFor(&ds, true).sourceName());
-    qwen.vision_override = false;
+    qwen.overrides.vision = false;
     try std.testing.expect(visionChoiceFor(&qwen, true).on);
 }
 
@@ -106,21 +114,41 @@ test "a streamed DeepSeek load bills its union workspace and MLX pool and no fil
     const fill: u64 = 9_911 << 20;
     const workspace: u64 = 3_525 << 20;
     const ds = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
-    const qwen = ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
-    const mimo = ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
+    const other = ModelConfig{ .model_type = "not_a_served_arch", .expert_streaming = true };
     try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&ds, fill));
     try testing.expect(ds.expertPoolBytes() > 0);
     try testing.expectEqual(workspace + ds.expertPoolBytes(), loadStagingBytes(&ds, billedFillPeakBytes(&ds, fill), workspace));
-    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&qwen, billedFillPeakBytes(&qwen, fill), workspace));
-    try testing.expectEqual(fill, loadStagingBytes(&mimo, billedFillPeakBytes(&mimo, fill), workspace));
+    try testing.expectEqual(fill, loadStagingBytes(&other, billedFillPeakBytes(&other, fill), workspace));
 }
 
-/// DeepSeek's request state lives in the model, not in `slot.cache` (a one-byte-a-token row marker): its window
-/// rings, compressed and index rows, DSpark windows, and the live restore points the request keeps.
+/// DeepSeek's decode state outside the slot request: the state the model parks between requests (a running request's
+/// is billed as its slot request's, `sched.requestBytes`), and the live restore points the record keeps. With joined
+/// rows, the record of the seat the slot's request holds (on Cooler, token ids only since `point_slots` live in `heldBytes`).
 pub fn dsv41StateBytes(s: *const Slot) u64 {
     const dsv = arch_handle.trunk(s.model.handle orelse return 0).arch_state.dsv41.model orelse return 0;
-    var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_model.zig").stateBytes(st) else 0;
-    if (s.model.prefix_cache) |*hc| bytes += dsv41_prefix.liveBytes(hc);
+    if (!dsv.serves_rows) return dsv41ModelStateBytes(s.model);
+    const hc = if (s.model.prefix_cache) |*p| p else return 0;
+    const r = if (s.request) |*sr| @constCast(sr).as(.dsv41) orelse return 0 else return 0;
+    const rec = &hc.arch.dsv41.recs[r.seat orelse return 0];
+    return if (dsv.onEngine()) @as(u64, rec.tokens.len) * @sizeOf(u32) else rec.bytes();
+}
+
+/// `dsv41StateBytes` of the model alone, with no request on it: what it keeps for the next one, a joined load every
+/// parked seat's state and record (`dsv41_prefix.seatsBytes`), a one-row Cooler load `heldBytes` plus record token ids
+/// (matching `seatBytes`, avoiding double-counting `point_slots` views while a request holds `st`).
+pub fn dsv41ModelStateBytes(entry: *model_registry_mod.LoadedModel) u64 {
+    const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
+    if (dsv.serves_rows) return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
+    if (dsv.onEngine()) {
+        var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0;
+        if (entry.prefix_cache) |*hc| {
+            const live = dsv41_prefix.liveOf(hc);
+            bytes += @as(u64, live.tokens.len) * @sizeOf(u32);
+        }
+        return bytes;
+    }
+    var bytes: u64 = if (dsv.dec_state) |*st| dsv41_store.stateBytes(st) else 0;
+    if (entry.prefix_cache) |*hc| bytes += dsv41_prefix.liveBytes(hc);
     return bytes;
 }
 
@@ -128,30 +156,56 @@ pub fn dsv41StateBytes(s: *const Slot) u64 {
 /// when the record holds points that are not on SSD.
 pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, tokens: []const u32) void {
     const dsv = arch_handle.trunk(slot.model.handle orelse return).arch_state.dsv41.model orelse return;
+    if (dsv.loop) |lp| if (lp.cdArmed() and !slot.enable_thinking) return;
     const media = prefix_cache_mod.MediaStamp.of(slot.vision_key, slot.media_start);
-    if (dsv41_prefix.publishLiveDsv41(hc, dsv, tokens, slot.has_tools, media, slot.cache.config)) sch.live_unflushed.store(true, .release);
+    // With joined rows the commit reads the slot's own state, lent for it.
+    const lent = dsv41_model.lendFor(dsv, if (slot.request) |*r| r.as(.dsv41) else null);
+    defer if (lent) |l| l.end();
+    if (dsv41_prefix.liveFor(hc, dsv) == null) return writeEndPoint(hc, dsv, slot, tokens, media);
+    // A commit deferred past another request's forward would label this request's tokens with that request's points.
+    const owned = dsv41_model.ownedBy(dsv, &slot.cache) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
+    if (!owned) return log.err("[dsv41-prefix] the request's record not published: Dsv41StateNotOwned (another request has moved the state since)\n", .{});
+    const kept = dsv41_prefix.keepEndPointDsv41(hc, dsv, tokens.len) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
+    if (kept) log.info("[dsv41-prefix] restore point behind the reply at {d}\n", .{tokens.len});
+    hc.commit_media_chain = slot.media_chain;
+    const unflushed = dsv41_prefix.publishLiveDsv41(hc, dsv, tokens, slot.has_tools, media, slot.cache.config) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
+    if (hc.disk != null and unflushed) sch.live_unflushed.store(true, .release);
+}
+
+/// A joined request with no seat keeps no live record: the restore point behind the reply goes straight to the SSD
+/// tier, where a record's handover would have written it.
+fn writeEndPoint(hc: *prefix_cache_mod.HotPrefixCache, dsv: *dsv41_model.Model, slot: *Slot, tokens: []const u32, media: prefix_cache_mod.MediaStamp) void {
+    if (hc.disk == null or !hc.ssd_first or tokens.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
+    const lent = dsv41_model.lendFor(dsv, if (slot.request) |*r| r.as(.dsv41) else null);
+    defer if (lent) |l| l.end();
+    const st = (dsv41_model.currentState(dsv) catch |e| return log.err("[dsv41-prefix] no restore point behind the reply: {s}\n", .{@errorName(e)})) orelse return;
+    if (st.n != tokens.len) return;
+    hc.commit_restored = slot.restored_disk;
+    hc.commit_media_chain = slot.media_chain;
+    dsv41_prefix.writeDecodePointDsv41(hc, &slot.cache, dsv, tokens, slot.has_tools, media) catch |e| return log.warn("[dsv41-prefix] no restore point behind the reply: {s}\n", .{@errorName(e)});
+    log.info("[dsv41-prefix] restore point behind the reply at {d}, to SSD\n", .{tokens.len});
 }
 
 /// DeepSeek: a thinking request with tools is re-rendered with its thought, so the state right behind the generated
 /// `</think>` is a restore point the next turn's prompt shares (docs/dsv41-arch.md#prefix-cache). Only a DSpark round
 /// leaves the state on the emitted tokens, and only an SSD-first prefill has a tier to hand the point to.
 pub fn armDsv41ThoughtPoint(slot: *Slot, gen: *Generator, tier_takes_points: bool) void {
-    if (!tier_takes_points or !gen.dspark or !slot.has_tools or !slot.enable_thinking) return;
+    if (!tier_takes_points or !gen.drafter_on or !slot.has_tools or !slot.enable_thinking) return;
     if (slot.full_prompt.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
     const tok = slot.model.tokenizer orelse return;
     const open = tok.specialTokenId("<think>") orelse return;
     const close = tok.specialTokenId("</think>") orelse return;
     if (slot.full_prompt[slot.full_prompt.len - 1] != open) return;
-    gen.dspark_round_ends_at = close;
+    gen.drafter_round_ends_at = close;
 }
 
 /// The round that committed `</think>` ended right behind it: its state goes to the SSD tier as one restore point.
 pub fn writeDsv41ThoughtPoint(slot: *Slot, gen: *Generator, block: []const u32) void {
     // The round's own finish committed and published the live record; a point written now would clear it.
     if (slot.finished or slot.error_code != null) return;
-    const close = gen.dspark_round_ends_at orelse return;
+    const close = gen.drafter_round_ends_at orelse return;
     if (block.len == 0 or block[block.len - 1] != close) return;
-    gen.dspark_round_ends_at = null;
+    gen.drafter_round_ends_at = null;
     const generated = gen.generated_ids.items;
     const thought = generated.len - 1;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
@@ -177,24 +231,27 @@ pub fn writeDsv41ThoughtPoint(slot: *Slot, gen: *Generator, block: []const u32) 
     @memcpy(tokens[0..slot.full_prompt.len], slot.full_prompt);
     @memcpy(tokens[slot.full_prompt.len..], generated);
     const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, pos);
-    dsv41_prefix.writeDecodePointDsv41(hc, &slot.cache, dsv, tokens, slot.has_tools, media, xfm.s) catch |err| {
+    hc.commit_restored = slot.restored_disk;
+    hc.commit_media_chain = slot.media_chain;
+    dsv41_prefix.writeDecodePointDsv41(hc, &slot.cache, dsv, tokens, slot.has_tools, media) catch |err| {
         log.warn("[dsv41-prefix] decode restore point not written: {s}\n", .{@errorName(err)});
     };
 }
 
 test "a fired thinking bound keeps a DSpark slot in DSpark ticks, unless the close left it disabled" {
     var forced = [_]u32{7};
-    var tb = mtp_plan.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
+    var tb = decode_constraints.ThinkBound{ .budget = 4, .opener_id = null, .closer_id = 7, .forced = &forced, .in_think = true, .fired = true };
     var gen: Generator = undefined;
     gen.sampling = .{ .think_bound = &tb };
     gen.think_closed_by_loop = false;
     gen.mtp = null;
-    gen.dspark = true;
-    // What commitThoughtClose leaves behind after `dsparkResumeAfterForced` drained the commit.
+    gen.drafter_on = true;
+    gen.dflash = null;
+    // What commitThoughtClose leaves behind after `drafterResumeAfterForced` drained the commit.
     gen.spec_disabled_runtime = false;
     gen.spec_disable_reason = .none;
     try testing.expect(!thinkBoundForcesPlain(&gen));
-    try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, gen.mtp != null or gen.dspark, false, false));
+    try testing.expectEqual(SpecParadigm.parallel_block, specParadigm(true, gen.mtp != null, gen.drafter_on, false, false));
     // A refused resume (a grammar, `--max-mtp-ctx`) disables the slot at the close: plain.
     gen.spec_disabled_runtime = true;
     gen.spec_disable_reason = .think_bound;
@@ -205,7 +262,7 @@ test "a DeepSeek STQ pack's ssd budget bills its tower as the requantized 8-bit 
     const t = std.testing;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try @import("../test_models.zig").packPath(&path_buf, "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw");
-    var config = model_mod.parseConfig(t.io, t.allocator, path) catch return error.SkipZigTest;
+    var config = model_parse.parseConfig(t.io, t.allocator, path) catch return error.SkipZigTest;
     defer config.deinit(t.allocator);
     if (!config.has_vision) return error.SkipZigTest;
     const stored_tower: u64 = 970_536_960 + 40 * 1536;
@@ -235,6 +292,7 @@ fn dsv41CullScaffold(sch: *Scheduler, model: *model_registry_mod.LoadedModel, xf
     model.id = "org/dsv41-cull";
     model.prefix_cache = null;
     model.handle = arch_handle.fixtureHandle(xfm);
+    model.config = null;
     slot.model = model;
     slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
     slot.ssm_entries = null;
@@ -252,7 +310,8 @@ fn dsv41CullScaffold(sch: *Scheduler, model: *model_registry_mod.LoadedModel, xf
     slot.finished = false;
     slot.error_code = null;
     slot.cancelled = .init(false);
-    slot.committed_at_cull = false;
+    slot.prefix_committed = false;
+    slot.state_released = false;
 }
 
 test "a cancelled DeepSeek slot commits when it is culled and not again at the cleanup drain" {
@@ -263,11 +322,13 @@ test "a cancelled DeepSeek slot commits when it is culled and not again at the c
         }
     };
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
-    var sch: Scheduler = undefined;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
     var model: model_registry_mod.LoadedModel = undefined;
     var xfm = testTrunk("deepseek_v41");
     xfm.arch_state.dsv41.model = @ptrFromInt(@alignOf(@import("dsv41_model.zig").Model));
-    var slot: Slot = undefined;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
     dsv41CullScaffold(&sch, &model, &xfm, &slot);
     defer sch.decoding.deinit(testing.allocator);
     try sch.decoding.append(testing.allocator, &slot);
@@ -291,11 +352,13 @@ test "a finished DeepSeek slot is not committed again by the cull" {
         }
     };
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
-    var sch: Scheduler = undefined;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
     var model: model_registry_mod.LoadedModel = undefined;
     var xfm = testTrunk("deepseek_v41");
     xfm.arch_state.dsv41.model = @ptrFromInt(@alignOf(@import("dsv41_model.zig").Model));
-    var slot: Slot = undefined;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
     dsv41CullScaffold(&sch, &model, &xfm, &slot);
     defer sch.decoding.deinit(testing.allocator);
     try sch.decoding.append(testing.allocator, &slot);
@@ -307,9 +370,10 @@ test "a finished DeepSeek slot is not committed again by the cull" {
 }
 
 test "a DSpark round that finished the slot leaves the thought point to the commit" {
-    var slot: Slot = undefined;
     var model: model_registry_mod.LoadedModel = undefined;
     model.prefix_cache = null;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
     slot.model = &model;
     slot.error_code = null;
     var gen: Generator = undefined;
@@ -320,42 +384,43 @@ test "a DSpark round that finished the slot leaves the thought point to the comm
 
     // The round's finish already committed and published the live record, which a point written now would clear.
     slot.finished = true;
-    gen.dspark_round_ends_at = 9;
+    gen.drafter_round_ends_at = 9;
     writeDsv41ThoughtPoint(&slot, &gen, &block);
-    try testing.expectEqual(@as(?u32, 9), gen.dspark_round_ends_at);
+    try testing.expectEqual(@as(?u32, 9), gen.drafter_round_ends_at);
 
     slot.finished = false;
     writeDsv41ThoughtPoint(&slot, &gen, &block);
-    try testing.expectEqual(@as(?u32, null), gen.dspark_round_ends_at);
+    try testing.expectEqual(@as(?u32, null), gen.drafter_round_ends_at);
 }
 
-test "a DeepSeek slot's state bytes hold the model's rows and windows and the live points (DSV41_TINY)" {
+test "a DeepSeek slot's state bytes hold the model's rows and windows and the live points, and with no request on it they stay in the live KV bill (DSV41_TINY)" {
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
-    const dsv41_model = @import("dsv41_model.zig");
     const a = testing.allocator;
-    const dir = try dsv41_model.fixtureDir();
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    const dir = try dsv41_model_test.fixtureDir();
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = @import("dsv41_scope.zig").Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
-    const m = try dsv41_model.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     _ = mlx.mlx_array_free(try dsv41_model.extend(m, ids[0..40], .last));
 
     var xfm = testTrunk("deepseek_v41");
     xfm.arch_state.dsv41.model = m;
     var model: model_registry_mod.LoadedModel = undefined;
+    model.config = &xfm.config;
     model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 2);
     defer model.prefix_cache.?.deinit();
     model.handle = arch_handle.fixtureHandle(&xfm);
     const hc = &model.prefix_cache.?;
     var cp = try dsv41_prefix.capture(a, m, 40);
     defer cp.deinit(a);
-    try dsv41_prefix.liveOf(hc).keep(a, m, &cp, false);
-    var slot: Slot = undefined;
+    try dsv41_prefix.liveOf(hc).keep(a, m, &cp, null);
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
     slot.model = &model;
     slot.cache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
     slot.ssm_entries = null;
@@ -363,8 +428,23 @@ test "a DeepSeek slot's state bytes hold the model's rows and windows and the li
     slot.request = null;
     slot.legacy_gen = null;
 
-    const rows_and_windows = dsv41_model.stateBytes(&m.dec_state.?);
+    const rows_and_windows = dsv41_store.stateBytes(&m.dec_state.?);
     try testing.expect(rows_and_windows > 0);
     try testing.expect(dsv41_prefix.liveOf(hc).bytes() > 0);
     try testing.expectEqual(rows_and_windows + dsv41_prefix.liveOf(hc).bytes(), slotStateBytes(&slot));
+
+    // The request ended: its slot is culled, and the model keeps its state for the next one.
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.allocator = a;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.metrics = null;
+    sch.live_session_count = 0;
+    sch.decoding = .empty;
+    sch.resident_live_kv_bytes = .init(0);
+    sch.current_model = &model;
+    cullDecodingWith(&sch, struct {
+        fn commit(_: *Scheduler, _: *Slot) void {}
+    }.commit);
+    try testing.expectEqual(rows_and_windows + dsv41_prefix.liveOf(hc).bytes(), sch.resident_live_kv_bytes.load(.monotonic));
 }

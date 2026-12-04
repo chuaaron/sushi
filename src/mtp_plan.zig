@@ -1,20 +1,15 @@
 const std = @import("std");
 const trunk = @import("trunk.zig");
 const rp_mod = @import("reasoning_protocol.zig");
-const io_util = @import("io_util.zig");
-const round_cost = @import("round_cost.zig");
-const depth_bounds = @import("mtp_depth_bounds.zig");
-const Trunk = trunk.Trunk;
 const testing = std.testing;
-const generate = @import("generate.zig");
-const dspark_rows = @import("dspark_rows.zig");
+const decode_constraints = @import("text/decode_constraints.zig");
+const drafter_rows = @import("drafter_rows.zig");
 const sampler = @import("sampler.zig");
-const mtp_policy = @import("mtp_policy.zig");
-const CallForce = generate.CallForce;
-const Constraint = generate.Constraint;
-const Generator = generate.Generator;
+const spec_kind = @import("spec_kind.zig");
+const CallForce = decode_constraints.CallForce;
+const Constraint = decode_constraints.Constraint;
 const SamplingParams = sampler.SamplingParams;
-const dsparkEligible = dspark_rows.eligible;
+const drafterEligible = drafter_rows.eligible;
 const penaltyActive = sampler.penaltyActive;
 
 /// Per-prefill state for the adaptive width; lives on `runPrefill`'s stack. The policy is
@@ -34,60 +29,14 @@ pub const AdaptiveWidthState = struct {
     transitions: u32 = 0,
     width_min: u32 = 0,
     width_max: u32 = 0,
+    /// The prefill loop's end, in absolute positions: a candidate width is priced as the forward the loop runs at it
+    /// there, a tail it absorbs included. Null prices the width alone.
+    loop_end: ?usize = null,
+    /// What the cache holds at the boundary the width is asked at (`KVCache.roomAt`): a chunk's growth is priced from it.
+    room: trunk.Room = .{},
 };
 
-/// Why a request left speculative decoding for the rest of its generation.
-pub const SpecDisableReason = enum {
-    none,
-    acceptance,
-    max_ctx,
-    /// A thinking budget closed the thought through a plain forward; the spec
-    /// state is not resynced, the answer decodes regular.
-    think_bound,
-    /// The measured round cost more per token than a measured serial token (`MtpAdaptive`).
-    adaptive,
-};
-
-/// A thinking budget enforced while decoding: once `budget` tokens have been
-/// generated inside the think block, `forced` (an early-stop sentence, the
-/// pack's atomic closer, a separator) is committed through the model and the
-/// answer follows. Markers are single token ids, so only packs whose think
-/// tags are atomic tokens can be bound; `observe` walks the generated ids
-/// incrementally and `due` asks whether the tail is an open block at budget.
-pub const ThinkBound = struct {
-    budget: u32,
-    opener_id: ?u32,
-    closer_id: u32,
-    forced: []const u32,
-    in_think: bool,
-    count: u32 = 0,
-    cursor: usize = 0,
-    fired: bool = false,
-
-    pub fn observe(self: *ThinkBound, ids: []const u32) void {
-        while (self.cursor < ids.len) : (self.cursor += 1) {
-            const id = ids[self.cursor];
-            if (id == self.closer_id) {
-                self.in_think = false;
-            } else if (self.opener_id != null and id == self.opener_id.?) {
-                self.in_think = true;
-                self.count = 0;
-            } else if (self.in_think) {
-                self.count += 1;
-            }
-        }
-    }
-
-    pub fn due(self: *const ThinkBound) bool {
-        return !self.fired and self.in_think and self.count >= self.budget;
-    }
-
-    /// Thought tokens left before the bound is due; null once it cannot fire. `observe` first.
-    pub fn room(self: *const ThinkBound) ?u32 {
-        if (self.fired or !self.in_think) return null;
-        return self.budget -| self.count;
-    }
-};
+pub const SpecDisableReason = spec_kind.SpecDisableReason;
 
 /// Drafts an MTP round may carry so it emits at most `room` tokens (t1 plus accepted drafts) and the
 /// bound fires at the token serial decode fires at. Null = no draft fits: the round runs serial.
@@ -166,8 +115,6 @@ pub const EndPoint = enum {
     not_eos,
     /// The template re-renders an edge of the reply differently.
     edges,
-    /// The state lives in a batched group's merged arrays.
-    grouped,
     failed,
 
     pub fn label(self: EndPoint) []const u8 {
@@ -176,16 +123,16 @@ pub const EndPoint = enum {
             .serial_finish => "serial-finish",
             .not_eos => "not-eos",
             .edges => "edges",
-            .grouped => "grouped",
             .failed => "failed",
         };
     }
 };
 
-/// The state stands right behind the committed tokens only where the last speculative round left it: serial decode
-/// forwards the token it samples before it commits it.
-pub fn endPointStands(round_end: ?usize, trunk_pos: usize, committed: usize) bool {
-    const at = round_end orelse return false;
+/// The state stands right behind the committed tokens only where a path that forwards nothing past them left it
+/// (`stands_at`: an MTP round's end, a joined plain tick's end): serial decode forwards the token it samples before
+/// it commits it.
+pub fn endPointStands(stands_at: ?usize, trunk_pos: usize, committed: usize) bool {
+    const at = stands_at orelse return false;
     return at == committed and trunk_pos == committed;
 }
 
@@ -213,9 +160,8 @@ pub fn cutMtpRound(drafts: []const u32, accepted: u32, pending: u32, keep: usize
 }
 
 /// A speculative decode step (DFlash / MTP) cannot honor a grammar
-/// constraint — the drafts bypass the per-token grammar mask — nor per-token
-/// logprobs, which the draft path never captures. The scheduler and server
-/// already select a spec mode only when both are absent, but `nextDflash` /
+/// constraint — the drafts bypass the per-token grammar mask. The scheduler and server
+/// already select a spec mode only when it is absent, but `nextDflash` /
 /// `nextMtp` only *documented* that with `std.debug.assert`,
 /// which compiles out in the ReleaseFast build users actually run (issue #97).
 /// A future dispatch bug that let a constrained request reach a spec step would
@@ -223,19 +169,18 @@ pub fn cutMtpRound(drafts: []const u32, accepted: u32, pending: u32, keep: usize
 /// stream silently off-schema output as a normal 200. So the spec steps gate on
 /// this real, release-enforced check and return `error.SpecDecodeUnsupported`
 /// instead of asserting.
-pub fn specDecodeUnsupported(sampling: SamplingParams, logprobs_n: u32) bool {
-    return draftsRefused(sampling) or logprobs_n != 0;
+pub fn specDecodeUnsupported(sampling: SamplingParams) bool {
+    return draftsRefused(sampling);
 }
 
 /// MTP rounds shift every verify row for a repeat, presence or frequency penalty (`penaltyShiftRows`), so
 /// only what a draft run cannot honour keeps them off.
-pub fn mtpUnsupported(sampling: SamplingParams, logprobs_n: u32) bool {
-    return mtpRefusal(sampling, logprobs_n) != null;
+pub fn mtpUnsupported(sampling: SamplingParams) bool {
+    return mtpRefusal(sampling) != null;
 }
 
 /// Why a request runs without MTP, for the log; null when MTP may run.
-pub fn mtpRefusal(sampling: SamplingParams, logprobs_n: u32) ?[]const u8 {
-    if (logprobs_n != 0) return "logprobs requested";
+pub fn mtpRefusal(sampling: SamplingParams) ?[]const u8 {
     if (sampling.constraint) |c| if (!c.rowsDraftable()) return "grammar-constrained output";
     if (sampling.call_force != null) return "forced tool call";
     return null;
@@ -251,6 +196,18 @@ pub fn draftsRefused(sampling: SamplingParams) bool {
 pub fn rowsThroughId(ids: []const u32, id: ?u32) usize {
     const want = id orelse return ids.len;
     return if (std.mem.indexOfScalar(u32, ids, want)) |at| at + 1 else ids.len;
+}
+
+/// `rowsThroughId` for the first of several ids: an end-of-turn draft ends its round, as nothing after it is published.
+pub fn rowsThroughAny(ids: []const u32, any: []const u32) usize {
+    return if (std.mem.indexOfAny(u32, ids, any)) |at| at + 1 else ids.len;
+}
+
+test "rowsThroughAny: a round ends on the first id of the set, or runs whole" {
+    try testing.expectEqual(@as(usize, 5), rowsThroughAny(&.{ 1, 2, 3, 4, 5 }, &.{}));
+    try testing.expectEqual(@as(usize, 5), rowsThroughAny(&.{ 1, 2, 3, 4, 5 }, &.{ 8, 9 }));
+    try testing.expectEqual(@as(usize, 2), rowsThroughAny(&.{ 1, 2, 3, 4, 3 }, &.{ 3, 2 }));
+    try testing.expectEqual(@as(usize, 0), rowsThroughAny(&.{}, &.{3}));
 }
 
 test "rowsThroughId: a round ends on the id, or runs whole without one" {
@@ -277,57 +234,23 @@ test "capAcceptedForTokenBudget keeps speculative commits inside max_tokens" {
     try std.testing.expectEqual(@as(u32, 0), capAcceptedForTokenBudget(15, 401, 400));
 }
 
-test "specDecodeUnsupported: release-enforced guard for spec + constraint/logprobs (issue #97)" {
-    // Speculative decode (drafter/MTP) cannot honor a grammar constraint or
-    // per-token logprobs. nextDflash/nextMtp only asserted this, which
+test "specDecodeUnsupported: release-enforced guard for spec + constraint (issue #97)" {
+    // Speculative decode (drafter/MTP) cannot honor a grammar constraint.
+    // nextDflash/nextMtp only asserted this, which
     // compiles out in ReleaseFast (issue #97) — this is the real check they now
     // use to fail loud instead of streaming silently off-schema output.
-    try testing.expect(!specDecodeUnsupported(.{}, 0)); // plain sampling → spec OK
-    try testing.expect(specDecodeUnsupported(.{}, 1)); // any logprobs → not OK
-    try testing.expect(specDecodeUnsupported(.{}, 5));
+    try testing.expect(!specDecodeUnsupported(.{})); // plain sampling → spec OK
     // A grammar constraint present → not OK. The guard only null-checks the
     // pointer (never dereferences), so a dummy address is sufficient here.
     var dummy: Constraint = undefined;
-    try testing.expect(specDecodeUnsupported(.{ .constraint = &dummy }, 0));
-    try testing.expect(specDecodeUnsupported(.{ .constraint = &dummy }, 3));
+    try testing.expect(specDecodeUnsupported(.{ .constraint = &dummy }));
 }
 
 test "specDecodeUnsupported: a forced tool call keeps every draft path off" {
     // Drafts are accepted in runs, so no draft path can hand the position after
     // the think closer to the forced call.
     var cf = CallForce{ .forced = &.{1}, .call_at = 0, .closer_id = null, .phase = .answer, .last = 0 };
-    try testing.expect(specDecodeUnsupported(.{ .call_force = &cf }, 0));
-}
-
-test "ThinkBound: counts only tokens inside the think block and fires at the budget" {
-    const OPEN: u32 = 10;
-    const CLOSE: u32 = 11;
-    const forced = [_]u32{ 30, 31, CLOSE, 32 };
-    var tb = ThinkBound{ .budget = 3, .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = false };
-
-    // Content before any opener never counts.
-    tb.observe(&[_]u32{ 1, 2, 3, 4, 5 });
-    try testing.expect(!tb.due());
-
-    // Opened by the model: the budget counts from the opener.
-    tb.observe(&[_]u32{ 1, 2, 3, 4, 5, OPEN, 6, 7 });
-    try testing.expect(!tb.due());
-    tb.observe(&[_]u32{ 1, 2, 3, 4, 5, OPEN, 6, 7, 8 });
-    try testing.expect(tb.due());
-
-    // A model that closed on its own is never forced.
-    var closed = ThinkBound{ .budget = 3, .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
-    closed.observe(&[_]u32{ 6, 7, CLOSE, 8, 9, 10, 11 });
-    try testing.expect(!closed.due());
-
-    // Prompt-opened: the count starts at token 0 and the forced closer ends it.
-    var po = ThinkBound{ .budget = 2, .opener_id = null, .closer_id = CLOSE, .forced = &forced, .in_think = true };
-    po.observe(&[_]u32{ 6, 7 });
-    try testing.expect(po.due());
-    po.fired = true;
-    po.observe(&[_]u32{ 6, 7, 30, 31, CLOSE, 32, 40 });
-    try testing.expect(!po.in_think);
-    try testing.expect(!po.due());
+    try testing.expect(specDecodeUnsupported(.{ .call_force = &cf }));
 }
 
 test "commitAdaptiveWidth: the summary follows the running width from both commit sites" {
@@ -346,172 +269,21 @@ test "commitAdaptiveWidth: the summary follows the running width from both commi
     try t.expectEqual(@as(u32, 4096), st.width_max);
 }
 
-fn mtpEvTestGenerator() Generator {
-    var g: Generator = undefined;
-    g.mtp_depth = mtp_policy.MTP_ADAPTIVE_DEFAULT_CAP;
-    g.mtp_depth_current = 1;
-    g.mtp_window_drafted = @splat(0);
-    g.mtp_window_accepted = @splat(0);
-    g.mtp_window_idx = 0;
-    g.mtp_rounds_since_switch = 0;
-    g.mtp_promote_cooldown = 0;
-    g.mtp_ev_accept = @splat(mtp_policy.MTP_EV_PRIOR);
-    g.mtp_ev_rounds = mtp_policy.MTP_EV_WARMUP_ROUNDS;
-    g.mtp_ev_m_lo_prev = 1;
-    g.mtp_ev_costs = mtp_policy.MTP_EV_DEFAULT_COSTS;
-    g.spec_disabled_runtime = false;
-    return g;
-}
-
-test "updateMtpEvRound: sticky disable uses the first draft at base depth one" {
-    var good = mtpEvTestGenerator();
-    for (0..mtp_policy.MTP_DEPTH_WINDOW * 2) |_| good.updateMtpEvRound(8, 1);
-    try testing.expect(!good.spec_disabled_runtime);
-    for (good.mtp_window_drafted) |sample| try testing.expectEqual(@as(u8, 1), sample);
-    for (good.mtp_window_accepted) |sample| try testing.expectEqual(@as(u8, 1), sample);
-
-    var bad = mtpEvTestGenerator();
-    for (0..mtp_policy.MTP_DEPTH_WINDOW - 1) |_| {
-        bad.updateMtpEvRound(8, 0);
-        try testing.expect(!bad.spec_disabled_runtime);
-    }
-    bad.updateMtpEvRound(8, 0);
-    try testing.expect(bad.spec_disabled_runtime);
-}
-
-test "updateMtpEvRound: warmup and wider base rounds reset floor evidence" {
-    var g = mtpEvTestGenerator();
-    g.mtp_ev_rounds = mtp_policy.MTP_EV_WARMUP_ROUNDS - 1;
-    g.mtp_window_idx = 7;
-    g.updateMtpEvRound(4, 0);
-    try testing.expectEqual(mtp_policy.MTP_EV_WARMUP_ROUNDS, g.mtp_ev_rounds);
-    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
-
-    for (0..mtp_policy.MTP_DEPTH_WINDOW - 1) |_| g.updateMtpEvRound(1, 0);
-    try testing.expect(!g.spec_disabled_runtime);
-    try testing.expectEqual(mtp_policy.MTP_DEPTH_WINDOW - 1, g.mtp_window_idx);
-
-    g.mtp_ev_m_lo_prev = 2;
-    g.updateMtpEvRound(4, 0);
-    try testing.expectEqual(@as(u32, 0), g.mtp_window_idx);
-    try testing.expect(!g.spec_disabled_runtime);
-}
-
-fn mtpBoundsPlanFixture(xfm: *Trunk, model_type: []const u8, prompt: []u32, depth: u32) Generator {
-    xfm.config = .{ .model_type = model_type };
-    xfm.round_cost = .{ .layout = .long, .first_use_logged = true };
-    for (0..round_cost.MIN_SAMPLES) |_| {
-        _ = xfm.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
-        _ = xfm.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
-        _ = xfm.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
-        _ = xfm.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
-    }
-    return Generator{
-        .opts = .{},
-        .xfm = xfm,
-        .ctx = undefined,
-        .tok = undefined,
-        .next_token_id = 0,
-        .step = 0,
-        .max_tokens = 1,
-        .sampling = .{ .temperature = 0 },
-        .prompt_tokens = 0,
-        .completion_tokens = 0,
-        .finish_reason = "length",
-        .done = false,
-        .eos_token_ids = &.{},
-        .generated_ids = .empty,
-        .timeout_ns = 0,
-        .timer = io_util.Stopwatch.init(testing.io),
-        .last_hidden = .{ .ctx = null },
-        .has_last_hidden = false,
-        .prompt_ids_owned = prompt,
-        .mtp_depth = depth,
-        .mtp_depth_free = depth,
-        .mtp_ev_rounds = 64,
-        .mtp_ev_accept = .{ 0.92, 0.9, 0.88, 0.86, 0.84, 0.8, 0.8, 0.8 },
-        .mtp_ev_m_lo_prev = 4,
-        .spec_cost_solo = false,
-    };
-}
-
-test "MTP depth bounds: the planner reads min..max from its table-priced plan" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    var xfm: Trunk = undefined;
-    var prompt: [1000]u32 = @splat(0);
-
-    depth_bounds.active = .{};
-    var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
-    try testing.expectEqual(@as(u32, 3), gen.mtpRoundPlan().m_lo);
-
-    depth_bounds.active = .{ .min = 5 };
-    gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 6);
-    var plan = gen.mtpRoundPlan();
-    try testing.expect(plan.m_lo >= 5 and plan.m_hi >= plan.m_lo and plan.m_hi <= 6);
-
-    depth_bounds.active = .{ .max = 2 };
-    gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, 2);
-    plan = gen.mtpRoundPlan();
-    try testing.expect(plan.m_lo <= 2 and plan.m_hi <= 2);
-}
-
-test "MTP depth bounds: min == max drafts that depth every round" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    var xfm: Trunk = undefined;
-    var prompt: [1000]u32 = @splat(0);
-    for ([_]u32{ 2, 4, 5 }) |depth| {
-        depth_bounds.active = .{ .min = depth, .max = depth };
-        var gen = mtpBoundsPlanFixture(&xfm, "qwen4_exp", &prompt, depth);
-        for (0..4) |_| {
-            const plan = gen.mtpRoundPlan();
-            try testing.expectEqual(depth, plan.m_lo);
-            try testing.expectEqual(depth, plan.m_hi);
-        }
-    }
-}
-
-test "MTP depth bounds: the windowed controller never leaves min..max and never disables above a floor of 1" {
-    const before = depth_bounds.active;
-    defer depth_bounds.active = before;
-    depth_bounds.active = .{ .min = 3, .max = 5 };
-    var hot = mtpEvTestGenerator();
-    hot.mtp_depth = 5;
-    hot.mtp_depth_current = 3;
-    for (0..64) |_| {
-        hot.updateMtpDepth(5, 5);
-        try testing.expect(hot.mtp_depth_current >= 3 and hot.mtp_depth_current <= 5);
-    }
-    try testing.expectEqual(@as(u32, 5), hot.mtp_depth_current);
-
-    var cold = mtpEvTestGenerator();
-    cold.mtp_depth = 5;
-    cold.mtp_depth_current = 5;
-    for (0..64) |_| {
-        cold.updateMtpDepth(5, 0);
-        try testing.expect(cold.mtp_depth_current >= 3 and cold.mtp_depth_current <= 5);
-    }
-    try testing.expectEqual(@as(u32, 3), cold.mtp_depth_current);
-    try testing.expect(!cold.spec_disabled_runtime);
-}
-
 test "mtpRefusal: a constraint speculates only where the drafter verifies rows under masks, and never through a channel header" {
     var c = Constraint{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{} };
-    try testing.expectEqualStrings("grammar-constrained output", mtpRefusal(.{ .constraint = &c }, 0).?);
+    try testing.expectEqualStrings("grammar-constrained output", mtpRefusal(.{ .constraint = &c }).?);
     c.row_masks = true;
-    try testing.expect(mtpRefusal(.{ .constraint = &c }, 0) == null);
-    try testing.expect(dsparkEligible(.{ .constraint = &c }, 0));
-    try testing.expectEqualStrings("logprobs requested", mtpRefusal(.{ .constraint = &c }, 2).?);
+    try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
+    try testing.expect(drafterEligible(.{ .constraint = &c }));
     var proto = rp_mod.Protocol{ .kind = .bare_think };
     c.proto = &proto;
     c.pstate = .{ .phase = .reasoning };
-    try testing.expect(mtpRefusal(.{ .constraint = &c }, 0) == null);
+    try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
     c.pstate = .{ .phase = .choice };
-    try testing.expect(mtpRefusal(.{ .constraint = &c }, 0) != null);
+    try testing.expect(mtpRefusal(.{ .constraint = &c }) != null);
     c.pstate = .{ .phase = .reasoning };
     proto.header_len = 1;
-    try testing.expect(mtpRefusal(.{ .constraint = &c }, 0) != null);
+    try testing.expect(mtpRefusal(.{ .constraint = &c }) != null);
 }
 
 test "thoughtRound: a round ends on the closer or the grid position at or below it, and a short thought or a passed grid takes no point" {
@@ -545,7 +317,7 @@ test "cutMtpRound: a round cut at any of its tokens streams what the whole round
     try testing.expectEqual(@as(u32, 45), whole.pending);
 }
 
-test "endPointStands: only the state a speculative round left right behind the committed tokens is an end point" {
+test "endPointStands: only the state a round or a joined tick left right behind the committed tokens is an end point" {
     try testing.expect(endPointStands(1200, 1200, 1200));
     // Serial decode forwarded the token it sampled, and the EOS behind it, before it committed them.
     try testing.expect(!endPointStands(1180, 1202, 1200));

@@ -10,8 +10,81 @@ const rule = @import("rule.zig");
 const rules = .{
     @import("const_write.zig"),
     @import("std_xxhash3.zig"),
+    @import("tag_lead_named.zig"),
+    @import("folder_bytes_compare.zig"),
     @import("unused_import.zig"),
     @import("undefined_nested_write.zig"),
+    @import("undefined_partial_pass.zig"),
+    @import("mlx_extern.zig"),
+    @import("double_free.zig"),
+    @import("scope_state.zig"),
+    @import("engine_hold_end.zig"),
+    @import("template_runtime_safety.zig"),
+    @import("template_superlinear_std.zig"),
+    @import("template_unchecked_utf8.zig"),
+    @import("utf8_decode_raw.zig"),
+    @import("json_unchecked_shape.zig"),
+    @import("owned_insert_arg.zig"),
+    @import("arch_test_unlisted.zig"),
+    @import("test_unrooted.zig"),
+    @import("template_text_search.zig"),
+    @import("device_probe.zig"),
+    @import("cwd_make_dir.zig"),
+    @import("log_line_end.zig"),
+    @import("reply_bypass.zig"),
+    @import("shape_offset_write.zig"),
+    @import("refusing_eager.zig"),
+    @import("refusal_unnamed.zig"),
+    @import("error_fallback.zig"),
+    @import("config_free_stale.zig"),
+    @import("returned_handle_unguarded.zig"),
+    @import("closure_compile_seam.zig"),
+    @import("random_draw_seam.zig"),
+    @import("cooler_side_query.zig"),
+    @import("promise_active.zig"),
+    @import("response_store_field.zig"),
+    @import("engine_lifecycle.zig"),
+    @import("disk_read_stream.zig"),
+    @import("cache_gpu_stream.zig"),
+    @import("host_maker_unchecked.zig"),
+    @import("array_unowned_across_try.zig"),
+    @import("caught_error_unsettled.zig"),
+    @import("scheduler_hand_built.zig"),
+    @import("undefined_scheduler_slot.zig"),
+    @import("entry_checkout.zig"),
+    @import("error_body_literal.zig"),
+    @import("conn_read_unbounded.zig"),
+    @import("yield_wait_unbounded.zig"),
+    @import("request_bool_read.zig"),
+    @import("in_place_write.zig"),
+    @import("cache_room.zig"),
+    @import("ceiling_raw_read.zig"),
+    @import("min_narrowed_arith.zig"),
+    @import("result_field_free.zig"),
+    @import("detached_global_read.zig"),
+    @import("errdefer_handover.zig"),
+    @import("pack_state_seam.zig"),
+    @import("usage_hand_built.zig"),
+    @import("slice_after_clear.zig"),
+    @import("unchecked_mlx_eval.zig"),
+    @import("scheduler_leaf_import.zig"),
+    @import("chat_parse_layer.zig"),
+    @import("generate_layer_import.zig"),
+    @import("tensor_leaf_import.zig"),
+    @import("expert_stream_leaf_import.zig"),
+    @import("qwen4_forward_leaf_import.zig"),
+    @import("exl3_layer_import.zig"),
+    @import("bills_leaf_import.zig"),
+    @import("model_load_leaf_import.zig"),
+    @import("server_ingress_layer.zig"),
+    @import("arch_model_leaf_import.zig"),
+    @import("cache_cycle_layer.zig"),
+    @import("model_layer_import.zig"),
+    @import("memory_bill_arch_seam.zig"),
+    @import("cli_layer_import.zig"),
+    @import("text_layer_import.zig"),
+    @import("spec_layer_import.zig"),
+    @import("shared_arch_seam.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };
@@ -32,11 +105,12 @@ fn parseAllowlist(gpa: std.mem.Allocator, text: []const u8) !std.ArrayList(Entry
         if (line.len == 0 or line[0] == '#') continue;
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         const rule_name = words.next().?;
-        const key = words.next() orelse {
+        const key = words.next();
+        if (key == null or words.next() == null) {
             std.debug.print("allowlist: '{s}' needs <rule> <file>:<fn> <reason>\n", .{line});
             return error.BadAllowlist;
-        };
-        try entries.append(gpa, .{ .rule = rule_name, .key = key });
+        }
+        try entries.append(gpa, .{ .rule = rule_name, .key = key.? });
     }
     return entries;
 }

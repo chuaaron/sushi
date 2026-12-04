@@ -6,6 +6,8 @@ const quantize = @import("quantize.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
 const gpu_factor = @import("gpu_factor.zig");
+const pair_search = @import("pair_search.zig");
+const pair_kernel = @import("pair_kernel.zig");
 pub const Pool = @import("pool.zig").Pool;
 
 pub const tile_len = encode.tile_len;
@@ -45,9 +47,17 @@ const Plan = struct {
     global_costs: bool,
     single_costs: bool,
     table: bool,
+    /// K1.5 at window 15 (fresh bits 1, 2): each 2-bit step and the 1-bit step after it run as one, the 2-bit
+    /// step's costs kept in registers, so the threadgroup row holds only the 1-bit step's 8192 costs.
+    pairs: bool = false,
 };
 
-const single_cost_bytes = 16 * 1024;
+const pair_window = 15;
+const pair_row = 1 << (pair_window - 2);
+
+/// Apple GPUs give a threadgroup 32 KB; a row that fills it keeps the pin word inside the row, which is dead by then.
+const single_cost_bytes = 32 * 1024;
+const pin_apart_bytes = 16 * 1024;
 const single_prev_regs = 32;
 // The most a threadgroup can hold on any Apple GPU; a pipeline may allow fewer.
 const device_threads = 1024;
@@ -59,7 +69,9 @@ var learned_threads: u32 = std.math.maxInt(u32);
 /// Wide windows keep one cost row in threadgroup memory, read a decode table and run 1024 threads per tile
 /// when every phase's predecessor costs fit in registers; other plans keep both rows and hash every codeword.
 fn buildPlan(rate: format.Rate, dec: format.Decode, max_threads: u32) Error!Plan {
-    const wide = try planFor(rate, dec, @min(single_threads, floorPow2(max_threads)));
+    var wide = try planFor(rate, dec, @min(single_threads, floorPow2(max_threads)));
+    wide.pairs = wide.single_costs and wide.threads == 1024 and dec.window.bits() == pair_window and wide.period == 2 and
+        wide.phases[0].k == 1 and wide.phases[1].k == 2;
     if (wide.single_costs) return wide;
     return planFor(rate, dec, @min(plain_threads, floorPow2(max_threads)));
 }
@@ -69,10 +81,10 @@ fn floorPow2(x: u32) u32 {
 }
 
 fn planFor(rate: format.Rate, dec: format.Decode, max_threads: u32) Error!Plan {
-    if (rate.n % 2 != 0 or rate.n < 24 or rate.n > format.Rate.max_n) return error.RateUnsupported;
+    if (!encode.runnableRate(rate)) return error.RateUnsupported;
     const w: u32 = dec.window.bits();
     if (w < 12 or w > 16) return error.WindowUnsupported;
-    if (!encode.searchable(dec.codebook)) return error.CodebookUnsupported;
+    if (!encode.searchable(dec, rate)) return error.CodebookUnsupported;
     const period: usize = 16 / std.math.gcd(@as(u32, 16), rate.n);
     var pattern: [8]u32 = undefined;
     var kmin: u32 = 32;
@@ -137,8 +149,8 @@ fn planFor(rate: format.Rate, dec: format.Decode, max_threads: u32) Error!Plan {
     };
 }
 
-fn appendDecodeExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cb: format.Codebook, cw_in: []const u8, dst: []const u8) !void {
-    switch (cb) {
+fn appendDecodeExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, code: encode.Code, cw_in: []const u8, dst: []const u8) !void {
+    switch (code) {
         .mcg => try out.print(allocator,
             \\                uint dq_cw = {s} * 0xCBAC1FEDu;
             \\                uint dq_r = (dq_cw & 0x8FFF8FFFu) ^ 0x3B603B60u;
@@ -146,6 +158,13 @@ fn appendDecodeExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cb: f
             \\                float {s} = float(dq_h2.x + dq_h2.y);
             \\
         , .{ cw_in, dst }),
+        // One half sum rounding, then the power-of-two rescale, exactly as `format.decodeHashMask`.
+        .hash_mask => |hm| try out.print(allocator,
+            \\                uint dq_r = ({s} * 0x{X}u) & 0x{X}u;
+            \\                half2 dq_h2 = as_type<half2>(dq_r);
+            \\                float {s} = float(dq_h2.x + dq_h2.y) * {d}.0f;
+            \\
+        , .{ cw_in, hm.mult, hm.mask, dst, hm.scale }),
         .mul1 => try out.print(allocator,
             \\                uint dq_cw = {s} * 0x83DCD12Du;
             \\                uint dq_sum = 0x6400u;
@@ -158,7 +177,6 @@ fn appendDecodeExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cb: f
             \\                float {s} = float(fma(dq_h, dq_k_inv, dq_k_bias));
             \\
         , .{ cw_in, dst }),
-        .spec1, .pair1, .std1 => unreachable,
     }
 }
 
@@ -189,9 +207,15 @@ fn appendPtrRead(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ph: Phas
     try out.print(allocator, " & {d}u)", .{ph.kk - 1});
 }
 
-fn appendDecode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cb: format.Codebook, table: bool, cw_in: []const u8, dst: []const u8) !void {
+/// The last step of a pass: 255, or in pass 0 of a shortened pin pass 2A - 1.
+fn lastStep(buf: []u8, pin_pass: u32, suffix: []const u8) []const u8 {
+    if (pin_pass == encode.full_pin_pass) return std.fmt.bufPrint(buf, "255{s}", .{suffix}) catch unreachable;
+    return std.fmt.bufPrint(buf, "(pass == 0u ? {d}{s} : 255{s})", .{ 2 * pin_pass - 1, suffix, suffix }) catch unreachable;
+}
+
+fn appendDecode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, code: encode.Code, table: bool, cw_in: []const u8, dst: []const u8) !void {
     if (table) return out.print(allocator, "                float {s} = float(dq_tab[{s}]);\n", .{ dst, cw_in });
-    try appendDecodeExpr(out, allocator, cb, cw_in, dst);
+    try appendDecodeExpr(out, allocator, code, cw_in, dst);
 }
 
 /// A single-buffer step whose edges are scored a packed word at a time: every fresh value reads the
@@ -245,7 +269,7 @@ fn appendEdgeLoop(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     ph: Phase,
-    cb: format.Codebook,
+    code: encode.Code,
     plan: Plan,
     cost_store: []const u8,
     prev_cost_load: []const u8,
@@ -307,7 +331,7 @@ fn appendEdgeLoop(
             \\                    } else {
             \\
         );
-        try appendDecode(out, allocator, cb, plan.table, "cw", "dq_val");
+        try appendDecode(out, allocator, code, plan.table, "cw", "dq_val");
         try out.appendSlice(allocator,
             \\                        float dh = dq_val - target;
             \\                        err = dh * dh;
@@ -316,7 +340,7 @@ fn appendEdgeLoop(
             \\
         );
     } else {
-        try appendDecode(out, allocator, cb, plan.table, "cw", "dq_val");
+        try appendDecode(out, allocator, code, plan.table, "cw", "dq_val");
         const prev_val = if (single) "prevs[bi][fresh]" else if (ph.cache_prev) "prevs[fresh]" else prev_cost_load;
         if (ph.cache_prev) {
             try out.print(allocator,
@@ -349,9 +373,126 @@ fn appendEdgeLoop(
     try out.print(allocator, "[widx] = {s}(pk);\n                }}\n            }}\n", .{cast});
 }
 
-fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, cb: format.Codebook) ![:0]u8 {
+/// Steps 1..255 of a pass for a `pairs` plan. Thread `tid` owns the 2-bit step's edges m = f1 << 12 | (4 tid + d)
+/// and the 1-bit step's edges 8 tid .. 8 tid + 7; a 2-bit edge feeds exactly the two 1-bit edges 2 j and 2 j + 1 of
+/// j = m & 4095, so no thread needs another's registers. Every cost is rounded through half as the row would round
+/// it, candidates are compared in the same order and the choices are packed in each phase's own layout. The last
+/// step is a 2-bit one: pass 0 reduces its argmin across the threadgroup into the dead row.
+fn appendPairSteps(out: *std.ArrayList(u8), allocator: std.mem.Allocator, pin_pass: u32) !void {
+    var last_buf: [48]u8 = undefined;
+    const last = lastStep(&last_buf, pin_pass, "u");
+    const two_bit =
+        \\            float pv[2][4];
+        \\            #pragma clang loop unroll(full)
+        \\            for (uint f0 = 0u; f0 < 2u; f0++) {
+        \\                #pragma clang loop unroll(full)
+        \\                for (uint f1 = 0u; f1 < 4u; f1++) pv[f0][f1] = float(costs[(f0 << 12) | (f1 << 10) | tid]);
+        \\            }
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\            float mid[4][4];
+        \\            device uchar* row_a = edge_ptr + ulong(ri_a) * ROW_BYTES;
+        \\            #pragma clang loop unroll(full)
+        \\            for (uint f1 = 0u; f1 < 4u; f1++) {
+        \\                half4 c0 = *((const device half4*)(dq_tab + (f1 << 12) + 4u * tid));
+        \\                half4 c1 = *((const device half4*)(dq_tab + (1u << 14) + (f1 << 12) + 4u * tid));
+        \\                uint pk = 0u;
+        \\                #pragma clang loop unroll(full)
+        \\                for (uint d = 0u; d < 4u; d++) {
+        \\                    float best = H_INF_F;
+        \\                    uint best_fresh = 0u;
+        \\                    float dh0 = float(c0[d]) - ta;
+        \\                    float err0 = fma(dh0, dh0, pv[0][f1]);
+        \\                    if (err0 < best) { best = err0; best_fresh = 0u; }
+        \\                    float dh1 = float(c1[d]) - ta;
+        \\                    float err1 = fma(dh1, dh1, pv[1][f1]);
+        \\                    if (err1 < best) { best = err1; best_fresh = 1u; }
+        \\                    mid[f1][d] = float(half(best));
+        \\                    pk |= best_fresh << d;
+        \\                }
+        \\                row_a[(f1 << 10) | tid] = uchar(pk);
+        \\            }
+        \\
+    ;
+    try out.print(allocator,
+        \\        for (uint step = 1u; step < {s}; step += 2u) {{
+        \\            uint ri_a = (step + roll) & 255u;
+        \\            uint ri_b = (step + 1u + roll) & 255u;
+        \\            float ta = in_tile[ri_a];
+        \\            float tb = in_tile[ri_b];
+        \\
+    , .{last});
+    try out.appendSlice(allocator, two_bit);
+    try out.appendSlice(allocator,
+        \\            device uchar* row_b = edge_ptr + ulong(ri_b) * ROW_BYTES;
+        \\            half4 fin[4][2];
+        \\            #pragma clang loop unroll(full)
+        \\            for (uint f1 = 0u; f1 < 4u; f1++) {
+        \\                fin[f1][0] = *((const device half4*)(dq_tab + (f1 << 13) + 8u * tid));
+        \\                fin[f1][1] = *((const device half4*)(dq_tab + (f1 << 13) + 8u * tid + 4u));
+        \\            }
+        \\            #pragma clang loop unroll(full)
+        \\            for (uint q = 0u; q < 4u; q++) {
+        \\                uint pk = 0u;
+        \\                #pragma clang loop unroll(full)
+        \\                for (uint h = 0u; h < 2u; h++) {
+        \\                    float best = H_INF_F;
+        \\                    uint best_fresh = 0u;
+        \\                    #pragma clang loop unroll(full)
+        \\                    for (uint f1 = 0u; f1 < 4u; f1++) {
+        \\                        float dh = float(fin[f1][(2u * q + h) >> 2][(2u * q + h) & 3u]) - tb;
+        \\                        float err = fma(dh, dh, mid[f1][q]);
+        \\                        if (err < best) { best = err; best_fresh = f1; }
+        \\                    }
+        \\                    costs[8u * tid + 2u * q + h] = half(best);
+        \\                    pk |= best_fresh << (2u * h);
+        \\                }
+        \\                row_b[4u * tid + q] = uchar(pk);
+        \\            }
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }
+        \\        {
+        \\
+    );
+    try out.print(allocator,
+        \\            uint ri_a = ({s} + roll) & 255u;
+        \\            float ta = in_tile[ri_a];
+        \\
+    , .{last});
+    try out.appendSlice(allocator, two_bit);
+    try out.appendSlice(allocator,
+        \\            if (pass == 0u) {
+        \\                float best = H_INF_F;
+        \\                uint best_e = 0xFFFFFFFFu;
+        \\                #pragma clang loop unroll(full)
+        \\                for (uint f1 = 0u; f1 < 4u; f1++) {
+        \\                    #pragma clang loop unroll(full)
+        \\                    for (uint d = 0u; d < 4u; d++) {
+        \\                        if (mid[f1][d] < best) { best = mid[f1][d]; best_e = (f1 << 12) | (4u * tid + d); }
+        \\                    }
+        \\                }
+        \\                for (ushort off = 16; off > 0; off >>= 1) {
+        \\                    float v = simd_shuffle_down(best, off);
+        \\                    uint e = simd_shuffle_down(best_e, off);
+        \\                    if (v < best || (v == best && e < best_e)) { best = v; best_e = e; }
+        \\                }
+        \\                if (thread_index_in_simdgroup == 0u) {
+        \\                    cost_words[2u * simdgroup_index_in_threadgroup] = as_type<uint>(best);
+        \\                    cost_words[2u * simdgroup_index_in_threadgroup + 1u] = best_e;
+        \\                }
+        \\            }
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        }
+        \\
+    );
+}
+
+fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, code: encode.Code, pin_pass: u32) ![:0]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
+    var last_buf: [48]u8 = undefined;
+    const pass_last = lastStep(&last_buf, pin_pass, "");
+    var steps_buf: [48]u8 = undefined;
+    const pass_steps = if (pin_pass == encode.full_pin_pass) "256u" else std.fmt.bufPrint(&steps_buf, "(pass == 0u ? {d}u : 256u)", .{2 * pin_pass}) catch unreachable;
     const cost_store = if (plan.single_costs) "costs[e]" else if (plan.global_costs) "costs[ulong(curr) * EDGES + e]" else "costs[curr][e]";
     const prev_cost_load = if (plan.single_costs) "costs[pred]" else if (plan.global_costs) "costs[ulong(prev_buf) * EDGES + pred]" else "costs[prev_buf][pred]";
     const barrier = if (plan.global_costs)
@@ -383,67 +524,104 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, cb: format.Codebo
         \\    device uchar* edge_ptr = (device uchar*)temp_edges + ulong(tile) * 256u * ROW_BYTES;
         \\
     );
-    if (plan.single_costs) {
+    const pin_in_costs = plan.pairs or (plan.single_costs and plan.edges_max * 2 > pin_apart_bytes);
+    if (pin_in_costs) {
+        try out.print(allocator, "    threadgroup uint cost_words[{d}u];\n    threadgroup half* costs = (threadgroup half*)cost_words;\n    threadgroup uint& sh_pin = cost_words[0];\n", .{(if (plan.pairs) pair_row else plan.edges_max) / 2});
+    } else if (plan.single_costs) {
         try out.appendSlice(allocator, "    threadgroup half costs[EDGES];\n");
     } else if (plan.global_costs) {
         try out.appendSlice(allocator, "    device half* costs = temp_costs + ulong(tile) * 2u * EDGES;\n");
     } else {
         try out.appendSlice(allocator, "    threadgroup half costs[2][EDGES];\n");
     }
+    if (!pin_in_costs) try out.appendSlice(allocator, "    threadgroup uint sh_pin;\n");
     try out.appendSlice(allocator,
-        \\    threadgroup uint sh_pin;
         \\    uint pin = 0u;
         \\    bool pinned = false;
         \\
         \\    for (uint pass = 0u; pass < 2u; pass++) {
         \\        uint curr = 0u;
-        \\        uint roll = pass == 0u ? 128u : 0u;
-        \\        float target = in_tile[roll];
         \\
     );
-    try appendEdgeLoop(&out, allocator, plan.phases[0], cb, plan, cost_store, prev_cost_load, true, "roll");
     try out.print(allocator,
-        \\        {s}
-        \\        for (uint step = 1u; step < 256u; step++) {{
-        \\            uint ri = (step + roll) & 255u;
-        \\            uint prev_buf = curr;
-        \\            curr = 1u - curr;
-        \\            float target = in_tile[ri];
+        \\        uint roll = pass == 0u ? {d}u : 0u;
+        \\        float target = in_tile[roll];
         \\
-    , .{barrier});
-    if (plan.period == 1) {
-        try appendEdgeLoop(&out, allocator, plan.phases[0], cb, plan, cost_store, prev_cost_load, false, "ri");
+    , .{tile_len - pin_pass});
+    try appendEdgeLoop(&out, allocator, plan.phases[0], code, plan, cost_store, prev_cost_load, true, "roll");
+    if (plan.pairs) {
+        try out.print(allocator, "        {s}\n", .{barrier});
+        try appendPairSteps(&out, allocator, pin_pass);
     } else {
-        try out.print(allocator, "            uint ph = ri & {d}u;\n            ", .{plan.period - 1});
-        for (0..plan.period) |i| {
-            if (i > 0) try out.appendSlice(allocator, " else ");
-            if (i + 1 < plan.period) try out.print(allocator, "if (ph == {d}u) ", .{i});
-            try out.appendSlice(allocator, "{\n");
-            try appendEdgeLoop(&out, allocator, plan.phases[i], cb, plan, cost_store, prev_cost_load, false, "ri");
-            try out.appendSlice(allocator, "            }");
+        try out.print(allocator,
+            \\        {s}
+            \\        for (uint step = 1u; step < {s}; step++) {{
+            \\            uint ri = (step + roll) & 255u;
+            \\            uint prev_buf = curr;
+            \\            curr = 1u - curr;
+            \\            float target = in_tile[ri];
+            \\
+        , .{ barrier, pass_steps });
+        if (plan.period == 1) {
+            try appendEdgeLoop(&out, allocator, plan.phases[0], code, plan, cost_store, prev_cost_load, false, "ri");
+        } else {
+            try out.print(allocator, "            uint ph = ri & {d}u;\n            ", .{plan.period - 1});
+            for (0..plan.period) |i| {
+                if (i > 0) try out.appendSlice(allocator, " else ");
+                if (i + 1 < plan.period) try out.print(allocator, "if (ph == {d}u) ", .{i});
+                try out.appendSlice(allocator, "{\n");
+                try appendEdgeLoop(&out, allocator, plan.phases[i], code, plan, cost_store, prev_cost_load, false, "ri");
+                try out.appendSlice(allocator, "            }");
+            }
+            try out.appendSlice(allocator, "\n");
         }
-        try out.appendSlice(allocator, "\n");
     }
-    try out.print(allocator,
-        \\            {s}
-        \\        }}
-        \\        if (tid == 0u) {{
-        \\            uint edge = pin;
-        \\            if (pass == 0u) {{
-        \\                float best = H_INF_F;
-        \\                edge = 0u;
-        \\                for (uint e = 0u; e < {d}u; e++) {{
-        \\                    float v = float({s});
-        \\                    if (v < best) {{
-        \\                        best = v;
-        \\                        edge = e;
-        \\                    }}
-        \\                }}
-        \\            }}
-        \\            for (int step_i = 255; step_i >= 0; step_i--) {{
-        \\                uint ri = (uint(step_i) + roll) & 255u;
-        \\
-    , .{ barrier, plan.phases[plan.period - 1].edges, cost_store });
+    if (plan.pairs) {
+        try out.appendSlice(allocator,
+            \\        if (tid == 0u) {
+            \\            uint edge = pin;
+            \\            if (pass == 0u) {
+            \\                float best = H_INF_F;
+            \\                uint best_e = 0xFFFFFFFFu;
+            \\                for (uint g = 0u; g < 32u; g++) {
+            \\                    float v = as_type<float>(cost_words[2u * g]);
+            \\                    uint e = cost_words[2u * g + 1u];
+            \\                    if (v < best || (v == best && e < best_e)) {
+            \\                        best = v;
+            \\                        best_e = e;
+            \\                    }
+            \\                }
+            \\                edge = best_e == 0xFFFFFFFFu ? 0u : best_e;
+            \\            }
+            \\
+        );
+        try out.print(allocator,
+            \\            for (int step_i = {s}; step_i >= 0; step_i--) {{
+            \\                uint ri = (uint(step_i) + roll) & 255u;
+            \\
+        , .{pass_last});
+    } else {
+        try out.print(allocator,
+            \\            {s}
+            \\        }}
+            \\        if (tid == 0u) {{
+            \\            uint edge = pin;
+            \\            if (pass == 0u) {{
+            \\                float best = H_INF_F;
+            \\                edge = 0u;
+            \\                for (uint e = 0u; e < {d}u; e++) {{
+            \\                    float v = float({s});
+            \\                    if (v < best) {{
+            \\                        best = v;
+            \\                        edge = e;
+            \\                    }}
+            \\                }}
+            \\            }}
+            \\            for (int step_i = {s}; step_i >= 0; step_i--) {{
+            \\                uint ri = (uint(step_i) + roll) & 255u;
+            \\
+        , .{ barrier, plan.phases[plan.period - 1].edges, cost_store, pass_last });
+    }
     if (plan.period == 1) {
         try out.appendSlice(allocator, "                uint state = (");
         try appendPtrRead(&out, allocator, plan.phases[0], "ri", "edge");
@@ -469,7 +647,7 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, cb: format.Codebo
         \\                    out_idx[ri] = ushort(state);
         \\
     );
-    try appendDecodeExpr(&out, allocator, cb, "state", "dq_out");
+    try appendDecodeExpr(&out, allocator, code, "state", "dq_out");
     try out.print(allocator,
         \\                    out_tile[ri] = dq_out;
         \\                }} else if (ri == 0u) {{
@@ -481,33 +659,40 @@ fn buildKernelSource(allocator: std.mem.Allocator, plan: Plan, cb: format.Codebo
         \\        {s}
         \\        pin = sh_pin;
         \\        pinned = true;
+        \\        {s}
         \\    }}
         \\
-    , .{barrier});
+    , .{ barrier, if (pin_in_costs) "threadgroup_barrier(mem_flags::mem_threadgroup);" else "" });
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 
 const KernelKey = struct {
     n: u32,
-    cb: format.Codebook,
+    code: encode.Code,
     win: format.Window,
     single: bool,
     threads: u32,
+    pairs: bool,
+    pin_pass: u32,
 };
 
 var cached_keys: [64]KernelKey = undefined;
 var cached_kernels: [64]?mlx.mlx_fast_metal_kernel = @splat(null);
 var cached_len: usize = 0;
 
-fn getKernel(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, plan: Plan) Error!mlx.mlx_fast_metal_kernel {
-    const key = KernelKey{ .n = rate.n, .cb = dec.codebook, .win = dec.window, .single = plan.single_costs, .threads = plan.threads };
+fn getKernel(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, plan: Plan, pin_pass: u32) Error!mlx.mlx_fast_metal_kernel {
+    const code = encode.Code.of(dec, rate) orelse return error.CodebookUnsupported;
+    const key = KernelKey{ .n = rate.n, .code = code, .win = dec.window, .single = plan.single_costs, .threads = plan.threads, .pairs = plan.pairs, .pin_pass = pin_pass };
     for (cached_kernels[0..cached_len], 0..) |k_opt, i| {
         if (k_opt) |k| if (std.meta.eql(cached_keys[i], key)) return k;
     }
-    const source = try buildKernelSource(allocator, plan, dec.codebook);
+    const source = try buildKernelSource(allocator, plan, code, pin_pass);
     defer allocator.free(source);
-    var name_buf: [80]u8 = undefined;
-    const name_s = std.fmt.bufPrint(&name_buf, "sushi_exl3_search_n{d}_{s}_w{d}{s}", .{ rate.n, @tagName(dec.codebook), dec.window.bits(), if (plan.single_costs) "_single" else "" }) catch unreachable;
+    var name_buf: [112]u8 = undefined;
+    const pair: u32 = if (code == .hash_mask) code.hash_mask.mult else 0;
+    var pin_buf: [16]u8 = undefined;
+    const pin_tag = if (pin_pass == encode.full_pin_pass) "" else std.fmt.bufPrint(&pin_buf, "_pin{d}", .{pin_pass}) catch unreachable;
+    const name_s = std.fmt.bufPrint(&name_buf, "sushi_exl3_search_n{d}_{s}{x}_w{d}{s}{s}", .{ rate.n, @tagName(dec.codebook), pair, dec.window.bits(), if (plan.pairs) "_pairs" else if (plan.single_costs) "_single" else "", pin_tag }) catch unreachable;
     name_buf[name_s.len] = 0;
     const name: [:0]const u8 = name_buf[0..name_s.len :0];
     const ins_all = [_][*:0]const u8{ "tiles", "dq_tab" };
@@ -532,20 +717,21 @@ fn getKernel(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode
 }
 
 var cached_tables: [4]?mlx.mlx_array = @splat(null);
-var cached_table_keys: [4]format.Decode = undefined;
+var cached_table_keys: [4]struct { encode.Code, format.Window } = undefined;
 
 /// Every codeword's decoded value as F16, from the same expression the search hashes, so a table read
 /// scores exactly what the hash would.
-fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, dec: format.Decode) Error!mlx.mlx_array {
-    for (cached_tables, 0..) |t_opt, i| if (t_opt) |t| if (std.meta.eql(cached_table_keys[i], dec)) return t;
+fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, code: encode.Code, window: format.Window) Error!mlx.mlx_array {
+    const key: @TypeOf(cached_table_keys[0]) = .{ code, window };
+    for (cached_tables, 0..) |t_opt, i| if (t_opt) |t| if (std.meta.eql(cached_table_keys[i], key)) return t;
     var src = std.ArrayList(u8).empty;
     defer src.deinit(allocator);
     try src.appendSlice(allocator, "    uint cw = thread_position_in_grid.x;\n");
-    try appendDecodeExpr(&src, allocator, dec.codebook, "cw", "value");
+    try appendDecodeExpr(&src, allocator, code, "cw", "value");
     try src.appendSlice(allocator, "    table[cw] = half(value);\n");
     try src.append(allocator, 0);
     var name_buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_exl3_decode_table_{s}", .{@tagName(dec.codebook)}, 0) catch unreachable;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_exl3_decode_table_{s}{x}", .{ @tagName(code), if (code == .hash_mask) code.hash_mask.mult else 0 }, 0) catch unreachable;
     const ins = [_][*:0]const u8{"like"};
     const outs = [_][*:0]const u8{"table"};
     const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
@@ -555,7 +741,7 @@ fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, dec: format.Deco
     const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, @ptrCast(src.items.ptr), "", true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-    const codewords: c_int = @as(c_int, 1) << @intCast(dec.window.bits());
+    const codewords: c_int = @as(c_int, 1) << @intCast(window.bits());
     const like_data = [_]f32{0};
     const like = mlx.mlx_array_new_data(&like_data, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(like);
@@ -571,16 +757,68 @@ fn decodeTable(allocator: std.mem.Allocator, s: mlx.mlx_stream, dec: format.Deco
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
     var table = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(table);
     try mlx.check(mlx.mlx_vector_array_get(&table, outputs_vec, 0));
     try mlx.check(mlx.mlx_array_eval(table));
     for (&cached_tables, 0..) |*slot, i| if (slot.* == null) {
         slot.* = table;
-        cached_table_keys[i] = dec;
+        cached_table_keys[i] = key;
         return table;
     };
     _ = mlx.mlx_array_free(cached_tables[0].?);
     cached_tables[0] = table;
-    cached_table_keys[0] = dec;
+    cached_table_keys[0] = key;
+    return table;
+}
+
+/// Test seam: the plan every PAIR1 launch runs (the ubench times the alternatives; the codewords do not change).
+pub var pair_plan_override: ?pair_kernel.Plan = null;
+
+const PairKey = struct { n: u32, threads: u32, pin: u32, tiles: u32, table_rows: u32 };
+var pair_keys: [16]PairKey = undefined;
+var pair_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
+var pair_len: usize = 0;
+
+fn getPairKernel(allocator: std.mem.Allocator, n: u32, plan: pair_kernel.Plan, pin: u32) Error!mlx.mlx_fast_metal_kernel {
+    const key = PairKey{ .n = n, .threads = plan.threads, .pin = pin, .tiles = plan.tiles, .table_rows = plan.table_rows };
+    for (pair_kernels[0..pair_len], 0..) |k_opt, i| if (k_opt) |k| if (std.meta.eql(pair_keys[i], key)) return k;
+    const src = pair_kernel.source(allocator, n, plan, pin) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    defer allocator.free(src);
+    const hdr = try pair_kernel.header(allocator, n);
+    defer allocator.free(hdr);
+    var name_buf: [64]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_exl3_pair1_search_n{d}_g{d}_t{d}_r{d}_pin{d}", .{ n, plan.tiles, plan.threads, plan.table_rows, pin }, 0) catch unreachable;
+    const ins = [_][*:0]const u8{ "tiles", "dq_tab" };
+    const outs = [_][*:0]const u8{ "q_tiles", "indices", "temp_edges", "temp_costs" };
+    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, src.ptr, hdr.ptr, true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    const slot = if (pair_len < pair_kernels.len) blk: {
+        pair_len += 1;
+        break :blk pair_len - 1;
+    } else blk: {
+        _ = mlx.mlx_fast_metal_kernel_free(pair_kernels[0].?);
+        break :blk 0;
+    };
+    pair_keys[slot] = key;
+    pair_kernels[slot] = kernel;
+    return kernel;
+}
+
+var pair_tables: [21]?mlx.mlx_array = @splat(null);
+
+/// Both weights of every codeword at `rate` as one half2 word, built on the host from `format.decodePair`.
+fn pairTable(allocator: std.mem.Allocator, rate: format.Rate) Error!mlx.mlx_array {
+    const slot = &pair_tables[(rate.n - 24) / 2];
+    if (slot.*) |t| return t;
+    const words = try pair_kernel.decodeTableWords(allocator, format.pair1Pair(rate).?);
+    defer allocator.free(words);
+    const table = mlx.mlx_array_new_data(words.ptr, &[_]c_int{1 << 16}, 1, .uint32);
+    try mlx.check(mlx.mlx_array_eval(table));
+    slot.* = table;
     return table;
 }
 
@@ -595,12 +833,13 @@ pub fn encodeTiles(
     tiles: []const f32,
     packed_out: []u16,
     recon: ?[]f32,
+    pin_pass: u32,
 ) Error!void {
     if (packed_out.len != tiles.len / tile_len * rate.n) {
         _ = try buildPlan(rate, dec, device_threads);
         return if (tiles.len == 0) error.EmptyTensor else error.ShapeMismatch;
     }
-    var search = try Search.submit(allocator, s, null, rate, dec, tiles, recon != null);
+    var search = try Search.submit(allocator, s, null, rate, dec, tiles, recon != null, pin_pass);
     defer search.deinit();
     try search.collect(null, packed_out, recon);
 }
@@ -614,16 +853,18 @@ pub const Search = struct {
     rate: format.Rate,
     n_tiles: usize,
     launches: []Pending,
+    /// PAIR1: `idx` holds 128 pair codewords per tile, expanded to the scalar windows on unpacking.
+    pair: bool = false,
 
-    pub fn submit(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool) Error!Search {
-        return submitCapped(allocator, s, pool, rate, dec, tiles, want_recon, device_threads);
+    pub fn submit(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32) Error!Search {
+        return submitCapped(allocator, s, pool, rate, dec, tiles, want_recon, pin_pass, device_threads);
     }
 
     /// Asks for `max_threads` per threadgroup, or for the pipeline limit MLX reports when a kernel cannot take that many.
-    pub fn submitCapped(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, max_threads: u32) Error!Search {
+    pub fn submitCapped(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32, max_threads: u32) Error!Search {
         var cap = @min(max_threads, learned_threads);
         while (true) {
-            return submitAt(allocator, s, pool, rate, dec, tiles, want_recon, cap) catch |e| {
+            return submitAt(allocator, s, pool, rate, dec, tiles, want_recon, pin_pass, cap) catch |e| {
                 const limit = (if (e == error.MlxError) mlx.takeThreadgroupLimit() else null) orelse return e;
                 learned_threads = @min(learned_threads, limit);
                 if (limit == 0 or limit >= cap) return e;
@@ -633,16 +874,18 @@ pub const Search = struct {
         }
     }
 
-    fn submitAt(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, cap: u32) Error!Search {
+    fn submitAt(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32, cap: u32) Error!Search {
+        if (dec.codebook == .pair1) return submitPair(allocator, s, pool, rate, dec, tiles, want_recon, pin_pass, cap);
         const plan = try buildPlan(rate, dec, cap);
+        if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
         const n_tiles = tiles.len / tile_len;
         var perm: [tile_len]usize = undefined;
         format.tensorCorePerm(&perm);
 
-        const kernel = try getKernel(allocator, rate, dec, plan);
-        const table = if (plan.table) try decodeTable(allocator, s, dec) else mlx.mlx_array_new();
+        const kernel = try getKernel(allocator, rate, dec, plan, pin_pass);
+        const table = if (plan.table) try decodeTable(allocator, s, encode.Code.of(dec, rate).?, dec.window) else mlx.mlx_array_new();
         defer if (!plan.table) {
             _ = mlx.mlx_array_free(table);
         };
@@ -691,8 +934,11 @@ pub const Search = struct {
             try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
             if (mlx.mlx_vector_array_size(outputs_vec) != 4) return error.MetalKernelBadOutputCount;
 
+            // This launch's pair until `made` counts it, when the loop's errdefer takes over.
             var q_arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(q_arr);
             var idx_arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(idx_arr);
             try mlx.check(mlx.mlx_vector_array_get(&q_arr, outputs_vec, 0));
             try mlx.check(mlx.mlx_vector_array_get(&idx_arr, outputs_vec, 1));
             launches[made] = .{ .start = start, .count = count, .q = q_arr, .idx = idx_arr };
@@ -704,6 +950,81 @@ pub const Search = struct {
         return .{ .allocator = allocator, .rate = rate, .n_tiles = n_tiles, .launches = launches };
     }
 
+    fn submitPair(allocator: std.mem.Allocator, s: mlx.mlx_stream, pool: ?*Pool, rate: format.Rate, dec: format.Decode, tiles: []const f32, want_recon: bool, pin_pass: u32, cap: u32) Error!Search {
+        if (!encode.pairSearchable(dec, rate)) return error.CodebookUnsupported;
+        if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
+        if (tiles.len == 0) return error.EmptyTensor;
+        if (tiles.len % tile_len != 0) return error.ShapeMismatch;
+        var plan = pair_plan_override orelse pair_kernel.planFor(rate.n);
+        // Fewer threads each carry more states; the codewords do not change.
+        while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
+        if (plan.threads > cap) return error.GeometryUnsupported;
+        const shape = pair_kernel.shapeOf(rate.n, plan);
+        const kernel = try getPairKernel(allocator, rate.n, plan, pin_pass / 2);
+        const table = if (plan.table_rows > 0) try pairTable(allocator, rate) else mlx.mlx_array_new_int(0);
+        defer if (plan.table_rows == 0) {
+            _ = mlx.mlx_array_free(table);
+        };
+        const n_tiles = tiles.len / tile_len;
+        var perm: [tile_len]usize = undefined;
+        format.tensorCorePerm(&perm);
+        const per_tile_bytes: usize = pair_search.pairs * @as(usize, shape.sm) * 2;
+        const group: usize = plan.tiles;
+        const max_batch = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
+        const n_launch = (n_tiles + max_batch - 1) / max_batch;
+        const launches = try allocator.alloc(Pending, n_launch);
+        var made: usize = 0;
+        errdefer {
+            for (launches[0..made]) |l| {
+                _ = mlx.mlx_array_free(l.q);
+                _ = mlx.mlx_array_free(l.idx);
+            }
+            allocator.free(launches);
+        }
+        const buf_rows = (@min(n_tiles, max_batch) + group - 1) / group * group;
+        const k_tiles_buf = try allocator.alloc(f32, buf_rows * tile_len);
+        defer allocator.free(k_tiles_buf);
+        const evals = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(evals);
+        var start: usize = 0;
+        while (start < n_tiles) {
+            const count = @min(max_batch, n_tiles - start);
+            const rows = (count + group - 1) / group * group;
+            var gather = Permute{ .src = tiles[start * tile_len ..][0 .. count * tile_len], .dst = k_tiles_buf[0 .. count * tile_len], .perm = &perm };
+            runChunks(pool, count, &gather, Permute.gather);
+            @memset(k_tiles_buf[count * tile_len .. rows * tile_len], 0);
+            const rows_c: c_int = @intCast(rows);
+            const in_arr = mlx.mlx_array_new_data(k_tiles_buf.ptr, &[_]c_int{ rows_c, 256 }, 2, .float32);
+            defer _ = mlx.mlx_array_free(in_arr);
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, 256 }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, 128 }, 2, .uint16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows_c, @intCast(128 * shape.sm / 2) }, 2, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{if (shape.pins_device) rows_c else 1}, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @as(c_int, @intCast(rows / group)) * @as(c_int, @intCast(plan.threads)), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(plan.threads), 1, 1));
+            const inputs = [_]mlx.mlx_array{ in_arr, table };
+            const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+            defer _ = mlx.mlx_vector_array_free(inputs_vec);
+            var outputs_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(outputs_vec);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
+            if (mlx.mlx_vector_array_size(outputs_vec) != 4) return error.MetalKernelBadOutputCount;
+            // Owned by `launches` before the first fill, so the errdefer frees whatever a failed get left.
+            const l = &launches[made];
+            l.* = .{ .start = start, .count = count, .q = mlx.mlx_array_new(), .idx = mlx.mlx_array_new() };
+            made += 1;
+            try mlx.check(mlx.mlx_vector_array_get(&l.q, outputs_vec, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&l.idx, outputs_vec, 1));
+            try mlx.check(mlx.mlx_vector_array_append_value(evals, l.idx));
+            if (want_recon) try mlx.check(mlx.mlx_vector_array_append_value(evals, l.q));
+            start += count;
+        }
+        try mlx.check(mlx.mlx_async_eval(evals));
+        return .{ .allocator = allocator, .rate = rate, .n_tiles = n_tiles, .launches = launches, .pair = true };
+    }
+
     pub fn collect(self: *Search, pool: ?*Pool, packed_out: []u16, recon: ?[]f32) Error!void {
         if (packed_out.len != self.n_tiles * self.rate.n) return error.ShapeMismatch;
         if (recon) |r| if (r.len != self.n_tiles * tile_len) return error.ShapeMismatch;
@@ -711,10 +1032,12 @@ pub const Search = struct {
         format.tensorCorePerm(&perm);
         var ks: [tile_len]u8 = undefined;
         for (&ks, 0..) |*k, i| k.* = @intCast(self.rate.freshBits(i));
+        const t0 = stages_mod.nowNs();
         for (self.launches) |l| {
             if (recon != null) try mlx.check(mlx.mlx_array_eval(l.q));
             try mlx.check(mlx.mlx_array_eval(l.idx));
         }
+        stages_mod.waitedSince(t0);
         // The pool may still run work started before the wait; unpacking needs it.
         if (pool) |p| p.wait();
         for (self.launches) |l| {
@@ -725,6 +1048,7 @@ pub const Search = struct {
                 .states = mlx.mlx_array_data_uint16(l.idx).?,
                 .values = if (recon != null) mlx.mlx_array_data_float32(l.q).? else undefined,
                 .packed_out = packed_out[l.start * self.rate.n ..][0 .. l.count * self.rate.n],
+                .pair = self.pair,
                 .recon = if (recon) |r| r[l.start * tile_len ..][0 .. l.count * tile_len] else null,
             };
             runChunks(pool, l.count, &unpack, Unpack.run);
@@ -761,11 +1085,17 @@ const Unpack = struct {
     values: [*]const f32,
     packed_out: []u16,
     recon: ?[]f32,
+    pair: bool = false,
 
     fn run(self: *Unpack, lo: usize, hi: usize) void {
         const n = self.rate.n;
         for (lo..hi) |ti| {
-            const states_ptr: *const [tile_len]u16 = @ptrCast(self.states + ti * tile_len);
+            var expanded: [tile_len]u16 = undefined;
+            const states_ptr: *const [tile_len]u16 = if (self.pair) blk: {
+                var ks: [tile_len]u8 = undefined;
+                pair_search.expandScalar(self.rate, @ptrCast(self.states + ti * pair_search.pairs), &expanded, &ks);
+                break :blk &expanded;
+            } else @ptrCast(self.states + ti * tile_len);
             encode.Encoder.packStates(self.rate, self.ks, states_ptr, self.packed_out[ti * n ..][0..n]);
             if (self.recon) |r| {
                 const q = self.values + ti * tile_len;
@@ -823,6 +1153,7 @@ pub fn globalScaleBatch(
     pool: ?*Pool,
     rate: format.Rate,
     dec: format.Decode,
+    pin_pass: u32,
     inners: []const []const f32,
     rows: usize,
     cols: usize,
@@ -852,12 +1183,12 @@ pub fn globalScaleBatch(
     defer allocator.free(scores);
 
     const Probe = struct {
-        fn run(a: std.mem.Allocator, st_: mlx.mlx_stream, pl: ?*Pool, r: format.Rate, d: format.Decode, sm: []const []f32, gs: []const f32, scl: []f32, rec: []f32, scr: []u16, sc: []f64) Error!void {
+        fn run(a: std.mem.Allocator, st_: mlx.mlx_stream, pl: ?*Pool, r: format.Rate, d: format.Decode, pp: u32, sm: []const []f32, gs: []const f32, scl: []f32, rec: []f32, scr: []u16, sc: []f64) Error!void {
             const n = sm[0].len;
             for (sm, gs, 0..) |sample, g, b| for (scl[b * n ..][0..n], sample) |*o, v| {
                 o.* = v * g;
             };
-            var search = try Search.submit(a, st_, pl, r, d, scl, true);
+            var search = try Search.submit(a, st_, pl, r, d, scl, true, pp);
             defer search.deinit();
             try search.collect(pl, scr, rec);
             for (sm, gs, 0..) |sample, g, b| {
@@ -891,10 +1222,10 @@ pub fn globalScaleBatch(
         st_.* = .{ .a = a, .b = b, .x1 = a + resphi * (b - a), .x2 = b - resphi * (b - a), .f1 = 0, .f2 = 0 };
     }
     for (states, probes) |st_, *p| p.* = st_.x1;
-    try Probe.run(allocator, s, pool, rate, dec, samples, probes, scaled, recon, packed_scratch, scores);
+    try Probe.run(allocator, s, pool, rate, dec, pin_pass, samples, probes, scaled, recon, packed_scratch, scores);
     for (states, scores) |*st_, sc| st_.f1 = sc;
     for (states, probes) |st_, *p| p.* = st_.x2;
-    try Probe.run(allocator, s, pool, rate, dec, samples, probes, scaled, recon, packed_scratch, scores);
+    try Probe.run(allocator, s, pool, rate, dec, pin_pass, samples, probes, scaled, recon, packed_scratch, scores);
     for (states, scores) |*st_, sc| st_.f2 = sc;
     for (0..steps) |_| {
         for (states, probes) |*st_, *p| {
@@ -905,7 +1236,7 @@ pub fn globalScaleBatch(
             st_.a = a_n;
             st_.b = b_n;
         }
-        try Probe.run(allocator, s, pool, rate, dec, samples, probes, scaled, recon, packed_scratch, scores);
+        try Probe.run(allocator, s, pool, rate, dec, pin_pass, samples, probes, scaled, recon, packed_scratch, scores);
         for (states, scores, probes) |*st_, fp, probe| {
             const left = st_.f1 < st_.f2;
             if (left) {
@@ -997,7 +1328,7 @@ const Ldlq = struct {
             for (self.err_row, self.inner[(i + m) * cols ..][0..cols], self.rec[(i + m) * cols ..][0..cols]) |*e, wv, rv| e.* = wv - rv;
             for (0..height) |r| {
                 const lv = self.l[(i + m) * rows + i + step.bi + r];
-                for (comp[r * cols ..][0..cols], self.err_row) |*c, e| c.* += lv * e;
+                for (comp[r * cols ..][0..cols], self.err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
             }
         }
         for (0..height) |r| for (comp[r * cols ..][0..cols], self.inner[(i + step.bi + r) * cols ..][0..cols]) |*c, wv| {
@@ -1073,8 +1404,8 @@ fn transposeBlock(dst: []f32, src: []const f32, stride: usize, rows: usize, chun
 const ldlq_chunk = 128;
 const FeedLanes = @Vector(16, f32);
 
-/// prod[r] += sum over m of lt[r][m] * err[m], each element accumulated in ascending m with a rounded product
-/// then a rounded add, so every value matches the row-at-a-time loop bit for bit.
+/// prod[r] += sum over m of lt[r][m] * err[m], each element accumulated in ascending m with one fused multiply-add
+/// per term, so every value matches the row-at-a-time loop bit for bit.
 fn feedbackUpdate(prod: []f32, cols: usize, err: []const f32, lt: []const f32, chunk: usize) void {
     const rows = prod.len / cols;
     var r: usize = 0;
@@ -1094,10 +1425,10 @@ fn feedbackUpdate(prod: []f32, cols: usize, err: []const f32, lt: []const f32, c
                 const e1: FeedLanes = err[m * cols + c0 + 16 ..][0..16].*;
                 const l0: FeedLanes = @splat(l0row[m]);
                 const l1: FeedLanes = @splat(l1row[m]);
-                a00 += l0 * e0;
-                a01 += l0 * e1;
-                a10 += l1 * e0;
-                a11 += l1 * e1;
+                a00 = @mulAdd(FeedLanes, l0, e0, a00);
+                a01 = @mulAdd(FeedLanes, l0, e1, a01);
+                a10 = @mulAdd(FeedLanes, l1, e0, a10);
+                a11 = @mulAdd(FeedLanes, l1, e1, a11);
             }
             p0[0..16].* = a00;
             p0[16..32].* = a01;
@@ -1114,10 +1445,12 @@ pub const TensorJob = struct {
     h: []const f32,
     sign_in: []const f32,
     sign_out: []const f32,
+    /// Output scales to use instead of the regularizer's rule (`quantize.regularizeScaled`).
+    out_scales: ?[]const f32 = null,
 };
 
 fn workerCount(jobs: usize) usize {
-    const cpus = std.Thread.getCpuCount() catch 1;
+    const cpus = @import("pool.zig").cpuCount();
     return @max(1, @min(jobs, @min(cpus, 16)));
 }
 
@@ -1194,7 +1527,7 @@ const Prep = struct {
         const hdiag = self.allocator.alloc(f32, self.in) catch |e| return self.fail(b, e);
         defer self.allocator.free(hdiag);
         for (hdiag, 0..) |*d, i| d.* = job.h[i * self.in + i];
-        self.reg[b] = quantize.regularize(self.allocator, job.w, self.in, self.out, job.sign_in, job.sign_out, self.mode, hdiag) catch |e| return self.fail(b, e);
+        self.reg[b] = quantize.regularizeScaled(self.allocator, job.w, self.in, self.out, job.sign_in, job.sign_out, self.mode, hdiag, job.out_scales) catch |e| return self.fail(b, e);
         const rotated = quantize.rotatedHessian(self.allocator, job.h, self.reg[b].suh) catch |e| return self.fail(b, e);
         if (self.precision == .f32) {
             self.means[b] = quantize.dampDiagonal(rotated, self.in);
@@ -1215,6 +1548,7 @@ pub fn prepareBatch(allocator: std.mem.Allocator, pool: ?*Pool, jobs: []const Te
     if (in % 128 != 0 or out % 128 != 0) return error.GeometryUnsupported;
     for (jobs) |job| {
         if (job.w.len != in * out or job.h.len != in * in or job.sign_in.len != in or job.sign_out.len != out) return error.ShapeMismatch;
+        if (job.out_scales) |sc| if (sc.len != out) return error.ShapeMismatch;
     }
     const count = jobs.len;
     const reg = try allocator.alloc(quantize.Regularized, count);
@@ -1263,6 +1597,7 @@ pub fn finishBatch(
     prepared: *Prepared,
     rate: format.Rate,
     dec: format.Decode,
+    pin_pass: u32,
     stages: ?*stages_mod.Stages,
     results: []quantize.Quantized,
     side: ?Side,
@@ -1287,7 +1622,7 @@ pub fn finishBatch(
     for (inners, prepared.reg) |*o, r| o.* = r.inner;
     const gs = try allocator.alloc(f32, count);
     defer allocator.free(gs);
-    try globalScaleBatch(allocator, s, pool, rate, dec, inners, in, out, gs);
+    try globalScaleBatch(allocator, s, pool, rate, dec, pin_pass, inners, in, out, gs);
     for (prepared.reg, gs) |r, g| for (r.inner) |*v| {
         v.* *= g;
     };
@@ -1301,7 +1636,7 @@ pub fn finishBatch(
     const ls = try allocator.alloc([]const f32, count);
     defer allocator.free(ls);
     for (ls, prepared.l) |*o, l| o.* = l;
-    try ldlqBatch(allocator, s, pool, rate, dec, inners, ls, in, out, packed_out, &lap, side);
+    try ldlqBatch(allocator, s, pool, rate, dec, pin_pass, inners, ls, in, out, packed_out, &lap, side);
 
     var done: usize = 0;
     errdefer for (results[0..done]) |r| {
@@ -1341,7 +1676,7 @@ pub fn quantizeBatch(
     defer prepared.deinit();
     lap.mark(.prep);
     // Without a side job only the search's own errors can surface.
-    finishBatch(allocator, s, null, &prepared, rate, dec, stages, results, null) catch |e| return @errorCast(e);
+    finishBatch(allocator, s, null, &prepared, rate, dec, encode.full_pin_pass, stages, results, null) catch |e| return @errorCast(e);
 }
 
 /// One lane's tensors through the LDLQ steps: host feedback before each step's search, commit after.
@@ -1377,6 +1712,7 @@ fn ldlqBatch(
     pool: ?*Pool,
     rate: format.Rate,
     dec: format.Decode,
+    pin_pass: u32,
     inners: []const []const f32,
     ls: []const []const f32,
     rows: usize,
@@ -1427,7 +1763,7 @@ fn ldlqBatch(
     for (lanes) |*ln| {
         ln.step = steps[0];
         runParallel(pool, ln.states.len, ln, Lane.prepare);
-        ln.search = try Search.submit(allocator, s, pool, rate, dec, ln.tiles, true);
+        ln.search = try Search.submit(allocator, s, pool, rate, dec, ln.tiles, true, pin_pass);
     }
     lap.mark(.feedback);
     for (steps, 0..) |step, k| {
@@ -1442,7 +1778,7 @@ fn ldlqBatch(
             if (k + 1 < steps.len) {
                 ln.step = steps[k + 1];
                 runParallel(pool, ln.states.len, ln, Lane.prepare);
-                ln.search = try Search.submit(allocator, s, pool, rate, dec, ln.tiles, true);
+                ln.search = try Search.submit(allocator, s, pool, rate, dec, ln.tiles, true, pin_pass);
             }
             if (pool) |p| p.start(ln.states.len, ln, Lane.feedDeferred) else for (0..ln.states.len) |b| ln.feedDeferred(b);
             lap.mark(.feedback);
@@ -1501,13 +1837,13 @@ test "metal_search: invalid rate, window or slice length is refused by name" {
     const s = mlx.gpuStream();
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 22 }, .mcg, &tile, out[0..22], null));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 33 }, .mcg, &tile, &out, null));
-    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 130 }, .mcg, &tile, &out, null));
-    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, s, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, &tile, &out, null));
-    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, tile[0..0], out[0..0], null));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, tile[0..100], &out, null));
-    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, &tile, out[0..16], null));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 22 }, .mcg, &tile, out[0..22], null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 33 }, .mcg, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.RateUnsupported, encodeTiles(t.allocator, s, .{ .n = 130 }, .mcg, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.WindowUnsupported, encodeTiles(t.allocator, s, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, &tile, &out, null, encode.full_pin_pass));
+    try t.expectError(error.EmptyTensor, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, tile[0..0], out[0..0], null, encode.full_pin_pass));
+    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, tile[0..100], &out, null, encode.full_pin_pass));
+    try t.expectError(error.ShapeMismatch, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, &tile, out[0..16], null, encode.full_pin_pass));
 }
 
 test "metal_search: every admitted rate and window matches the CPU search code for code" {
@@ -1522,52 +1858,166 @@ test "metal_search: every admitted rate and window matches the CPU search code f
     @memset(tiles[tile_len * 2 .. tile_len * 3], 0);
     for (tile_len * 3..tile_len * 4) |i| tiles[i] = r.floatNorm(f32) * (if (i % 7 == 0) @as(f32, 3.0) else @as(f32, 0.5));
 
-    const rates = [_]u32{ 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 80, 96, 128 };
-    const windows = [_]format.Window{ .w12, .w13, .w14, .w15, .w16 };
-    for ([_]format.Codebook{ .mcg, .mul1 }) |cb| {
-        for (windows) |win| {
-            for (rates) |n| {
-                if (win != .w12 and win != .w15 and !(win == .w16 and (n == 40 or n == 64)) and !(win == .w13 and n == 40) and !(win == .w14 and n == 48)) continue;
-                const rate = format.Rate{ .n = n };
-                const dec = format.Decode{ .codebook = cb, .window = win };
-                var enc = try encode.Encoder.init(t.allocator, rate, dec);
-                defer enc.deinit();
-
-                const got_packed = try t.allocator.alloc(u16, n_tiles * n);
-                defer t.allocator.free(got_packed);
-                const got_recon = try t.allocator.alloc(f32, n_tiles * tile_len);
-                defer t.allocator.free(got_recon);
-                try encodeTiles(t.allocator, s, rate, dec, &tiles, got_packed, got_recon);
-
-                for (0..n_tiles) |ti| {
-                    var want_packed: [128]u16 = undefined;
-                    var want_recon: [tile_len]f32 = undefined;
-                    _ = try enc.encodeTile(tiles[ti * tile_len ..][0..tile_len], want_packed[0..n], &want_recon);
-                    try t.expectEqualSlices(u16, want_packed[0..n], got_packed[ti * n ..][0..n]);
-                    try t.expectEqualSlices(f32, &want_recon, got_recon[ti * tile_len ..][0..tile_len]);
-
-                    var decoded: [tile_len]u16 = undefined;
-                    format.decodeTile(got_packed[ti * n ..][0..n], rate, dec, &decoded);
-                    for (got_recon[ti * tile_len ..][0..tile_len], decoded) |rv, dv| {
-                        try t.expectEqual(format.f32ToF16Bits(rv), dv);
-                    }
-                }
+    const std1 = @import("sushi_exl3").codebook_tables.indexOf("std1");
+    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const Case = struct { dec: format.Decode, n: u32 };
+    const cases = [_]Case{
+        // All 5 codebooks and all 5 windows: pairs (w15, n=24), 256-thread (w13/w14), global_costs (w16), and n=128.
+        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 48 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 128 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w13 }, .n = 40 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w14 }, .n = 48 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 24 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 40 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 64 },
+        .{ .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 32 },
+        .{ .dec = .{ .codebook = .mul1, .window = .w15 }, .n = 64 },
+        .{ .dec = .{ .codebook = .alpha, .window = .w15 }, .n = 24 },
+        .{ .dec = .{ .codebook = .alpha, .window = .w12 }, .n = 48 },
+        .{ .dec = .{ .codebook = .std1, .window = .w15, .table = std1 }, .n = 32 },
+        .{ .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .n = 32 },
+        .{ .dec = .{ .codebook = .alpha, .window = .w15 }, .n = 80 },
+        .{ .dec = .{ .codebook = .std1, .window = .w12, .table = std1 }, .n = 96 },
+    };
+    const Job = struct { ci: usize, ti: usize };
+    var jobs: [cases.len * n_tiles]Job = undefined;
+    var n_jobs: usize = 0;
+    // Schedule the slowest windows (w16, w15, ...) first so worker threads finish evenly while the GPU runs.
+    var wbits: u32 = 16;
+    while (wbits >= 12) : (wbits -= 1) {
+        for (cases, 0..) |c, ci| {
+            if (!encode.searchable(c.dec, .{ .n = c.n }) or c.dec.window.bits() != wbits) continue;
+            for (0..n_tiles) |ti| {
+                jobs[n_jobs] = .{ .ci = ci, .ti = ti };
+                n_jobs += 1;
             }
+        }
+    }
+    const want_packed = try t.allocator.alloc([n_tiles][128]u16, cases.len);
+    defer t.allocator.free(want_packed);
+    const want_recon = try t.allocator.alloc([n_tiles][tile_len]f32, cases.len);
+    defer t.allocator.free(want_recon);
+
+    const CpuCtx = struct {
+        alloc: std.mem.Allocator,
+        cases: []const Case,
+        jobs: []const Job,
+        tiles: []const f32,
+        want_packed: [][n_tiles][128]u16,
+        want_recon: [][n_tiles][tile_len]f32,
+        next: std.atomic.Value(usize),
+        failed: std.atomic.Value(bool),
+
+        fn work(self: *@This()) void {
+            var cur_ci: ?usize = null;
+            var cur_enc: ?encode.Encoder = null;
+            defer if (cur_enc) |*e| e.deinit();
+            while (true) {
+                if (self.failed.load(.monotonic)) break;
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.jobs.len) break;
+                const j = self.jobs[idx];
+                const c = self.cases[j.ci];
+                if (cur_ci != j.ci) {
+                    if (cur_enc) |*e| {
+                        e.deinit();
+                        cur_enc = null;
+                        cur_ci = null;
+                    }
+                    cur_enc = encode.Encoder.init(self.alloc, .{ .n = c.n }, c.dec) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    cur_ci = j.ci;
+                }
+                _ = cur_enc.?.encodeTile(
+                    self.tiles[j.ti * tile_len ..][0..tile_len],
+                    self.want_packed[j.ci][j.ti][0..c.n],
+                    &self.want_recon[j.ci][j.ti],
+                ) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var cpu_ctx: CpuCtx = .{
+        .alloc = t.allocator,
+        .cases = &cases,
+        .jobs = jobs[0..n_jobs],
+        .tiles = &tiles,
+        .want_packed = want_packed,
+        .want_recon = want_recon,
+        .next = .init(0),
+        .failed = .init(false),
+    };
+    const n_workers = @min(@min(n_jobs, std.Thread.getCpuCount() catch 4), 8);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |th| th.join();
+    for (0..n_workers) |wi| {
+        threads[wi] = std.Thread.spawn(.{}, CpuCtx.work, .{&cpu_ctx}) catch break;
+        spawned += 1;
+    }
+
+    const got_packed = try t.allocator.alloc([n_tiles][128]u16, cases.len);
+    defer t.allocator.free(got_packed);
+    const got_recon = try t.allocator.alloc([n_tiles][tile_len]f32, cases.len);
+    defer t.allocator.free(got_recon);
+    for (cases, 0..) |c, ci| {
+        const rate = format.Rate{ .n = c.n };
+        const dec = c.dec;
+        if (!encode.searchable(dec, rate)) {
+            try t.expect(dec.codebook.tabledHashMask() and c.n > 64);
+            try t.expectError(error.CodebookUnsupported, encode.Encoder.init(t.allocator, rate, dec));
+            continue;
+        }
+        const gp = try t.allocator.alloc(u16, n_tiles * c.n);
+        defer t.allocator.free(gp);
+        const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(gr);
+        try encodeTiles(t.allocator, s, rate, dec, &tiles, gp, gr, encode.full_pin_pass);
+        for (0..n_tiles) |ti| {
+            @memcpy(got_packed[ci][ti][0..c.n], gp[ti * c.n ..][0..c.n]);
+            @memcpy(&got_recon[ci][ti], gr[ti * tile_len ..][0..tile_len]);
+            var decoded: [tile_len]u16 = undefined;
+            format.decodeTile(gp[ti * c.n ..][0..c.n], rate, dec, &decoded);
+            for (gr[ti * tile_len ..][0..tile_len], decoded) |rv, dv| {
+                try t.expectEqual(format.f32ToF16Bits(rv), dv);
+            }
+        }
+    }
+    cpu_ctx.work();
+    for (threads[0..spawned]) |th| th.join();
+    spawned = 0;
+    try t.expect(!cpu_ctx.failed.load(.acquire));
+
+    for (cases, 0..) |c, ci| {
+        if (!encode.searchable(c.dec, .{ .n = c.n })) continue;
+        for (0..n_tiles) |ti| {
+            try t.expectEqualSlices(u16, want_packed[ci][ti][0..c.n], got_packed[ci][ti][0..c.n]);
+            try t.expectEqualSlices(f32, &want_recon[ci][ti], &got_recon[ci][ti]);
         }
     }
 }
 
 test "metal_search: the 1024-thread single-cost plan needs 1024 threads and a lower pipeline limit plans another" {
     const t = std.testing;
-    const rate = format.Rate{ .n = 32 };
     const dec = format.Decode{ .codebook = .mcg, .window = .w15 };
-    const wide = try buildPlan(rate, dec, 1024);
-    try t.expect(wide.single_costs);
-    try t.expectEqual(@as(u32, 1024), wide.threads);
-    for ([_]u32{ 832, 640, 384, 256 }) |limit| {
-        const plan = try buildPlan(rate, dec, limit);
-        try t.expect(!plan.single_costs);
-        try t.expect(plan.threads <= limit);
+    // K2 runs the single-cost plan and K1.5 its paired steps; both need all 1024 threads.
+    for ([_]u32{ 32, 24 }) |n| {
+        const rate = format.Rate{ .n = n };
+        const wide = try buildPlan(rate, dec, 1024);
+        try t.expect(wide.single_costs);
+        try t.expectEqual(n == 24, wide.pairs);
+        try t.expectEqual(@as(u32, 1024), wide.threads);
+        for ([_]u32{ 832, 640, 384, 256 }) |limit| {
+            const plan = try buildPlan(rate, dec, limit);
+            try t.expect(!plan.single_costs and !plan.pairs);
+            try t.expect(plan.threads <= limit);
+        }
     }
 }
 
@@ -1580,31 +2030,115 @@ test "metal_search: a pipeline limit below the launch size searches the same cod
     const n_tiles = 3;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     for (&tiles) |*v| v.* = r.floatNorm(f32);
-    const cases = [_]struct { n: u32, cb: format.Codebook, win: format.Window }{
-        .{ .n = 32, .cb = .mcg, .win = .w15 },
-        .{ .n = 40, .cb = .mul1, .win = .w15 },
-        .{ .n = 32, .cb = .mcg, .win = .w12 },
+    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const Case = struct { n: u32, dec: format.Decode, pin_pass: u32 = encode.full_pin_pass };
+    const cases = [_]Case{
+        .{ .n = 32, .dec = .{ .codebook = .mcg, .window = .w15 } },
+        .{ .n = 40, .dec = .{ .codebook = .mul1, .window = .w15 } },
+        .{ .n = 32, .dec = .{ .codebook = .mcg, .window = .w12 } },
+        .{ .n = 24, .dec = .{ .codebook = .mcg, .window = .w15 }, .pin_pass = encode.default_pin_pass },
+        .{ .n = 32, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 }, .pin_pass = encode.default_pin_pass },
+        .{ .n = 128, .dec = .{ .codebook = .mcg, .window = .w15 } },
     };
+    const caps = [_]u32{ 2048, 832, 384, 128 };
+    const want_packed = try t.allocator.alloc([n_tiles][128]u16, cases.len);
+    defer t.allocator.free(want_packed);
+    const want_recon = try t.allocator.alloc([n_tiles][tile_len]f32, cases.len);
+    defer t.allocator.free(want_recon);
+    const CpuCtx = struct {
+        alloc: std.mem.Allocator,
+        cases: []const Case,
+        tiles: []const f32,
+        want_packed: [][n_tiles][128]u16,
+        want_recon: [][n_tiles][tile_len]f32,
+        next: std.atomic.Value(usize),
+        failed: std.atomic.Value(bool),
+
+        fn work(self: *@This()) void {
+            var cur_ci: ?usize = null;
+            var cur_enc: ?encode.Encoder = null;
+            defer if (cur_enc) |*e| e.deinit();
+            const total = self.cases.len * n_tiles;
+            while (true) {
+                if (self.failed.load(.monotonic)) break;
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= total) break;
+                const ci = idx / n_tiles;
+                const ti = idx % n_tiles;
+                const c = self.cases[ci];
+                if (cur_ci != ci) {
+                    if (cur_enc) |*e| {
+                        e.deinit();
+                        cur_enc = null;
+                        cur_ci = null;
+                    }
+                    cur_enc = encode.Encoder.initPinned(self.alloc, .{ .n = c.n }, c.dec, c.pin_pass) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    cur_ci = ci;
+                }
+                _ = cur_enc.?.encodeTile(
+                    self.tiles[ti * tile_len ..][0..tile_len],
+                    self.want_packed[ci][ti][0..c.n],
+                    &self.want_recon[ci][ti],
+                ) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var cpu_ctx: CpuCtx = .{
+        .alloc = t.allocator,
+        .cases = &cases,
+        .tiles = &tiles,
+        .want_packed = want_packed,
+        .want_recon = want_recon,
+        .next = .init(0),
+        .failed = .init(false),
+    };
+    const n_workers = @min(@min(cases.len * n_tiles, std.Thread.getCpuCount() catch 4), 8);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |th| th.join();
+    for (0..n_workers) |wi| {
+        threads[wi] = std.Thread.spawn(.{}, CpuCtx.work, .{&cpu_ctx}) catch break;
+        spawned += 1;
+    }
+
+    const got_packed = try t.allocator.alloc([caps.len][n_tiles][128]u16, cases.len);
+    defer t.allocator.free(got_packed);
+    const got_recon = try t.allocator.alloc([caps.len][n_tiles][tile_len]f32, cases.len);
+    defer t.allocator.free(got_recon);
     // 832 and 384 are limits an M2 Pro reports. An M5 never refuses a plan, so the retry itself runs in the gpu_factor test.
-    for (cases) |c| {
+    for (cases, 0..) |c, ci| {
         const rate = format.Rate{ .n = c.n };
-        const dec = format.Decode{ .codebook = c.cb, .window = c.win };
-        var enc = try encode.Encoder.init(t.allocator, rate, dec);
-        defer enc.deinit();
-        for ([_]u32{ 2048, 832, 384, 128 }) |cap| {
-            const got_packed = try t.allocator.alloc(u16, n_tiles * c.n);
-            defer t.allocator.free(got_packed);
-            const got_recon = try t.allocator.alloc(f32, n_tiles * tile_len);
-            defer t.allocator.free(got_recon);
-            var search = try Search.submitCapped(t.allocator, s, null, rate, dec, &tiles, true, cap);
+        const dec = c.dec;
+        const gp = try t.allocator.alloc(u16, n_tiles * c.n);
+        defer t.allocator.free(gp);
+        const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
+        defer t.allocator.free(gr);
+        for (caps, 0..) |cap, k| {
+            var search = try Search.submitCapped(t.allocator, s, null, rate, dec, &tiles, true, c.pin_pass, cap);
             defer search.deinit();
-            try search.collect(null, got_packed, got_recon);
+            try search.collect(null, gp, gr);
             for (0..n_tiles) |ti| {
-                var want_packed: [128]u16 = undefined;
-                var want_recon: [tile_len]f32 = undefined;
-                _ = try enc.encodeTile(tiles[ti * tile_len ..][0..tile_len], want_packed[0..c.n], &want_recon);
-                try t.expectEqualSlices(u16, want_packed[0..c.n], got_packed[ti * c.n ..][0..c.n]);
-                try t.expectEqualSlices(f32, &want_recon, got_recon[ti * tile_len ..][0..tile_len]);
+                @memcpy(got_packed[ci][k][ti][0..c.n], gp[ti * c.n ..][0..c.n]);
+                @memcpy(&got_recon[ci][k][ti], gr[ti * tile_len ..][0..tile_len]);
+            }
+        }
+    }
+    cpu_ctx.work();
+    for (threads[0..spawned]) |th| th.join();
+    spawned = 0;
+    try t.expect(!cpu_ctx.failed.load(.acquire));
+
+    for (cases, 0..) |c, ci| {
+        for (0..caps.len) |k| {
+            for (0..n_tiles) |ti| {
+                try t.expectEqualSlices(u16, want_packed[ci][ti][0..c.n], got_packed[ci][k][ti][0..c.n]);
+                try t.expectEqualSlices(f32, &want_recon[ci][ti], &got_recon[ci][k][ti]);
             }
         }
     }
@@ -1672,12 +2206,25 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
     defer t.allocator.free(h);
     @memset(h, 0);
     for (0..in) |i| h[i * in + i] = 1;
-    for ([_]u32{ 24, 40 }) |n| {
-        var q = try quantizeNamed(t.allocator, s, w, h, in, out, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", .{ .n = n }, .{ .codebook = .mcg, .window = .w12 }, .auto, null);
+    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const both = try quantize.signs(t.allocator, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
+    defer t.allocator.free(both);
+    const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
+    const pool = try Pool.init(t.allocator, @min(std.Thread.getCpuCount() catch 4, 8));
+    defer pool.deinit();
+    var prepared = try prepareBatch(t.allocator, pool, &jobs, in, out, .auto, .f64);
+    defer prepared.deinit();
+    const orig_inner = try t.allocator.dupe(f32, prepared.reg[0].inner);
+    defer t.allocator.free(orig_inner);
+    for ([_]u32{ 24, 40 }, 0..) |n, idx| {
+        if (idx > 0) @memcpy(prepared.reg[0].inner, orig_inner);
+        var out_q: [1]quantize.Quantized = undefined;
+        try finishBatch(t.allocator, s, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
+        var q = out_q[0];
         defer q.deinit(t.allocator);
         const decoded = try t.allocator.alloc(u16, in * out);
         defer t.allocator.free(decoded);
-        try format.reconstructPublic(t.allocator, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, .{ .codebook = .mcg, .window = .w12 }, decoded);
+        try format.reconstructPublic(t.allocator, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, dec, decoded);
         var num: f64 = 0;
         var den: f64 = 0;
         for (w, decoded) |wv, bits| {
@@ -1735,7 +2282,284 @@ test "metal_search: a batch of tensors quantizes to the same bytes as one tensor
     }
 }
 
-test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quantizer's bytes" {
+/// Parallel test helper bit-identical to `quantize.quantizeNamed`: distributes independent `encodeTile` calls
+/// across a persistent worker pool while keeping `globalScale` SSE accumulation and `ldlq` feedback exact.
+fn cpuQuantizeNamedParallel(
+    allocator: std.mem.Allocator,
+    w: []const f32,
+    h: []const f32,
+    in: usize,
+    out: usize,
+    seed: u64,
+    name: []const u8,
+    rate: format.Rate,
+    dec: format.Decode,
+    mode: quantize.OutScales,
+) !quantize.Quantized {
+    const both = try quantize.signs(allocator, seed, name, in + out);
+    defer allocator.free(both);
+    const hdiag = try allocator.alloc(f32, in);
+    defer allocator.free(hdiag);
+    for (hdiag, 0..) |*d, i| d.* = h[i * in + i];
+    var reg = try quantize.regularize(allocator, w, in, out, both[0..in], both[in..], mode, hdiag);
+    defer reg.deinit(allocator);
+    const rotated = try quantize.rotatedHessian(allocator, h, reg.suh);
+    defer allocator.free(rotated);
+    const l = try quantize.ldlFactor(allocator, rotated, in);
+    defer allocator.free(l);
+
+    const n_workers = @max(@as(usize, 1), @min(std.Thread.getCpuCount() catch 4, 16));
+    const encoders = try allocator.alloc(encode.Encoder, n_workers);
+    defer allocator.free(encoders);
+    var made_enc: usize = 0;
+    defer for (encoders[0..made_enc]) |*e| e.deinit();
+    while (made_enc < n_workers) : (made_enc += 1) encoders[made_enc] = try encode.Encoder.init(allocator, rate, dec);
+    const scratches = try allocator.alloc(u16, n_workers * rate.n);
+    defer allocator.free(scratches);
+
+    const pool = try Pool.init(allocator, if (n_workers > 1) n_workers - 1 else 0);
+    defer pool.deinit();
+
+    // Exact globalScale sample tiles (`quantize.globalScale`).
+    const g_scale_tiles = 128;
+    const g_scale_width = 3;
+    const g_scale_tol = 0.03;
+    const g_scale_max_evals = 10;
+    const tk_total = in / 16;
+    const tn_total = out / 16;
+    const pair_count = @max(tk_total, tn_total) * g_scale_width;
+    const stride = @max(1, pair_count / g_scale_tiles);
+    var g_tiles: std.ArrayList([tile_len]f32) = .empty;
+    defer g_tiles.deinit(allocator);
+    var p: usize = 0;
+    while (p < pair_count and g_tiles.items.len < g_scale_tiles) : (p += stride) {
+        const i = p / g_scale_width;
+        const wv = p % g_scale_width;
+        const r0 = (i % tk_total) * 16;
+        const c0 = ((i + wv) % tn_total) * 16;
+        var tile: [tile_len]f32 = undefined;
+        for (0..16) |r| @memcpy(tile[r * 16 ..][0..16], reg.inner[(r0 + r) * out + c0 ..][0..16]);
+        try g_tiles.append(allocator, tile);
+    }
+    const recon_tiles = try allocator.alloc([tile_len]f32, g_tiles.items.len);
+    defer allocator.free(recon_tiles);
+
+    const EncSlots = struct {
+        encoders: []encode.Encoder,
+        scratches: []u16,
+        rate_n: usize,
+        busy: std.atomic.Value(u32),
+
+        fn acquire(self: *@This()) usize {
+            while (true) {
+                const cur = self.busy.load(.acquire);
+                const free = ~cur;
+                const slot: usize = @ctz(free);
+                std.debug.assert(slot < self.encoders.len);
+                const bit: u32 = @as(u32, 1) << @intCast(slot);
+                if (self.busy.cmpxchgWeak(cur, cur | bit, .acquire, .monotonic) == null) return slot;
+            }
+        }
+
+        fn release(self: *@This(), slot: usize) void {
+            const bit: u32 = @as(u32, 1) << @intCast(slot);
+            _ = self.busy.fetchAnd(~bit, .release);
+        }
+    };
+    var enc_slots: EncSlots = .{ .encoders = encoders, .scratches = scratches, .rate_n = rate.n, .busy = .init(0) };
+
+    const ScoreRunner = struct {
+        slots: *EncSlots,
+        tiles: []const [tile_len]f32,
+        recons: [][tile_len]f32,
+        g: f32,
+        failed: std.atomic.Value(bool),
+
+        fn run(self: *@This(), ti: usize) void {
+            const s_idx = self.slots.acquire();
+            defer self.slots.release(s_idx);
+            var scaled: [tile_len]f32 = undefined;
+            for (&scaled, self.tiles[ti]) |*o, v| o.* = v * self.g;
+            const sc = self.slots.scratches[s_idx * self.slots.rate_n ..][0..self.slots.rate_n];
+            _ = self.slots.encoders[s_idx].encodeTile(&scaled, sc, &self.recons[ti]) catch {
+                self.failed.store(true, .release);
+            };
+        }
+
+        fn eval(self: *@This(), pl: *Pool, g: f32) !f64 {
+            self.g = g;
+            pl.run(self.tiles.len, self, run);
+            if (self.failed.load(.acquire)) return error.EncodeFailed;
+            // Exact sequential f64 reduction order matching `quantize.globalScale`.
+            var sse: f64 = 0;
+            for (self.tiles, self.recons) |tile, recon| {
+                for (recon, tile) |rv, v| {
+                    const d = rv / g - v;
+                    sse += @as(f64, d * d);
+                }
+            }
+            return sse / @as(f64, @floatFromInt(self.tiles.len * tile_len));
+        }
+    };
+    var scorer: ScoreRunner = .{ .slots = &enc_slots, .tiles = g_tiles.items, .recons = recon_tiles, .g = 1, .failed = .init(false) };
+
+    const resphi64: f64 = 2.0 - (1.0 + @sqrt(5.0)) / 2.0;
+    const resphi: f32 = @floatCast(resphi64);
+    const bracket = quantize.gScaleBracket(dec.codebook);
+    var a: f32 = bracket[0];
+    var b: f32 = bracket[1];
+    var x1 = a + resphi * (b - a);
+    var x2 = b - resphi * (b - a);
+    var f1 = try scorer.eval(pool, x1);
+    var f2 = try scorer.eval(pool, x2);
+    var width: f64 = @as(f64, bracket[1]) - @as(f64, bracket[0]);
+    var steps: usize = 0;
+    while (width > g_scale_tol and steps < g_scale_max_evals - 2) : (steps += 1) {
+        width *= 1.0 - resphi64;
+    }
+    for (0..steps) |_| {
+        const left = f1 < f2;
+        const a_n = if (left) a else x1;
+        const b_n = if (left) x2 else b;
+        const probe = if (left) a_n + resphi * (b_n - a_n) else b_n - resphi * (b_n - a_n);
+        const fp = try scorer.eval(pool, probe);
+        a = a_n;
+        b = b_n;
+        if (left) {
+            x2 = x1;
+            f2 = f1;
+            x1 = probe;
+            f1 = fp;
+        } else {
+            x1 = x2;
+            f1 = f2;
+            x2 = probe;
+            f2 = fp;
+        }
+    }
+    const g = (a + b) / 2.0;
+    for (reg.inner) |*v| v.* *= g;
+
+    const packed_out = try allocator.alloc(u16, tk_total * tn_total * rate.n);
+    errdefer allocator.free(packed_out);
+    const rec = try allocator.alloc(f32, in * out);
+    defer allocator.free(rec);
+    @memset(rec, 0);
+    const prod = try allocator.alloc(f32, in * out);
+    defer allocator.free(prod);
+    @memset(prod, 0);
+    const comp = try allocator.alloc(f32, 16 * out);
+    defer allocator.free(comp);
+    const err_row = try allocator.alloc(f32, out);
+    defer allocator.free(err_row);
+
+    const LdlqStepRunner = struct {
+        slots: *EncSlots,
+        comp: []const f32,
+        rec: []f32,
+        packed_out: []u16,
+        cols: usize,
+        out_tiles: usize,
+        row_base: usize,
+        tk: usize,
+        failed: std.atomic.Value(bool),
+
+        fn run(self: *@This(), tn: usize) void {
+            const s_idx = self.slots.acquire();
+            defer self.slots.release(s_idx);
+            var tile: [tile_len]f32 = undefined;
+            for (0..16) |r| @memcpy(tile[r * 16 ..][0..16], self.comp[r * self.cols + tn * 16 ..][0..16]);
+            var tile_rec: [tile_len]f32 = undefined;
+            const n = self.slots.rate_n;
+            _ = self.slots.encoders[s_idx].encodeTile(&tile, self.packed_out[(self.tk * self.out_tiles + tn) * n ..][0..n], &tile_rec) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+            for (0..16) |r| @memcpy(self.rec[(self.row_base + r) * self.cols + tn * 16 ..][0..16], tile_rec[r * 16 ..][0..16]);
+        }
+    };
+    var ldlq_runner: LdlqStepRunner = .{
+        .slots = &enc_slots,
+        .comp = comp,
+        .rec = rec,
+        .packed_out = packed_out,
+        .cols = out,
+        .out_tiles = tn_total,
+        .row_base = 0,
+        .tk = 0,
+        .failed = .init(false),
+    };
+
+    var j = in;
+    while (j > 0) {
+        const i = j -| 128;
+        const chunk = j - i;
+        var bj = chunk;
+        while (bj > 0) : (bj -= 16) {
+            const bi = bj -| 16;
+            const height = bj - bi;
+            @memcpy(comp[0 .. height * out], prod[(i + bi) * out ..][0 .. height * out]);
+            for (bj..chunk) |m| {
+                for (err_row, reg.inner[(i + m) * out ..][0..out], rec[(i + m) * out ..][0..out]) |*e, wv, rv| e.* = wv - rv;
+                for (0..height) |r| {
+                    const lv = l[(i + m) * in + i + bi + r];
+                    for (comp[r * out ..][0..out], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+                }
+            }
+            for (0..height) |r| for (comp[r * out ..][0..out], reg.inner[(i + bi + r) * out ..][0..out]) |*c, wv| {
+                c.* = wv + c.*;
+            };
+            ldlq_runner.row_base = i + bi;
+            ldlq_runner.tk = (i + bi) / 16;
+            pool.run(tn_total, &ldlq_runner, LdlqStepRunner.run);
+            if (ldlq_runner.failed.load(.acquire)) return error.EncodeFailed;
+        }
+        if (i > 0) {
+            for (0..chunk) |m| {
+                for (err_row, reg.inner[(i + m) * out ..][0..out], rec[(i + m) * out ..][0..out]) |*e, wv, rv| e.* = wv - rv;
+                for (0..i) |r| {
+                    const lv = l[(i + m) * in + r];
+                    for (prod[r * out ..][0..out], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+                }
+            }
+        }
+        j = i;
+    }
+
+    const suh = try allocator.alloc(u16, in);
+    errdefer allocator.free(suh);
+    for (suh, reg.suh) |*o, v| o.* = format.f32ToF16Bits(v / g);
+    const svh = try allocator.alloc(u16, out);
+    for (svh, reg.svh) |*o, v| o.* = format.f32ToF16Bits(v);
+    return .{ .packed_out = packed_out, .suh = suh, .svh = svh, .g = g };
+}
+
+test "metal_search: parallel CPU reference helper matches quantize.quantizeNamed byte for byte" {
+    const t = std.testing;
+    const in = 128;
+    const out = 128;
+    var prng = std.Random.DefaultPrng.init(0x128128);
+    const r = prng.random();
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    for (w) |*v| v.* = r.floatNorm(f32) * 0.02;
+    const h = try t.allocator.alloc(f32, in * in);
+    defer t.allocator.free(h);
+    @memset(h, 0);
+    for (0..in) |i| h[i * in + i] = 1.0 + 0.01 * @as(f32, @floatFromInt(i % 7));
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    var serial = try quantize.quantizeNamed(t.allocator, w, h, in, out, 5, "parity", rate, dec, .auto);
+    defer serial.deinit(t.allocator);
+    var parallel = try cpuQuantizeNamedParallel(t.allocator, w, h, in, out, 5, "parity", rate, dec, .auto);
+    defer parallel.deinit(t.allocator);
+    try t.expectEqualSlices(u16, serial.packed_out, parallel.packed_out);
+    try t.expectEqualSlices(u16, serial.suh, parallel.suh);
+    try t.expectEqualSlices(u16, serial.svh, parallel.svh);
+    try t.expectEqual(serial.g, parallel.g);
+}
+
+test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quantizer's bytes at MCG and GPU PAIR1 matches fixtures" {
     try mlx.requireGpu();
     const t = std.testing;
     const s = mlx.gpuStream();
@@ -1756,15 +2580,81 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         for (0..24) |m| acc += x[i * 24 + m] * x[j * 24 + m];
         h[i * in + j] = acc;
     };
-    const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
-    var want = try quantize.quantizeNamed(t.allocator, w, h, in, out, 5, "chunks", rate, dec, .auto);
-    defer want.deinit(t.allocator);
-    var got = try quantizeNamed(t.allocator, s, w, h, in, out, 5, "chunks", rate, dec, .auto, null);
-    defer got.deinit(t.allocator);
-    try t.expectEqualSlices(u16, want.packed_out, got.packed_out);
-    try t.expectEqualSlices(u16, want.suh, got.suh);
-    try t.expectEqualSlices(u16, want.svh, got.svh);
+    const rate_mcg = format.Rate{ .n = 32 };
+    const dec_mcg = format.Decode{ .codebook = .mcg, .window = .w12 };
+    // Run the pure-CPU reference quantization concurrently while the main thread runs GPU MCG and PAIR1 checks.
+    const RefJob = struct {
+        alloc: std.mem.Allocator,
+        w: []const f32,
+        h: []const f32,
+        result: ?quantize.Quantized = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.result = cpuQuantizeNamedParallel(self.alloc, self.w, self.h, in, out, 5, "chunks", rate_mcg, dec_mcg, .auto) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+    var ref_job: RefJob = .{ .alloc = t.allocator, .w = w, .h = h };
+    var ref_thread: ?std.Thread = std.Thread.spawn(.{}, RefJob.run, .{&ref_job}) catch null;
+    defer {
+        if (ref_thread) |th| th.join();
+        if (ref_job.result) |*q| q.deinit(t.allocator);
+    }
+    var got_mcg = try quantizeNamed(t.allocator, s, w, h, in, out, 5, "chunks", rate_mcg, dec_mcg, .auto, null);
+    defer got_mcg.deinit(t.allocator);
+
+    const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const n_tiles = pair_search.fixture_tiles;
+    const per_rate = n_tiles * (tile_len * 4 + pair_search.pairs * 2 + tile_len * 4);
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    for (pair_search.fixtures) |fx| {
+        for ([_]u32{ 24, 28, 30, 32, 34, 36, 40, 48, 64 }) |n| {
+            const rate = format.Rate{ .n = n };
+            const base = fx.raw[(n - 24) / 2 * per_rate ..][0..per_rate];
+            const tiles_b = base[0 .. n_tiles * tile_len * 4];
+            const idx_b = base[tiles_b.len..][0 .. n_tiles * pair_search.pairs * 2];
+            const q_b = base[tiles_b.len + idx_b.len ..];
+            var row_tiles: [n_tiles * tile_len]f32 = undefined;
+            for (0..n_tiles) |ti| {
+                for (perm, 0..) |p, i| {
+                    row_tiles[ti * tile_len + p] = pair_search.readF32(tiles_b, ti * tile_len + i);
+                }
+            }
+            const got_packed = try t.allocator.alloc(u16, n_tiles * n);
+            defer t.allocator.free(got_packed);
+            var got_recon: [n_tiles * tile_len]f32 = undefined;
+            try encodeTiles(t.allocator, s, rate, pair1, &row_tiles, got_packed, &got_recon, fx.pin * 2);
+            var want_packed: [64]u16 = undefined;
+            for (0..n_tiles) |ti| {
+                var cws: [pair_search.pairs]u16 = undefined;
+                for (&cws, 0..) |*cw, j| cw.* = std.mem.readInt(u16, idx_b[(ti * pair_search.pairs + j) * 2 ..][0..2], .little);
+                var states: [tile_len]u16 = undefined;
+                var ks: [tile_len]u8 = undefined;
+                pair_search.expandScalar(rate, &cws, &states, &ks);
+                encode.Encoder.packStates(rate, &ks, &states, want_packed[0..n]);
+                try t.expectEqualSlices(u16, want_packed[0..n], got_packed[ti * n ..][0..n]);
+                for (perm, 0..) |p, i| {
+                    try t.expectEqual(@as(u32, @bitCast(pair_search.readF32(q_b, ti * tile_len + i))), @as(u32, @bitCast(got_recon[ti * tile_len + p])));
+                }
+            }
+        }
+    }
+
+    if (ref_thread) |th| {
+        th.join();
+        ref_thread = null;
+    } else {
+        ref_job.run();
+    }
+    if (ref_job.err) |e| return e;
+    const want_mcg = ref_job.result.?;
+    try t.expectEqualSlices(u16, want_mcg.packed_out, got_mcg.packed_out);
+    try t.expectEqualSlices(u16, want_mcg.suh, got_mcg.suh);
+    try t.expectEqualSlices(u16, want_mcg.svh, got_mcg.svh);
 }
 
 /// tr((W - What)^T H (W - What)) / tr(W^T H W): the error LDLQ minimizes, in the public basis.
@@ -1813,7 +2703,7 @@ test "metal_search: a float32 GPU factor quantizes as well as the float64 factor
     var prepared = try prepareBatch(t.allocator, null, &jobs, in, out, .auto, .f32);
     defer prepared.deinit();
     var got: [1]quantize.Quantized = undefined;
-    try finishBatch(t.allocator, s, null, &prepared, rate, dec, null, &got, null);
+    try finishBatch(t.allocator, s, null, &prepared, rate, dec, encode.full_pin_pass, null, &got, null);
     defer got[0].deinit(t.allocator);
     try t.expectEqual(@as(usize, 0), prepared.factor_stats.fallbacks);
 
@@ -1825,6 +2715,72 @@ test "metal_search: a float32 GPU factor quantizes as well as the float64 factor
         e.* = try hessianError(t.allocator, w, decoded, h, in, out);
     }
     try t.expect(errs[1] <= errs[0] * 1.02);
+}
+
+test "metal_search: a shortened pin pass picks the reference search's codes, code for code" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var fx = try encode.PinFixture.load(t.allocator);
+    defer fx.deinit();
+    const n_tiles = fx.tiles.len / tile_len;
+    for (encode.pin_cases) |c| {
+        const rate = format.Rate{ .n = c.n };
+        const got = try t.allocator.alloc(u16, n_tiles * c.n);
+        defer t.allocator.free(got);
+        const exact = try t.allocator.alloc(u16, n_tiles * c.n);
+        defer t.allocator.free(exact);
+        try encodeTiles(t.allocator, s, rate, c.dec, fx.tiles, got, null, c.pin_pass);
+        try encodeTiles(t.allocator, s, rate, c.dec, fx.tiles, exact, null, encode.full_pin_pass);
+        for (0..n_tiles) |ti| {
+            var want: [64]u16 = undefined;
+            fx.packedTile(c, ti, want[0..c.n]);
+            try t.expectEqualSlices(u16, want[0..c.n], got[ti * c.n ..][0..c.n]);
+        }
+        try t.expect(!std.mem.eql(u16, got, exact));
+    }
+}
+
+test "metal_search: a pin pass outside the admitted set is refused by name" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var tile: [tile_len]f32 = @splat(0);
+    var out: [32]u16 = undefined;
+    for ([_]u32{ 0, 8, 24, 144 }) |a| {
+        try t.expectError(error.PinPassUnsupported, encodeTiles(t.allocator, s, .{ .n = 32 }, .mcg, &tile, &out, null, a));
+    }
+}
+
+test "metal_search: a shortened pin pass reaches the global scale and the LDLQ search" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var file = try st.parse(t.allocator, st.tensor);
+    defer file.deinit(t.allocator);
+    const in = 256;
+    const out = 128;
+    const w_raw = st.slice(f16, file.tensors.get("W").?);
+    const h_raw = st.slice(f16, file.tensors.get("H").?);
+    const h = try t.allocator.alloc(f32, in * in);
+    defer t.allocator.free(h);
+    for (h, h_raw) |*o, v| o.* = @floatCast(v);
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    for (w, w_raw) |*o, v| o.* = @floatCast(v);
+    const both = try quantize.signs(t.allocator, 5, "pin", in + out);
+    defer t.allocator.free(both);
+    const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
+    const rate = format.Rate{ .n = 32 };
+    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+
+    var results: [2]quantize.Quantized = undefined;
+    for ([_]u32{ encode.full_pin_pass, 32 }, &results) |a, *r| {
+        var prepared = try prepareBatch(t.allocator, null, &jobs, in, out, .auto, .f64);
+        defer prepared.deinit();
+        var one: [1]quantize.Quantized = undefined;
+        try finishBatch(t.allocator, s, null, &prepared, rate, dec, a, null, &one, null);
+        r.* = one[0];
+    }
+    defer for (&results) |*r| r.deinit(t.allocator);
+    try t.expect(!std.mem.eql(u16, results[0].packed_out, results[1].packed_out));
 }
 
 test "metal_search: the blocked feedback update equals the row-at-a-time loop bit for bit" {
@@ -1850,7 +2806,7 @@ test "metal_search: the blocked feedback update equals the row-at-a-time loop bi
     for (lt) |*v| v.* = r.floatNorm(f32) * 3;
     for (0..chunk) |m| for (0..rows) |row| {
         const lv = lt[row * chunk + m];
-        for (want[row * cols ..][0..cols], err[m * cols ..][0..cols]) |*c, e| c.* += lv * e;
+        for (want[row * cols ..][0..cols], err[m * cols ..][0..cols]) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
     };
     feedbackUpdate(prod, cols, err, lt, chunk);
     for (want, prod) |a, b| try t.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));

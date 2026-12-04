@@ -1,0 +1,1425 @@
+//! Cooler-native Tensor Parallel runtime (zero MLX distributed symbols).
+//! Bridges `src/tensor/route.zig` & `src/tensor/core.zig` to `src/tp/jaccl.zig` TB5 RDMA
+//! via two `coherent(system)` Metal fence buffers and a dedicated SPSC RDMA worker thread (zero mid-token host drains),
+//! recording cleanly under `core.dryOn()`.
+const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("mlx.zig");
+const metal = @import("metal.zig");
+const core = @import("tensor/core.zig");
+const stock = @import("tensor/stock.zig");
+const route = @import("tensor/route.zig");
+const log = @import("log.zig");
+
+pub const jaccl = @import("tp/jaccl.zig");
+pub const slice_plan = @import("tp/slice_plan.zig");
+pub const rpc = @import("tp/rpc.zig");
+
+pub const SlicePlan = slice_plan.SlicePlan;
+pub const AxisSlice = slice_plan.AxisSlice;
+pub const Rule = slice_plan.Rule;
+pub const grainRange = slice_plan.grainRange;
+pub const validateGrain = slice_plan.validateGrain;
+pub const Op = rpc.Op;
+pub const Book = rpc.Book;
+pub const Header = rpc.Header;
+
+comptime {
+    std.debug.assert(slice_plan.max_peers == jaccl.MAX_PEERS);
+    std.debug.assert(slice_plan.max_wires == jaccl.RING_MAX_CONNS);
+}
+
+pub const ConfigOverrides = struct {
+    rank: ?u32 = null,
+    world_size: ?u32 = null,
+    coordinator: ?[]const u8 = null,
+    ibv_devices: ?[]const u8 = null,
+    config_digest: [16]u8 = @splat(0),
+};
+
+pub var rank: u32 = 0;
+pub var size: u32 = 1;
+pub var planned_size: u32 = 1;
+pub var suppress_lead: bool = false;
+pub var sums: std.atomic.Value(u64) = .init(0);
+pub var sum_bytes: std.atomic.Value(u64) = .init(0);
+var lost_flag: std.atomic.Value(bool) = .init(false);
+var tp_sum_off: bool = false;
+var shutting_down: std.atomic.Value(bool) = .init(false);
+var lead_tid: ?std.Thread.Id = null;
+
+var grp: ?jaccl.JacclGroup = null;
+var grp_alloc: ?std.mem.Allocator = null;
+var live_digest: [16]u8 = @splat(0);
+var live_coord: ?[]u8 = null;
+var live_ibv: ?[]u8 = null;
+var stream_state: rpc.StreamState = .{};
+
+const queue_cap: usize = 256;
+const qos_user_interactive: c_uint = 0x21;
+const default_deinit_drain_ns: u64 = 5 * std.time.ns_per_s;
+/// Maximum hardware 32-bit fence token per epoch before quiescing GPU+RDMA and zeroing the
+/// 32-bit fence buffers, ensuring hardware `fence_wait`/`fence_update` tokens never wrap past 2^32.
+const default_fence_epoch_limit: u32 = 0xFFFF_F000;
+const QueueErrorInt = @TypeOf(@intFromError(error.TpLost));
+
+extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
+
+const RdmaOp = enum(u8) { sum, all_gather };
+
+const RdmaJob = struct {
+    seq: u64 = 0,
+    fence_val: u32 = 0,
+    wait_gpu: bool = true,
+    op: RdmaOp = .sum,
+    dtype: jaccl.DType = .bf16,
+    src_ptr: [*]const u8 = undefined,
+    dst_ptr: [*]u8 = undefined,
+    count: usize = 0,
+};
+
+const WorkerExecFn = *const fn (ctx: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void;
+
+const RdmaQueue = struct {
+    ring: [queue_cap]RdmaJob = @splat(.{}),
+    head: std.atomic.Value(u64) align(64) = .init(0),
+    tail: std.atomic.Value(u64) align(64) = .init(0),
+    fence_epoch_base: std.atomic.Value(u64) align(64) = .init(0),
+    parked: std.atomic.Value(u32) align(64) = .init(0),
+    err_seq: std.atomic.Value(u64) align(64) = .init(0),
+    err_code: std.atomic.Value(QueueErrorInt) align(64) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    wait_timeout_ns: std.atomic.Value(u64) = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),
+    deinit_drain_ns: u64 = default_deinit_drain_ns,
+    fence_epoch_limit: u32 = default_fence_epoch_limit,
+    cancel_state: ?*jaccl.FailureState = null,
+    rdma_done_override: ?*std.atomic.Value(u32) = null,
+    exec_fn: ?WorkerExecFn = null,
+    exec_ctx: ?*anyopaque = null,
+    park_mu: std.Io.Mutex = .init,
+    park_cv: std.Io.Condition = .init,
+
+    fn firstError(self: *const RdmaQueue) ?anyerror {
+        const raw = self.err_code.load(.acquire);
+        return if (raw == 0) null else @errorFromInt(raw);
+    }
+};
+
+var gpu_done_buf: ?metal.Buffer = null;
+var rdma_done_buf: ?metal.Buffer = null;
+var rdma_sync_installed: bool = false;
+var worker_thread: ?std.Thread = null;
+var rdma_seq: u64 = 0;
+var rdma_queue: RdmaQueue = .{};
+
+var cfg_alloc: ?std.mem.Allocator = null;
+var cfg_rank: ?u32 = null;
+var cfg_size: ?u32 = null;
+var cfg_coord: ?[]u8 = null;
+var cfg_ibv: ?[]u8 = null;
+var cfg_digest: [16]u8 = @splat(0);
+
+fn recordQueueError(q: *RdmaQueue, seq: u64, err: anyerror) void {
+    _ = q.err_code.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
+    _ = q.err_seq.cmpxchgStrong(0, @max(seq, 1), .acq_rel, .acquire);
+}
+
+fn cancelAndWakeQueue(q: *RdmaQueue) void {
+    q.stop.store(true, .seq_cst);
+    if (grp) |*g| g.cancel();
+    if (q.cancel_state) |cs| cs.cancel();
+    const base = q.fence_epoch_base.load(.acquire);
+    if (rdma_seq > base) {
+        const cur_token: u32 = @truncate(rdma_seq - base);
+        if (rdma_done_buf) |rb| {
+            const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rb.bytes().ptr));
+            rdma_ptr.store(cur_token, .release);
+        }
+        if (q.rdma_done_override) |rp| {
+            rp.store(cur_token, .release);
+        }
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    q.park_mu.lockUncancelable(io);
+    q.parked.store(0, .release);
+    q.park_cv.broadcast(io);
+    q.park_mu.unlock(io);
+}
+
+fn maybeRolloverFenceEpoch(
+    q: *RdmaQueue,
+    next_seq: u64,
+    gpu_ptr: ?*std.atomic.Value(u32),
+    rdma_ptr: ?*std.atomic.Value(u32),
+    quiesce_gpu: bool,
+) !u32 {
+    var base = q.fence_epoch_base.load(.acquire);
+    const limit = @max(q.fence_epoch_limit, 2);
+    if (next_seq - base >= limit) {
+        // Quiesce every in-flight RDMA job and GPU command buffer before resetting the 32-bit
+        // hardware fence buffers so no GPU fence_wait/fence_update observes a zeroing mid-flight.
+        try waitWorkerIdle();
+        if (quiesce_gpu) try core.sync();
+        if (gpu_ptr) |gp| gp.store(0, .release);
+        if (rdma_ptr) |rp| rp.store(0, .release);
+        q.fence_epoch_base.store(rdma_seq, .release);
+        base = rdma_seq;
+    }
+    const delta = next_seq - base;
+    std.debug.assert(delta >= 1 and delta < limit);
+    return @intCast(delta);
+}
+
+pub fn setConfig(allocator: std.mem.Allocator, ov: ConfigOverrides) !void {
+    clearConfig();
+    cfg_alloc = allocator;
+    errdefer clearConfig();
+    cfg_rank = ov.rank;
+    cfg_size = ov.world_size;
+    cfg_digest = ov.config_digest;
+    if (ov.coordinator) |coord| cfg_coord = try allocator.dupe(u8, coord);
+    if (ov.ibv_devices) |ibv| cfg_ibv = try allocator.dupe(u8, ibv);
+}
+
+pub fn clearConfig() void {
+    if (cfg_alloc) |a| {
+        if (cfg_coord) |c| a.free(c);
+        if (cfg_ibv) |i| a.free(i);
+    }
+    cfg_alloc = null;
+    cfg_rank = null;
+    cfg_size = null;
+    cfg_coord = null;
+    cfg_ibv = null;
+    cfg_digest = @splat(0);
+}
+
+pub fn setPlannedSize(world_size: u32) void {
+    planned_size = @max(world_size, 1);
+}
+
+fn envStr(name: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(raw);
+    return if (s.len > 0) s else null;
+}
+
+fn envU32(name: [*:0]const u8) ?u32 {
+    const s = envStr(name) orelse return null;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t\r\n"), 10) catch null;
+}
+
+fn resolvedCoordWith(ov: ?[]const u8) ?[]const u8 {
+    if (ov) |c| return c;
+    return envStr("MLX_JACCL_COORDINATOR") orelse envStr("JACCL_COORDINATOR");
+}
+
+fn resolvedIbvWith(ov: ?[]const u8) ?[]const u8 {
+    if (ov) |i| return i;
+    return envStr("MLX_IBV_DEVICES") orelse envStr("JACCL_IBV_DEVICES");
+}
+
+fn resolvedCoord() ?[]const u8 {
+    return resolvedCoordWith(cfg_coord);
+}
+
+fn resolvedIbv() ?[]const u8 {
+    return resolvedIbvWith(cfg_ibv);
+}
+
+pub fn peekRankSize() !slice_plan.RankSize {
+    return slice_plan.resolveRankSize(cfg_rank, cfg_size, cfg_ibv);
+}
+
+/// Validates TP configuration (rank, world_size, `--ibv-devices`, coordinator, and device topology)
+/// up front before any model weights are loaded or sliced so weights and transport never disagree.
+pub fn validateConfig(ov: ConfigOverrides) !slice_plan.RankSize {
+    const rs = try slice_plan.resolveRankSize(ov.rank, ov.world_size, ov.ibv_devices);
+    if (rs.size <= 1) return rs;
+    if (resolvedCoordWith(ov.coordinator) == null) {
+        log.err("[tp] world_size={d} requires coordinator (--tp-coord / MLX_JACCL_COORDINATOR)\n", .{rs.size});
+        return error.TpMissingCoordinator;
+    }
+    const ibv = resolvedIbvWith(ov.ibv_devices) orelse {
+        log.err("[tp] world_size={d} requires IBV devices JSON (--ibv-devices / MLX_IBV_DEVICES)\n", .{rs.size});
+        return error.TpMissingIbvDevices;
+    };
+    var mat = try jaccl.loadDevicesJson(std.heap.c_allocator, ibv);
+    defer mat.deinit();
+    if (mat.size != rs.size) return error.JacclWorldSizeMismatch;
+    if (rs.rank >= mat.size) return error.JacclInvalidRank;
+    const force_ring = blk: {
+        if (envStr("JACCL_RING")) |v| if (std.mem.eql(u8, v, "1")) break :blk true;
+        if (envStr("MLX_JACCL_RING")) |v| if (std.mem.eql(u8, v, "1")) break :blk true;
+        break :blk false;
+    };
+    if ((force_ring or !mat.isValidMesh()) and !mat.isValidRing(rs.rank)) return error.JacclNoValidTopology;
+    return rs;
+}
+
+pub fn effSize() u32 {
+    if (size > 1) return size;
+    return planned_size;
+}
+
+/// True when live TP transport is configured (regardless of whether the link has subsequently died).
+pub fn configured() bool {
+    return size > 1 and grp != null;
+}
+
+/// True when a configured TP rank has lost its peer link or hit a fatal RDMA error/timeout.
+pub fn isLost() bool {
+    return size > 1 and (lost_flag.load(.acquire) or rdma_queue.err_seq.load(.acquire) != 0);
+}
+
+pub fn markLost() void {
+    lost_flag.store(true, .release);
+}
+
+/// True when TP collectives should execute on a healthy live link (or during dry-plan recording).
+pub fn on() bool {
+    return (configured() and !isLost()) or (core.dryOn() and planned_size > 1);
+}
+
+pub fn isLead() bool {
+    return rank == 0;
+}
+
+pub fn isFollower() bool {
+    return size > 1 and rank > 0;
+}
+
+pub fn setSuppressLead(on_val: bool) void {
+    suppress_lead = on_val;
+}
+
+pub fn leadSuppressed() bool {
+    return suppress_lead;
+}
+
+const LiveSession = struct {
+    rank: u32,
+    size: u32,
+    digest: [16]u8,
+    coord: ?[]const u8,
+    ibv: ?[]const u8,
+};
+
+fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const sa = a orelse return false;
+    const sb = b orelse return false;
+    return std.mem.eql(u8, sa, sb);
+}
+
+fn liveSessionMatches(cur: LiveSession, want: LiveSession) bool {
+    return cur.size == want.size and
+        cur.rank == want.rank and
+        std.mem.eql(u8, &cur.digest, &want.digest) and
+        optStrEql(cur.coord, want.coord) and
+        optStrEql(cur.ibv, want.ibv);
+}
+
+pub fn init(allocator: std.mem.Allocator) !void {
+    const rs = try peekRankSize();
+    if (rs.size <= 1) {
+        if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
+        rank = 0;
+        size = 1;
+        planned_size = 1;
+        lost_flag.store(false, .release);
+        return;
+    }
+    const cur_coord = resolvedCoord();
+    const cur_ibv = resolvedIbv();
+    if (grp != null and !isLost() and liveSessionMatches(
+        .{ .rank = rank, .size = size, .digest = live_digest, .coord = live_coord, .ibv = live_ibv },
+        .{ .rank = rs.rank, .size = rs.size, .digest = cfg_digest, .coord = cur_coord, .ibv = cur_ibv },
+    )) {
+        planned_size = rs.size;
+        return;
+    }
+    if (grp != null or worker_thread != null or isLost() or size > 1) deinit();
+    const coord = cur_coord orelse {
+        log.err("[tp] world_size={d} requires coordinator (--tp-coord / MLX_JACCL_COORDINATOR)\n", .{rs.size});
+        return error.TpMissingCoordinator;
+    };
+    const ibv = cur_ibv orelse {
+        log.err("[tp] world_size={d} requires IBV devices JSON (--ibv-devices / MLX_IBV_DEVICES)\n", .{rs.size});
+        return error.TpMissingIbvDevices;
+    };
+    const ordered_rs = blk: {
+        if (envStr("JACCL_ORDERED_RS")) |v| {
+            if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false")) break :blk false;
+        }
+        break :blk true;
+    };
+    tp_sum_off = blk: {
+        if (envStr("SUSHI_TP_SUM")) |v| {
+            if (std.ascii.eqlIgnoreCase(v, "off")) {
+                log.warn("[tp] SUSHI_TP_SUM=off: skipping layer sums (timing only, output wrong)\n", .{});
+                break :blk true;
+            }
+        }
+        break :blk false;
+    };
+    grp = try jaccl.JacclGroup.init(allocator, rs.rank, rs.size, ibv, coord, ordered_rs);
+    errdefer {
+        if (grp) |*g| {
+            g.cancel();
+            g.deinit();
+            grp = null;
+        }
+    }
+    // Verify protocol version, wire ABI, rank/world_size, and model/config digest at connect time.
+    {
+        const hs = rpc.Handshake.init(rs.rank, rs.size, cfg_digest);
+        const SideAdapter = struct {
+            g: *jaccl.JacclGroup,
+            pub fn allGather(self: *@This(), src: []const u8, dst: []u8) !void {
+                return self.g.sideAllGather(src, dst);
+            }
+        };
+        var side = SideAdapter{ .g = &grp.? };
+        rpc.exchangeHandshake(rpc.Channel.from(SideAdapter, &side), hs) catch |err| {
+            log.err("[tp] startup handshake failed (rank {d}/{d}): {s}\n", .{ rs.rank, rs.size, @errorName(err) });
+            return err;
+        };
+    }
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    @memset(gbuf.bytes(), 0);
+    gpu_done_buf = gbuf;
+    errdefer {
+        gbuf.release();
+        gpu_done_buf = null;
+    }
+    const rbuf = try dev.alloc(64);
+    @memset(rbuf.bytes(), 0);
+    rdma_done_buf = rbuf;
+    errdefer {
+        rbuf.release();
+        rdma_done_buf = null;
+    }
+    const coord_copy = try allocator.dupe(u8, coord);
+    errdefer allocator.free(coord_copy);
+    const ibv_copy = try allocator.dupe(u8, ibv);
+    errdefer allocator.free(ibv_copy);
+    const fence_wait_pipe = try stock.kernel("fence_wait");
+    const input_coherent_pipe = try stock.kernel("input_coherent");
+    const fence_update_pipe = try stock.kernel("fence_update");
+    rdma_seq = 0;
+    rdma_queue = .{
+        .wait_timeout_ns = .init(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1))),
+    };
+    worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
+    core.setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = @ptrCast(@alignCast(gbuf.bytes().ptr)),
+        .rdma_done_ptr = @ptrCast(@alignCast(rbuf.bytes().ptr)),
+        .rdma_done_seq = &rdma_queue.tail,
+        .fence_epoch_base = &rdma_queue.fence_epoch_base,
+        .fence_wait = fence_wait_pipe,
+        .input_coherent = input_coherent_pipe,
+        .fence_update = fence_update_pipe,
+        .wait_fn = waitRdmaSeq,
+        .ctx = &rdma_queue,
+    });
+    rdma_sync_installed = true;
+    if (std.c.getenv("SUSHI_RDMA_CB_STRIDE")) |s| {
+        if (std.fmt.parseInt(u32, std.mem.span(s), 10)) |v| {
+            core.rdma_cb_stride = @max(v, 1);
+        } else |_| {}
+    }
+    if (envStr("SUSHI_INPUT_COHERENT")) |v| {
+        core.use_input_coherent = !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
+    } else {
+        core.use_input_coherent = false;
+    }
+    grp_alloc = allocator;
+    live_coord = coord_copy;
+    live_ibv = ibv_copy;
+    live_digest = cfg_digest;
+    rank = rs.rank;
+    size = rs.size;
+    planned_size = rs.size;
+    lost_flag.store(false, .release);
+    shutting_down.store(false, .seq_cst);
+    lead_tid = std.Thread.getCurrentId();
+    log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, core.use_input_coherent });
+}
+
+/// Cancels any active or wedged TP collective, unblocks GPU fences, and joins the RDMA worker
+/// BEFORE model teardown frees Cooler tensors/pools so shutdown neither stalls on a dead peer
+/// nor frees Metal buffers while the worker thread still reads them.
+pub fn cancelForShutdown() void {
+    shutting_down.store(true, .seq_cst);
+    if (worker_thread != null or grp != null or rdma_queue.cancel_state != null) {
+        cancelAndWakeQueue(&rdma_queue);
+    }
+    if (worker_thread) |thr| {
+        thr.join();
+        worker_thread = null;
+    }
+}
+
+/// Unconditional, idempotent teardown of TP worker thread, Metal fences, RDMA QPs/MRs, and state.
+/// Cancels active worker poll loops before joining so shutdown never hangs on a lost peer, and
+/// resets lost/configured state cleanly so subsequent reloads recover without process restart.
+pub fn deinit() void {
+    if (worker_thread) |thr| {
+        if (!isLost() and !shutting_down.load(.acquire) and rdma_queue.err_seq.load(.acquire) == 0 and rdma_seq > 0) {
+            const deadline_ns: u64 = rdma_queue.deinit_drain_ns;
+            const t0 = core.nowNs();
+            while (rdma_queue.tail.load(.acquire) < rdma_seq) {
+                if (rdma_queue.err_seq.load(.acquire) != 0 or rdma_queue.stop.load(.acquire)) break;
+                if (core.nowNs() -| t0 >= deadline_ns) {
+                    markLost();
+                    break;
+                }
+                var req: std.c.timespec = .{ .sec = 0, .nsec = 1_000 };
+                _ = std.c.nanosleep(&req, null);
+            }
+        }
+        cancelAndWakeQueue(&rdma_queue);
+        thr.join();
+        worker_thread = null;
+    }
+    if (rdma_sync_installed) {
+        core.setRdmaSync(null);
+        rdma_sync_installed = false;
+    }
+    if (gpu_done_buf) |b| {
+        b.release();
+        gpu_done_buf = null;
+    }
+    if (rdma_done_buf) |b| {
+        b.release();
+        rdma_done_buf = null;
+    }
+    rdma_seq = 0;
+    rdma_queue = .{};
+    if (grp) |*g| {
+        g.cancel();
+        g.deinit();
+        grp = null;
+    }
+    if (grp_alloc) |a| {
+        if (live_coord) |c| a.free(c);
+        if (live_ibv) |i| a.free(i);
+    }
+    live_coord = null;
+    live_ibv = null;
+    live_digest = @splat(0);
+    grp_alloc = null;
+    stream_state.book.deinit(std.heap.c_allocator);
+    stream_state.book = .empty;
+    stream_state.seq = 0;
+    rank = 0;
+    size = 1;
+    planned_size = 1;
+    lost_flag.store(false, .release);
+    tp_sum_off = false;
+    shutting_down.store(false, .seq_cst);
+    lead_tid = null;
+}
+
+pub fn markShutdown() void {
+    shutting_down.store(true, .seq_cst);
+}
+
+pub fn canLeadLive() bool {
+    return configured() and !isLost() and !shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and lead_tid == std.Thread.getCurrentId();
+}
+
+fn workerMain() void {
+    if (comptime builtin.os.tag == .macos) {
+        _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
+    }
+    const gpu_buf = gpu_done_buf orelse return;
+    const rdma_buf = rdma_done_buf orelse return;
+    const gpu_ptr: *const std.atomic.Value(u32) = @ptrCast(@alignCast(gpu_buf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rdma_buf.bytes().ptr));
+    workerLoop(&rdma_queue, gpu_ptr, rdma_ptr);
+}
+
+fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *std.atomic.Value(u32)) void {
+    var local_tail: u64 = q.tail.load(.acquire);
+    while (true) {
+        if (q.head.load(.seq_cst) == local_tail) {
+            var spins: usize = 0;
+            while (spins < 4000) : (spins += 1) {
+                if (q.head.load(.acquire) != local_tail or q.stop.load(.acquire)) break;
+                std.atomic.spinLoopHint();
+            }
+            if (q.head.load(.acquire) == local_tail and !q.stop.load(.acquire)) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                q.park_mu.lockUncancelable(io);
+                q.parked.store(1, .seq_cst);
+                while (q.head.load(.seq_cst) == local_tail and !q.stop.load(.acquire)) {
+                    q.park_cv.waitUncancelable(io, &q.park_mu);
+                }
+                q.parked.store(0, .release);
+                q.park_mu.unlock(io);
+            }
+        }
+        if (q.stop.load(.acquire) and q.head.load(.acquire) == local_tail) break;
+        if (q.stop.load(.acquire)) {
+            const job = q.ring[local_tail % queue_cap];
+            const tok: u32 = if (job.fence_val != 0) job.fence_val else @truncate(job.seq -| q.fence_epoch_base.load(.acquire));
+            rdma_ptr.store(tok, .release);
+            local_tail += 1;
+            q.tail.store(local_tail, .release);
+            continue;
+        }
+        const job = q.ring[local_tail % queue_cap];
+        const target: u32 = if (job.fence_val != 0) job.fence_val else @truncate(job.seq -| q.fence_epoch_base.load(.acquire));
+        var gpu_ready = true;
+        if (job.wait_gpu) {
+            const t0 = core.nowNs();
+            var gspins: usize = 0;
+            while (gpu_ptr.load(.acquire) < target) {
+                if (q.stop.load(.acquire)) {
+                    gpu_ready = false;
+                    break;
+                }
+                const wait_ns = q.wait_timeout_ns.load(.acquire);
+                if (wait_ns > 0 and (gspins & 1023) == 1023 and core.nowNs() -| t0 >= wait_ns) {
+                    recordQueueError(q, job.seq, error.JacclCollectiveTimeout);
+                    markLost();
+                    gpu_ready = false;
+                    break;
+                }
+                gspins += 1;
+                if (gspins < 200_000) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    var req: std.c.timespec = .{ .sec = 0, .nsec = 1_000 };
+                    _ = std.c.nanosleep(&req, null);
+                }
+            }
+        }
+        if (gpu_ready and q.err_seq.load(.acquire) == 0 and !q.stop.load(.acquire)) {
+            const res = if (q.exec_fn) |efn|
+                efn(q.exec_ctx, job, &q.stop)
+            else if (grp) |*g| switch (job.op) {
+                .sum => g.allSum(job.dtype, job.src_ptr, job.dst_ptr, job.count),
+                .all_gather => g.allGather(job.src_ptr, job.dst_ptr, job.count),
+            } else error.TpNotInitialized;
+            res catch |e| {
+                recordQueueError(q, job.seq, e);
+                markLost();
+            };
+        }
+        if (gpu_ready or q.err_seq.load(.acquire) != 0 or q.stop.load(.acquire)) {
+            rdma_ptr.store(target, .release);
+        }
+        local_tail += 1;
+        q.tail.store(local_tail, .release);
+    }
+}
+
+fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
+    const q: *RdmaQueue = @ptrCast(@alignCast(ctx));
+    const t0 = core.nowNs();
+    const timeout_ns = q.wait_timeout_ns.load(.acquire);
+    var spins: usize = 0;
+    while (q.tail.load(.acquire) < target_seq) {
+        if (q.err_seq.load(.acquire) != 0) {
+            markLost();
+            return error.MetalCommand;
+        }
+        if (q.stop.load(.acquire)) {
+            markLost();
+            return error.MetalCommand;
+        }
+        if (timeout_ns > 0 and core.nowNs() -| t0 >= timeout_ns) {
+            recordQueueError(q, target_seq, error.JacclCollectiveTimeout);
+            cancelAndWakeQueue(q);
+            markLost();
+            return error.MetalCommand;
+        }
+        spins += 1;
+        if (spins < 10_000) {
+            std.atomic.spinLoopHint();
+        } else {
+            var req: std.c.timespec = .{ .sec = 0, .nsec = 10_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+    }
+    if (q.err_seq.load(.acquire) != 0) {
+        markLost();
+        return error.MetalCommand;
+    }
+}
+
+pub fn waitWorkerIdle() !void {
+    if (isLost()) return error.TpLost;
+    if (rdma_seq == 0 or worker_thread == null) return;
+    // Flush any uncommitted pass holding deferred GPU->RDMA fence updates before draining worker progress.
+    if (rdma_queue.tail.load(.acquire) < rdma_seq) {
+        core.submit() catch |e| return e;
+    }
+    waitRdmaSeq(&rdma_queue, rdma_seq) catch |e| {
+        if (isLost()) return error.TpLost;
+        return e;
+    };
+}
+
+pub fn resetStats() void {
+    sums.store(0, .monotonic);
+    sum_bytes.store(0, .monotonic);
+}
+
+pub fn bytes() u64 {
+    return sum_bytes.load(.monotonic);
+}
+
+fn isTransportError(err: anyerror) bool {
+    return switch (err) {
+        error.JacclCollectiveTimeout,
+        error.JacclPeerFailed,
+        error.JacclCancelled,
+        error.JacclWcError,
+        error.JacclPollFailed,
+        error.JacclQpErrorState,
+        error.JacclPostSendFailed,
+        error.JacclPostRecvFailed,
+        error.JacclTcpClosed,
+        error.JacclTcpError,
+        error.JacclTcpTimeout,
+        error.JacclCoordinatorTimeout,
+        => true,
+        else => false,
+    };
+}
+
+fn failTransport(err: anyerror) anyerror {
+    if (isTransportError(err)) {
+        markLost();
+        return error.TpLost;
+    }
+    return err;
+}
+
+fn toJacclDtype(dt: mlx.mlx_dtype) !jaccl.DType {
+    return switch (dt) {
+        .float32 => .f32,
+        .bfloat16 => .bf16,
+        .float16 => .f16,
+        .uint32 => .u32,
+        .uint8 => .u8,
+        else => error.TpUnsupportedDtype,
+    };
+}
+
+fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
+    if (isLost()) return error.TpLost;
+    if (!configured() and !(core.dryOn() and planned_size > 1)) return x;
+    if (is_sum and tp_sum_off and !core.dryOn()) return x;
+    const esz = effSize();
+    if (esz <= 1) return x;
+
+    const xc = try sc.contiguous(x);
+    const dt = mlx.mlx_array_dtype(xc);
+    const jd = try toJacclDtype(dt);
+    const ndim = mlx.mlx_array_ndim(xc);
+    if (!is_sum and ndim == 0) return error.TpShape;
+    if (ndim > 16) return error.TpShape;
+    const sh = mlx.mlx_array_shape(xc);
+    var out_dims: [16]c_int = undefined;
+    for (0..ndim) |i| out_dims[i] = sh[i];
+    if (!is_sum) out_dims[0] = sh[0] * @as(c_int, @intCast(esz));
+
+    if (core.dryOn()) {
+        try route.submit();
+        var dst_bytes: []u8 = undefined;
+        const y = route.hostFilled(dt, out_dims[0..ndim], &dst_bytes) orelse return error.OutOfMemory;
+        var y_owned = true;
+        errdefer if (y_owned) {
+            _ = mlx.mlx_array_free(y);
+        };
+        @memset(dst_bytes, 0);
+        const kept = try sc.keep(y);
+        y_owned = false;
+        return kept;
+    }
+
+    var dst_bytes: []u8 = undefined;
+    const y = route.hostFilled(dt, out_dims[0..ndim], &dst_bytes) orelse return error.OutOfMemory;
+    var y_owned = true;
+    errdefer if (y_owned) {
+        _ = mlx.mlx_array_free(y);
+    };
+
+    if (dst_bytes.len > 0) {
+        const t_src = try core.ready(xc);
+        const t_dst = core.of(y);
+        if (!t_src.rowContiguous()) return error.NotRowContiguous;
+        if (worker_thread == null) {
+            try route.submit();
+            const src_bytes = try core.hostRead(t_src);
+            const g = &(grp orelse return error.TpNotInitialized);
+            const res = if (is_sum)
+                g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, mlx.mlx_array_size(xc))
+            else
+                g.allGather(src_bytes.ptr, dst_bytes.ptr, src_bytes.len);
+            res catch |e| return failTransport(e);
+        } else {
+            const h = rdma_queue.head.load(.monotonic);
+            const t0 = core.nowNs();
+            const wait_ns = rdma_queue.wait_timeout_ns.load(.acquire);
+            var spins: usize = 0;
+            while (h - rdma_queue.tail.load(.acquire) >= queue_cap) {
+                if (isLost() or rdma_queue.stop.load(.acquire)) {
+                    markLost();
+                    return error.TpLost;
+                }
+                if (wait_ns > 0 and core.nowNs() -| t0 >= wait_ns) {
+                    recordQueueError(&rdma_queue, rdma_seq + 1, error.JacclCollectiveTimeout);
+                    cancelAndWakeQueue(&rdma_queue);
+                    markLost();
+                    return error.TpLost;
+                }
+                spins += 1;
+                if (spins < 10_000) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    var req: std.c.timespec = .{ .sec = 0, .nsec = 10_000 };
+                    _ = std.c.nanosleep(&req, null);
+                }
+            }
+            if (isLost()) return error.TpLost;
+            const seq = rdma_seq + 1;
+            const gpu_ptr: ?*std.atomic.Value(u32) = if (gpu_done_buf) |gb| @ptrCast(@alignCast(gb.bytes().ptr)) else null;
+            const rdma_ptr: ?*std.atomic.Value(u32) = if (rdma_done_buf) |rb| @ptrCast(@alignCast(rb.bytes().ptr)) else null;
+            const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, seq, gpu_ptr, rdma_ptr, true);
+            try route.submitForRdma(t_src, t_dst, seq);
+            rdma_seq = seq;
+            rdma_queue.ring[h % queue_cap] = .{
+                .seq = seq,
+                .fence_val = fence_val,
+                .wait_gpu = true,
+                .op = if (is_sum) .sum else .all_gather,
+                .dtype = jd,
+                .src_ptr = t_src.store.ptr + t_src.offset,
+                .dst_ptr = dst_bytes.ptr,
+                .count = if (is_sum) mlx.mlx_array_size(xc) else t_src.nbytes(),
+            };
+            rdma_queue.head.store(h + 1, .seq_cst);
+            if (rdma_queue.parked.load(.seq_cst) == 1) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                rdma_queue.park_mu.lockUncancelable(io);
+                rdma_queue.parked.store(0, .release);
+                rdma_queue.park_cv.signal(io);
+                rdma_queue.park_mu.unlock(io);
+            }
+        }
+    } else {
+        try route.submit();
+    }
+
+    _ = sums.fetchAdd(1, .monotonic);
+    _ = sum_bytes.fetchAdd(dst_bytes.len, .monotonic);
+    const kept = try sc.keep(y);
+    y_owned = false;
+    return kept;
+}
+
+/// Exact Cooler RDMA `allSum`: forces row-contiguous, splits Metal pass, allocates host-ring output,
+/// waits only `xc`'s writer pass, runs zero-MLX JACCL `allSum`, and hands output back to Metal.
+pub fn sum(sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
+    return collective(true, sc, x);
+}
+
+/// Exact Cooler RDMA `allGather` along axis 0 (`[size * dim0, ...]`).
+pub fn allGather(sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
+    return collective(false, sc, x);
+}
+
+pub fn bcastBytes(buf: []u8) !void {
+    if (isLost()) return error.TpLost;
+    if (!configured() or buf.len == 0) return;
+    try waitWorkerIdle();
+    const g = &(grp orelse return error.TpNotInitialized);
+    g.broadcast(buf.ptr, buf.len, 0) catch |e| return failTransport(e);
+}
+
+pub fn barrier() !void {
+    if (isLost()) return error.TpLost;
+    if (!configured()) return;
+    var dummy: [4]u8 = .{ 0, 0, 0, 0 };
+    try bcastBytes(&dummy);
+}
+
+pub fn minU32(val: u32) !u32 {
+    if (isLost()) return error.TpLost;
+    if (!configured()) return val;
+    try waitWorkerIdle();
+    var g = &(grp orelse return val);
+    var out_vals: [jaccl.MAX_PEERS]u32 = undefined;
+    const n_ranks = @min(@as(usize, size), jaccl.MAX_PEERS);
+    g.sideAllGather(std.mem.asBytes(&val), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransport(e);
+    var best = out_vals[0];
+    for (out_vals[1..n_ranks]) |v| best = @min(best, v);
+    return best;
+}
+
+pub fn minUsize(val: usize) !usize {
+    if (isLost()) return error.TpLost;
+    if (!configured()) return val;
+    try waitWorkerIdle();
+    var g = &(grp orelse return val);
+    var v64: u64 = @intCast(val);
+    var out_vals: [jaccl.MAX_PEERS]u64 = undefined;
+    const n_ranks = @min(@as(usize, size), jaccl.MAX_PEERS);
+    g.sideAllGather(std.mem.asBytes(&v64), std.mem.sliceAsBytes(out_vals[0..n_ranks])) catch |e| return failTransport(e);
+    var best = out_vals[0];
+    for (out_vals[1..n_ranks]) |v| best = @min(best, v);
+    return @intCast(best);
+}
+
+pub fn queue(kind: Book, args: [4]u32) !void {
+    if (isLost()) return error.TpLost;
+    if (!configured() or rank != 0) return;
+    try stream_state.queue(kind, args);
+}
+
+fn sendWords(words: []const u32) !void {
+    const g = &(grp orelse return error.TpNotInitialized);
+    const raw_bytes = std.mem.sliceAsBytes(words);
+    try g.broadcast(@constCast(raw_bytes.ptr), raw_bytes.len, 0);
+}
+
+fn recvHeadWords(words: []u32) !void {
+    const g = &(grp orelse return error.TpNotInitialized);
+    const raw_bytes = std.mem.sliceAsBytes(words);
+    try g.broadcastIdleWait(raw_bytes.ptr, raw_bytes.len, 0);
+}
+
+fn recvWords(words: []u32) !void {
+    const g = &(grp orelse return error.TpNotInitialized);
+    const raw_bytes = std.mem.sliceAsBytes(words);
+    try g.broadcast(raw_bytes.ptr, raw_bytes.len, 0);
+}
+
+pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
+    if (isLost()) return error.TpLost;
+    if (!configured() or rank != 0) return;
+    const bounded_abort = op == .shutdown or (op == .warm and hdr_in.arg == 0);
+    const prev_wait_ns: ?u64 = if (bounded_abort) blk: {
+        const cur = rdma_queue.wait_timeout_ns.load(.acquire);
+        const cap = @min(cur, 2 * std.time.ns_per_s);
+        rdma_queue.wait_timeout_ns.store(cap, .release);
+        if (grp) |*g| g.setCollectiveTimeoutNs(@intCast(cap));
+        break :blk cur;
+    } else null;
+    defer if (prev_wait_ns) |cur| {
+        rdma_queue.wait_timeout_ns.store(cur, .release);
+        if (grp) |*g| g.setCollectiveTimeoutNs(@intCast(cur));
+    };
+    try waitWorkerIdle();
+    var hdr = hdr_in;
+    hdr.op = @backingInt(op);
+    stream_state.leadWith(hdr, payload, sendWords) catch |e| return failTransport(e);
+}
+
+/// Symmetric fail-fast exit when any rank errors during `warmLoadWith` before `.warm`
+/// completion is exchanged: lead sends a bounded-timeout `.warm` abort header (`arg = 0`)
+/// so followers parked in `followUntilWarmDone` wake immediately with `error.TpLost`, and
+/// either rank marks the link lost and cancels any active collective.
+pub fn abortWarm() void {
+    if (size <= 1 or isLost()) return;
+    if (configured() and isLead()) {
+        lead(.warm, .{ .arg = 0 }, &.{}) catch {};
+    }
+    markLost();
+    if (grp) |*g| g.cancel();
+}
+
+fn validateFollowHeader(h: Header) !Header {
+    if (h.op == @backingInt(Op.warm) and h.arg == 0) {
+        markLost();
+        return error.TpLost;
+    }
+    return h;
+}
+
+pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Header {
+    if (isLost()) return error.TpLost;
+    if (!configured()) return error.TpNotInitialized;
+    try waitWorkerIdle();
+    const call = stream_state.followWithSplit(recvHeadWords, recvWords) catch |e| return failTransport(e);
+    defer std.heap.c_allocator.free(call.body);
+    out_body.clearRetainingCapacity();
+    try out_body.appendSlice(allocator, call.body);
+    return validateFollowHeader(call.h);
+}
+
+test "tp: dryOn sum and allGather record host asks and split passes without hardware" {
+    const t = std.testing;
+    const plan_api = @import("tensor/plan/plan_api.zig");
+    try mlx.requireGpu();
+    const was_enabled = route.enabled;
+    route.enabled = true;
+    defer route.enabled = was_enabled;
+
+    planned_size = 2;
+    defer planned_size = 1;
+
+    var rec = plan_api.Recorder.begin(t.allocator);
+    defer rec.deinit();
+    var driver: plan_api.Driver = .{ .gpa = t.allocator };
+    defer driver.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+    var ended_rec = false;
+    defer if (!ended_rec) {
+        core.endRecording() catch {};
+    };
+
+    const s = mlx.engine.stream();
+    const Scope = @import("dsv41/dsv41_scope.zig").Scope;
+    {
+        var sc = Scope.plain(t.allocator, s);
+        defer sc.deinit();
+
+        const x = try sc.zeros(&.{ 2, 128 }, .bfloat16);
+        const summed = try sum(&sc, x);
+        const s_sh = mlx.getShape(summed);
+        try t.expectEqual(@as(usize, 2), s_sh.len);
+        try t.expectEqual(@as(c_int, 2), s_sh[0]);
+        try t.expectEqual(@as(c_int, 128), s_sh[1]);
+        const gathered = try allGather(&sc, summed);
+        const g_sh = mlx.getShape(gathered);
+        try t.expectEqual(@as(usize, 2), g_sh.len);
+        try t.expectEqual(@as(c_int, 4), g_sh[0]);
+        try t.expectEqual(@as(c_int, 128), g_sh[1]);
+    }
+    try core.endRecording();
+    ended_rec = true;
+    var trace = try rec.end();
+    defer trace.deinit();
+}
+
+test "tp: canLeadLive and markShutdown guard drop_req lifecycle" {
+    const t = std.testing;
+    try t.expect(!canLeadLive());
+    markShutdown();
+    try t.expect(!canLeadLive());
+    shutting_down.store(false, .seq_cst);
+    try t.expect(!canLeadLive());
+}
+
+test "tp: H-02 link loss surfaces TpLost across all entrypoints and deinit resets idempotently" {
+    const t = std.testing;
+    defer deinit();
+
+    size = 2;
+    rank = 0;
+    planned_size = 2;
+    markLost();
+
+    try t.expect(isLost());
+    try t.expect(!on());
+    try t.expect(!configured());
+
+    const DummyScope = struct {
+        pub fn contiguous(_: *@This(), x: mlx.mlx_array) !mlx.mlx_array {
+            return x;
+        }
+        pub fn keep(_: *@This(), x: mlx.mlx_array) !mlx.mlx_array {
+            return x;
+        }
+    };
+    var dummy_sc: DummyScope = .{};
+    const dummy_arr: mlx.mlx_array = .{};
+    try t.expectError(error.TpLost, sum(&dummy_sc, dummy_arr));
+    try t.expectError(error.TpLost, allGather(&dummy_sc, dummy_arr));
+
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    try t.expectError(error.TpLost, bcastBytes(&buf));
+    try t.expectError(error.TpLost, barrier());
+    try t.expectError(error.TpLost, lead(.end, .{}, &.{}));
+    try t.expectError(error.TpLost, queue(.reset, .{ 0, 0, 0, 0 }));
+    try t.expectError(error.TpLost, minU32(7));
+    try t.expectError(error.TpLost, minUsize(7));
+    var body: std.ArrayList(u32) = .empty;
+    defer body.deinit(t.allocator);
+    try t.expectError(error.TpLost, follow(t.allocator, &body));
+
+    // Unconditional, idempotent deinit must clear lost state even though on() == false.
+    deinit();
+    try t.expect(!isLost());
+    try t.expect(!configured());
+    try t.expectEqual(@as(u32, 1), size);
+    try t.expectEqual(@as(u32, 0), rank);
+    deinit(); // Second call is a safe idempotent no-op.
+    try t.expect(!isLost());
+    try t.expectEqual(@as(u32, 1), size);
+}
+
+test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail loudly on bad ibv-devices" {
+    const t = std.testing;
+    const model_mod = @import("model.zig");
+    defer clearConfig();
+
+    try setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "/nonexistent/sushi-tp-missing.json" });
+    try t.expectError(error.SushiTpDevicesFileError, peekRankSize());
+
+    try setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "[1, 2]" });
+    try t.expectError(error.SushiTpGeometry, peekRankSize());
+
+    // Missing coordinator for valid 2-rank devices JSON fails validateConfig before weight load.
+    const valid_mesh2 = "[[null, \"rdma_en4\"], [\"rdma_en4\", null]]";
+    try t.expectError(error.TpMissingCoordinator, validateConfig(.{ .rank = 0, .ibv_devices = valid_mesh2 }));
+    try t.expectError(error.SushiTpDevicesFileError, validateConfig(.{
+        .rank = 0,
+        .coordinator = "127.0.0.1:29500",
+        .ibv_devices = "/nonexistent/sushi-tp-missing.json",
+    }));
+    const ok_rs = try validateConfig(.{
+        .rank = 1,
+        .coordinator = "127.0.0.1:29500",
+        .ibv_devices = valid_mesh2,
+    });
+    try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, ok_rs);
+
+    // ModelConfig.tpSlicePlan propagates bad ibv-devices and invalid TP geometry instead of catch null.
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    cfg.tp.ibv_devices = "/nonexistent/sushi-tp-missing.json";
+    try t.expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
+    cfg.tp.ibv_devices = valid_mesh2;
+    cfg.tp.rank = 2; // rank >= size
+    try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+    if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
+        cfg.tp.rank = 0;
+        cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 100, .vocab = 129280 }; // moe_inter not % 128
+        try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+        cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 1152, .vocab = 129280 };
+        const pl = (try cfg.tpSlicePlan()) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u32, 2), pl.size);
+        try t.expectEqual(@as(u32, 0), pl.rank);
+    }
+    // Different model geometry produces a distinct M-30 startup handshake config digest.
+    var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
+    var cfg3 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 41, .hidden_size = 5120 };
+    try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg3.tpConfigDigest()));
+}
+
+test "tp: M-27 waitRdmaSeq monotonic timeout latches TpLost, wakes parked worker, and unblocks rdma_done fence" {
+    const t = std.testing;
+    defer deinit();
+
+    const ParkedWorker = struct {
+        gpu_done: std.atomic.Value(u32) = .init(0),
+        rdma_done: std.atomic.Value(u32) = .init(0),
+        exited: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            self.exited.store(true, .release);
+        }
+    };
+
+    var fail: jaccl.FailureState = .{};
+    var pw: ParkedWorker = .{};
+    size = 2;
+    rank = 0;
+    rdma_seq = 1;
+    rdma_queue = .{
+        .wait_timeout_ns = .init(5 * std.time.ns_per_ms),
+        .cancel_state = &fail,
+        .rdma_done_override = &pw.rdma_done,
+    };
+    // Worker starts with head == tail == 0 so it parks on park_cv, while waitRdmaSeq waits on seq 1.
+    worker_thread = try std.Thread.spawn(.{}, ParkedWorker.run, .{&pw});
+    while (rdma_queue.parked.load(.acquire) == 0) std.atomic.spinLoopHint();
+
+    const t0 = core.nowNs();
+    try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+    const elapsed_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
+    try t.expect(elapsed_ms >= 4 and elapsed_ms < 500);
+    try t.expect(isLost());
+    try t.expect(fail.isCancelled());
+    try t.expect(rdma_queue.stop.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), rdma_queue.firstError());
+    // GPU fence_wait must be unblocked immediately on timeout (not left at 0 until tp.deinit()).
+    try t.expectEqual(@as(u32, 1), pw.rdma_done.load(.acquire));
+    // Parked worker must have been woken by cancelAndWakeQueue without waiting for tp.deinit().
+    const w0 = core.nowNs();
+    while (!pw.exited.load(.acquire)) {
+        if ((core.nowNs() -| w0) / std.time.ns_per_ms >= 500) break;
+        std.atomic.spinLoopHint();
+    }
+    try t.expect(pw.exited.load(.acquire));
+    try t.expectError(error.TpLost, barrier());
+}
+
+test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before tensor teardown" {
+    const t = std.testing;
+    defer deinit();
+
+    const WedgedCtx = struct {
+        fail: jaccl.FailureState = .{},
+        entered: std.atomic.Value(bool) = .init(false),
+        gpu_done: std.atomic.Value(u32) = .init(1),
+        rdma_done: std.atomic.Value(u32) = .init(0),
+
+        fn exec(ctx_ptr: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            self.entered.store(true, .release);
+            // Simulate a worker blocked in RDMA poll waiting on a dead peer with a 30s timeout.
+            var cn: jaccl.Connection = .{
+                .failure = &self.fail,
+                .timeout_ns = jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS,
+            };
+            try cn.awaitReady(null);
+        }
+
+        fn runWorker(self: *@This()) void {
+            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+        }
+    };
+
+    // 1. cancelForShutdown (called before model/pool teardown in dsv41/arch.zig:deinit) must cancel
+    //    and join the wedged worker, advance rdma_done, and let pool waitRdmaSeq return immediately.
+    {
+        var ctx: WedgedCtx = .{};
+        size = 2;
+        rank = 0;
+        rdma_seq = 1;
+        rdma_queue = .{
+            .wait_timeout_ns = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),
+            .deinit_drain_ns = 10 * std.time.ns_per_ms,
+            .cancel_state = &ctx.fail,
+            .rdma_done_override = &ctx.rdma_done,
+            .exec_fn = WedgedCtx.exec,
+            .exec_ctx = &ctx,
+        };
+        rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+        rdma_queue.head.store(1, .release);
+        worker_thread = try std.Thread.spawn(.{}, WedgedCtx.runWorker, .{&ctx});
+        while (!ctx.entered.load(.acquire)) std.atomic.spinLoopHint();
+
+        const t0 = core.nowNs();
+        cancelForShutdown();
+        const cancel_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
+        try t.expect(cancel_ms < 500);
+        try t.expect(ctx.fail.isCancelled());
+        try t.expect(worker_thread == null);
+        try t.expectEqual(@as(u32, 1), ctx.rdma_done.load(.acquire));
+
+        // Subsequent pool teardown calling waitRdmaSeq(1) must return immediately (0ms, not 30s).
+        const wt0 = core.nowNs();
+        try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+        try t.expect((core.nowNs() -| wt0) / std.time.ns_per_ms < 100);
+        deinit();
+        try t.expect(!isLost());
+        try t.expectEqual(@as(u32, 1), size);
+    }
+
+    // 2. Direct deinit() on a wedged worker also cancels and joins promptly.
+    {
+        var ctx: WedgedCtx = .{};
+        size = 2;
+        rank = 0;
+        rdma_seq = 1;
+        rdma_queue = .{
+            .wait_timeout_ns = .init(@intCast(jaccl.DEFAULT_COLLECTIVE_TIMEOUT_NS)),
+            .deinit_drain_ns = 10 * std.time.ns_per_ms,
+            .cancel_state = &ctx.fail,
+            .rdma_done_override = &ctx.rdma_done,
+            .exec_fn = WedgedCtx.exec,
+            .exec_ctx = &ctx,
+        };
+        rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+        rdma_queue.head.store(1, .release);
+        worker_thread = try std.Thread.spawn(.{}, WedgedCtx.runWorker, .{&ctx});
+        while (!ctx.entered.load(.acquire)) std.atomic.spinLoopHint();
+
+        const t0 = core.nowNs();
+        deinit();
+        const elapsed_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
+        try t.expect(elapsed_ms < 500);
+        try t.expect(ctx.fail.isCancelled());
+        try t.expect(!isLost());
+        try t.expectEqual(@as(u32, 1), size);
+        try t.expectEqual(@as(u32, 1), ctx.rdma_done.load(.acquire));
+    }
+}
+
+test "tp: M-25 fence epoch rollover and 64-bit doneCached cross 2^32 without hardware fence wrap" {
+    const t = std.testing;
+    const pass_mod = @import("tensor/pass.zig");
+    defer deinit();
+
+    const EpochCtx = struct {
+        gpu_done: std.atomic.Value(u32) = .init(1),
+        rdma_done: std.atomic.Value(u32) = .init(1),
+        completed: std.atomic.Value(u32) = .init(0),
+        last_fence_val: std.atomic.Value(u32) = .init(0),
+
+        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            self.last_fence_val.store(job.fence_val, .release);
+            _ = self.completed.fetchAdd(1, .acq_rel);
+        }
+
+        fn runWorker(self: *@This()) void {
+            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+        }
+    };
+
+    var ctx: EpochCtx = .{};
+    // Place the epoch watermark right before 0x1_0000_0000 (epoch_limit = 3):
+    // seq 0xFFFF_FFFF uses token 2; seq 0x1_0000_0000 rolls over epoch_base -> 0xFFFF_FFFF and uses token 1;
+    // seq 0x1_0000_0001 uses token 2 (hardware 32-bit fence never wraps 0xFFFF_FFFF -> 0).
+    const start_seq: u64 = 0xFFFF_FFFE;
+    const init_base: u64 = start_seq - 1;
+    rdma_seq = start_seq;
+    rdma_queue = .{
+        .head = .init(start_seq),
+        .tail = .init(start_seq),
+        .fence_epoch_base = .init(init_base),
+        .fence_epoch_limit = 3,
+        .wait_timeout_ns = .init(5 * std.time.ns_per_s),
+        .exec_fn = EpochCtx.exec,
+        .exec_ctx = &ctx,
+    };
+    worker_thread = try std.Thread.spawn(.{}, EpochCtx.runWorker, .{&ctx});
+
+    const DummyWait = struct {
+        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+    };
+    const fake_rs: pass_mod.RdmaSync = .{
+        .gpu_done_buf = undefined,
+        .rdma_done_buf = undefined,
+        .gpu_done_ptr = &ctx.gpu_done,
+        .rdma_done_ptr = &ctx.rdma_done,
+        .rdma_done_seq = &rdma_queue.tail,
+        .fence_epoch_base = &rdma_queue.fence_epoch_base,
+        .fence_wait = undefined,
+        .input_coherent = undefined,
+        .fence_update = undefined,
+        .wait_fn = DummyWait.waitFn,
+        .ctx = &rdma_queue,
+    };
+
+    const cases = [_]struct { seq: u64, expect_tok: u32, expect_rollover: bool }{
+        .{ .seq = 0xFFFF_FFFF, .expect_tok = 2, .expect_rollover = false },
+        .{ .seq = 0x1_0000_0000, .expect_tok = 1, .expect_rollover = true },
+        .{ .seq = 0x1_0000_0001, .expect_tok = 2, .expect_rollover = false },
+    };
+
+    for (cases, 0..) |case, idx| {
+        const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, case.seq, &ctx.gpu_done, &ctx.rdma_done, false);
+        try t.expectEqual(case.expect_tok, fence_val);
+        try t.expectEqual(case.expect_tok, fake_rs.fenceToken(case.seq));
+        if (case.expect_rollover) {
+            try t.expectEqual(@as(u32, 0), ctx.gpu_done.load(.acquire));
+            try t.expectEqual(@as(u32, 0), ctx.rdma_done.load(.acquire));
+            try t.expectEqual(@as(u64, 0xFFFF_FFFF), rdma_queue.fence_epoch_base.load(.acquire));
+        }
+
+        const h = rdma_queue.head.load(.monotonic);
+        rdma_queue.ring[h % queue_cap] = .{ .seq = case.seq, .fence_val = fence_val, .wait_gpu = true };
+        rdma_seq = case.seq;
+        rdma_queue.head.store(h + 1, .seq_cst);
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            rdma_queue.park_mu.lockUncancelable(io);
+            rdma_queue.parked.store(0, .release);
+            rdma_queue.park_cv.signal(io);
+            rdma_queue.park_mu.unlock(io);
+        }
+
+        // Before GPU writes fence_val, worker must stay blocked (never read prematurely across rollover).
+        var slp = std.c.timespec{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&slp, null);
+        try t.expectEqual(@as(u32, @intCast(idx)), ctx.completed.load(.acquire));
+
+        ctx.gpu_done.store(fence_val, .release);
+        try waitRdmaSeq(&rdma_queue, case.seq);
+        try t.expectEqual(@as(u32, @intCast(idx + 1)), ctx.completed.load(.acquire));
+        try t.expectEqual(fence_val, ctx.last_fence_val.load(.acquire));
+        try t.expectEqual(fence_val, ctx.rdma_done.load(.acquire));
+        // 64-bit doneCached returns the full monotonic 64-bit sequence (never truncated to u32).
+        try t.expectEqual(case.seq, pass_mod.RdmaState.doneCached(fake_rs));
+    }
+    deinit();
+}
+
+test "tp: D3-01 liveSessionMatches rejects digest, coordinator, ibv, rank, or size change and deinit frees live metadata" {
+    const t = std.testing;
+    defer deinit();
+
+    const d1: [16]u8 = @splat(0x11);
+    const d2: [16]u8 = @splat(0x22);
+    const base: LiveSession = .{
+        .rank = 0,
+        .size = 2,
+        .digest = d1,
+        .coord = "127.0.0.1:29500",
+        .ibv = "/tmp/ibv-a.json",
+    };
+
+    try t.expect(liveSessionMatches(base, base));
+    // Different model/config digest on second load MUST NOT reuse live group.
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d2, .coord = base.coord, .ibv = base.ibv }));
+    // Different coordinator, ibv_devices, rank, size, or null config MUST NOT reuse live group.
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = "127.0.0.1:29501", .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = base.coord, .ibv = "/tmp/ibv-b.json" }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 1, .size = 2, .digest = d1, .coord = base.coord, .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 4, .digest = d1, .coord = base.coord, .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = null, .ibv = base.ibv }));
+    try t.expect(!liveSessionMatches(base, .{ .rank = 0, .size = 2, .digest = d1, .coord = base.coord, .ibv = null }));
+
+    // deinit() must free live_coord/live_ibv with grp_alloc and zero live_digest (0B leak).
+    grp_alloc = t.allocator;
+    live_coord = try t.allocator.dupe(u8, "127.0.0.1:29500");
+    live_ibv = try t.allocator.dupe(u8, "/tmp/ibv-a.json");
+    live_digest = d1;
+    deinit();
+    try t.expect(live_coord == null);
+    try t.expect(live_ibv == null);
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &live_digest);
+}
+
+test "tp: D3-02 warm abort header (arg=0) fails follower fast with TpLost and abortWarm marks lost symmetrically" {
+    const t = std.testing;
+    defer deinit();
+
+    // 1. Dry-plan / single-rank (size == 1, planned_size == 2): abortWarm is a safe no-op.
+    size = 1;
+    rank = 0;
+    planned_size = 2;
+    abortWarm();
+    try t.expect(!isLost());
+    planned_size = 1;
+
+    // 2. Follower receiving Op.warm with arg == 1 (success) succeeds without marking lost.
+    size = 2;
+    rank = 1;
+    const ok_hdr = try validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 1 });
+    try t.expectEqual(@backingInt(Op.warm), ok_hdr.op);
+    try t.expectEqual(@as(u32, 1), ok_hdr.arg);
+    try t.expect(!isLost());
+
+    // 3. Follower receiving Op.warm with arg == 0 (lead warm abort) marks lost and returns error.TpLost.
+    try t.expectError(error.TpLost, validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 0 }));
+    try t.expect(isLost());
+    deinit();
+
+    // 4. abortWarm on lead (rank 0) and follower (rank 1) marks link lost symmetrically.
+    size = 2;
+    rank = 0;
+    abortWarm();
+    try t.expect(isLost());
+    deinit();
+
+    size = 2;
+    rank = 1;
+    abortWarm();
+    try t.expect(isLost());
+    deinit();
+}

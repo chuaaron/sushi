@@ -4,13 +4,15 @@
 //!
 //! An arch's `media` declares `mode`, `claims`, `preproc`, `Tower` with `initTower`, `scratchBytes`, `resize` and
 //! `normalizeChw` (patch-grid towers) or `planImage` and `decodeImage` (an arch that decodes on its own). It may add
-//! `maxImagePatches`, `imageRows`, `expandVideo`, `videoResize`, `mropePositions`; each has a default.
+//! `maxImagePatches`, `maxImageRows`, `imageRows`, `expandVideo`, `videoResize`, `mropePositions`; each has a default.
 const std = @import("std");
 const arch_config = @import("config.zig");
 const mlx = @import("../mlx.zig");
 const chat = @import("../chat.zig");
 const model = @import("../model.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const vision_common = @import("../vision_common.zig");
 const registry = @import("registry.zig");
 const media_mode = @import("media_mode.zig");
@@ -81,7 +83,7 @@ pub const Tower = struct {
     arch: TowerUnion,
 
     /// `error.MissingVisionWeights` when no arch claims the config.
-    pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Tower {
+    pub fn init(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
         const tag = ofConfig(&config) orelse return error.MissingVisionWeights;
         return switch (tag) {
             inline else => |t| .{ .arch = @unionInit(TowerUnion, @tagName(t), try M(t).initTower(allocator, config, weights)) },
@@ -94,9 +96,38 @@ pub const Tower = struct {
         }
     }
 
+    /// The stream the tower runs on when it brings one; null for a stream of the caller's.
+    pub fn ownStream(self: *const Tower) ?mlx.mlx_stream {
+        switch (self.arch) {
+            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "ownStream")) t.ownStream() else null,
+        }
+    }
+
     pub fn forward(self: *Tower, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
         switch (self.arch) {
             inline else => |*t| return t.forward(patches, grid_h, grid_w),
+        }
+    }
+
+    /// Whether the tower writes a request's image rows into a buffer of the request's own (`makeMedia`), sized from its
+    /// grids, in place of an array an image that the caller joins.
+    pub fn writesMedia(self: *const Tower) bool {
+        switch (self.arch) {
+            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "writesMedia")) t.writesMedia() else @hasDecl(@TypeOf(t.*), "encodeInto"),
+        }
+    }
+
+    /// The request's buffer of `rows` image rows [1, rows, width].
+    pub fn makeMedia(self: *Tower, rows: usize) !mlx.mlx_array {
+        switch (self.arch) {
+            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "makeMedia")) t.makeMedia(rows) else error.NoMediaBuffer,
+        }
+    }
+
+    /// One image, its patches as host bytes, written into `media` from row `row0` by the model `xfm` serves it for.
+    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        switch (self.arch) {
+            inline else => |*t| return if (comptime @hasDecl(@TypeOf(t.*), "encodeInto")) t.encodeInto(xfm, media, row0, pixels, grid_h, grid_w) else error.NoMediaBuffer,
         }
     }
 
@@ -118,6 +149,36 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     };
 }
 
+/// A request's encode bill where its arch writes the rows into the request's own buffer (`Tower.writesMedia`): the
+/// largest image's `worst` patches, the uploads' `input_bytes`, the `rows` the images give. Null for any other arch.
+pub fn mediaBill(config: *const model.ModelConfig, worst: u64, input_bytes: u64, rows: usize) ?u64 {
+    const tag = ofConfig(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (comptime @hasDecl(M(t), "mediaBill")) M(t).mediaBill(config, worst, input_bytes, rows) else null,
+    };
+}
+
+/// The first of `images` whose grid holds more patches than the arch's encode is planned for (`maxImagePatches`), for
+/// an arch that plans it (one that declares `mediaBill`); null for every other arch. The processor's resize can pass
+/// its pixel bound at an extreme aspect, where a side's floor of one cell outweighs it.
+pub fn imagePastPlan(config: *const model.ModelConfig, images: []const chat.ImageData) ?usize {
+    if (mediaBill(config, 0, 0, 0) == null) return null;
+    const vp = preproc(config);
+    const most = maxImagePatches(vp);
+    const most_rows = maxImageRows(vp);
+    const tag = ofConfig(config);
+    for (images, 0..) |img, i| {
+        if (@as(u64, img.grid_h) * img.grid_w > most) return i;
+        if (most_rows > 0) {
+            const rows: usize = if (tag) |t_val| switch (t_val) {
+                inline else => |t| if (comptime @hasDecl(M(t), "plannedImageRows")) M(t).plannedImageRows(vp, img) else imageRows(config, vp.merge, img.grid_h, img.grid_w),
+            } else imageRows(config, vp.merge, img.grid_h, img.grid_w);
+            if (rows > most_rows) return i;
+        }
+    }
+    return null;
+}
+
 /// Patches of the largest single image this processor admits.
 pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
     const pixel_cap = vision_common.effectivePixelBounds(vp.min_pixels, vp.max_pixels).max / @max(@as(u64, vp.patch) * vp.patch, 1);
@@ -125,6 +186,31 @@ pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
     return switch (tag) {
         inline else => |t| if (@hasDecl(M(t), "maxImagePatches")) M(t).maxImagePatches(vp) else pixel_cap,
     };
+}
+
+/// Most prompt rows one image of `maxImagePatches` holds, whatever its aspect: what a streamed load's largest-image
+/// reserve prices, so it covers `imageRows` of every grid the processor admits.
+pub fn maxImageRows(vp: chat.VisionPreproc) usize {
+    const tag = ofMode(vp.mode) orelse return @intCast(maxImagePatches(vp) / (@max(@as(u64, vp.merge), 1) * @max(@as(u64, vp.merge), 1)));
+    return switch (tag) {
+        inline else => |t| if (@hasDecl(M(t), "maxImageRows")) M(t).maxImageRows(vp) else @intCast(maxImagePatches(vp) / (@max(@as(u64, vp.merge), 1) * @max(@as(u64, vp.merge), 1))),
+    };
+}
+
+/// GPU bytes a media encode peaks at for `worst` max block patches, `input_bytes` of decoded pixels, and `rows` soft-token rows.
+pub fn encodeBillFor(config: *const model.ModelConfig, worst: u64, input_bytes: u64, rows: usize) u64 {
+    if (mediaBill(config, worst, input_bytes, rows)) |bytes| return bytes;
+    const output_bytes = @as(u64, rows) * @max(config.qv_out_hidden, 1) * 2;
+    return scratchBytes(config, worst) + input_bytes + 3 * output_bytes;
+}
+
+/// The encode bill of the largest single image this tower's processor admits: a streamed
+/// `--vision` load proves it fits beside its budget. Every request is still checked live.
+pub fn largestImageEncodeBytes(config: *const model.ModelConfig) u64 {
+    const vp = preproc(config);
+    const patches = maxImagePatches(vp);
+    const patch_bytes: u64 = 3 * @as(u64, config.qv_temporal_patch) * config.qv_patch * config.qv_patch * 4;
+    return encodeBillFor(config, patches, patches * patch_bytes, maxImageRows(vp));
 }
 
 /// Prompt rows one image of this patch grid holds.
@@ -259,7 +345,7 @@ test "at most one arch claims a parsed config, whatever the claim order" {
         @embedFile("../fixtures/glm5_config.json"),
     };
     for (docs) |doc| {
-        const config = try model.parseConfigFromJson(std.testing.allocator, doc);
+        const config = try model_parse.parseConfigFromJson(std.testing.allocator, doc);
         try std.testing.expect(claimCount(&config) <= 1);
     }
     const dsv = testConfig("deepseek_v41") orelse return;

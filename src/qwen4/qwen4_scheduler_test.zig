@@ -9,7 +9,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const Trunk = trunk_mod.Trunk;
 const KVCache = trunk_mod.KVCache;
 const ModelConfig = model_mod.ModelConfig;
-const expert_stream_mod = @import("../expert_stream.zig");
+const expert_plan = @import("../expert_plan.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const slot_admission = @import("../slot_admission.zig");
 const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
@@ -26,40 +26,14 @@ const AdmitCand = sched_policy.AdmitCand;
 const admitPendingTick = sched_policy.admitPendingTick;
 const MemoryBill = slot_admission.MemoryBill;
 const memoryAdmitCount = slot_admission.memoryAdmitCount;
-const model_load = @import("../model_load.zig");
-const applyModelSettings = model_load.applyModelSettings;
-const resolveSsdBudget = model_load.resolveSsdBudget;
-const LoadDrafterDir = model_load.LoadDrafterDir;
+const model_load_settings = @import("../model_load/settings.zig");
+const streaming_budget = @import("../streaming_budget.zig");
+const applyModelSettings = model_load_settings.applyModelSettings;
+const resolveSsdBudget = streaming_budget.resolveSsdBudget;
 const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
-
-test "LoadDrafterDir: Flash-Next loads a drafter only when --drafter names it, every other model also finds the pack's own" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &path_buf);
-    const model_dir = path_buf[0..root_len];
-    try tmp.dir.createDirPath(io, "dflash2");
-    var beside = try tmp.dir.openDir(io, "dflash2", .{});
-    defer beside.close(io);
-    try beside.writeFile(io, .{ .sub_path = "config.json", .data = "{\"architectures\":[\"DFlash2DraftModel\"],\"dflash_config\":{\"block_size\":8,\"mask_token_id\":7,\"target_layer_ids\":[1,3]}}" });
-    const qwen = ModelConfig{ .model_type = "qwen4_exp" };
-    const other = ModelConfig{ .model_type = "not_a_served_arch" };
-    const beside_qwen = LoadDrafterDir.resolve(io, a, &qwen, false, "", model_dir);
-    defer beside_qwen.deinit(a);
-    try testing.expectEqualStrings("", beside_qwen.dir);
-    const beside_other = LoadDrafterDir.resolve(io, a, &other, false, "", model_dir);
-    defer beside_other.deinit(a);
-    try testing.expect(std.mem.endsWith(u8, beside_other.dir, "/dflash2"));
-    const named = LoadDrafterDir.resolve(io, a, &qwen, false, "/elsewhere/drafter", model_dir);
-    try testing.expectEqualStrings("/elsewhere/drafter", named.dir);
-    const refused = LoadDrafterDir.resolve(io, a, &qwen, true, "/elsewhere/drafter", model_dir);
-    try testing.expectEqualStrings("", refused.dir);
-}
 
 test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the per-model setting warns" {
     const t = testing;
@@ -73,17 +47,17 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
         .moe_intermediate_size = 640,
     };
     applyModelSettings(&moe, .{ .ssd_budget_gb = 60 });
-    try t.expectEqual(@as(u32, 60), moe.ssd_budget_gb_override);
+    try t.expectEqual(@as(u32, 60), moe.overrides.ssd_budget_gb);
     try t.expect(!moe.supportsExpertStreaming());
 
-    const from_setting = resolveSsdBudget(0, moe.ssd_budget_gb_override, moe.supportsExpertStreaming());
+    const from_setting = resolveSsdBudget(0, moe.overrides.ssd_budget_gb, moe.supportsExpertStreaming());
     try t.expectEqual(@as(u64, 0), from_setting.bytes);
     try t.expect(from_setting.setting_ignored);
     const from_flag = resolveSsdBudget(60 * GiB, 0, moe.supportsExpertStreaming());
     try t.expectEqual(@as(u64, 0), from_flag.bytes);
     try t.expect(!from_flag.setting_ignored);
 
-    try t.expect(!expert_stream_mod.expertStreamingEngaged(
+    try t.expect(!expert_plan.expertStreamingEngaged(
         moe.supportsExpertStreaming(),
         moe.expertStreamingRequired(),
         from_flag.bytes,
@@ -93,20 +67,31 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
     var q4 = moe;
     q4.model_type = "qwen4_exp";
     try t.expectEqual(60 * GiB, resolveSsdBudget(60 * GiB, 0, q4.supportsExpertStreaming()).bytes);
-    try t.expect(expert_stream_mod.expertStreamingEngaged(
+    try t.expect(expert_plan.expertStreamingEngaged(
         q4.supportsExpertStreaming(),
         q4.expertStreamingRequired(),
-        resolveSsdBudget(0, q4.ssd_budget_gb_override, q4.supportsExpertStreaming()).bytes,
+        resolveSsdBudget(0, q4.overrides.ssd_budget_gb, q4.supportsExpertStreaming()).bytes,
     ));
 }
 
 test "a resident qwen4_exp decodes rows of one forward without padding; a streamed one keeps the padded batch" {
+    const cooler_side = @import("../cooler_side.zig");
+    const hw_cap: usize = @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
-    try testing.expect(qwen4_config.supportsBatchedRows(cfg));
-    try testing.expectEqual(@as(usize, 8), batchGroupCap(&cfg));
+    try testing.expect(qwen4_config.supportsBatchedRows(&cfg));
+    // Legacy MLX load stays capped at 16 rows on NAX (8 on SIMD).
+    try testing.expectEqual(@min(hw_cap, @as(usize, @intCast(@import("qwen4_common.zig").MLX_JOINED_MAX_ROWS))), batchGroupCap(&cfg));
+    // Cooler STQ load widens to full hardware joined-row cap (32 on M5 NAX, 8 on SIMD).
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cooler_side.forTest(&cfg, true);
+    try testing.expectEqual(hw_cap, batchGroupCap(&cfg));
+    // A streamed Qwen4 pack has no joined rows: Cooler stays at 1 row while MLX keeps the padded batch.
     cfg.expert_streaming = true;
-    try testing.expect(!qwen4_config.supportsBatchedRows(cfg));
+    try testing.expect(!qwen4_config.supportsBatchedRows(&cfg));
+    try testing.expectEqual(@as(usize, 1), batchGroupCap(&cfg));
+    cooler_side.forTest(&cfg, false);
     try testing.expectEqual(MAX_BATCH_GROUP, batchGroupCap(&cfg));
 }
 
@@ -315,7 +300,7 @@ test "a GDN trunk is batchable AND is not clamped by the server's concurrency ga
     var cfg = std.mem.zeroes(model_mod.ModelConfig);
     cfg.model_type = "qwen4_exp";
     cfg.full_attention_interval = 4;
-    try testing.expect(qwen4_config.supportsBatchedGdnDecode(cfg));
+    try testing.expect(qwen4_config.supportsBatchedGdnDecode(&cfg));
 
     // The server's startup line, /props and /v1/models read this one predicate.
     try testing.expect(configBatchesDecode(&cfg));
@@ -329,13 +314,13 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
         kda.model_type = "glm5_next";
         kda.full_attention_interval = 4;
         kda.kda_vector_gate = true;
-        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(kda));
+        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(&kda));
     }
     {
         // Pure attention: not a GDN trunk at all, rides the standard kernel.
         var dense = std.mem.zeroes(model_mod.ModelConfig);
         dense.model_type = "not_a_served_arch";
-        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(dense));
+        try testing.expect(!qwen4_config.supportsBatchedGdnDecode(&dense));
     }
     {
         // qwen4_exp: MoE, but every per-slot piece is on the SSMCacheEntry.
@@ -344,30 +329,31 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
         q4.full_attention_interval = 4;
         q4.num_experts = 256;
         q4.num_experts_per_tok = 8;
-        try testing.expect(qwen4_config.supportsBatchedGdnDecode(q4));
+        try testing.expect(qwen4_config.supportsBatchedGdnDecode(&q4));
     }
 }
 
 test "admitPendingTick: per-slot exclusivity (qwen4 MTP slot) blocks only its own class" {
     const A: usize = 0xA0;
     var out: [16]usize = undefined;
+    var verdicts: [16]sched_policy.AdmitVerdict = undefined;
     // An MTP candidate beside a live PLAIN slot on the same model admits.
     {
         const cands = [_]AdmitCand{.{ .model = A, .exclusive = true }};
         const active = [_]AdmitCand{.{ .model = A, .exclusive = false }};
-        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &active, &out));
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &active, &out, &verdicts));
     }
     // An MTP candidate beside a live MTP slot holds.
     {
         const cands = [_]AdmitCand{.{ .model = A, .exclusive = true }};
         const active = [_]AdmitCand{.{ .model = A, .exclusive = true }};
-        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &active, &out));
+        try testing.expectEqual(@as(usize, 0), admitPendingTick(&cands, &active, &out, &verdicts));
     }
     // A plain candidate beside a live MTP slot admits.
     {
         const cands = [_]AdmitCand{.{ .model = A, .exclusive = false }};
         const active = [_]AdmitCand{.{ .model = A, .exclusive = true }};
-        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &active, &out));
+        try testing.expectEqual(@as(usize, 1), admitPendingTick(&cands, &active, &out, &verdicts));
     }
 }
 
@@ -377,9 +363,6 @@ test "admission combines Qwen and MiMo reservations in either order" {
             return .{ .needed = if (cfg.longCtxGated()) 8 else 7, .available = 10 };
         }
     };
-    const saved = scheduler_mod.prefill_admission_numbers;
-    scheduler_mod.prefill_admission_numbers = Probe.numbers;
-    defer scheduler_mod.prefill_admission_numbers = saved;
     var qwen_cfg = ModelConfig{ .model_type = "qwen4_exp" };
     var mimo_cfg = ModelConfig{ .model_type = "mimo_v2" };
     var xfm: Trunk = undefined;
@@ -389,23 +372,219 @@ test "admission combines Qwen and MiMo reservations in either order" {
     var mimo: LoadedModel = undefined;
     mimo.config = &mimo_cfg;
     mimo.handle = arch_handle.fixtureHandle(&xfm);
-    var a: Slot = undefined;
+    var a = Slot.initForTest(std.testing.io, std.testing.allocator, &qwen);
+    a.bindCtxForTest();
     a.model = &qwen;
     a.full_prompt = &.{};
     a.max_tokens = 1;
     a.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
     a.vision_embeddings = null;
     a.enable_mtp = false;
-    a.memory_hold_logged = true;
+    a.setMemoryHoldLogged(true);
     var b = a;
     b.model = &mimo;
-    var sch: Scheduler = undefined;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.services.admission.numbers = Probe.numbers;
     sch.pending = .empty;
     sch.decoding = .empty;
+    sch.live_hold = .{};
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.appendSlice(testing.allocator, &.{ &a, &b });
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{ 0, 1 }));
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{ 1, 0 }));
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{1}));
+}
+
+test "handoffHistory settles the MLX error latch and leaves no partial QSA banks on failure" {
+    const mlx = @import("../mlx.zig");
+    const qwen4_sched = @import("qwen4_sched.zig");
+    const qsa_state = @import("qwen4_qsa_state.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const hd: c_int = 8;
+
+    var live: [2]trunk_mod.SSMCacheEntry = undefined;
+    for (&live) |*e| {
+        e.* = .{
+            .conv_state = mlx.mlx_array_new(),
+            .ssm_state = mlx.mlx_array_new(),
+            .initialized = true,
+            .qsa_ratio = 4,
+            .qsa_hist_rows = 16,
+            .aux_ext = qsa_state.qsaAccelSlot(.{ .key_rows = 0, .pooled_blocks = 4 }),
+        };
+        e.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&e.qsa_pooled, &[_]c_int{ 1, 4, hd }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(e.qsa_pooled));
+    }
+    defer for (&live) |*e| {
+        _ = mlx.mlx_array_free(e.conv_state);
+        _ = mlx.mlx_array_free(e.ssm_state);
+        qsa_state.ssmFreeQsaState(e);
+    };
+
+    var cps = [_]trunk_mod.SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 16, s)};
+    defer cps[0].deinit(testing.allocator);
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp" };
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&xfm);
+    var slot = Slot.initForTest(std.testing.io, testing.allocator, &lm);
+    slot.ssm_entries = &live;
+
+    mlx.armLatchingFaultForTest(4);
+    defer {
+        mlx.armLatchingFaultForTest(0);
+        if (mlx.errorPending()) {
+            var buf: [128]u8 = undefined;
+            _ = mlx.takeError(&buf);
+        }
+    }
+    qwen4_sched.handoffHistory(&slot, &cps);
+    errdefer std.debug.print("handoffHistory failure: fired={} errorPending={} hasQsaPooled={}\n", .{ mlx.latchingFaultFiredForTest(), mlx.errorPending(), qsa_state.checkpointHasQsaPooled(&cps[0]) });
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    try testing.expect(!mlx.errorPending());
+    try testing.expect(!qsa_state.checkpointHasQsaPooled(&cps[0]));
+}
+
+test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches group without re-exporting on repack, and drops cleanly" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const cooler_side = @import("../cooler_side.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const qsa_state = @import("qwen4_qsa_state.zig");
+    const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const ForwardCtx = @import("../model_handle.zig").ForwardCtx;
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 2,
+        .full_attention_interval = 2,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    cooler_side.forTest(&cfg, true);
+
+    var reg = try model_registry_mod.ModelRegistry.init(ta, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("cooler-group-release", "/stub", 1);
+    model.config = &cfg;
+    defer model.config = null;
+
+    var group: ssm_cache.PersistentSsmGroup = .{ .allocator = ta };
+    defer group.deinit();
+    const kinds = [_]ssm_cache.SsmMergeKind{
+        .{ .linear = true, .ple = false },
+        .{ .linear = false, .ple = false },
+    };
+
+    const makeEntries = struct {
+        fn build(alloc: std.mem.Allocator, stream: mlx.mlx_stream, seed: f32) ![]trunk_mod.SSMCacheEntry {
+            const entries = try alloc.alloc(trunk_mod.SSMCacheEntry, 2);
+            errdefer alloc.free(entries);
+            for (entries) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+            const val = try mlx.newFloat(seed);
+            defer _ = mlx.mlx_array_free(val);
+            try mlx.check(mlx.mlx_full(&entries[0].conv_state, &.{ 1, 2, 4 }, 3, val, .float32, stream));
+            try mlx.check(mlx.mlx_full(&entries[0].ssm_state, &.{ 1, 2, 4, 4 }, 4, val, .float32, stream));
+            try mlx.check(mlx.mlx_array_eval(entries[0].conv_state));
+            try mlx.check(mlx.mlx_array_eval(entries[0].ssm_state));
+            entries[0].initialized = true;
+            const acc = qsa_state.qsaAccel(&entries[1]);
+            acc.pooled_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 256, 128 }, .bfloat16, stream);
+            acc.score_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 128, 256 }, .float32, stream);
+            try mlx.check(mlx.mlx_array_eval(acc.pooled_buf.array));
+            try mlx.check(mlx.mlx_array_eval(acc.score_buf.array));
+            try mlx.check(mlx.mlx_slice(&entries[1].qsa_pooled, acc.pooled_buf.array, &.{ 0, 0, 0 }, 3, &.{ 1, 64, 128 }, 3, &.{ 1, 1, 1 }, 3, stream));
+            entries[1].initialized = true;
+            return entries;
+        }
+        fn free(alloc: std.mem.Allocator, entries: []trunk_mod.SSMCacheEntry) void {
+            for (entries) |*e| {
+                trunk_mod.ssmFreeSpecCapture(e);
+                trunk_mod.ssm_cache.ssmFreeFixed(e);
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+                qsa_state.ssmFreeQsaState(e);
+            }
+            alloc.free(entries);
+        }
+    };
+
+    var slot_a = Slot.initForTest(testing.io, ta, model);
+    const entries_a = try makeEntries.build(ta, s, 1.0);
+    slot_a.ssm_entries = entries_a;
+    slot_a.bindCtxForTest();
+    defer {
+        slot_a.cache.deinit();
+        makeEntries.free(ta, entries_a);
+    }
+
+    var slot_b = Slot.initForTest(testing.io, ta, model);
+    const entries_b = try makeEntries.build(ta, s, 2.0);
+    slot_b.ssm_entries = entries_b;
+    slot_b.bindCtxForTest();
+    defer {
+        slot_b.cache.deinit();
+        makeEntries.free(ta, entries_b);
+    }
+
+    var ctxs2 = [_]*ForwardCtx{ &slot_a.ctx, &slot_b.ctx };
+    const bound = try qwen4_ssm_group.ssmBindTickState(ta, s, &group, &ctxs2, &kinds, true);
+    try testing.expect(!bound.owned);
+    try testing.expect(group.live);
+    try testing.expectEqual(@as(usize, 2), group.n);
+    try testing.expect(entries_a[0].group == &group);
+    try testing.expect(entries_b[0].group == &group);
+
+    // Releasing grouped slot A must eagerly free its per-slot SSM/QSA state, detach it from `group`,
+    // and trim Cooler's pool while leaving sibling slot B's `group.layers` intact.
+    scheduler_mod.releaseRequestState(&slot_a, "slot release");
+    try testing.expect(entries_a[0].conv_state.ctx == null);
+    try testing.expect(entries_a[0].ssm_state.ctx == null);
+    try testing.expect(!entries_a[0].initialized);
+    try testing.expect(entries_a[0].group == null);
+    try testing.expectEqual(@as(u16, 0), entries_a[0].group_row);
+    try testing.expectEqual(@as(u16, 0), entries_a[0].group_layer);
+    try testing.expect(entries_a[1].qsa_pooled.ctx == null);
+    try testing.expect(qsa_state.qsaAccelConst(&entries_a[1]).pooled_buf.array.ctx == null);
+    try testing.expect(qsa_state.qsaAccelConst(&entries_a[1]).score_buf.array.ctx == null);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    try testing.expect(group.live);
+    try testing.expect(entries_b[0].group == &group);
+
+    // Surviving sibling slot B repacks the group on its next tick; `ssmExportRow` must skip detached slot A
+    // rather than materializing fresh conv/ssm buffers back onto the dead slot.
+    var ctxs1 = [_]*ForwardCtx{&slot_b.ctx};
+    const repacked = try qwen4_ssm_group.ssmBindTickState(ta, s, &group, &ctxs1, &kinds, true);
+    try testing.expect(!repacked.owned);
+    try testing.expectEqual(@as(usize, 1), group.n);
+    try testing.expect(entries_b[0].group == &group);
+    try testing.expect(entries_a[0].conv_state.ctx == null);
+    try testing.expect(entries_a[0].ssm_state.ctx == null);
+    try testing.expect(!entries_a[0].initialized);
+
+    // Releasing the last remaining grouped member and then calling `ssmGroupDropMember` (mirroring `drainSlots`)
+    // must match by `entries_b.ptr` and clear `group.layers` cleanly.
+    scheduler_mod.releaseRequestState(&slot_b, "slot release");
+    try testing.expect(entries_b[0].group == null);
+    try testing.expect(qsa_state.qsaAccelConst(&entries_b[1]).pooled_buf.array.ctx == null);
+    try qwen4_ssm_group.ssmGroupDropMember(&group, s, entries_b);
+    try testing.expect(!group.live);
+    try testing.expectEqual(@as(usize, 0), group.n);
 }

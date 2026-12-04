@@ -1,45 +1,31 @@
 const std = @import("std");
+const test_note = @import("test_note.zig");
 const arch_chat = @import("arch/chat.zig");
-const arch_handle = @import("arch/handle.zig");
-const settings_resolve = @import("settings_resolve.zig");
 const request_parse = @import("request_parse.zig");
-const http = @import("http.zig");
+const request_fields = @import("request_fields.zig");
+const request_arm = @import("request_arm.zig");
+const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const chat_mod = @import("chat.zig");
 const think_tags = @import("think_tags.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
+const tool_calls_mod = @import("tool_calls.zig");
 const responses_mod = @import("responses.zig");
 const model_registry_mod = @import("model_registry.zig");
-const model_settings = @import("model_settings.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
-const sampler = @import("sampler.zig");
-const think_penalty = @import("think_penalty.zig");
 const testing = std.testing;
-const server = @import("server.zig");
 const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
-const generation_stream = @import("generation_stream.zig");
 const Conn = http_conn.Conn;
-const MAX_TOKENS_DESC_LEN = request_parse.MAX_TOKENS_DESC_LEN;
-const StreamMode = generation_stream.StreamMode;
-const atomicTokenId = server.atomicTokenId;
-const autoBudgetWindowTight = server.autoBudgetWindowTight;
-const chatTemplateKwargBool = request_parse.chatTemplateKwargBool;
-const jsonEscape = http.jsonEscape;
-const parseJsonFloatOpt = request_parse.parseJsonFloatOpt;
-const parseOnOff = server.parseOnOff;
-const parseRequestSeed = request_parse.parseRequestSeed;
-const pickStreamMode = generation_stream.pickStreamMode;
-const promptOpensThink = server.promptOpensThink;
-const renderConfigFor = server.renderConfigFor;
-const requestSpecModes = generation_stream.requestSpecModes;
-const sendAnthropicError = @import("anthropic.zig").sendAnthropicError;
-const sendErrorResponse = http.sendErrorResponse;
+
+/// Default entry count of the per-model tokenized-prompt cache.
+pub const tokenize_cache_entries: u32 = 4;
 
 /// Sampling-default resolution chain: request body > CLI launch flag >
 /// model generation_config.json > hardcoded fallback. An explicit request
@@ -61,71 +47,104 @@ pub fn samplingTopK(config: *const model_mod.ModelConfig, request: ?u32) u32 {
     return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.gen_top_k, 0);
 }
 
+/// What `tool_choice: "none"` does at decode: ends the turn at the call opener. `eos_ids` is the generation's stop
+/// set (`owned` when this call allocated it).
+pub const NoneEnd = struct {
+    eos_ids: []const u32,
+    owned: bool,
+
+    pub fn deinit(self: NoneEnd, allocator: std.mem.Allocator) void {
+        if (self.owned) allocator.free(self.eos_ids);
+    }
+};
+
+/// The one place a request's stop set for `tool_choice: "none"` is decided, for the streaming and non-streaming paths
+/// alike. `opener` is the template's call opener as one token, null when it has none; `eos` is the request's own stop ids.
+pub fn noneEnd(allocator: std.mem.Allocator, tool_choice: tool_calls_mod.ToolChoice, model_loaded: bool, opener: ?u32, eos: []const u32) !NoneEnd {
+    const none: NoneEnd = .{ .eos_ids = eos, .owned = false };
+    if (tool_choice != .none or !model_loaded) return none;
+    const id = opener orelse return none;
+    return .{ .eos_ids = try std.mem.concat(allocator, u32, &.{ eos, &.{id} }), .owned = true };
+}
+
+/// `noneEnd` for one request on any surface: the template's call opener is looked up only under
+/// tool_choice none. The caller `deinit`s the result.
+pub fn noneEndFor(allocator: std.mem.Allocator, model_loaded: bool, tok: *const Tokenizer, chat_config: *const chat_mod.ChatConfig, tool_choice: tool_calls_mod.ToolChoice, eos: []const u32) !NoneEnd {
+    const opener = if (tool_choice == .none) request_arm.noneCallOpener(allocator, tok, chat_config) else null;
+    return noneEnd(allocator, tool_choice, model_loaded, opener, eos);
+}
+
+/// The model's chat config as this request renders it.
+pub fn renderConfigFor(chat_config: *const chat_mod.ChatConfig, request_preserve: ?bool, flag: ?bool, setting: ?bool) chat_mod.ChatConfig {
+    var cfg = chat_config.*;
+    cfg.preserve_thinking = resolvePreserveThinking(request_preserve, flag, setting);
+    return cfg;
+}
+
+fn cacheContextLimit(cfg: *const model_mod.ModelConfig) u32 {
+    if (server_state.server_config.max_context_size > 0) return server_state.server_config.max_context_size;
+    if (cfg.overrides.ctx > 0) return cfg.overrides.ctx;
+    if (cfg.pinned_context > 0) return cfg.pinned_context;
+    return cfg.contextCap();
+}
+
+pub fn cachedFormatChat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    chat_config: *const chat_mod.ChatConfig,
+    messages: []const chat_mod.Message,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    reasoning_effort: ?[]const u8,
+    /// Extend the trailing assistant message rather than answering after it.
+    continue_final: bool,
+) ![]u32 {
+    const cache_ptr: ?*tokenize_cache_mod.TokenizeCache = if (lm.tokenize_cache) |*tc| tc else null;
+    const key_opt: ?tokenize_cache_mod.TokenizeCache.Key = if (cache_ptr) |cache|
+        try tokenize_cache_mod.TokenizeCache.keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking, cache.max_entry_bytes)
+    else
+        null;
+    defer if (key_opt) |key| allocator.free(key.bytes);
+    if (cache_ptr) |cache| if (key_opt) |key| {
+        if (try cache.get(io, key, allocator)) |cached| return cached;
+    };
+    const ids = try chat_mod.formatChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+    const ctx_limit: u32 = if (lm.config) |cfg| cacheContextLimit(cfg) else 0;
+    const within_context = ctx_limit == 0 or ids.len <= ctx_limit;
+    if (within_context) if (cache_ptr) |cache| if (key_opt) |key| {
+        // Insert is best-effort; an OOM in the cache shouldn't fail the
+        // request — the user already has their tokenized prompt.
+        cache.put(io, key, ids) catch |err| {
+            log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
+        };
+    };
+    return ids;
+}
+
 /// The in-stream thinking bound needs atomic think markers.
 fn thinkMarkersAtomic(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer) bool {
     if (lm.handle == null) return false;
-    return atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
+    return request_arm.atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
 }
 
-/// The think penalty's lambda: the request's `think_penalty` > `--think-penalty` >
-/// model-settings.json > off.
-pub fn resolveThinkPenalty(root: std.json.ObjectMap, flag: ?f32, setting: ?f32) f32 {
-    if (parseJsonFloatOpt(root, "think_penalty")) |v| return v;
-    return settings_resolve.resolve(f32, flag, setting, model_settings.default_think_penalty).value;
+/// The budget of a request that omits `max_tokens`, never 0 and never pegged to the window:
+/// `--max-tokens`, else the model's default, else `ENGINE_DEFAULT_MAX_TOKENS`.
+pub fn filledMaxTokens(config: *const model_mod.ModelConfig) u32 {
+    return filledMaxTokensWith(launchMaxTokensDefault(), config.defaultMaxTokens());
 }
 
-/// The penalty for one request: off unless it thinks, lambda > 0 and its span is trackable
-/// (a single-token closer, and an opener when the prompt leaves the thought to the model).
-fn thinkPenaltyFor(lambda: f32, enable_thinking: bool, opener: ?u32, closer: ?u32, prompt_opened: bool) think_penalty.ThinkPenalty {
-    if (lambda <= 0 or !enable_thinking) return .{};
-    const close = closer orelse return .{};
-    if (opener == null and !prompt_opened) return .{};
-    return .{ .lambda = lambda, .opener_id = opener, .closer_id = close, .phase = if (prompt_opened) .inside else .before };
-}
-
-pub fn armThinkPenalty(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, lambda: f32) think_penalty.ThinkPenalty {
-    if (!enable_thinking or lm.handle == null) return .{};
-    if (!@import("think_penalty.zig").needsSpan(lambda, arch_handle.trunk(lm.handle.?).logit_bias)) return .{};
-    const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
-    var tp = thinkPenaltyFor(@max(lambda, 1), enable_thinking, atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER), closer, promptOpensThink(allocator, tok, prompt_ids));
-    tp.lambda = if (tp.lambda > 0) lambda else 0;
-    if (tp.armed()) log.info("  think penalty {d}: markers lowered inside the reasoning span\n", .{lambda});
-    return tp;
-}
-
-/// Default when an OpenAI-style client omits `max_tokens` /
-/// `max_completion_tokens` / `max_output_tokens`. OpenAI semantics: omitted
-/// means "generate until EOS, bounded by the context window" — NOT a small
-/// fixed cap. (The old 256 default silently broke agent clients like pi:
-/// every thinking-enabled turn hit `length` mid-reasoning, so no tool call or
-/// answer ever came back.) The sentinel is huge so the downstream
-/// `clampMaxTokens` resolves it to the remaining context; only when the context
-/// is genuinely unknown (0) do we fall back to a finite 4096.
-///
-/// Takes the EFFECTIVE context, not `server_config.max_context_size`: that
-/// global is set only by `--ctx-size`, so under auto-context this used to
-/// return 4096 — an omitted-max_tokens client silently capped at 4096 tokens,
-/// truncating any large tool call. Same class as the 256 default it replaced.
-pub fn omittedMaxTokensDefault(config: *const model_mod.ModelConfig) u32 {
-    return omittedMaxTokensDefaultWith(server.getEffectiveContextLength(config), launchMaxTokensDefault(), config.defaultMaxTokens());
-}
-
-/// Pure core of the above with the launch default (`--max-tokens N`, 0 = unset) passed in.
-/// The flag outranks both fallbacks.
-pub fn omittedMaxTokensDefaultWith(effective_ctx: u32, launch_default: u32, model_default: u32) u32 {
+/// Pure core of `filledMaxTokens`; 0 = unset for both inputs.
+pub fn filledMaxTokensWith(launch_default: u32, model_default: u32) u32 {
     if (launch_default > 0) return launch_default;
     if (model_default > 0) return model_default;
-    return if (effective_ctx > 0) AUTO_MAX_TOKENS_SENTINEL else 4096;
+    return ENGINE_DEFAULT_MAX_TOKENS;
 }
 
-/// The "no budget named, peg it to the window" sentinel, in one place; `clampMaxTokens` reduces it to `context - prompt`.
-const AUTO_MAX_TOKENS_SENTINEL: u32 = std.math.maxInt(u32) / 4;
-
-/// The budget a surface that needs one fills in when the request names none: `--max-tokens`, else the model's own; 0 = neither.
-pub fn filledMaxTokens(config: *const model_mod.ModelConfig) u32 {
-    const launch = launchMaxTokensDefault();
-    return if (launch > 0) launch else config.defaultMaxTokens();
-}
+/// What an omitted `max_tokens` gets when neither the operator nor the model names a budget.
+pub const ENGINE_DEFAULT_MAX_TOKENS: u32 = 32768;
 
 /// The `model` an answer echoes when the request names none: the id it is served under.
 pub fn servedModelId(lm: *const LoadedModel, config: *const model_mod.ModelConfig) []const u8 {
@@ -137,87 +156,59 @@ pub fn launchMaxTokensDefault() u32 {
     return server_state.server_config.default_max_tokens;
 }
 
-/// Resolve a request's `max_tokens` (or its aliases) to an effective cap.
-/// Absent OR `<= 0` means **auto**: peg generation to the remaining context
-/// window via `auto_default` (the `omittedMaxTokensDefault` sentinel, which
-/// `clampMaxTokens` then reduces to `context - prompt`). The app's "Auto"
-/// setting sends 0 (or omits the field); both land on the context-pegged budget
-/// instead of a fixed ceiling. A positive integer is an explicit cap.
-pub fn resolveRequestMaxTokens(v: ?std.json.Value, auto_default: u32) u32 {
-    const i = request_parse.wholeNumber(v orelse return auto_default) orelse return auto_default;
-    return if (i > 0) std.math.cast(u32, i) orelse auto_default else auto_default;
+/// Resolve a request's `max_tokens` (or its aliases) to an effective cap. Absent, `<= 0` or not
+/// a whole number takes `filled` (`filledMaxTokens`): the app's "Auto" sends 0. A positive
+/// integer is the client's own cap.
+pub fn resolveRequestMaxTokens(v: ?std.json.Value, filled: u32) u32 {
+    const i = request_parse.wholeNumber(v orelse return filled) orelse return filled;
+    return if (i > 0) std.math.cast(u32, i) orelse filled else filled;
 }
 
-/// Who decided the effective `max_tokens`: the client, the `--max-tokens` launch default, or nobody (auto).
-const MaxTokensOrigin = enum { client, launch_default, model_default, auto };
+/// Who decided the effective `max_tokens`: the client, `--max-tokens`, the model, or the engine.
+const MaxTokensOrigin = enum { client, launch_default, model_default, engine_default };
 
-/// The origin of the number `resolveRequestMaxTokens` returns, from the same two inputs.
+/// The origin of the number `resolveRequestMaxTokens` returns, from the same inputs.
 pub fn maxTokensOrigin(requested: ?std.json.Value, launch_default: u32, model_default: u32) MaxTokensOrigin {
     if (requested) |val| if (request_parse.wholeNumber(val)) |i| {
         if (i > 0) return .client;
     };
     if (launch_default > 0) return .launch_default;
-    return if (model_default > 0) .model_default else .auto;
+    return if (model_default > 0) .model_default else .engine_default;
 }
 
-/// Render the request log's `max_tokens=` field: auto prints as `auto` (or `auto (N)` for the
-/// finite unknown-context fallback), a launch-filled budget names its source, a client's number
-/// prints bare. The sentinel used to print as a client asking for a billion tokens.
+/// Render the request log's `max_tokens=` field: a filled budget names its source, a client's number prints bare.
 pub fn describeMaxTokens(buf: []u8, value: u32, origin: MaxTokensOrigin) []const u8 {
     return switch (origin) {
         .client => std.fmt.bufPrint(buf, "{d}", .{value}) catch "?",
         .launch_default => std.fmt.bufPrint(buf, "{d} (launch default)", .{value}) catch "?",
         .model_default => std.fmt.bufPrint(buf, "{d} (model default)", .{value}) catch "?",
-        .auto => if (value == AUTO_MAX_TOKENS_SENTINEL)
-            "auto"
-        else
-            std.fmt.bufPrint(buf, "auto ({d})", .{value}) catch "auto",
+        .engine_default => std.fmt.bufPrint(buf, "{d} (engine default)", .{value}) catch "?",
     };
 }
 
-/// Does the generation budget warrant the "budget squeezed" warning? The auto sentinel is
-/// excluded: it is always more than 4x anything that remains.
+/// Does the generation budget warrant the "budget squeezed" note?
 fn maxTokensBudgetSqueezed(max_tokens: u32, remaining: u32) bool {
-    if (max_tokens == AUTO_MAX_TOKENS_SENTINEL) return false;
     return remaining < max_tokens / 4;
 }
 
-/// Clamp max_tokens so prompt + completion doesn't exceed context length.
-/// Clamp a request's `max_tokens` so `prompt + generation` stays inside
-/// `effective_ctx`. `effective_ctx == 0` means "unknown" and imposes no limit.
-///
-/// Takes the context explicitly rather than reading `server_config.max_context_size`:
-/// that global is only set by `--ctx-size`, so under AUTO context this function
-/// used to return `max_tokens` untouched — the server never trimmed a client's
-/// budget, never emitted the "budget squeezed" warning, and generation could run
-/// past the memory-safe window. Callers pass `getEffectiveContextLength(config)`,
-/// which is the same number the prompt-length guard and `/v1/models` report.
-pub fn clampMaxTokens(max_tokens: u32, prompt_len: usize, effective_ctx: u32) u32 {
-    if (effective_ctx == 0) return max_tokens;
+/// Clamp a request's `max_tokens` so `prompt + generation` stays inside `effective_ctx`, which
+/// is always concrete (`getEffectiveContextLength` never returns 0). A squeeze on the client's
+/// own number warns; on a budget the server filled it is context, not a deviation: debug.
+pub fn clampMaxTokens(max_tokens: u32, client_asked: bool, prompt_len: usize, effective_ctx: u32) u32 {
     const prompt: u32 = @intCast(@min(prompt_len, effective_ctx));
     if (prompt >= effective_ctx) return 1; // at least 1 token
     const remaining = effective_ctx - prompt;
     if (maxTokensBudgetSqueezed(max_tokens, remaining)) {
-        log.warn("  generation budget squeezed: {d}/{d} tokens remaining (prompt={d}, ctx={d}) — tool call arguments may be truncated\n", .{ remaining, max_tokens, prompt, effective_ctx });
-    } else if (max_tokens == AUTO_MAX_TOKENS_SENTINEL and autoBudgetWindowTight(remaining, effective_ctx)) {
-        // The client named no budget, so this is context, not a deviation: debug.
-        log.debug("  generation budget squeezed: {d} of the window remain (auto budget; prompt={d}, ctx={d})\n", .{ remaining, prompt, effective_ctx });
+        if (client_asked)
+            log.warn("  generation budget squeezed: {d}/{d} tokens remaining (prompt={d}, ctx={d}) — tool call arguments may be truncated\n", .{ remaining, max_tokens, prompt, effective_ctx })
+        else
+            log.debug("  generation budget squeezed: {d}/{d} tokens remaining (filled budget; prompt={d}, ctx={d})\n", .{ remaining, max_tokens, prompt, effective_ctx });
     }
     if (max_tokens > remaining) {
         log.debug("  max_tokens clamped: {d} -> {d} (ctx={d}, prompt={d})\n", .{ max_tokens, remaining, effective_ctx, prompt });
         return remaining;
     }
     return max_tokens;
-}
-
-/// Heuristic: chat templates that contain a thinking-block opener indicate the
-/// model can produce reasoning_content. Covers Qwen (`enable_thinking`,
-/// `<think>`), Gemma 4 (`<|channel>thought`), and generic `<think>` templates.
-pub fn chatTemplateSupportsThinking(tmpl: []const u8) bool {
-    return std.mem.indexOf(u8, tmpl, "enable_thinking") != null or
-        std.mem.indexOf(u8, tmpl, "<think>") != null or
-        std.mem.indexOf(u8, tmpl, "thought") != null or
-        std.mem.indexOf(u8, tmpl, "<|channel>") != null;
 }
 
 /// Render an optional model-author sampling recommendation (from the model's
@@ -246,7 +237,7 @@ pub const ReasoningEffort = struct { enable: bool, budget: i32, effort: ?[]const
 /// only a delivery cap fights the word: `chat.templateConsumesEffort`).
 pub fn effortWordOnly(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer) bool {
     const cc = lm.chat_config orelse return false;
-    return chat_mod.templateConsumesEffort(cc.chat_template) and !thinkMarkersAtomic(allocator, lm, tok);
+    return chat_mod.templateConsumesEffort(cc) and !thinkMarkersAtomic(allocator, lm, tok);
 }
 
 pub fn parseReasoningEffort(root: std.json.ObjectMap, template_consumes_effort: bool, arms: ?[]const effort_mod.EffortArm) error{EffortRefused}!?ReasoningEffort {
@@ -266,7 +257,14 @@ pub fn reasoningEffortFromWord(word: []const u8, template_consumes_effort: bool,
         const arm = pick.arm;
         const from: ?[]const u8 = if (pick.rerouted_from) |f| @tagName(f) else null;
         if (arm.effort == .off) return .{ .enable = false, .budget = -1, .effort = word, .rerouted_from = from, .sends = word };
-        const budget = if (template_consumes_effort) -1 else arm.budget orelse -1;
+        // Where the template reads the word, the word is the lever and the table's cap is dropped, unless the row
+        // sends the template another level's word (Hy4-Flash's low and medium send `high`): there the cap is what
+        // tells the level apart, and it holds.
+        const cap_is_lever = switch (arm.sends) {
+            .word => |w| w != arm.effort,
+            else => false,
+        };
+        const budget = if (template_consumes_effort and !cap_is_lever) -1 else arm.budget orelse -1;
         return .{ .enable = true, .budget = budget, .effort = @tagName(arm.effort), .rerouted_from = from, .sends = effort_mod.templateValue(arm) };
     }
     if (std.mem.eql(u8, word, "none")) return .{ .enable = false, .budget = -1, .effort = word, .sends = word };
@@ -277,13 +275,29 @@ pub fn reasoningEffortFromWord(word: []const u8, template_consumes_effort: bool,
     return .{ .enable = true, .budget = budget, .effort = word, .sends = word };
 }
 
+/// Concrete request-side thinking signals extracted from a validated endpoint payload.
+pub const ThinkRequest = struct {
+    enable_thinking: ?bool = null,
+    reasoning_budget: ?i32 = null,
+
+    pub fn fromChat(req: request_fields.Checked(.chat)) ThinkRequest {
+        return .{
+            .enable_thinking = req.enableThinking(),
+            .reasoning_budget = req.reasoningBudget(),
+        };
+    }
+
+    pub fn fromResponses(req: request_fields.Checked(.responses)) ThinkRequest {
+        return .{
+            .enable_thinking = req.enableThinking(),
+            .reasoning_budget = req.reasoningBudget(),
+        };
+    }
+};
+
 /// The thinking cap a request runs under: its own `reasoning_budget_tokens`, else its effort's (`effort_budget`).
-pub fn requestThinkBudget(root: std.json.ObjectMap, effort_budget: i32) i32 {
-    const v = root.get("reasoning_budget_tokens") orelse return effort_budget;
-    return switch (v) {
-        .integer => |i| std.math.cast(i32, i) orelse effort_budget,
-        else => effort_budget,
-    };
+pub fn requestThinkBudget(req: ThinkRequest, effort_budget: i32) i32 {
+    return req.reasoning_budget orelse effort_budget;
 }
 
 pub const EffortNotice = struct {
@@ -307,7 +321,7 @@ fn makeEffortNotice(allocator: std.mem.Allocator, model_name: []const u8, from_w
     const to = effort_mod.parseEffort(to_word) orelse return error.EffortRefused;
     const text = try effort_mod.formatEffortRerouteNotice(allocator, model_name, from, to);
     errdefer allocator.free(text);
-    const esc = try jsonEscape(allocator, text);
+    const esc = try json_text.jsonEscape(allocator, text);
     defer allocator.free(esc);
     const json_field = try std.fmt.allocPrint(allocator, ",\"effort_notice\":{s}", .{esc});
     log.info("[effort] {s}\n", .{text});
@@ -331,35 +345,16 @@ pub fn holdEffortNotice(allocator: std.mem.Allocator, stream: *Conn, model_name:
     return notice;
 }
 
-fn effortNoticeHeaderSafe(notice: []const u8) bool {
-    for (notice) |c| if (c < 0x20 or c == 0x7f) return false;
-    return true;
-}
-
-pub fn writeEffortNoticeHeader(stream: *Conn) !void {
-    const notice = stream.effort_notice orelse return;
-    if (!effortNoticeHeaderSafe(notice)) return;
-    try stream.writeAllNoFlush("X-Sushi-Effort-Notice: ");
-    try stream.writeAllNoFlush(notice);
-    try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Effort-Notice\r\n");
-}
-
-/// `clampMaxTokens` for a request: a cut the window made also rides the response head, so a client sees it was not granted its ask.
-pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, prompt_len: usize, effective_ctx: u32) u32 {
-    const granted = clampMaxTokens(max_tokens, prompt_len, effective_ctx);
+/// `clampMaxTokens` for a request: a cut the window made to the client's own number also rides the
+/// response head, so the client sees it was not granted its ask. A filled budget asked for nothing.
+pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, client_asked: bool, prompt_len: usize, effective_ctx: u32) u32 {
+    const granted = clampMaxTokens(max_tokens, client_asked, prompt_len, effective_ctx);
     stream.max_tokens_cut_len = 0;
-    if (max_tokens != AUTO_MAX_TOKENS_SENTINEL and granted < max_tokens) {
+    if (client_asked and granted < max_tokens) {
         const text = std.fmt.bufPrint(&stream.max_tokens_cut, "{d} -> {d}", .{ max_tokens, granted }) catch return granted;
         stream.max_tokens_cut_len = @intCast(text.len);
     }
     return granted;
-}
-
-pub fn writeMaxTokensCutHeader(stream: *Conn) !void {
-    if (stream.max_tokens_cut_len == 0) return;
-    try stream.writeAllNoFlush("X-Sushi-Max-Tokens-Cut: ");
-    try stream.writeAllNoFlush(stream.max_tokens_cut[0..stream.max_tokens_cut_len]);
-    try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n");
 }
 
 pub fn withEffortNoticeJson(allocator: std.mem.Allocator, json: []const u8, field: ?[]const u8) ![]u8 {
@@ -442,7 +437,7 @@ pub fn sendEffortValueRefusal(allocator: std.mem.Allocator, stream: *Conn, lm: *
     else
         try std.fmt.allocPrint(allocator, "reasoning effort {s} is not a word", .{text});
     defer allocator.free(msg);
-    if (anthropic) try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400) else try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+    if (anthropic) try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400) else try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
 }
 
 /// The refusal text for `word` on `lm`'s model; caller frees.
@@ -453,16 +448,11 @@ pub fn effortRefusalFor(allocator: std.mem.Allocator, lm: *LoadedModel, word: []
 }
 
 /// The client's thinking bool: top-level `enable_thinking`, else `chat_template_kwargs.enable_thinking`.
-fn requestEnableThinking(root: std.json.ObjectMap) ?bool {
-    if (root.get("enable_thinking")) |v| if (v == .bool) return v.bool;
-    return chatTemplateKwargBool(root, "enable_thinking");
-}
-
 /// Responses thinking: a `reasoning` object decides alone; without one the request
-/// bool (`requestEnableThinking`), else the arch default, as on chat.
-pub fn responsesEnableThinking(root: std.json.ObjectMap, from_reasoning: bool, arch_default: bool) bool {
-    if (root.get("reasoning")) |r| if (r != .null) return from_reasoning;
-    return requestEnableThinking(root) orelse arch_default;
+/// bool (`Checked.enableThinking`), else the arch default, as on chat.
+pub fn responsesEnableThinking(req: request_fields.Checked(.responses), from_reasoning: bool, arch_default: bool) bool {
+    if (req.root.get("reasoning")) |r| if (r != .null) return from_reasoning;
+    return req.enableThinking() orelse arch_default;
 }
 
 /// Resolve thinking for a chat request. An EXPLICIT client signal always wins —
@@ -479,7 +469,7 @@ pub fn checkThinkingSupport(allocator: std.mem.Allocator, stream: *Conn, lm: *Lo
     else
         try effortRefusalFor(allocator, lm, "off", snap);
     defer allocator.free(message);
-    if (anthropic) try sendAnthropicError(allocator, stream, "invalid_request_error", message, 400) else try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
+    if (anthropic) try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", message, 400) else try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", message, 400);
     return false;
 }
 
@@ -493,8 +483,8 @@ pub fn thinkingOffRefused(config: *const model_mod.ModelConfig, snap: *const eff
     return config.defaultEnableThinkingIn(snap);
 }
 
-pub fn resolveEnableThinking(root: std.json.ObjectMap, effort_cfg: ?ReasoningEffort, arch_default: bool) bool {
-    const et = requestEnableThinking(root);
+pub fn resolveEnableThinking(req: ThinkRequest, effort_cfg: ?ReasoningEffort, arch_default: bool) bool {
+    const et = req.enable_thinking;
     if (et == null and effort_cfg == null) return arch_default;
     return (et orelse false) or (if (effort_cfg) |e| e.enable else false);
 }
@@ -511,48 +501,47 @@ fn holdOffDefault(t: *Thinking, config: *const model_mod.ModelConfig, snap: *con
     t.template = model_mod.defaultTemplateEffortIn(config, snap);
 }
 
-fn namesThinkBudget(root: std.json.ObjectMap) bool {
-    const v = root.get("reasoning_budget_tokens") orelse return false;
-    return v == .integer;
+fn namesThinkBudget(req: ThinkRequest) bool {
+    return req.reasoning_budget != null;
 }
 
 /// `/v1/chat/completions`: `effort_cfg` is the request's `reasoning_effort`; the cap is `reasoning_budget_tokens`, else the word's.
 /// `snap` is the effort table the request read its word from (`effort.snapshot`).
-pub fn chatThinking(root: std.json.ObjectMap, effort_cfg: ?ReasoningEffort, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+pub fn chatThinking(req: request_fields.Checked(.chat), effort_cfg: ?ReasoningEffort, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+    const tr = ThinkRequest.fromChat(req);
     const effort_budget = if (effort_cfg) |e| e.budget else model_mod.defaultThinkBudgetIn(config, snap);
     var t: Thinking = .{
-        .enable = resolveEnableThinking(root, effort_cfg, config.defaultEnableThinkingIn(snap)),
-        .budget = requestThinkBudget(root, effort_budget),
+        .enable = resolveEnableThinking(tr, effort_cfg, config.defaultEnableThinkingIn(snap)),
+        .budget = requestThinkBudget(tr, effort_budget),
         .template = if (effort_cfg) |e| e.sends else model_mod.defaultTemplateEffortIn(config, snap),
     };
-    holdOffDefault(&t, config, snap, effort_cfg != null, namesThinkBudget(root), requestEnableThinking(root) == false);
+    holdOffDefault(&t, config, snap, effort_cfg != null, namesThinkBudget(tr), tr.enable_thinking == false);
     return t;
 }
 
 /// `/v1/messages`: a `thinking` object decides, OR'd with `output_config.effort` (`effort_cfg`); `budget_tokens`
 /// outranks the word's cap.
-pub fn anthropicThinking(root: std.json.ObjectMap, effort_cfg: ?ReasoningEffort, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
-    const think_obj: ?std.json.ObjectMap = if (root.get("thinking")) |v| (if (v == .object) v.object else null) else null;
+pub fn anthropicThinking(req: request_fields.Checked(.messages), effort_cfg: ?ReasoningEffort, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+    const asked = req.thinking();
     var t: Thinking = .{
-        .enable = if (root.get("thinking") == null) config.defaultEnableThinkingIn(snap) else false,
+        .enable = if (asked == null) config.defaultEnableThinkingIn(snap) else false,
         .budget = model_mod.defaultThinkBudgetIn(config, snap),
         .template = model_mod.defaultTemplateEffortIn(config, snap),
     };
     var budget_explicit = false;
     var disabled = false;
-    if (think_obj) |o| {
-        const kind = if (o.get("type")) |v| (if (v == .string) v.string else "") else "";
-        if (std.mem.eql(u8, kind, "enabled") or std.mem.eql(u8, kind, "adaptive")) t.enable = true;
-        disabled = std.mem.eql(u8, kind, "disabled");
-        if (o.get("budget_tokens")) |bt| if (bt == .integer) {
-            t.budget = std.math.cast(i32, bt.integer) orelse t.budget;
+    if (asked) |a| {
+        t.enable = a.kind != .disabled;
+        disabled = a.kind == .disabled;
+        if (a.budget_tokens) |b| {
+            t.budget = b;
             budget_explicit = true;
-        };
+        }
     }
     if (effort_cfg) |cfg| {
         t.template = cfg.sends;
         if (!budget_explicit) t.budget = cfg.budget;
-        t.enable = if (root.get("thinking") == null) cfg.enable else (t.enable or cfg.enable);
+        t.enable = if (asked == null) cfg.enable else (t.enable or cfg.enable);
     }
     holdOffDefault(&t, config, snap, effort_cfg != null, budget_explicit, disabled);
     return t;
@@ -568,14 +557,15 @@ pub fn responsesEffortWord(root: std.json.ObjectMap, parsed: responses_mod.Reaso
 
 /// `/v1/responses`: `word_cfg` is the resolved `responsesEffortWord`; `named` says the request named it. A `reasoning`
 /// object decides alone.
-pub fn responsesThinking(root: std.json.ObjectMap, reasoning_enable: bool, word_cfg: ?ReasoningEffort, named: bool, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+pub fn responsesThinking(req: request_fields.Checked(.responses), reasoning_enable: bool, word_cfg: ?ReasoningEffort, named: bool, config: *const model_mod.ModelConfig, snap: *const effort_mod.Snapshot) Thinking {
+    const tr = ThinkRequest.fromResponses(req);
     const effort_budget = if (word_cfg) |c| c.budget else model_mod.defaultThinkBudgetIn(config, snap);
     var t: Thinking = .{
-        .enable = responsesEnableThinking(root, if (word_cfg) |c| c.enable else reasoning_enable, config.defaultEnableThinkingIn(snap)),
-        .budget = requestThinkBudget(root, effort_budget),
+        .enable = responsesEnableThinking(req, if (word_cfg) |c| c.enable else reasoning_enable, config.defaultEnableThinkingIn(snap)),
+        .budget = requestThinkBudget(tr, effort_budget),
         .template = if (word_cfg) |c| c.sends else null,
     };
-    holdOffDefault(&t, config, snap, named, namesThinkBudget(root), requestEnableThinking(root) == false);
+    holdOffDefault(&t, config, snap, named, namesThinkBudget(tr), tr.enable_thinking == false);
     return t;
 }
 
@@ -609,116 +599,10 @@ pub fn schemaMasksThinking(
     return .fallback_thinking_off;
 }
 
-test "requestSpecModes: a repeat, presence or frequency penalty keeps the sidecar off but MTP on" {
-    const presence = sampler.SamplingParams{ .presence_penalty = 1.5 };
-    const repeat = sampler.SamplingParams{ .repeat_penalty = 1.1 };
-    const frequency = sampler.SamplingParams{ .frequency_penalty = 0.5 };
-    for ([_]sampler.SamplingParams{ presence, repeat, frequency }) |sampling| {
-        // A loaded sidecar cannot take the request, so the round falls to MTP.
-        var r = requestSpecModes(true, true, true, true, sampling, 0);
-        try std.testing.expect(r.use_mtp and !r.use_drafter);
-        try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, true, true, sampling, 0));
-        r = requestSpecModes(true, true, false, true, sampling, 0);
-        try std.testing.expect(r.use_mtp and !r.use_drafter);
-        // Without MTP the penalty leaves the sidecar nothing to run.
-        r = requestSpecModes(true, false, true, false, sampling, 0);
-        try std.testing.expect(!r.use_mtp and !r.use_drafter);
-        // logprobs still beat it.
-        r = requestSpecModes(true, true, false, true, sampling, 2);
-        try std.testing.expect(!r.use_mtp and !r.use_drafter);
-    }
-}
-
 /// The template's `preserve_thinking`: request > `--preserve-thinking` >
 /// model-settings.json; null leaves the template's own default.
 pub fn resolvePreserveThinking(request: ?bool, flag: ?bool, setting: ?bool) ?bool {
     return request orelse flag orelse setting;
-}
-
-/// The multiplicative `repeat_penalty` (llama.cpp's, at most 10), else vLLM's `repetition_penalty`;
-/// 0 or absent is 1.0 (off). OpenAI's `frequency_penalty` is a separate additive penalty.
-pub fn parseRepeatPenalty(root: std.json.ObjectMap) f32 {
-    const rp = parseJsonFloat(root, "repeat_penalty", 0.0);
-    if (rp > 0.0) return rp;
-    const rep_p = parseJsonFloat(root, "repetition_penalty", 0.0);
-    return if (rep_p > 0.0) rep_p else 1.0;
-}
-
-/// OpenAI's `presence_penalty` and `frequency_penalty`: -2 to 2, 0 = off.
-pub fn parseAdditivePenalty(root: std.json.ObjectMap, key: []const u8) f32 {
-    return parseJsonFloat(root, key, 0.0);
-}
-
-fn parseJsonFloat(root: std.json.ObjectMap, key: []const u8, default: f32) f32 {
-    return if (root.get(key)) |v| switch (v) {
-        .float => |f| @as(f32, @floatCast(f)),
-        .integer => |i| @as(f32, @floatFromInt(i)),
-        else => default,
-    } else default;
-}
-
-test "repeat_penalty: 0 is unset, then off, on chat and completions alike" {
-    const a = std.testing.allocator;
-    const Case = struct { body: []const u8, want: f32 };
-    const cases = [_]Case{
-        .{ .body = "{}", .want = 1.0 },
-        .{ .body = "{\"repeat_penalty\":1.3}", .want = 1.3 },
-        .{ .body = "{\"repeat_penalty\":0}", .want = 1.0 },
-        .{ .body = "{\"repeat_penalty\":\"x\",\"frequency_penalty\":0.1}", .want = 1.0 },
-        .{ .body = "{\"frequency_penalty\":1}", .want = 1.0 },
-        .{ .body = "{\"repetition_penalty\":1.3}", .want = 1.3 },
-        .{ .body = "{\"repetition_penalty\":0}", .want = 1.0 },
-        .{ .body = "{\"repeat_penalty\":1.2,\"repetition_penalty\":1.5}", .want = 1.2 },
-    };
-    for (cases) |c| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, c.body, .{});
-        defer parsed.deinit();
-        try std.testing.expectApproxEqAbs(c.want, parseRepeatPenalty(parsed.value.object), 1e-6);
-    }
-}
-
-test "OpenAI frequency and presence penalties are additive fields in -2..2, never a repeat_penalty multiplier" {
-    const a = std.testing.allocator;
-    const Case = struct { body: []const u8, frequency: f32, presence: f32 };
-    const cases = [_]Case{
-        .{ .body = "{}", .frequency = 0, .presence = 0 },
-        .{ .body = "{\"frequency_penalty\":1,\"presence_penalty\":0}", .frequency = 1, .presence = 0 },
-        .{ .body = "{\"frequency_penalty\":0.5,\"presence_penalty\":-0.25}", .frequency = 0.5, .presence = -0.25 },
-        .{ .body = "{\"frequency_penalty\":-2,\"presence_penalty\":2}", .frequency = -2, .presence = 2 },
-        .{ .body = "{\"frequency_penalty\":\"x\"}", .frequency = 0, .presence = 0 },
-    };
-    for (cases) |c| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, c.body, .{});
-        defer parsed.deinit();
-        const root = parsed.value.object;
-        try std.testing.expectEqual(c.frequency, parseAdditivePenalty(root, "frequency_penalty"));
-        try std.testing.expectEqual(c.presence, parseAdditivePenalty(root, "presence_penalty"));
-        try std.testing.expectEqual(@as(f32, 1.0), parseRepeatPenalty(root));
-    }
-}
-
-test "parseJsonFloat returns value when present" {
-    const allocator = testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"temp\":0.7}", .{});
-    defer parsed.deinit();
-    const result = parseJsonFloat(parsed.value.object, "temp", 1.0);
-    try testing.expectApproxEqAbs(@as(f32, 0.7), result, 0.001);
-}
-
-test "parseJsonFloat returns default when missing" {
-    const allocator = testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
-    defer parsed.deinit();
-    const result = parseJsonFloat(parsed.value.object, "temp", 1.0);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), result, 0.001);
-}
-
-test "parseJsonFloat handles integer value" {
-    const allocator = testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"temp\":1}", .{});
-    defer parsed.deinit();
-    const result = parseJsonFloat(parsed.value.object, "temp", 0.5);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), result, 0.001);
 }
 
 test "clampMaxTokens honors the effective context (auto-pinned, not just --ctx-size)" {
@@ -727,71 +611,61 @@ test "clampMaxTokens honors the effective context (auto-pinned, not just --ctx-s
     server_state.server_config.max_context_size = 0; // auto: the old code never clamped here
 
     // 4096-token window, 4000-token prompt -> only 96 tokens of generation left.
-    try testing.expectEqual(@as(u32, 96), clampMaxTokens(8192, 4000, 4096));
+    try testing.expectEqual(@as(u32, 96), clampMaxTokens(8192, true, 4000, 4096));
     // Comfortable budget is passed through untouched.
-    try testing.expectEqual(@as(u32, 8192), clampMaxTokens(8192, 100, 65536));
+    try testing.expectEqual(@as(u32, 8192), clampMaxTokens(8192, true, 100, 65536));
     // Prompt at/over the window still yields at least one token.
-    try testing.expectEqual(@as(u32, 1), clampMaxTokens(8192, 4096, 4096));
-    try testing.expectEqual(@as(u32, 1), clampMaxTokens(8192, 9000, 4096));
-    // ctx 0 (unknown) = no limit.
-    try testing.expectEqual(@as(u32, 8192), clampMaxTokens(8192, 4000, 0));
+    try testing.expectEqual(@as(u32, 1), clampMaxTokens(8192, true, 4096, 4096));
+    try testing.expectEqual(@as(u32, 1), clampMaxTokens(8192, true, 9000, 4096));
 }
 
-test "omittedMaxTokensDefault: context-bound when ctx is known, finite fallback otherwise" {
-    const original = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = original;
-
-    // OpenAI semantics: omitted max_tokens = generate until EOS bounded by the
-    // context window. The old fixed 256 default broke agent clients (pi) whose
-    // thinking-enabled turns hit `length` mid-reasoning on EVERY request.
-    server_state.server_config.max_context_size = 32768;
-    const sentinel = omittedMaxTokensDefault(&model_mod.ModelConfig{});
-    // Big enough that clampMaxTokens (the downstream bound) always wins…
-    try testing.expect(sentinel > 32768);
-    // …and the composition resolves to exactly the remaining context.
-    try testing.expectEqual(@as(u32, 32768 - 1500), clampMaxTokens(sentinel, 1500, 32768));
-
-    // ctx unknown (max_context_size=0): clampMaxTokens won't bound anything,
-    // so the default itself must stay finite.
-    server_state.server_config.max_context_size = 0;
-    try testing.expectEqual(@as(u32, 4096), omittedMaxTokensDefaultWith(0, 0, 0));
+test "an omitted max_tokens is a concrete budget an agent's thinking turn fits in, still bounded by the window" {
+    // The old fixed 256 default broke agent clients (pi) whose thinking-enabled turns hit
+    // `length` mid-reasoning on EVERY request.
+    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const orig = slot.*;
+    defer slot.* = orig;
+    slot.* = 0;
+    const filled = filledMaxTokens(&model_mod.ModelConfig{});
+    try testing.expectEqual(ENGINE_DEFAULT_MAX_TOKENS, filled);
+    try testing.expect(filled > 256);
+    // The window still bounds it.
+    try testing.expectEqual(@as(u32, 16384 - 1500), clampMaxTokens(filled, false, 1500, 16384));
 }
 
-test "resolveRequestMaxTokens: absent / 0 / negative / non-int → auto; positive → value" {
-    const auto: u32 = 12345;
-    // Absent → auto (the omitted-default path the app's "Auto" setting rides).
-    try testing.expectEqual(auto, resolveRequestMaxTokens(null, auto));
-    // 0 and negatives are "auto" too — a client must not be able to request a
+test "resolveRequestMaxTokens: absent / 0 / negative / non-int → the filled budget; positive → value" {
+    const filled: u32 = 12345;
+    // Absent → the filled budget (the omitted-default path the app's "Auto" setting rides).
+    try testing.expectEqual(filled, resolveRequestMaxTokens(null, filled));
+    // 0 and negatives take it too — a client must not be able to request a
     // 0-token (generate-nothing) response by selecting Auto.
-    try testing.expectEqual(auto, resolveRequestMaxTokens(.{ .integer = 0 }, auto));
-    try testing.expectEqual(auto, resolveRequestMaxTokens(.{ .integer = -5 }, auto));
-    // Wrong type (e.g. a string) → auto rather than crashing.
-    try testing.expectEqual(auto, resolveRequestMaxTokens(.{ .string = "999" }, auto));
+    try testing.expectEqual(filled, resolveRequestMaxTokens(.{ .integer = 0 }, filled));
+    try testing.expectEqual(filled, resolveRequestMaxTokens(.{ .integer = -5 }, filled));
+    // Wrong type (e.g. a string) → the filled budget rather than crashing.
+    try testing.expectEqual(filled, resolveRequestMaxTokens(.{ .string = "999" }, filled));
     // A real positive cap is honored verbatim.
-    try testing.expectEqual(@as(u32, 4096), resolveRequestMaxTokens(.{ .integer = 4096 }, auto));
+    try testing.expectEqual(@as(u32, 4096), resolveRequestMaxTokens(.{ .integer = 4096 }, filled));
     // A whole float is the integer `json.dumps(7.0)` sends.
-    try testing.expectEqual(@as(u32, 7), resolveRequestMaxTokens(.{ .float = 7.0 }, auto));
+    try testing.expectEqual(@as(u32, 7), resolveRequestMaxTokens(.{ .float = 7.0 }, filled));
     try testing.expectEqual(MaxTokensOrigin.client, maxTokensOrigin(.{ .float = 7.0 }, 0, 0));
 }
 
-test "--max-tokens is the omitted-field default: unset is byte-identical, set wins" {
+test "--max-tokens is the omitted-field default: unset is the engine default, set wins" {
     const t = std.testing;
-    // With no flag the omitted-field default is byte-for-byte what it was.
-    try t.expectEqual(@as(u32, std.math.maxInt(u32) / 4), omittedMaxTokensDefaultWith(32768, 0, 0));
-    try t.expectEqual(@as(u32, 4096), omittedMaxTokensDefaultWith(0, 0, 0));
+    try t.expectEqual(ENGINE_DEFAULT_MAX_TOKENS, filledMaxTokensWith(0, 0));
 
     // Flag set: the launch value outranks both fallbacks.
-    try t.expectEqual(@as(u32, 65536), omittedMaxTokensDefaultWith(786_432, 65536, 0));
-    try t.expectEqual(@as(u32, 65536), omittedMaxTokensDefaultWith(0, 65536, 0));
+    try t.expectEqual(@as(u32, 65536), filledMaxTokensWith(65536, 0));
+    try t.expectEqual(@as(u32, 65536), filledMaxTokensWith(65536, 256_000));
 
     // The context clamp still sits on top.
-    try t.expectEqual(@as(u32, 32768 - 1500), clampMaxTokens(omittedMaxTokensDefaultWith(32768, 65536, 0), 1500, 32768));
+    try t.expectEqual(@as(u32, 32768 - 1500), clampMaxTokens(filledMaxTokensWith(65536, 0), false, 1500, 32768));
 
     // A request that sends max_tokens is untouched by the flag.
-    const auto = omittedMaxTokensDefaultWith(786_432, 65536, 0);
-    try t.expectEqual(@as(u32, 128), resolveRequestMaxTokens(.{ .integer = 128 }, auto));
-    try t.expectEqual(@as(u32, 200_000), resolveRequestMaxTokens(.{ .integer = 200_000 }, auto));
-    try t.expectEqual(@as(u32, 65536), resolveRequestMaxTokens(.{ .integer = 0 }, auto));
+    const filled = filledMaxTokensWith(65536, 0);
+    try t.expectEqual(@as(u32, 128), resolveRequestMaxTokens(.{ .integer = 128 }, filled));
+    try t.expectEqual(@as(u32, 200_000), resolveRequestMaxTokens(.{ .integer = 200_000 }, filled));
+    try t.expectEqual(@as(u32, 65536), resolveRequestMaxTokens(.{ .integer = 0 }, filled));
 
     // The live wrapper reads the ServerConfig field through the one accessor.
     const slot = &@field(server_state.server_config, "default_max_tokens");
@@ -800,35 +674,33 @@ test "--max-tokens is the omitted-field default: unset is byte-identical, set wi
     slot.* = 0;
     try t.expectEqual(@as(u32, 0), launchMaxTokensDefault());
     var cfg = model_mod.ModelConfig{ .pinned_context = 32768 };
-    try t.expectEqual(@as(u32, std.math.maxInt(u32) / 4), omittedMaxTokensDefault(&cfg));
+    try t.expectEqual(ENGINE_DEFAULT_MAX_TOKENS, filledMaxTokens(&cfg));
     slot.* = 4096;
     try t.expectEqual(@as(u32, 4096), launchMaxTokensDefault());
-    try t.expectEqual(@as(u32, 4096), omittedMaxTokensDefault(&cfg));
+    try t.expectEqual(@as(u32, 4096), filledMaxTokens(&cfg));
 }
 
-test "an omitted max_tokens: --max-tokens, else the architecture's own default, else the window" {
+test "an omitted max_tokens: --max-tokens, else the architecture's own default, else the engine's" {
     if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
     const t = std.testing;
-    const sentinel = std.math.maxInt(u32) / 4;
-    // DeepSeek with no flag: its own 256,000, in every arm that is not the flag's.
-    try t.expectEqual(@as(u32, 256_000), omittedMaxTokensDefaultWith(1_000_000, 0, 256_000));
-    try t.expectEqual(@as(u32, 256_000), omittedMaxTokensDefaultWith(0, 0, 256_000));
+    // DeepSeek with no flag: its own 256,000.
+    try t.expectEqual(@as(u32, 256_000), filledMaxTokensWith(0, 256_000));
     // The flag outranks the architecture.
-    try t.expectEqual(@as(u32, 4096), omittedMaxTokensDefaultWith(1_000_000, 4096, 256_000));
-    // An architecture with no default keeps the window.
-    try t.expectEqual(@as(u32, sentinel), omittedMaxTokensDefaultWith(1_000_000, 0, 0));
+    try t.expectEqual(@as(u32, 4096), filledMaxTokensWith(4096, 256_000));
+    // An architecture with no default takes the engine's.
+    try t.expectEqual(ENGINE_DEFAULT_MAX_TOKENS, filledMaxTokensWith(0, 0));
     // The context clamp still sits on top, and a client's own number is untouched.
-    try t.expectEqual(@as(u32, 100_000 - 1500), clampMaxTokens(256_000, 1500, 100_000));
-    const dflt = omittedMaxTokensDefaultWith(1_000_000, 0, 256_000);
+    try t.expectEqual(@as(u32, 100_000 - 1500), clampMaxTokens(256_000, false, 1500, 100_000));
+    const dflt = filledMaxTokensWith(0, 256_000);
     try t.expectEqual(@as(u32, 128), resolveRequestMaxTokens(.{ .integer = 128 }, dflt));
     try t.expectEqual(@as(u32, 256_000), resolveRequestMaxTokens(.{ .integer = 0 }, dflt));
 
     // The log names the origin, and a launch value still wins the label.
-    var buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
+    var buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     try t.expectEqual(MaxTokensOrigin.model_default, maxTokensOrigin(null, 0, 256_000));
     try t.expectEqual(MaxTokensOrigin.launch_default, maxTokensOrigin(null, 4096, 256_000));
     try t.expectEqual(MaxTokensOrigin.client, maxTokensOrigin(.{ .integer = 128 }, 0, 256_000));
-    try t.expectEqual(MaxTokensOrigin.auto, maxTokensOrigin(null, 0, 0));
+    try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(null, 0, 0));
     try t.expectEqualStrings("256000 (model default)", describeMaxTokens(&buf, 256_000, .model_default));
 
     // The live wrapper reads the flag and the model's own default.
@@ -838,16 +710,14 @@ test "an omitted max_tokens: --max-tokens, else the architecture's own default, 
     slot.* = 0;
     var dsv41 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .pinned_context = 1_000_000, .serve_defaults = arch_config.releaseServeDefaults("dsv41") };
     var qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .pinned_context = 1_000_000 };
-    try t.expectEqual(@as(u32, 256_000), omittedMaxTokensDefault(&dsv41));
-    try t.expectEqual(@as(u32, sentinel), omittedMaxTokensDefault(&qwen));
     try t.expectEqual(@as(u32, 256_000), filledMaxTokens(&dsv41));
-    try t.expectEqual(@as(u32, 0), filledMaxTokens(&qwen));
+    try t.expectEqual(ENGINE_DEFAULT_MAX_TOKENS, filledMaxTokens(&qwen));
     slot.* = 4096;
-    try t.expectEqual(@as(u32, 4096), omittedMaxTokensDefault(&dsv41));
     try t.expectEqual(@as(u32, 4096), filledMaxTokens(&dsv41));
+    try t.expectEqual(@as(u32, 4096), filledMaxTokens(&qwen));
 }
 
-test "an omitted max_tokens: --max-tokens, else the model's max_tokens setting, else the architecture's default, else the window" {
+test "an omitted max_tokens: --max-tokens, else the model's max_tokens setting, else the architecture's default, else the engine's" {
     if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
     const t = std.testing;
     const slot = &@field(server_state.server_config, "default_max_tokens");
@@ -856,24 +726,36 @@ test "an omitted max_tokens: --max-tokens, else the model's max_tokens setting, 
     slot.* = 0;
     var dsv41 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .pinned_context = 1_000_000, .serve_defaults = arch_config.releaseServeDefaults("dsv41") };
     var qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .pinned_context = 1_000_000 };
-    dsv41.max_tokens_override = 50_000;
-    qwen.max_tokens_override = 12_000;
-    try t.expectEqual(@as(u32, 50_000), omittedMaxTokensDefault(&dsv41));
-    try t.expectEqual(@as(u32, 12_000), omittedMaxTokensDefault(&qwen));
+    dsv41.overrides.max_tokens = 50_000;
+    qwen.overrides.max_tokens = 12_000;
+    try t.expectEqual(@as(u32, 50_000), filledMaxTokens(&dsv41));
     try t.expectEqual(@as(u32, 12_000), filledMaxTokens(&qwen));
     slot.* = 4096;
-    try t.expectEqual(@as(u32, 4096), omittedMaxTokensDefault(&dsv41));
-    try t.expectEqual(@as(u32, 4096), omittedMaxTokensDefault(&qwen));
+    try t.expectEqual(@as(u32, 4096), filledMaxTokens(&dsv41));
+    try t.expectEqual(@as(u32, 4096), filledMaxTokens(&qwen));
 }
 
-test "describeMaxTokens: an omitted max_tokens logs as auto, never as the sentinel" {
+test "an omitted max_tokens with no flag and no model default is the engine's 32768, never the rest of the window" {
     const t = std.testing;
-    var buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
+    const slot = &@field(server_state.server_config, "default_max_tokens");
+    const orig = slot.*;
+    defer slot.* = orig;
+    slot.* = 0;
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .pinned_context = 1_000_000 };
+    try t.expectEqual(@as(u32, 0), qwen.defaultMaxTokens());
+    try t.expectEqual(@as(u32, 32768), filledMaxTokens(&qwen));
+    try t.expectEqual(@as(u32, 32768), resolveRequestMaxTokens(null, filledMaxTokens(&qwen)));
+    try t.expectEqual(@as(u32, 32768), clampMaxTokens(filledMaxTokens(&qwen), false, 1500, 1_000_000));
+    try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(null, launchMaxTokensDefault(), qwen.defaultMaxTokens()));
+    var buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
+    try t.expectEqualStrings("32768 (engine default)", describeMaxTokens(&buf, filledMaxTokens(&qwen), .engine_default));
+}
 
-    try t.expectEqualStrings("auto", describeMaxTokens(&buf, AUTO_MAX_TOKENS_SENTINEL, .auto));
+test "describeMaxTokens: a filled budget names its source, a client's number prints bare" {
+    const t = std.testing;
+    var buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
 
-    // With an unknown context the auto budget is a finite 4096 that really caps generation.
-    try t.expectEqualStrings("auto (4096)", describeMaxTokens(&buf, 4096, .auto));
+    try t.expectEqualStrings("32768 (engine default)", describeMaxTokens(&buf, ENGINE_DEFAULT_MAX_TOKENS, .engine_default));
 
     // `--max-tokens N` filled an omitted field: the number is real, but it is
     // the operator's, not the client's, and the line says whose it is.
@@ -884,37 +766,26 @@ test "describeMaxTokens: an omitted max_tokens logs as auto, never as the sentin
 
     // Origin comes from the SAME inputs `resolveRequestMaxTokens` reads, so
     // the label can't disagree with the number beside it.
-    try t.expectEqual(MaxTokensOrigin.auto, maxTokensOrigin(null, 0, 0));
-    try t.expectEqual(MaxTokensOrigin.auto, maxTokensOrigin(.{ .integer = 0 }, 0, 0));
-    try t.expectEqual(MaxTokensOrigin.auto, maxTokensOrigin(.{ .integer = -5 }, 0, 0));
-    try t.expectEqual(MaxTokensOrigin.auto, maxTokensOrigin(.{ .string = "999" }, 0, 0));
+    try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(null, 0, 0));
+    try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(.{ .integer = 0 }, 0, 0));
+    try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(.{ .integer = -5 }, 0, 0));
+    try t.expectEqual(MaxTokensOrigin.engine_default, maxTokensOrigin(.{ .string = "999" }, 0, 0));
     try t.expectEqual(MaxTokensOrigin.launch_default, maxTokensOrigin(null, 65536, 0));
     try t.expectEqual(MaxTokensOrigin.launch_default, maxTokensOrigin(.{ .integer = 0 }, 65536, 0));
     // A sent field outranks the flag, so it is the CLIENT's number either way.
     try t.expectEqual(MaxTokensOrigin.client, maxTokensOrigin(.{ .integer = 128 }, 65536, 0));
     try t.expectEqual(MaxTokensOrigin.client, maxTokensOrigin(.{ .integer = 128 }, 0, 0));
 
-    try t.expectEqualStrings(
-        "1073741823 (launch default)",
-        describeMaxTokens(&buf, AUTO_MAX_TOKENS_SENTINEL, .launch_default),
-    );
+    // The widest value fits the buffer.
+    try t.expectEqualStrings("4294967295 (engine default)", describeMaxTokens(&buf, std.math.maxInt(u32), .engine_default));
 }
 
-test "the max_tokens squeeze warning is silent for the auto budget, loud for a real over-ask" {
+test "the max_tokens squeeze note fires when under a quarter of the budget remains" {
     const t = std.testing;
-
-    // A real over-ask: the client named a number and the window can't pay it.
-    // That is the warning's whole point (the tool-call truncation nudge).
+    // A real over-ask: the window can't pay the budget. That is the warning's whole point
+    // (the tool-call truncation nudge); a filled budget logs the same note at debug.
     try t.expect(maxTokensBudgetSqueezed(32768, 4000));
     try t.expect(!maxTokensBudgetSqueezed(32768, 30000));
-
-    // The sentinel is always > 4x whatever remains; there is nothing to be short of.
-    try t.expect(!maxTokensBudgetSqueezed(AUTO_MAX_TOKENS_SENTINEL, 4000));
-    try t.expect(!maxTokensBudgetSqueezed(AUTO_MAX_TOKENS_SENTINEL, 1));
-
-    try t.expect(autoBudgetWindowTight(4000, 32768));
-    try t.expect(!autoBudgetWindowTight(30000, 32768));
-    // A launch default is a real number and takes the real predicate.
     try t.expect(maxTokensBudgetSqueezed(65536, 4000));
 }
 
@@ -926,29 +797,21 @@ test "an omitted max_tokens reserves the LAUNCH default, not the whole window" {
     const seq: u64 = 400_000; // past RESERVE_MIN_TOKENS
     const chunk: u64 = 4096;
 
-    // No flag: the sentinel becomes the whole remaining window; only the headroom cap keeps that off the bill.
-    const no_flag = clampMaxTokens(omittedMaxTokensDefaultWith(@intCast(ctx), 0, 0), seq, @intCast(ctx));
-    try t.expectEqual(@as(u32, @intCast(ctx - seq)), no_flag);
-    try t.expectEqual(seq + KVCache.RESERVE_GEN_HEADROOM + chunk, KVCache.reservedTokens(seq, no_flag, chunk, ctx));
+    // No flag: the engine default, reserved whole.
+    const no_flag = clampMaxTokens(filledMaxTokensWith(0, 0), false, seq, @intCast(ctx));
+    try t.expectEqual(ENGINE_DEFAULT_MAX_TOKENS, no_flag);
+    try t.expectEqual(seq + ENGINE_DEFAULT_MAX_TOKENS + chunk, KVCache.reservedTokens(seq, no_flag, chunk, ctx));
 
-    // Flag set below the headroom: the reservation is prompt + the flag.
-    const flagged = clampMaxTokens(omittedMaxTokensDefaultWith(@intCast(ctx), 2048, 0), seq, @intCast(ctx));
+    // A flag: the reservation is prompt + the flag.
+    const flagged = clampMaxTokens(filledMaxTokensWith(2048, 0), false, seq, @intCast(ctx));
     try t.expectEqual(@as(u32, 2048), flagged);
     try t.expectEqual(seq + 2048 + chunk, KVCache.reservedTokens(seq, flagged, chunk, ctx));
     try t.expect(KVCache.reservedTokens(seq, flagged, chunk, ctx) < KVCache.reservedTokens(seq, no_flag, chunk, ctx));
 
-    // A flag above the headroom bills only the headroom.
-    const big = clampMaxTokens(omittedMaxTokensDefaultWith(@intCast(ctx), 65536, 0), seq, @intCast(ctx));
+    // A large one is reserved whole too.
+    const big = clampMaxTokens(filledMaxTokensWith(65536, 0), false, seq, @intCast(ctx));
     try t.expectEqual(@as(u32, 65536), big);
-    try t.expectEqual(seq + KVCache.RESERVE_GEN_HEADROOM + chunk, KVCache.reservedTokens(seq, big, chunk, ctx));
-}
-
-test "clampMaxTokens no limit when ctx_size=0" {
-    const original = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = original;
-    server_state.server_config.max_context_size = 0;
-
-    try testing.expectEqual(@as(u32, 1000), clampMaxTokens(1000, 500, 0));
+    try t.expectEqual(seq + 65536 + chunk, KVCache.reservedTokens(seq, big, chunk, ctx));
 }
 
 test "clampMaxTokens clamps when would exceed" {
@@ -957,7 +820,7 @@ test "clampMaxTokens clamps when would exceed" {
     server_state.server_config.max_context_size = 4096;
 
     // prompt=3000, max_tokens=2000 → clamp to 1096
-    try testing.expectEqual(@as(u32, 1096), clampMaxTokens(2000, 3000, 4096));
+    try testing.expectEqual(@as(u32, 1096), clampMaxTokens(2000, true, 3000, 4096));
 }
 
 test "clampMaxTokens no clamp when fits" {
@@ -966,7 +829,7 @@ test "clampMaxTokens no clamp when fits" {
     server_state.server_config.max_context_size = 4096;
 
     // prompt=100, max_tokens=200 → fits, no clamp
-    try testing.expectEqual(@as(u32, 200), clampMaxTokens(200, 100, 4096));
+    try testing.expectEqual(@as(u32, 200), clampMaxTokens(200, true, 100, 4096));
 }
 
 test "clampMaxTokens at boundary" {
@@ -975,9 +838,9 @@ test "clampMaxTokens at boundary" {
     server_state.server_config.max_context_size = 4096;
 
     // prompt=4096 → only 1 token allowed
-    try testing.expectEqual(@as(u32, 1), clampMaxTokens(100, 4096, 4096));
+    try testing.expectEqual(@as(u32, 1), clampMaxTokens(100, true, 4096, 4096));
     // prompt=4095 → only 1 token remaining
-    try testing.expectEqual(@as(u32, 1), clampMaxTokens(100, 4095, 4096));
+    try testing.expectEqual(@as(u32, 1), clampMaxTokens(100, true, 4095, 4096));
 }
 
 test "parseReasoningEffort: standard chat reasoning_effort opt-in maps to thinking + budget" {
@@ -1068,7 +931,54 @@ test "reasoningEffortFromWord: none disables, words budget exactly like the Open
     try std.testing.expectEqual(@as(i32, -1), consumed.budget);
 }
 
+test "reasoningEffortFromWord: a table's cap holds where the template reads the word only when the row sends another level's word" {
+    // Hy4-Flash (owner, 2026-11-18): low and medium think at the template's `high` under 2,048 and 16,384 tokens. The
+    // template cannot tell them from high, so the table's cap holds; Qwen's low sends `low` itself and keeps none.
+    try test_note.needArchs(&.{"hy4flash"});
+    const hy4 = effort_mod.effortArms("hy_v4_flash").?;
+    const low = try reasoningEffortFromWord("low", true, hy4);
+    try std.testing.expectEqual(@as(i32, 2048), low.budget);
+    try std.testing.expectEqualStrings("high", low.sends.?);
+    const medium = try reasoningEffortFromWord("medium", true, hy4);
+    try std.testing.expectEqual(@as(i32, 16384), medium.budget);
+    try std.testing.expectEqualStrings("high", medium.sends.?);
+    const high = try reasoningEffortFromWord("high", true, hy4);
+    try std.testing.expectEqual(@as(i32, -1), high.budget);
+    const xhigh = try reasoningEffortFromWord("xhigh", true, hy4);
+    try std.testing.expectEqual(@as(i32, -1), xhigh.budget);
+    try std.testing.expectEqualStrings("max", xhigh.sends.?);
+    try std.testing.expect(!(try reasoningEffortFromWord("off", true, hy4)).enable);
+}
+
+test "reasoningEffortFromWord: Hy4-Flash aliases minimal and on follow their rows and refuse when unoffered" {
+    try test_note.needArchs(&.{"hy4flash"});
+    defer effort_mod.publish(.hy_v4_flash, .{});
+    const hy4 = effort_mod.servedArms("hy_v4_flash").?;
+    const min_arm = try reasoningEffortFromWord("minimal", true, hy4.slice());
+    try std.testing.expect(min_arm.enable);
+    try std.testing.expectEqual(@as(i32, 2048), min_arm.budget);
+    try std.testing.expectEqualStrings("high", min_arm.sends.?);
+    try std.testing.expect(min_arm.rerouted_from == null);
+    const on_arm = try reasoningEffortFromWord("on", true, hy4.slice());
+    try std.testing.expect(on_arm.enable);
+    try std.testing.expectEqual(@as(i32, -1), on_arm.budget);
+    try std.testing.expectEqualStrings("high", on_arm.sends.?);
+    try std.testing.expect(on_arm.rerouted_from == null);
+    try std.testing.expect(!(try reasoningEffortFromWord("none", true, hy4.slice())).enable);
+    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, hy4.slice()));
+    var edits: effort_mod.Edits = .{};
+    edits.rows[effort_mod.rowIndex(.low).?].offered = false;
+    effort_mod.publish(.hy_v4_flash, edits);
+    const edited = effort_mod.servedArms("hy_v4_flash").?;
+    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("low", true, edited.slice()));
+    try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("minimal", true, edited.slice()));
+    const still_on = try reasoningEffortFromWord("on", true, edited.slice());
+    try std.testing.expectEqualStrings("high", still_on.sends.?);
+}
+
 test "reasoningEffortFromWord: a served arch refuses unknown words, and re-routes only the announced folds" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const qwen = effort_mod.effortArms("qwen4_exp").?;
     const mimo = effort_mod.effortArms("mimo_v2").?;
     const glm = effort_mod.effortArms("glm5_next").?;
@@ -1133,6 +1043,8 @@ test "withEffortNoticeJson appends the notice and leaves the answer bytes" {
 }
 
 test "effort refusal and /v1/models list name the model's accepted words" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const allocator = std.testing.allocator;
     const qwen = effort_mod.effortArms("qwen4_exp").?;
     const msg = try effortRefusal(allocator, "minimal", "Qwen3.8-Flash-Next-EXL3-K4", qwen);
@@ -1162,20 +1074,16 @@ test "resolveEnableThinking: an explicit request value outranks the arch default
         // Both present stay OR'd, as they always were.
         .{ .body = "{\"enable_thinking\":false,\"reasoning_effort\":\"high\"}", .arch = false, .want = true },
         .{ .body = "{\"enable_thinking\":true,\"reasoning_effort\":\"none\"}", .arch = false, .want = true },
-        // A non-bool `enable_thinking` is not a signal; with nothing else in
-        // the body the arch default still applies.
-        .{ .body = "{\"enable_thinking\":\"yes\"}", .arch = true, .want = true },
         // vLLM / SGLang clients send the template switch nested; the top-level field wins over it.
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .arch = true, .want = false },
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":true}}", .arch = false, .want = true },
         .{ .body = "{\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}", .arch = false, .want = true },
-        .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":\"no\"}}", .arch = true, .want = true },
     };
     for (cases) |case| {
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.body, .{});
         defer parsed.deinit();
         const effort = try parseReasoningEffort(parsed.value.object, false, null);
-        try std.testing.expectEqual(case.want, resolveEnableThinking(parsed.value.object, effort, case.arch));
+        try std.testing.expectEqual(case.want, resolveEnableThinking(ThinkRequest.fromChat(try checkedOf(.chat, parsed.value.object)), effort, case.arch));
     }
 }
 
@@ -1197,7 +1105,7 @@ test "responsesEnableThinking: no reasoning object takes the request bool, else 
         defer parsed.deinit();
         const root = parsed.value.object;
         const from_reasoning = responses_mod.parseReasoning(root.get("reasoning")).enable;
-        try std.testing.expectEqual(case.want, responsesEnableThinking(root, from_reasoning, case.arch));
+        try std.testing.expectEqual(case.want, responsesEnableThinking(try checkedOf(.responses, root), from_reasoning, case.arch));
     }
 }
 
@@ -1258,12 +1166,6 @@ test "optSamplingRecJson emits number when present, null when absent" {
 
 test "a request integer from a client is read without a blind cast" {
     const t = std.testing;
-    try t.expectEqual(@as(?u64, null), parseRequestSeed(.{ .integer = -1 }));
-    try t.expectEqual(@as(?u64, 0), parseRequestSeed(.{ .integer = 0 }));
-    try t.expectEqual(@as(?u64, 42), parseRequestSeed(.{ .integer = 42 }));
-    try t.expectEqual(@as(?u64, null), parseRequestSeed(.{ .string = "42" }));
-    try t.expectEqual(@as(?u64, null), parseRequestSeed(null));
-
     try t.expectEqual(@as(u32, 7), resolveRequestMaxTokens(.{ .integer = 1 << 32 }, 7));
     try t.expectEqual(@as(u32, 512), resolveRequestMaxTokens(.{ .integer = 512 }, 7));
     try t.expectEqual(@as(u32, 7), resolveRequestMaxTokens(.{ .integer = 0 }, 7));
@@ -1278,57 +1180,20 @@ test "preserve_thinking: request > --preserve-thinking > model-settings.json > t
     try t.expectEqual(@as(?bool, null), resolvePreserveThinking(null, null, null));
 }
 
-test "think penalty: request > --think-penalty > model-settings.json > off" {
-    const a = std.testing.allocator;
-    const Case = struct { body: []const u8, flag: ?f32, setting: ?f32, want: f32 };
-    const cases = [_]Case{
-        .{ .body = "{\"think_penalty\":0}", .flag = 2, .setting = 3, .want = 0 },
-        .{ .body = "{\"think_penalty\":1.5}", .flag = null, .setting = null, .want = 1.5 },
-        .{ .body = "{\"think_penalty\":\"2\"}", .flag = 2, .setting = 3, .want = 2 },
-        .{ .body = "{}", .flag = null, .setting = 3, .want = 3 },
-        .{ .body = "{}", .flag = null, .setting = null, .want = 0 },
-    };
-    for (cases) |c| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, c.body, .{});
-        defer parsed.deinit();
-        try std.testing.expectEqual(c.want, resolveThinkPenalty(parsed.value.object, c.flag, c.setting));
-    }
-}
-
-test "think penalty: arms a thinking request whose think markers are single tokens" {
-    const t = std.testing;
-    const open: u32 = 7;
-    const close: u32 = 8;
-    const prompt_opened = thinkPenaltyFor(1.5, true, open, close, true);
-    try t.expectEqual(@as(f32, 1.5), prompt_opened.lambda);
-    try t.expectEqual(think_penalty.ThinkPenalty.Phase.inside, prompt_opened.phase);
-    try t.expectEqual(close, prompt_opened.closer_id);
-    try t.expectEqual(think_penalty.ThinkPenalty.Phase.before, thinkPenaltyFor(1.5, true, open, close, false).phase);
-    try t.expect(!thinkPenaltyFor(0, true, open, close, true).armed());
-    try t.expect(!thinkPenaltyFor(1.5, false, open, close, true).armed());
-    try t.expect(!thinkPenaltyFor(1.5, true, open, null, true).armed());
-    try t.expect(!thinkPenaltyFor(1.5, true, null, close, false).armed());
-    try t.expect(thinkPenaltyFor(1.5, true, null, close, true).armed());
-}
-
 test "--preserve-thinking takes on or off" {
-    try std.testing.expectEqual(@as(?bool, true), parseOnOff("on"));
-    try std.testing.expectEqual(@as(?bool, false), parseOnOff("off"));
-    try std.testing.expectEqual(@as(?bool, null), parseOnOff("yes"));
+    try std.testing.expectEqual(@as(?bool, true), request_arm.parseOnOff("on"));
+    try std.testing.expectEqual(@as(?bool, false), request_arm.parseOnOff("off"));
+    try std.testing.expectEqual(@as(?bool, null), request_arm.parseOnOff("yes"));
 }
 
 test "a request renders with its own preserve_thinking and leaves the model's config alone" {
     const a = std.testing.allocator;
     var model_config = chat_mod.ChatConfig{ .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"preserve_thinking\":false}}", .{});
-    defer parsed.deinit();
-    const per_request = renderConfigFor(&model_config, parsed.value.object, null, true);
+    const per_request = renderConfigFor(&model_config, false, null, true);
     try std.testing.expectEqual(@as(?bool, false), per_request.preserve_thinking);
     try std.testing.expectEqual(@as(?bool, null), model_config.preserve_thinking);
-    const empty = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
-    defer empty.deinit();
-    try std.testing.expectEqual(@as(?bool, true), renderConfigFor(&model_config, empty.value.object, null, true).preserve_thinking);
-    try std.testing.expectEqual(@as(?bool, false), renderConfigFor(&model_config, empty.value.object, false, true).preserve_thinking);
+    try std.testing.expectEqual(@as(?bool, true), renderConfigFor(&model_config, null, null, true).preserve_thinking);
+    try std.testing.expectEqual(@as(?bool, false), renderConfigFor(&model_config, null, false, true).preserve_thinking);
 }
 
 test "format corpus: one-shot thinking reaches served templates and effort budgets" {
@@ -1350,7 +1215,7 @@ test "format corpus: one-shot thinking reaches served templates and effort budge
             defer parsed.deinit();
             const root = parsed.value.object;
             const effort = try parseReasoningEffort(root, false, effort_mod.effortArms(family[0]));
-            const enable = resolveEnableThinking(root, effort, true);
+            const enable = resolveEnableThinking(ThinkRequest.fromChat(try checkedOf(.chat, root)), effort, true);
             try std.testing.expectEqual(think != .effort or think.effort != .off, enable);
             if (think == .effort) {
                 try std.testing.expectEqual(@as(i32, switch (think.effort) {
@@ -1375,6 +1240,8 @@ test "format corpus: one-shot thinking reaches served templates and effort budge
 }
 
 test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo folds to on" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     for ([_]struct { arch: []const u8, accepted: []const effort_mod.Effort }{
         .{ .arch = "glm5_next", .accepted = &.{ .low, .high, .max } },
         .{ .arch = "qwen4_exp", .accepted = &.{ .off, .low, .medium, .xhigh } },
@@ -1451,6 +1318,8 @@ fn charDefault(config: *const model_mod.ModelConfig) CharResolved {
 }
 
 test "effort table: with no edits, every word on every family resolves and renders as before the table" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
     const a = std.testing.allocator;
     const saved = effort_mod.think_effort_flag;
     defer effort_mod.think_effort_flag = saved;
@@ -1535,6 +1404,8 @@ fn resetTables() void {
 }
 
 test "effort table: a remapped word is served as itself with its own value and cap, with no notice" {
+
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     defer resetTables();
     publishRow(.qwen4_exp, .high, .{ .offered = true, .sends = .{ .word = .medium }, .cap = @as(?i32, 64) });
     publishRow(.deepseek_v41, .medium, .{ .sends = .{ .scale = 40 }, .cap = @as(?i32, 64) });
@@ -1561,6 +1432,8 @@ test "effort table: a remapped word is served as itself with its own value and c
 }
 
 test "effort table: a word turned off is refused; a built-in fold still folds, with its notice" {
+
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     defer resetTables();
     publishRow(.qwen4_exp, .low, .{ .offered = false });
     publishRow(.qwen4_exp, .high, .{ .offered = false });
@@ -1581,6 +1454,8 @@ test "effort table: a word turned off is refused; a built-in fold still folds, w
 }
 
 test "effort table: a request's own budget outranks the table's cap" {
+
+    try test_note.needArchs(&.{"qwen4"});
     defer resetTables();
     publishRow(.qwen4_exp, .high, .{ .offered = true, .cap = @as(?i32, 64) });
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"reasoning_effort\":\"high\",\"reasoning_budget_tokens\":300}", .{});
@@ -1588,13 +1463,15 @@ test "effort table: a request's own budget outranks the table's cap" {
     const arms = effort_mod.servedArms("qwen4_exp").?;
     const cfg = (try parseReasoningEffort(parsed.value.object, false, arms.slice())).?;
     try std.testing.expectEqual(@as(i32, 64), cfg.budget);
-    try std.testing.expectEqual(@as(i32, 300), requestThinkBudget(parsed.value.object, cfg.budget));
+    try std.testing.expectEqual(@as(i32, 300), requestThinkBudget(ThinkRequest.fromChat(try checkedOf(.chat, parsed.value.object)), cfg.budget));
     const plain = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"reasoning_effort\":\"high\"}", .{});
     defer plain.deinit();
-    try std.testing.expectEqual(@as(i32, 64), requestThinkBudget(plain.value.object, cfg.budget));
+    try std.testing.expectEqual(@as(i32, 64), requestThinkBudget(ThinkRequest.fromChat(try checkedOf(.chat, plain.value.object)), cfg.budget));
 }
 
 test "effort table: /v1/models rows follow the served table, with each word's template value" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2", "dsv41" });
     defer resetTables();
     const a = std.testing.allocator;
     {
@@ -1618,22 +1495,31 @@ test "effort table: /v1/models rows follow the served table, with each word's te
 const OffSurface = enum { chat, anthropic, responses };
 
 /// What `surface`'s handler resolves for `body` before the render (no `effortWordOnly` template).
+/// A test body's fields checked for `surface`: a body the table refuses is a test defect.
+fn checkedOf(comptime surface: request_fields.Surface, root: std.json.ObjectMap) error{RequestRefused}!request_fields.Checked(surface) {
+    var buf: [256]u8 = undefined;
+    return switch (request_fields.check(surface, &buf, root)) {
+        .ok => |c| c,
+        .fault => error.RequestRefused,
+    };
+}
+
 fn surfaceThinking(a: std.mem.Allocator, surface: OffSurface, config: *const model_mod.ModelConfig, body: []const u8) !Thinking {
     const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
     const snap = effort_mod.snapshot();
     const arms = effort_mod.servedArmsIn(&snap, config.model_type);
     const table: ?[]const effort_mod.EffortArm = if (arms) |*x| x.slice() else null;
     switch (surface) {
-        .chat => return chatThinking(root, try parseReasoningEffort(root, false, table), config, &snap),
+        .chat => return chatThinking(try checkedOf(.chat, root), try parseReasoningEffort(root, false, table), config, &snap),
         .anthropic => {
             const word: ?[]const u8 = if (root.get("output_config")) |oc| (if (oc.object.get("effort")) |e| e.string else null) else null;
-            return anthropicThinking(root, if (word) |w| try reasoningEffortFromWord(w, false, table) else null, config, &snap);
+            return anthropicThinking(try checkedOf(.messages, root), if (word) |w| try reasoningEffortFromWord(w, false, table) else null, config, &snap);
         },
         .responses => {
             var rc = responses_mod.parseReasoning(root.get("reasoning"));
             const named = rc.effort != null;
             rc.effort = responsesEffortWord(root, rc, config, &snap);
-            return responsesThinking(root, rc.enable, if (rc.effort) |w| try reasoningEffortFromWord(w, false, table) else null, named, config, &snap);
+            return responsesThinking(try checkedOf(.responses, root), rc.enable, if (rc.effort) |w| try reasoningEffortFromWord(w, false, table) else null, named, config, &snap);
         },
     }
 }
@@ -1653,6 +1539,8 @@ fn setOffDefault(how: OffDefault, f: effort_mod.Family) void {
 }
 
 test "effort off default: Qwen stays off on chat, Anthropic and Responses for a request naming no effort word or budget" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const qwen38_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1689,6 +1577,8 @@ test "effort off default: Qwen stays off on chat, Anthropic and Responses for a 
 }
 
 test "effort off default: a Qwen request naming an effort word or a budget still thinks, at that word or Qwen's unnamed level" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const qwen38_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1722,6 +1612,8 @@ test "effort off default: a Qwen request naming an effort word or a budget still
 }
 
 test "effort off default: DeepSeek and GLM resolve and render as before" {
+
+    try test_note.needArchs(&.{ "glm5", "dsv41" });
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1755,7 +1647,9 @@ test "effort off default: DeepSeek and GLM resolve and render as before" {
     const glm_template = @embedFile("fixtures/glm53_chat_template.jinja");
     const glm = model_mod.ModelConfig{ .model_type = "glm5_next" };
     for ([_]OffSurface{ .chat, .anthropic, .responses }) |surface| {
-        for ([_][]const u8{ "{}", "{\"enable_thinking\":true}" }) |body| {
+        // Messages has no `enable_thinking`: its on switch is a `thinking` object.
+        const on = if (surface == .anthropic) "{\"thinking\":{\"type\":\"enabled\"}}" else "{\"enable_thinking\":true}";
+        for ([_][]const u8{ "{}", on }) |body| {
             effort_mod.think_effort_flag = null;
             const before = try surfaceThinking(a, surface, &glm, body);
             effort_mod.think_effort_flag = .off;
@@ -1787,7 +1681,7 @@ test "effort table: a request resolves against one table while a save publishes 
     const root: std.json.ObjectMap = .empty;
     for (0..20_000) |_| {
         const snap = effort_mod.snapshot();
-        const t = chatThinking(root, null, &config, &snap);
+        const t = chatThinking(.{ .root = root }, null, &config, &snap);
         // Default off: off, no cap, no level. Default low: on at low, its 2048 cap.
         const whole = if (t.enable) t.budget == 2048 and t.template != null and std.mem.eql(u8, t.template.?, "low") else t.budget == -1 and t.template == null;
         try testing.expect(whole);
@@ -1795,6 +1689,8 @@ test "effort table: a request resolves against one table while a save publishes 
 }
 
 test "effort table: with off unoffered, chat, Anthropic and Responses refuse a request that turns thinking off, as GLM does" {
+
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1826,10 +1722,42 @@ test "effort table: with off unoffered, chat, Anthropic and Responses refuse a r
             for (thinks) |c| try testing.expect(!thinkingOffRefused(&config, &snap, (try surfaceThinking(a, c[0], &config, c[1])).enable));
         }
     }
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next" };
     const snap = effort_mod.snapshot();
-    for (asks_off) |c| try testing.expect(thinkingOffRefused(&glm, &snap, (try surfaceThinking(a, c[0], &glm, c[1])).enable));
-    for (thinks) |c| try testing.expect(!thinkingOffRefused(&glm, &snap, (try surfaceThinking(a, c[0], &glm, c[1])).enable));
+    for ([_]?[]const u8{ "glm5_next", arch_chat.modelTypeOf("step5") }) |maybe_mt| {
+        const mt = maybe_mt orelse continue;
+        const cfg = model_mod.ModelConfig{ .model_type = mt };
+        for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+        for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+    }
+}
+
+test "effort table: Step-5 refuses thinking off on every surface and names its 400 refusal message" {
+    try test_note.needArchs(&.{"step5"});
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = effort_mod.think_effort_flag;
+    defer effort_mod.think_effort_flag = saved;
+    effort_mod.think_effort_flag = null;
+
+    const cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
+    const snap = effort_mod.snapshot();
+    const asks_off = [_]struct { OffSurface, []const u8 }{
+        .{ .chat, "{\"enable_thinking\":false}" },
+        .{ .chat, "{\"chat_template_kwargs\":{\"enable_thinking\":false}}" },
+        .{ .anthropic, "{\"thinking\":{\"type\":\"disabled\"}}" },
+        .{ .responses, "{\"enable_thinking\":false}" },
+    };
+    const thinks = [_]struct { OffSurface, []const u8 }{
+        .{ .chat, "{}" },
+        .{ .chat, "{\"enable_thinking\":true}" },
+        .{ .anthropic, "{}" },
+        .{ .responses, "{}" },
+    };
+    for (asks_off) |c| try testing.expect(thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+    for (thinks) |c| try testing.expect(!thinkingOffRefused(&cfg, &snap, (try surfaceThinking(a, c[0], &cfg, c[1])).enable));
+    const refusal = arch_chat.thinkOffRefusal("step5_vl") orelse return error.MissingRefusal;
+    try testing.expect(std.mem.indexOf(u8, refusal, "thinking off is not supported") != null);
 }
 
 test "effort table: a non-word effort is refused on every surface, a word or null is read as before" {
@@ -1855,4 +1783,128 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
         defer parsed.deinit();
         try testing.expectEqual(c[2], nonWordEffort(parsed.value.object, c[0]) != null);
     }
+}
+
+test "request policy: tool_choice none ends the turn at the call opener" {
+    const a = std.testing.allocator;
+    const eos = [_]u32{ 7, 9 };
+    const opener: u32 = 42;
+    const none: tool_calls_mod.ToolChoice = .none;
+
+    // The opener joins the request's own stop ids exactly once.
+    const stop = try noneEnd(a, none, true, opener, &eos);
+    defer stop.deinit(a);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 9, opener }, stop.eos_ids);
+    try std.testing.expect(stop.owned);
+
+    // An opener the tokenizer splits has no single token: nothing is armed.
+    const split = try noneEnd(a, none, true, null, &eos);
+    defer split.deinit(a);
+    try std.testing.expectEqualSlices(u32, &eos, split.eos_ids);
+    try std.testing.expect(!split.owned);
+
+    // Any other choice, or no loaded model, leaves the request alone.
+    const named: tool_calls_mod.ToolChoice = .{ .named = "f" };
+    for ([_]tool_calls_mod.ToolChoice{ .auto, .required, named }) |choice| {
+        const e = try noneEnd(a, choice, true, opener, &eos);
+        defer e.deinit(a);
+        try std.testing.expectEqualSlices(u32, &eos, e.eos_ids);
+        try std.testing.expect(!e.owned);
+    }
+    const unloaded = try noneEnd(a, none, false, opener, &eos);
+    defer unloaded.deinit(a);
+    try std.testing.expectEqualSlices(u32, &eos, unloaded.eos_ids);
+    try std.testing.expect(!unloaded.owned);
+}
+
+test "tool_choice none on any surface: the template's one-token opener is a stop id" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var config = chat_mod.ChatConfig{ .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try config.compile();
+    defer config.dropCompiled();
+    const opener = tok.special_tokens.get("<tool_call>").?;
+    const eos = [_]u32{ 5, 6 };
+
+    const stop = try noneEndFor(a, true, &tok, &config, .none, &eos);
+    defer stop.deinit(a);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 6, opener }, stop.eos_ids);
+    const auto = try noneEndFor(a, true, &tok, &config, .auto, &eos);
+    defer auto.deinit(a);
+    try std.testing.expectEqualSlices(u32, &eos, auto.eos_ids);
+}
+
+test "a client max_tokens the window cuts rides the response head of a JSON and an SSE answer; an uncut or filled one adds no header" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    try std.testing.expectEqual(@as(u32, 96), clampMaxTokensFor(&conn, 64000, true, 4000, 4096));
+    try http_conn.sendResponseFramed(&conn, "200 OK", "application/json", "{}");
+    var buf: [2048]u8 = undefined;
+    const json_raw = try http_conn.rawResponseFor(&conn, sv[1], &buf);
+    try std.testing.expect(std.mem.indexOf(u8, json_raw, "\r\nX-Sushi-Max-Tokens-Cut: 64000 -> 96\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_raw, "Access-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n") != null);
+
+    var sv2: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv2) == 0);
+    defer _ = std.c.close(sv2[1]);
+    var sse: Conn = undefined;
+    Conn.init(&sse, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, std.testing.io);
+    _ = clampMaxTokensFor(&sse, 64000, true, 4000, 4096);
+    try http_conn.sendSseHeaders(&sse, "chat", "Content-Type");
+    const sse_raw = try http_conn.rawResponseFor(&sse, sv2[1], &buf);
+    try std.testing.expect(std.mem.indexOf(u8, sse_raw, "\r\nX-Sushi-Max-Tokens-Cut: 64000 -> 96\r\n") != null);
+
+    for ([_]struct { u32, bool }{ .{ 50, true }, .{ ENGINE_DEFAULT_MAX_TOKENS, false }, .{ 64000, false } }) |case| {
+        var sv3: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv3) == 0);
+        defer _ = std.c.close(sv3[1]);
+        var plain: Conn = undefined;
+        Conn.init(&plain, .{ .socket = .{ .handle = sv3[0], .address = undefined } }, std.testing.io);
+        _ = clampMaxTokensFor(&plain, case[0], case[1], 4000, 4096);
+        try http_conn.sendResponseFramed(&plain, "200 OK", "application/json", "{}");
+        const raw = try http_conn.rawResponseFor(&plain, sv3[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Max-Tokens-Cut") == null);
+    }
+}
+
+test "M-47: cachedFormatChat does not insert over-context prompts into TokenizeCache" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}",
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = model_mod.ModelConfig{ .pinned_context = 8 };
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
+    defer lm.tokenize_cache.?.deinit();
+
+    const ok_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
+    const ok_ids = try cachedFormatChat(a, io, &lm, &tok, &chat_cfg, &ok_msgs, null, null, false, null, false);
+    defer a.free(ok_ids);
+    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entries.items.len);
+
+    const over_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "this prompt is way longer than 8 tokens" }};
+    const over_ids = try cachedFormatChat(a, io, &lm, &tok, &chat_cfg, &over_msgs, null, null, false, null, false);
+    defer a.free(over_ids);
+    try std.testing.expect(over_ids.len > 8);
+    // Over-context prompt must NOT be cached.
+    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entries.items.len);
 }

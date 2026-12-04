@@ -82,8 +82,11 @@ fn renameB(alloc: std.mem.Allocator, src: []const u8, names: []const []const u8,
         } else if (std.mem.startsWith(u8, word, "exl3_") or std.mem.startsWith(u8, word, "EXL3_")) {
             try out.appendSlice(alloc, "sx_");
             try out.appendSlice(alloc, word);
-        } else if (for (names) |n| {
-            if (std.mem.eql(u8, n, word)) break true;
+        } else if (io_hit: for (names) |n| {
+            if (std.mem.eql(u8, n, word)) break :io_hit true;
+            inline for (.{ "_shape", "_strides", "_ndim" }) |suffix| {
+                if (std.mem.endsWith(u8, word, suffix) and std.mem.eql(u8, n, word[0 .. word.len - suffix.len])) break :io_hit true;
+            }
         } else false) {
             try out.appendSlice(alloc, shared_ins_prefix);
             try out.appendSlice(alloc, word);
@@ -196,7 +199,10 @@ fn build(alloc: std.mem.Allocator, a: Launch, b: Launch, b_first: bool, grid_tem
     var ints: std.ArrayList(IntArg) = .empty;
     defer ints.deinit(alloc);
     try ints.appendSlice(alloc, a.ints);
-    for (b.ints) |i| try ints.append(alloc, .{ .name = try std.fmt.allocPrintSentinel(alloc, "{s}{s}", .{ shared_int_prefix, i.name }, 0), .value = i.value });
+    for (b.ints) |i| {
+        try ints.ensureUnusedCapacity(alloc, 1);
+        ints.appendAssumeCapacity(.{ .name = try std.fmt.allocPrintSentinel(alloc, "{s}{s}", .{ shared_int_prefix, i.name }, 0), .value = i.value });
+    }
     const values = [_]c_int{ a.tgs[0], a.tgs[1], b.tgs[0], b.tgs[1], na, nb, @intFromBool(b_first) };
     if (grid_template) for (grid_ints, values) |name, v| try ints.append(alloc, .{ .name = name, .value = v });
     const outs = try std.mem.concat(alloc, Out, &.{ a.outs, b.outs });

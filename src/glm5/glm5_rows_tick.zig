@@ -4,11 +4,13 @@ const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const glm5_flags = @import("glm5_flags.zig");
 const glm5_state = @import("glm5_state.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
-const generate_mod = @import("../generate.zig");
+const arch_state = @import("../arch/arch_state.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_policy = @import("../prefix_policy.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
 const metrics_mod = @import("../metrics.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -22,7 +24,7 @@ const dflash_mod = @import("../dflash.zig");
 const glm5_forward_mod = @import("glm5_forward.zig");
 const DflashModel = dflash_mod.DflashModel;
 const LoadedModel = model_registry_mod.LoadedModel;
-const mtp_plan = @import("../mtp_plan.zig");
+const decode_constraints = @import("../text/decode_constraints.zig");
 const sampler = @import("../sampler.zig");
 const testing = std.testing;
 const scheduler_mod = @import("../scheduler.zig");
@@ -38,7 +40,7 @@ const cullDecodingWith = scheduler_mod.cullDecodingWith;
 const expectError = scheduler_mod.expectError;
 const expectOutcomes = scheduler_mod.expectOutcomes;
 const glmStreamedDrafterOff = @import("../arch/load.zig").drafterOff;
-const postPrefillTerminal = scheduler_mod.postPrefillTerminal;
+const postPrefillTerminalWith = scheduler_mod.postPrefillTerminalWith;
 const publishSpeculativeBlock = scheduler_mod.publishSpeculativeBlock;
 const recordSlotCleanup = slot_outcome.recordSlotCleanup;
 
@@ -57,6 +59,8 @@ test "a streamed GLM load leaves a found assistant unloaded and refuses an asked
 /// SSD tier shares every row through the newest checkpoint, read by the flush after the response.
 /// Ownership of `cps` passes to the cache.
 pub fn commitGlmSlot(hc: *prefix_cache_mod.HotPrefixCache, slot: *Slot, request: *const glm5_forward_mod.Request, tokens: []const u32, cps_opt: ?[]trunk_mod.SSMCheckpoint, dflash: ?prefix_cache_mod.DflashCommit, prompt_len: usize) void {
+    // Always consume any pre-staged commit metadata up front so early returns never leak it to a later commit.
+    const staged_meta = hc.takeCommitMeta();
     const cps_all = cps_opt orelse return;
     const s = arch_handle.trunk(slot.model.handle.?).s;
     // The rows are chosen before the copy: only what the RAM tier keeps, never a full copy followed by a trim.
@@ -86,7 +90,14 @@ pub fn commitGlmSlot(hc: *prefix_cache_mod.HotPrefixCache, slot: *Slot, request:
         return;
     }
     const n_cps = cps.len;
-    const st = glm5_prefix.commitGlmTiers(hc, &slot.cache, tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, cps, ram_rows, disk_rows, dflash, prompt_len) catch |err| {
+    const media = prefix_policy.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, tokens.len);
+    const media_start: ?usize = if (media.start) |ms| @as(usize, ms) else null;
+    hc.commit_end_note = staged_meta.end_note;
+    hc.commit_restored = slot.restored_disk;
+    hc.commit_media_chain = slot.media_chain;
+    hc.commit_slot = @intFromPtr(slot);
+    const st = glm5_prefix.commitGlmTiers(hc, &slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, ram_rows, disk_rows, dflash, prompt_len) catch |err| {
+        _ = hc.takeCommitMeta();
         log.warn("[hot-cache] commit failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -144,9 +155,8 @@ pub fn glmNativeDflashArmed(
     enable_drafter: bool,
     has_dflash: bool,
     sampling: SamplingParams,
-    logprobs_n: u32,
 ) bool {
-    return is_glm5 and enable_drafter and has_dflash and glm5_generate.glmDflashEligible(sampling, logprobs_n);
+    return is_glm5 and enable_drafter and has_dflash and glm5_generate.glmDflashEligible(sampling);
 }
 
 /// Step costs of a grouped GLM forward in ms (rows ubench, glm5-arch#concurrency): fixed, per
@@ -183,8 +193,8 @@ pub fn glmTreeNodes(slots: usize, rate: f32, cost: GlmRowCost) usize {
 /// with the assistant's taps (`Generator.glmRowCommit`).
 pub fn slotGlmRowable(slot: *const Slot) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
-    if (!gen.native_dflash or gen.dflash_ctx == null or gen.done) return false;
-    if (slot.sampling.constraint != null or slot.logprobs_n > 0 or sampler.penaltyActive(slot.sampling)) return false;
+    if (!gen.native_dflash.enabled or gen.dflash_ctx == null or gen.done) return false;
+    if (slot.sampling.constraint != null or sampler.penaltyActive(slot.sampling)) return false;
     const t = arch_handle.trunk(slot.model.handle orelse return false);
     return glm5_state.supportsBatchedRows(t);
 }
@@ -210,13 +220,13 @@ pub fn glmRowsForward(sch: *Scheduler, allocator: std.mem.Allocator, xfm: *Trunk
     var proposal: @import("glm5_dflash.zig").Proposal = undefined;
     for (batch.*, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
-        if (!gen.native_dflash or gen.dflash_ctx == null) continue;
-        if (tree_at) |best| if (batch.*[best].legacy_gen.?.native_draft_rate >= gen.native_draft_rate) continue;
+        if (!gen.native_dflash.enabled or gen.dflash_ctx == null) continue;
+        if (tree_at) |best| if (batch.*[best].legacy_gen.?.native_dflash.draft_rate >= gen.native_dflash.draft_rate) continue;
         tree_at = i;
     }
     if (tree_at) |at| tree: {
         const gen = &batch.*[at].legacy_gen.?;
-        const nodes = glmTreeNodes(batch.len, gen.native_draft_rate, .{});
+        const nodes = glmTreeNodes(batch.len, gen.native_dflash.draft_rate, .{});
         if (nodes == 0 or gen.done or gen.completion_tokens + 2 > gen.max_tokens) {
             tree_at = null;
             break :tree;
@@ -231,11 +241,10 @@ pub fn glmRowsForward(sch: *Scheduler, allocator: std.mem.Allocator, xfm: *Trunk
     var taps: []const u32 = &.{};
     for (batch.*, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
-        if (gen.native_dflash) taps = gen.dflash.?.config.target_layer_ids;
+        if (gen.native_dflash.enabled) taps = gen.dflash.?.config.target_layer_ids;
         const request = glm5_state.requestOf(&gen.ctx) orelse return error.GlmRequestMissing;
-        // Plain rows take the policy when their slot samples them (`thinkShifted`).
         groups[i] = if (tree_at == i)
-            .{ .request = request, .tokens = proposal.tokens[0..proposal.count], .parents = proposal.parents[0..proposal.count], .penalty = glm5_generate.glmPenalty(gen) }
+            .{ .request = request, .tokens = proposal.tokens[0..proposal.count], .parents = proposal.parents[0..proposal.count] }
         else
             .{ .request = request, .tokens = tokens[i .. i + 1], .parents = &.{-1} };
     }
@@ -316,7 +325,8 @@ test "outcome: a real Slot's fields satisfy the recorder, and a cancelled GLM sl
     var m = metrics_mod.Metrics.init();
     var model: model_registry_mod.LoadedModel = undefined;
     model.id = "org/glm";
-    var slot: Slot = undefined;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    slot.bindCtxForTest();
     slot.io = std.testing.io;
     slot.model = &model;
     slot.request_id = 0;
@@ -336,24 +346,20 @@ test "outcome: a real Slot's fields satisfy the recorder, and a cancelled GLM sl
     try expectOutcomes(&m, 0, 1, 0, 0);
 }
 
-test "glmNativeDflashArmed: eligible greedy/sampled requests arm it, constrained/penalised/logprobs/budgeted-thinking/disabled ones do not" {
+test "glmNativeDflashArmed: eligible greedy/sampled requests arm it, constrained/penalised/budgeted-thinking/disabled ones do not" {
     const t = testing;
-    try t.expect(glmNativeDflashArmed(true, true, true, .{ .temperature = 0 }, 0));
-    try t.expect(glmNativeDflashArmed(true, true, true, .{ .temperature = 1 }, 0));
-    // tool_choice "none" bans the call opener; the verifier honours the bias.
-    const none_ban = [_]@import("../logit_bias.zig").Bias{.{ .id = 5, .delta = -100 }};
-    try t.expect(glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .think_penalty = .{ .biases = &none_ban } }, 0));
+    try t.expect(glmNativeDflashArmed(true, true, true, .{ .temperature = 0 }));
+    try t.expect(glmNativeDflashArmed(true, true, true, .{ .temperature = 1 }));
 
-    try t.expect(!glmNativeDflashArmed(false, true, true, .{ .temperature = 0 }, 0));
-    try t.expect(!glmNativeDflashArmed(true, false, true, .{ .temperature = 0 }, 0));
-    try t.expect(!glmNativeDflashArmed(true, true, false, .{ .temperature = 0 }, 0));
+    try t.expect(!glmNativeDflashArmed(false, true, true, .{ .temperature = 0 }));
+    try t.expect(!glmNativeDflashArmed(true, false, true, .{ .temperature = 0 }));
+    try t.expect(!glmNativeDflashArmed(true, true, false, .{ .temperature = 0 }));
 
-    var constraint: generate_mod.Constraint = undefined;
-    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .constraint = &constraint }, 0));
-    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .presence_penalty = 1 }, 0));
-    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0 }, 1));
-    var think_bound: mtp_plan.ThinkBound = undefined;
-    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .think_bound = &think_bound }, 0));
+    var constraint: decode_constraints.Constraint = undefined;
+    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .constraint = &constraint }));
+    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .presence_penalty = 1 }));
+    var think_bound: decode_constraints.ThinkBound = undefined;
+    try t.expect(!glmNativeDflashArmed(true, true, true, .{ .temperature = 0, .think_bound = &think_bound }));
 }
 
 test "the four-row planner gives spare rows to drafts only while they beat the group's rows" {
@@ -415,10 +421,19 @@ test "a grouped GLM tick destroys every verified row whichever slot holds the tr
 }
 
 test "a drafting GLM slot rides plain rows only in company of its own model" {
+    // The company check reads each slot's arch from its model: a model with no handle yet answers from its config.
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     var glm_a: LoadedModel = undefined;
     var glm_b: LoadedModel = undefined;
-    var slots: [4]Slot = undefined;
-    for (&slots, 0..) |*s, i| s.model = if (i == 3) &glm_b else &glm_a;
+    for ([_]*LoadedModel{ &glm_a, &glm_b }) |m| {
+        m.handle = null;
+        m.config = &cfg;
+    }
+    var slots: [4]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &glm_a));
+    for (&slots, 0..) |*s, i| {
+        s.bindCtxForTest();
+        s.model = if (i == 3) &glm_b else &glm_a;
+    }
     try testing.expect(!sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{}));
     try testing.expect(!sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[3]}));
     try testing.expect(sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[1]}));
@@ -426,7 +441,7 @@ test "a drafting GLM slot rides plain rows only in company of its own model" {
 }
 
 test "a resident GLM batches plain rows four at a time, a streamed one stays serial" {
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, @embedFile("../fixtures/glm5_config.json"));
     try testing.expect(configBatchesDecode(&cfg));
     try testing.expectEqual(@as(usize, 4), batchGroupCap(&cfg));
     cfg.expert_streaming = true;
@@ -434,27 +449,14 @@ test "a resident GLM batches plain rows four at a time, a streamed one stays ser
 }
 
 test "every GLM slot owns its native request and hands it to its forward context" {
-    if (comptime @import("../arch/arch_state.zig").SlotRequest != glm5_forward_mod.Request) return error.SkipZigTest;
+    if (comptime !@hasField(arch_state.Ctx, "glm5")) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var sch: Scheduler = undefined;
-    sch.allocator = allocator;
-    sch.io = testing.io;
-    sch.kv_quant = .dense;
-    sch.queue_mu = .init;
-    sch.queue_cond = .init;
-    sch.submit_cond = .init;
-    sch.shutdown = .init(false);
-    sch.queue_cap = 2;
-    sch.in_flight = 0;
-    sch.pending = .empty;
-    sch.decoding = .empty;
-    sch.cleanup_queue = .empty;
-    sch.prefilling = .empty;
+    var sch = scheduler_mod.submitTestScheduler(allocator, 2);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
-    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
@@ -462,37 +464,24 @@ test "every GLM slot owns its native request and hands it to its forward context
     var slots: [2]*Slot = undefined;
     for (&slots) |*slot| slot.* = try sch.submit(.{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
     for (slots) |slot| {
-        const request = &slot.request.?;
+        const request = slot.request.?.as(.glm5).?;
         try testing.expectEqual(request, glm5_state.requestOf(&slot.ctx).?);
         try testing.expectEqual(@as(usize, cfg.num_hidden_layers), request.layers.len);
         try testing.expect(request.dense_prefill and request.prefill_async);
     }
     try testing.expect(glm5_state.requestOf(&slots[0].ctx).? != glm5_state.requestOf(&slots[1].ctx).?);
     for (slots) |slot| sch.complete(slot);
-    while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
+    sch.deinitCleanupQueueForTest();
 }
 
 test "a GLM slot submitted with a kv4 override is refused by the same name admission uses elsewhere" {
     const allocator = testing.allocator;
-    var sch: Scheduler = undefined;
-    sch.allocator = allocator;
-    sch.io = testing.io;
-    sch.kv_quant = .dense;
-    sch.queue_mu = .init;
-    sch.queue_cond = .init;
-    sch.submit_cond = .init;
-    sch.shutdown = .init(false);
-    sch.queue_cap = 2;
-    sch.in_flight = 0;
-    sch.pending = .empty;
-    sch.decoding = .empty;
-    sch.cleanup_queue = .empty;
-    sch.prefilling = .empty;
+    var sch = scheduler_mod.submitTestScheduler(allocator, 2);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
-    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
+    var cfg = try model_parse.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
@@ -502,9 +491,10 @@ test "a GLM slot submitted with a kv4 override is refused by the same name admis
 }
 
 test "culling an errored or cancelled GLM slot releases its native state, a live one keeps it" {
-    if (comptime @import("../arch/arch_state.zig").SlotRequest != glm5_forward_mod.Request) return error.SkipZigTest;
+    if (comptime !@hasField(arch_state.Ctx, "glm5")) return error.SkipZigTest;
     var mm = metrics_mod.Metrics.init();
-    var sch: Scheduler = undefined;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
     sch.io = testing.io;
     sch.allocator = testing.allocator;
     sch.queue_mu = .init;
@@ -519,8 +509,9 @@ test "culling an errored or cancelled GLM slot releases its native state, a live
     model.handle = null;
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     model.config = &cfg;
-    var slots: [3]Slot = undefined;
+    var slots: [3]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
     for (&slots, 0..) |*slot, i| {
+        slot.bindCtxForTest();
         slot.model = &model;
         slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
         slot.ssm_entries = null;
@@ -538,8 +529,8 @@ test "culling an errored or cancelled GLM slot releases its native state, a live
         slot.finished = false;
         slot.error_code = null;
         slot.cancelled = .init(false);
-        slot.request = try glm5_forward_mod.Request.init(testing.allocator, 2);
-        slot.request.?.offset = 4;
+        slot.request = arch_state.SlotRequest.of(.glm5, try glm5_forward_mod.Request.init(testing.allocator, 2));
+        slot.request.?.as(.glm5).?.offset = 4;
         try sch.decoding.append(testing.allocator, slot);
     }
     defer for (&slots) |*slot| slot.request.?.deinit();
@@ -548,13 +539,13 @@ test "culling an errored or cancelled GLM slot releases its native state, a live
     cullDecoding(&sch);
     try testing.expectEqual(@as(usize, 1), sch.decoding.items.len);
     try testing.expectEqual(&slots[2], sch.decoding.items[0]);
-    try testing.expectEqual(@as(usize, 0), slots[0].request.?.offset);
-    try testing.expectEqual(@as(usize, 0), slots[1].request.?.offset);
-    try testing.expectEqual(@as(usize, 4), slots[2].request.?.offset);
+    try testing.expectEqual(@as(usize, 0), slots[0].request.?.as(.glm5).?.offset);
+    try testing.expectEqual(@as(usize, 0), slots[1].request.?.as(.glm5).?.offset);
+    try testing.expectEqual(@as(usize, 4), slots[2].request.?.as(.glm5).?.offset);
 }
 
 test "a GLM cancel landing between the cull passes is committed once before its native reset" {
-    if (comptime @import("../arch/arch_state.zig").SlotRequest != glm5_forward_mod.Request) return error.SkipZigTest;
+    if (comptime !@hasField(arch_state.Ctx, "glm5")) return error.SkipZigTest;
     const Hook = struct {
         var commits: [2]usize = .{ 0, 0 };
         var offset_at_commit: [2]usize = .{ 0, 0 };
@@ -562,11 +553,12 @@ test "a GLM cancel landing between the cull passes is committed once before its 
         fn commit(_: *Scheduler, s: *Slot) void {
             const i: usize = if (s == slots[0]) 0 else 1;
             commits[i] += 1;
-            offset_at_commit[i] = s.request.?.offset;
+            offset_at_commit[i] = s.request.?.as(.glm5).?.offset;
             slots[1].cancelled.store(true, .release);
         }
     };
-    var sch: Scheduler = undefined;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
     sch.io = testing.io;
     sch.allocator = testing.allocator;
     sch.queue_mu = .init;
@@ -580,8 +572,9 @@ test "a GLM cancel landing between the cull passes is committed once before its 
     model.handle = null;
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     model.config = &cfg;
-    var slots: [2]Slot = undefined;
+    var slots: [2]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
     for (&slots, 0..) |*slot, i| {
+        slot.bindCtxForTest();
         slot.model = &model;
         slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
         slot.ssm_entries = null;
@@ -598,8 +591,8 @@ test "a GLM cancel landing between the cull passes is committed once before its 
         slot.finished = false;
         slot.error_code = null;
         slot.cancelled = .init(false);
-        slot.request = try glm5_forward_mod.Request.init(testing.allocator, 2);
-        slot.request.?.offset = 4;
+        slot.request = arch_state.SlotRequest.of(.glm5, try glm5_forward_mod.Request.init(testing.allocator, 2));
+        slot.request.?.as(.glm5).?.offset = 4;
         Hook.slots[i] = slot;
         try sch.decoding.append(testing.allocator, slot);
     }
@@ -610,47 +603,62 @@ test "a GLM cancel landing between the cull passes is committed once before its 
     cullDecodingWith(&sch, Hook.commit);
     // The late cancel stays in `decoding` with its state, and the next cull commits it.
     try testing.expectEqual(@as(usize, 1), sch.decoding.items.len);
-    try testing.expectEqual(@as(usize, 4), slots[1].request.?.offset);
+    try testing.expectEqual(@as(usize, 4), slots[1].request.?.as(.glm5).?.offset);
     cullDecodingWith(&sch, Hook.commit);
     try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
     try testing.expectEqual([2]usize{ 1, 1 }, Hook.commits);
     try testing.expectEqual([2]usize{ 4, 4 }, Hook.offset_at_commit);
-    try testing.expectEqual(@as(usize, 0), slots[1].request.?.offset);
+    try testing.expectEqual(@as(usize, 0), slots[1].request.?.as(.glm5).?.offset);
 }
 
-test "postPrefillTerminal releases native GLM state for a cancelled slot but not a live one" {
-    if (comptime @import("../arch/arch_state.zig").SlotRequest != glm5_forward_mod.Request) return error.SkipZigTest;
+test "postPrefillTerminal commits a cancelled GLM slot before it releases its native state, and leaves a live one" {
+    if (comptime !@hasField(arch_state.Ctx, "glm5")) return error.SkipZigTest;
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     var model: LoadedModel = undefined;
     model.handle = null;
     model.config = &cfg;
-    var cancelled_slot: Slot = undefined;
-    cancelled_slot.model = &model;
-    cancelled_slot.state = .decoding;
+    const Hook = struct {
+        var commits: usize = 0;
+        var offset_at_commit: usize = 0;
+        fn commit(_: *Scheduler, s: *Slot) void {
+            commits += 1;
+            offset_at_commit = s.request.?.as(.glm5).?.offset;
+        }
+    };
+    Hook.commits = 0;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    var slots: [3]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
+    for (&slots) |*slot| {
+        slot.bindCtxForTest();
+        slot.model = &model;
+        slot.state = .decoding;
+        slot.finished = false;
+        slot.error_code = null;
+        slot.prefix_committed = false;
+        slot.state_released = false;
+        slot.cancelled = .init(false);
+        slot.request = null;
+    }
+    const cancelled_slot = &slots[0];
+    const live_slot = &slots[1];
+    const errored_slot = &slots[2];
+    for ([_]*Slot{ cancelled_slot, live_slot }) |slot| {
+        slot.request = arch_state.SlotRequest.of(.glm5, try glm5_forward_mod.Request.init(testing.allocator, 2));
+        slot.request.?.as(.glm5).?.offset = 4;
+    }
+    defer for ([_]*Slot{ cancelled_slot, live_slot }) |slot| slot.request.?.deinit();
     cancelled_slot.cancelled = .init(true);
-    cancelled_slot.request = try glm5_forward_mod.Request.init(testing.allocator, 2);
-    cancelled_slot.request.?.offset = 4;
-    defer cancelled_slot.request.?.deinit();
-
-    var live_slot: Slot = undefined;
-    live_slot.model = &model;
-    live_slot.state = .decoding;
-    live_slot.cancelled = .init(false);
-    live_slot.request = try glm5_forward_mod.Request.init(testing.allocator, 2);
-    live_slot.request.?.offset = 4;
-    defer live_slot.request.?.deinit();
-
-    var errored_slot: Slot = undefined;
-    errored_slot.model = &model;
     errored_slot.state = .errored;
-    errored_slot.cancelled = .init(false);
-    errored_slot.request = null;
 
-    try testing.expect(postPrefillTerminal(&cancelled_slot));
-    try testing.expectEqual(@as(usize, 0), cancelled_slot.request.?.offset);
+    try testing.expect(postPrefillTerminalWith(&sch, cancelled_slot, Hook.commit));
+    try testing.expectEqual(@as(usize, 1), Hook.commits);
+    try testing.expectEqual(@as(usize, 4), Hook.offset_at_commit);
+    try testing.expect(cancelled_slot.prefix_committed);
+    try testing.expectEqual(@as(usize, 0), cancelled_slot.request.?.as(.glm5).?.offset);
 
-    try testing.expect(!postPrefillTerminal(&live_slot));
-    try testing.expectEqual(@as(usize, 4), live_slot.request.?.offset);
+    try testing.expect(!postPrefillTerminalWith(&sch, live_slot, Hook.commit));
+    try testing.expectEqual(@as(usize, 4), live_slot.request.?.as(.glm5).?.offset);
 
-    try testing.expect(postPrefillTerminal(&errored_slot));
+    try testing.expect(postPrefillTerminalWith(&sch, errored_slot, Hook.commit));
+    try testing.expectEqual(@as(usize, 1), Hook.commits);
 }

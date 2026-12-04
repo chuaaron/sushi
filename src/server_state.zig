@@ -1,20 +1,98 @@
 //! The process globals of the server: what `main.zig` and the settings API set at launch and the handlers, bills and the
 //! scheduler read. Written before `serve` accepts a connection unless a field says otherwise.
 const std = @import("std");
-const settings_resolve = @import("settings_resolve.zig");
+const io_util = @import("io_util.zig");
+const setting_source = @import("setting_source.zig");
+const model_settings = @import("model_settings.zig");
 const trunk = @import("trunk.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("vision_queue.zig");
-const disk_placement = @import("disk_placement.zig");
 const kv_disk_writer = @import("kv_disk_writer.zig");
+const prefix_policy = @import("prefix_policy.zig");
+const loop_spec = @import("loop_spec.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
 /// Global flag set by signal handler for graceful shutdown.
 pub var shutdown_requested = std.atomic.Value(bool).init(false);
 
+var shutdown_wake_state = std.atomic.Value(u8).init(0);
+var shutdown_wake_read = std.atomic.Value(std.posix.fd_t).init(-1);
+var shutdown_wake_write = std.atomic.Value(std.posix.fd_t).init(-1);
+
+/// A self-pipe that a shutdown writes so the accept loop and connection waits wake at once instead of at their poll
+/// timeout; the write end is safe to use from the signal handler.
+pub fn ensureShutdownWake() std.posix.fd_t {
+    while (true) {
+        switch (shutdown_wake_state.load(.acquire)) {
+            2 => return shutdown_wake_read.load(.acquire),
+            3 => return -1,
+            1 => std.atomic.spinLoopHint(),
+            else => {
+                if (shutdown_wake_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
+                var fds: [2]std.posix.fd_t = undefined;
+                if (std.c.pipe(&fds) != 0) {
+                    shutdown_wake_state.store(3, .release);
+                    return -1;
+                }
+                const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
+                for (fds) |fd| {
+                    _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
+                    const fl = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+                    if (fl >= 0) _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock);
+                }
+                shutdown_wake_read.store(fds[0], .release);
+                shutdown_wake_write.store(fds[1], .release);
+                shutdown_wake_state.store(2, .release);
+                return fds[0];
+            },
+        }
+    }
+}
+
+pub fn shutdownWakeReadFd() std.posix.fd_t {
+    return shutdown_wake_read.load(.acquire);
+}
+
+pub fn wakeShutdown() void {
+    const wfd = shutdown_wake_write.load(.acquire);
+    if (wfd < 0) return;
+    const b = [_]u8{1};
+    _ = std.posix.system.write(wfd, &b, 1);
+}
+
+pub fn drainShutdownWakeIfNotRequested() void {
+    const rfd = shutdown_wake_read.load(.acquire);
+    if (rfd < 0) return;
+    var buf: [64]u8 = undefined;
+    while (!shutdown_requested.load(.acquire)) {
+        const rc = std.posix.system.read(rfd, &buf, buf.len);
+        if (rc <= 0) break;
+    }
+    if (shutdown_requested.load(.acquire)) wakeShutdown();
+}
+
 pub var completion_id_counter = std.atomic.Value(i64).init(0);
+
+/// The cap in bytes on an HTTP request and a WebSocket message. The settings API changes it while serving; each reads it once.
+pub var max_request_bytes = std.atomic.Value(usize).init(@as(usize, model_settings.default_max_request_mb) << 20);
+
+pub fn setMaxRequestMb(value: ?u32) void {
+    max_request_bytes.store(@as(usize, value orelse model_settings.default_max_request_mb) << 20, .monotonic);
+}
+
+/// `server.continue_after_thought`: a reply whose turn ends inside its thought is continued once after its closed think
+/// block. The settings API changes it while serving; each request reads it once, at its turn's end.
+var continue_after_thought = std.atomic.Value(bool).init(true);
+
+pub fn setContinueAfterThought(on: bool) void {
+    continue_after_thought.store(on, .monotonic);
+}
+
+pub fn continueAfterThought() bool {
+    return continue_after_thought.load(.monotonic);
+}
 
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
 /// (i.e. from another machine over the network) except the `/health` probe and
@@ -65,6 +143,10 @@ pub const ServerConfig = struct {
     /// Starts a client that submits to the scheduler directly, once the model is loaded and the context is
     /// pinned. The server binds no socket; the client ends the run with `requestShutdown`.
     embedded_client: ?*const fn () anyerror!std.Thread = null,
+    /// A test build's server names the side its loads run on (`cooler_side.forTest`); null keeps a test's MLX.
+    test_on_cooler: ?bool = null,
+    /// A test build's cold loads skip the served warm sweep (`cooler_warm.warmServed`); a release build ignores it.
+    test_skip_warm: bool = false,
     /// Maximum context size (0 = unlimited). `--ctx-size N`.
     max_context_size: u32 = 0,
     /// Request timeout in seconds (0 = no timeout). `--timeout N`.
@@ -81,8 +163,7 @@ pub const ServerConfig = struct {
     default_top_p: ?f32 = null,
     default_top_k: ?u32 = null,
     /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode;
-    /// 0 = flag not given). Agent clients send nothing, and an omitted budget is the rest of
-    /// the window, which the admission bill reserves for. Read through `launchMaxTokensDefault`.
+    /// 0 = flag not given, the model's default then the engine's apply). Read through `launchMaxTokensDefault`.
     default_max_tokens: u32 = 0,
     /// `--mtp`: force the native MTP head ON for MoE targets too. The
     /// per-request default is otherwise `sidecar loaded and !isMoe()` (the
@@ -94,6 +175,10 @@ pub const ServerConfig = struct {
 
 /// Explicit launch choice, for the bills a load runs before `global_scheduler` is published.
 pub var configured_mtp: ?bool = null;
+
+/// Launch-level looped-decoder options (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`).
+/// Default-initialized means no launch loop flags were passed (strict default-off unless a model's settings opt in).
+pub var loop_flag: loop_spec.LoopSpec = .{};
 
 /// Live process-wide config. Mutated by `serve()` at startup from its
 /// parameters; never written from a handler after that. Public so main.zig
@@ -121,55 +206,40 @@ pub var global_registry: ?*ModelRegistry = null;
 /// Edit chip then switches them for itself.
 pub var g_web_edit: bool = false;
 
-/// Module-level capacity for plan 03 hot prefix cache. main.zig writes this
-/// from `--prefix-cache-entries N` before calling `serve()`.
-// Default 32: agent clients (Claude Code, the app's agent loop) interleave
-// requests from several conversation roots — main thread, subagents, title
-// generation — and a single-entry cache gets its long system-prompt prefix
-// evicted by every interleaved request, forcing a full re-prefill each
-// turn. The count cap is pure retention metadata; the SSD byte budget
-// (`prefixCacheDiskForLoad`) is what bounds the bytes. 0 disables.
-pub var prefix_cache_capacity: u32 = 32;
-/// RAM retention is opt-in: `--prefix-cache-mem` turns it on, `0` or `off` keeps it off.
-pub var prefix_cache_ram_enabled: bool = false;
+/// `--prefix-cache-disk` as given at launch; null = unflagged (`<model>.prefix_cache_disk_gb`, else
+/// `server.prefix_cache_disk_gb`, else automatic per-model sizing capped at 20 GiB).
+pub var prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null;
 
-/// The RAM tier's byte budget, read only where RAM retention is on (`--prefix-cache-mem`). The cache
-/// evicts LRU entries on commit until `current_kv_bytes + new_bytes <= prefix_cache_mem_bytes`. 0
-/// disables the byte budget (the machine's headroom and the count cap from `--prefix-cache-entries`
-/// still apply).
-pub var prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT;
+/// `--prefix-cache-mem` as given at launch; null = unflagged (`<model>.prefix_cache_mem_gb`, else
+/// `server.prefix_cache_mem_gb`, else off).
+pub var prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null;
+
 pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
-/// `.flag` once `--prefix-cache-mem` is given: the operator's number is used as given, even when it equals the default.
-pub var prefix_cache_mem_source: settings_resolve.Source = .default;
 
-/// `--prefix-cache-mem 0` (or `off`) is "no RAM retention".
-pub fn ramRetentionForMemArg(mem_bytes: u64) bool {
-    return mem_bytes > 0;
+const no_server_cache_file = std.math.maxInt(u32);
+var server_disk_cache_gb = std.atomic.Value(u32).init(no_server_cache_file);
+var server_ram_cache_tenths = std.atomic.Value(u32).init(no_server_cache_file);
+
+/// Saved `server.prefix_cache_disk_gb` (whole GiB; `0` = off, `null` = auto 20 GiB cap).
+/// Initialized at startup from `model-settings.json` and updated live by `POST /v1/settings`.
+pub fn setServerDiskCacheGb(gb: ?u32) void {
+    server_disk_cache_gb.store(gb orelse no_server_cache_file, .monotonic);
 }
 
-test "ramRetentionForMemArg: a zero budget keeps RAM retention off" {
-    try std.testing.expect(!ramRetentionForMemArg(0));
-    try std.testing.expect(ramRetentionForMemArg(1 << 30));
+pub fn serverDiskCacheGb() ?u32 {
+    const v = server_disk_cache_gb.load(.monotonic);
+    return if (v == no_server_cache_file) null else v;
 }
 
-/// The SSD tier's byte ask (`--prefix-cache-disk`, 0 = off). Committed KV prefixes persist as chunked
-/// safetensors under `~/.sushi/kv-cache/<model-fingerprint>` and are restored across restarts instead
-/// of recomputed, LRU-evicted to the budget. Unnamed, the ask is the 20 GB ceiling and the tier is on;
-/// `prefixCacheDiskForLoad` sizes the real budget per model (the Swift app's Settings toggle passes the flag).
-pub var prefix_cache_disk_bytes: u64 = disk_placement.DEFAULT_DISK_CAP;
-/// Who named the ask: `--prefix-cache-disk` (`.flag`) or `server.prefix_cache_disk_gb` (`.model_settings`) make the
-/// number the budget as given; `.default` leaves it to the per-model sizing.
-pub var prefix_cache_disk_source: settings_resolve.Source = .default;
+/// Saved `server.prefix_cache_mem_gb` in tenths of GiB (`0` = off, `null` = default off).
+/// Initialized at startup from `model-settings.json` and updated live by `POST /v1/settings`.
+pub fn setServerRamCacheTenths(tenths: ?u32) void {
+    server_ram_cache_tenths.store(tenths orelse no_server_cache_file, .monotonic);
+}
 
-/// The settings API's write. Publishes the bytes before a named source, so a reader that sees the source sees its number.
-pub fn setDiskAsk(bytes: u64, source: settings_resolve.Source) void {
-    if (source != .default) {
-        @atomicStore(u64, &prefix_cache_disk_bytes, bytes, .monotonic);
-        @atomicStore(settings_resolve.Source, &prefix_cache_disk_source, source, .release);
-    } else {
-        @atomicStore(settings_resolve.Source, &prefix_cache_disk_source, source, .release);
-        @atomicStore(u64, &prefix_cache_disk_bytes, bytes, .monotonic);
-    }
+pub fn serverRamCacheTenths() ?u32 {
+    const v = server_ram_cache_tenths.load(.monotonic);
+    return if (v == no_server_cache_file) null else v;
 }
 
 /// The SSD writer's permit, sized once from host RAM at startup (`kv_disk_writer.permitForRam`); the
@@ -211,14 +281,400 @@ pub var ssm_checkpoint_max: u32 = 16;
 /// (handler refactor + per-connection threads), which the `serve()` startup
 /// guard checks before enabling.
 pub var max_concurrent: u32 = 1;
+/// `--max-concurrent` as given; null = the flag was not passed, so a model's own key, else the saved
+/// `server.max_concurrent`, else 1 decides.
+pub var max_concurrent_flag: ?u32 = null;
 
-/// How far under the enforced wired limit a plan may reach: past the limit Metal returns
-/// zeros before an uncatchable abort, so a real transient's worth of margin stays unplanned.
-pub const WIRED_LIMIT_MARGIN_BYTES: u64 = 1 << 30;
+const no_max_concurrent_file = std.math.maxInt(u32);
+var max_concurrent_file = std.atomic.Value(u32).init(no_max_concurrent_file);
 
-/// `--wired-margin-gib` in bytes: what stays unplanned under a raised wired limit.
-pub var wired_limit_margin_bytes: u64 = WIRED_LIMIT_MARGIN_BYTES;
+/// The saved `server.max_concurrent`, the default of every model without a key of its own; the settings API sets it
+/// while serving, and a load reads it.
+pub fn setMaxConcurrentFile(n: ?u32) void {
+    max_concurrent_file.store(n orelse no_max_concurrent_file, .monotonic);
+}
+
+pub fn maxConcurrentFile() ?u32 {
+    const n = max_concurrent_file.load(.monotonic);
+    return if (n == no_max_concurrent_file) null else n;
+}
+
+/// Extra headroom kept unplanned under the enforced wired limit (default `0 GiB` = auto: leave `GPU_FLOOR_SLACK_BYTES`
+/// + `gpu_floor` unplanned under a declared limit unless `--wired-margin-gib` or `server.wired_margin_gib` overrides).
+pub const WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_wired_margin_gib) << 30;
+pub const STATIC_WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_static_wired_margin_gib) << 30;
+
+/// `--wired-margin-gib` in bytes; null = not given. It outranks the saved `server.wired_margin_gib`.
+pub var wired_margin_flag_bytes: ?u64 = null;
+
+/// The saved `server.wired_margin_gib`, `no_wired_margin_file` = none (0 is a margin). The settings API sets it while
+/// serving.
+const no_wired_margin_file = std.math.maxInt(u32);
+var wired_margin_file_gib = std.atomic.Value(u32).init(no_wired_margin_file);
+
+pub fn setWiredMarginFile(gib: ?u32) void {
+    wired_margin_file_gib.store(gib orelse no_wired_margin_file, .monotonic);
+}
+
+fn wiredMarginBytesWithDefault(default_bytes: u64) u64 {
+    const file = wired_margin_file_gib.load(.monotonic);
+    return setting_source.resolve(u64, wired_margin_flag_bytes, if (file != no_wired_margin_file) @as(u64, file) << 30 else null, default_bytes).value;
+}
+
+/// What stays unplanned under a raised wired limit: flag, else the saved value, else the default. Every reader asks at
+/// the moment it plans, so a save reaches the next request and the next load.
+pub fn wiredMarginBytes() u64 {
+    return wiredMarginBytesWithDefault(WIRED_LIMIT_MARGIN_BYTES);
+}
+
+/// Default wired margin for static-bill loads (`0 GiB` = auto, matching `wiredMarginBytes()`): static loads measure
+/// their weights, slabs, static pool, pipelines, and arena on the ledger and add `BILL_MARGIN_BYTES`, leaving
+/// `GPU_FLOOR_SLACK_BYTES` + `gpu_floor` under the declared limit unless `--wired-margin-gib` or `server.wired_margin_gib` overrides.
+pub fn staticWiredMarginBytes() u64 {
+    return wiredMarginBytesWithDefault(STATIC_WIRED_LIMIT_MARGIN_BYTES);
+}
 
 // Numeric slot diagnostics cross to error mapping only on this connection's thread.
 pub threadlocal var slot_memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null;
 pub threadlocal var slot_media_refusal: ?vision_queue.MediaRefusal = null;
+pub threadlocal var slot_forward_refusal: ?@import("forward_refusal.zig").Text = null;
+
+/// Pure cadence policy for the background gauge sampler: 2 s ticks while work or scrapes are active,
+/// parking at 0 wakeups/s once idle and unscraped.
+pub const GaugeSamplerPolicy = struct {
+    pub const interval_ms: i64 = 2_000;
+    pub const work_cooldown_ms: i64 = 10_000;
+    pub const scrape_window_ms: i64 = 15_000;
+    pub const clock_reset_gap_ms: i64 = 10_000;
+
+    /// Next sleep duration in ms, or null to park indefinitely until work, scrape, or stop wakes the thread.
+    pub fn nextWaitMs(work_active: bool, now_ms: i64, last_work_ms: ?i64, last_scrape_ms: ?i64) ?i64 {
+        if (work_active) return interval_ms;
+        if (last_work_ms) |t| if (now_ms - t < work_cooldown_ms) return interval_ms;
+        if (last_scrape_ms) |t| if (now_ms - t < scrape_window_ms) return interval_ms;
+        return null;
+    }
+
+    /// True when the gap since the previous sample is wide enough that an IOReport delta would average
+    /// stale GPU residency across an idle park.
+    pub fn shouldResetClockBaseline(now_ms: i64, last_sample_ms: ?i64) bool {
+        const prev = last_sample_ms orelse return false;
+        return now_ms - prev > clock_reset_gap_ms;
+    }
+};
+
+/// Lifecycle gate and wake channel for the background gauge sampler thread: starts at most once per `serve()` run
+/// (`--metrics` at boot or `POST /metrics/enable`), parks on a condition variable when idle, refreshes synchronously
+/// on a stale scrape, joins and closes on `stop()`, and re-arms on `reset()` for a subsequent `serve()`.
+pub const GaugeSampler = struct {
+    pub const idle: u8 = 0;
+    pub const spawning: u8 = 1;
+    pub const running: u8 = 2;
+    pub const stopping: u8 = 3;
+    pub const closed: u8 = 4;
+
+    const never_ms: i64 = std.math.minInt(i64);
+
+    state: std.atomic.Value(u8) = .init(idle),
+    thread: std.Thread = undefined,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
+    io: ?std.Io = null,
+    parked: std.atomic.Value(bool) = .init(false),
+    activity_seq: std.atomic.Value(u64) = .init(0),
+    scrape_seq: std.atomic.Value(u64) = .init(0),
+    wake_seq: u64 = 0,
+    sample_seq: u64 = 0,
+    last_scrape_ms: std.atomic.Value(i64) = .init(never_ms),
+    last_sample_ms: std.atomic.Value(i64) = .init(never_ms),
+
+    /// Re-arms the gate for a fresh `serve()` run once any prior run has finished `stop()`.
+    pub fn reset(self: *GaugeSampler) void {
+        const cur = self.state.load(.acquire);
+        std.debug.assert(cur == idle or cur == closed);
+        self.stop_flag.store(false, .monotonic);
+        self.parked.store(false, .monotonic);
+        self.activity_seq.store(0, .monotonic);
+        self.scrape_seq.store(0, .monotonic);
+        self.wake_seq = 0;
+        self.sample_seq = 0;
+        self.last_scrape_ms.store(never_ms, .monotonic);
+        self.last_sample_ms.store(never_ms, .monotonic);
+        self.io = null;
+        self.state.store(idle, .release);
+    }
+
+    /// Spawns `comptime run(ctx, self)` once while in `idle`. A no-op once already
+    /// spawning, running, stopping, or closed.
+    pub fn start(self: *GaugeSampler, io: std.Io, comptime run: anytype, ctx: anytype) !void {
+        if (self.state.cmpxchgStrong(idle, spawning, .acq_rel, .monotonic) != null) return;
+        if (self.stop_flag.load(.acquire)) {
+            self.state.store(closed, .release);
+            return;
+        }
+        self.io = io;
+        self.thread = std.Thread.spawn(.{}, run, .{ ctx, self }) catch |err| {
+            self.io = null;
+            self.state.store(if (self.stop_flag.load(.acquire)) closed else idle, .release);
+            return err;
+        };
+        self.state.store(running, .release);
+    }
+
+    /// Signals any running thread to exit, wakes it immediately, joins it once, and closes the gate so
+    /// late `POST /metrics/enable` calls during shutdown cannot spawn a thread against a freed scheduler.
+    pub fn stop(self: *GaugeSampler) void {
+        self.stop_flag.store(true, .release);
+        while (true) switch (self.state.load(.acquire)) {
+            idle => if (self.state.cmpxchgStrong(idle, closed, .acq_rel, .monotonic) == null) return,
+            spawning, stopping => std.atomic.spinLoopHint(),
+            running => if (self.state.cmpxchgStrong(running, stopping, .acq_rel, .monotonic) == null) {
+                if (self.io) |io| {
+                    self.mu.lockUncancelable(io);
+                    self.cond.broadcast(io);
+                    self.done_cond.broadcast(io);
+                    self.mu.unlock(io);
+                }
+                self.thread.join();
+                self.state.store(closed, .release);
+                return;
+            },
+            else => return,
+        };
+    }
+
+    pub fn activitySeq(self: *const GaugeSampler) u64 {
+        return self.activity_seq.load(.seq_cst);
+    }
+
+    pub fn scrapeSeq(self: *const GaugeSampler) u64 {
+        return self.scrape_seq.load(.seq_cst);
+    }
+
+    /// Inference-thread wake edge: lock-free when the sampler is already awake or metrics are off.
+    pub fn noteActivity(self: *GaugeSampler) void {
+        _ = self.activity_seq.fetchAdd(1, .seq_cst);
+        if (self.parked.load(.seq_cst)) self.signalWake();
+    }
+
+    fn signalWake(self: *GaugeSampler) void {
+        if (self.state.load(.acquire) != running) return;
+        const io = self.io orelse return;
+        self.mu.lockUncancelable(io);
+        self.wake_seq +%= 1;
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+
+    pub fn noteScrape(self: *GaugeSampler, io: std.Io) void {
+        self.last_scrape_ms.store(io_util.nowMsMonotonic(io), .seq_cst);
+        _ = self.scrape_seq.fetchAdd(1, .seq_cst);
+        if (self.parked.load(.seq_cst)) self.signalWake();
+    }
+
+    pub fn lastScrapeMs(self: *const GaugeSampler) ?i64 {
+        const t = self.last_scrape_ms.load(.acquire);
+        return if (t == never_ms) null else t;
+    }
+
+    /// Records a `/metrics*` scrape and, when the sampler is parked or its latest sample is stale,
+    /// wakes it and waits briefly for one fresh sample so the caller never observes stale idle gauges.
+    pub fn noteScrapeAndRefresh(self: *GaugeSampler, io: std.Io, stale_ms: i64) void {
+        const now_ms = io_util.nowMsMonotonic(io);
+        self.last_scrape_ms.store(now_ms, .seq_cst);
+        _ = self.scrape_seq.fetchAdd(1, .seq_cst);
+        if (self.state.load(.acquire) != running) return;
+        const last = self.last_sample_ms.load(.acquire);
+        if (!self.parked.load(.seq_cst) and last != never_ms and now_ms - last < stale_ms) return;
+        const sampler_io = self.io orelse return;
+        self.mu.lockUncancelable(sampler_io);
+        defer self.mu.unlock(sampler_io);
+        if (self.stop_flag.load(.acquire)) return;
+        const before = self.sample_seq;
+        self.wake_seq +%= 1;
+        self.cond.signal(sampler_io);
+        const deadline = io_util.nowMsMonotonic(sampler_io) + 100;
+        while (self.sample_seq == before and !self.stop_flag.load(.acquire)) {
+            const left = deadline - io_util.nowMsMonotonic(sampler_io);
+            if (left <= 0) break;
+            self.done_cond.waitTimeout(sampler_io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        }
+    }
+
+    /// Called by the sampler thread right after `sampleGauges` finishes.
+    pub fn noteSampled(self: *GaugeSampler, now_ms: i64) void {
+        self.last_sample_ms.store(now_ms, .release);
+        const io = self.io orelse return;
+        self.mu.lockUncancelable(io);
+        self.sample_seq +%= 1;
+        self.done_cond.broadcast(io);
+        self.mu.unlock(io);
+    }
+
+    /// Waits for `timeout_ms` (or indefinitely when null) until stopped, woken by work/scrape, or elapsed.
+    /// Returns false once stopped.
+    pub fn waitNext(self: *GaugeSampler, timeout_ms: ?i64, seen_activity: *u64, seen_wake: *u64, seen_scrape: *u64) bool {
+        const io = self.io orelse return false;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.stop_flag.load(.acquire)) return false;
+        if (self.wake_seq != seen_wake.*) {
+            seen_wake.* = self.wake_seq;
+            seen_activity.* = self.activity_seq.load(.seq_cst);
+            seen_scrape.* = self.scrape_seq.load(.seq_cst);
+            return true;
+        }
+        const act_before = self.activity_seq.load(.seq_cst);
+        if (act_before != seen_activity.*) {
+            seen_activity.* = act_before;
+            seen_scrape.* = self.scrape_seq.load(.seq_cst);
+            return true;
+        }
+        if (timeout_ms) |ms| {
+            if (ms > 0) {
+                self.cond.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+            }
+        } else {
+            self.parked.store(true, .seq_cst);
+            if (!self.stop_flag.load(.acquire) and self.wake_seq == seen_wake.* and self.activity_seq.load(.seq_cst) == seen_activity.* and self.scrape_seq.load(.seq_cst) == seen_scrape.*) {
+                self.cond.waitUncancelable(io, &self.mu);
+            }
+            self.parked.store(false, .release);
+        }
+        seen_wake.* = self.wake_seq;
+        seen_activity.* = self.activity_seq.load(.seq_cst);
+        seen_scrape.* = self.scrape_seq.load(.seq_cst);
+        return !self.stop_flag.load(.acquire);
+    }
+};
+
+/// Process-wide gauge sampler gate: started by `server.zig`, poked by `scheduler.zig` on work wake.
+pub var gauge_sampler: GaugeSampler = .{};
+
+test "gauge sampler policy: samples at 2 s while active, cooled down, or scraped, and parks once idle" {
+    const t = std.testing;
+    const P = GaugeSamplerPolicy;
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(true, 100_000, null, null));
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(false, 100_000, 95_000, null));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, 90_000, null));
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(false, 100_000, 80_000, 90_000));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, 80_000, 85_000));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, null, null));
+
+    try t.expect(!P.shouldResetClockBaseline(100_000, null));
+    try t.expect(!P.shouldResetClockBaseline(100_000, 90_000));
+    try t.expect(P.shouldResetClockBaseline(100_001, 90_000));
+}
+
+test "gauge sampler: stop closes the gate, reset re-arms, and parked sampler wakes on activity, scrape, and stop" {
+    const t = std.testing;
+    const Probe = struct {
+        starts: std.atomic.Value(u32) = .init(0),
+        samples: std.atomic.Value(u32) = .init(0),
+        stayed_running: std.atomic.Value(u32) = .init(0),
+        exits: std.atomic.Value(u32) = .init(0),
+
+        fn loop(self: *@This(), gate: *GaugeSampler) void {
+            if (!gate.stop_flag.load(.acquire)) _ = self.stayed_running.fetchAdd(1, .acq_rel);
+            _ = self.starts.fetchAdd(1, .acq_rel);
+            var seen_act = gate.activitySeq();
+            var seen_scrape = gate.scrapeSeq();
+            var seen_wake: u64 = 0;
+            _ = self.samples.fetchAdd(1, .acq_rel);
+            gate.noteSampled(io_util.nowMsMonotonic(t.io));
+            while (gate.waitNext(null, &seen_act, &seen_wake, &seen_scrape)) {
+                _ = self.samples.fetchAdd(1, .acq_rel);
+                gate.noteSampled(io_util.nowMsMonotonic(t.io));
+            }
+            _ = self.exits.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var gate: GaugeSampler = .{};
+    var probe: Probe = .{};
+
+    // Run 1: idle -> stop (e.g. a serve() without --metrics) closes the gate.
+    gate.stop();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expect(gate.stop_flag.load(.acquire));
+    // Starting while closed is a no-op.
+    try gate.start(t.io, Probe.loop, &probe);
+    try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
+
+    // Racing stop_flag before spawn transitions idle -> spawning -> closed without spawning.
+    gate.reset();
+    gate.stop_flag.store(true, .release);
+    try gate.start(t.io, Probe.loop, &probe);
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
+
+    // Run 2: reset re-arms both state and stop_flag; parked thread wakes on activity, scrape refresh, and stop.
+    gate.reset();
+    try t.expectEqual(GaugeSampler.idle, gate.state.load(.acquire));
+    try t.expect(!gate.stop_flag.load(.acquire));
+    try gate.start(t.io, Probe.loop, &probe);
+    defer gate.stop();
+    try t.expectEqual(GaugeSampler.running, gate.state.load(.acquire));
+    // Second start while running is idempotent.
+    try gate.start(t.io, Probe.loop, &probe);
+    var wait1: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 2" };
+    while (!gate.parked.load(.acquire)) try wait1.tick();
+    try t.expectEqual(@as(u32, 1), probe.samples.load(.acquire));
+
+    // Activity wakes the parked sampler.
+    gate.noteActivity();
+    var wait_act: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler activity wake" };
+    while (probe.samples.load(.acquire) < 2 or !gate.parked.load(.acquire)) try wait_act.tick();
+
+    // Stale scrape wakes the parked sampler and waits for the fresh sample before returning.
+    gate.noteScrapeAndRefresh(t.io, 0);
+    try t.expectEqual(@as(u32, 3), probe.samples.load(.acquire));
+
+    // noteScrape also wakes a parked sampler.
+    var wait_park: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler re-park" };
+    while (!gate.parked.load(.acquire)) try wait_park.tick();
+    gate.noteScrape(t.io);
+    var wait_scrape: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler noteScrape wake" };
+    while (probe.samples.load(.acquire) < 4 or !gate.parked.load(.acquire)) try wait_scrape.tick();
+
+    // A scrape recorded between `lastScrapeMs` and `waitNext(null)` returns without parking forever.
+    var race_gate: GaugeSampler = .{};
+    race_gate.io = t.io;
+    var r_act = race_gate.activitySeq();
+    var r_wake: u64 = 0;
+    var r_scrape = race_gate.scrapeSeq();
+    race_gate.noteScrape(t.io);
+    try t.expect(race_gate.waitNext(null, &r_act, &r_wake, &r_scrape));
+    try t.expect(!race_gate.parked.load(.acquire));
+
+    gate.stop();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.starts.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.stayed_running.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.exits.load(.acquire));
+
+    // Run 3: a second running -> concurrent stop -> reset -> start cycle also sees stop_flag == false
+    // and joins the thread exactly once across racing stop() callers.
+    gate.reset();
+    try gate.start(t.io, Probe.loop, &probe);
+    var wait2: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 3" };
+    while (probe.starts.load(.acquire) < 2) try wait2.tick();
+    const Stopper = struct {
+        fn run(g: *GaugeSampler, go: *const std.atomic.Value(bool)) void {
+            while (!go.load(.acquire)) std.atomic.spinLoopHint();
+            g.stop();
+        }
+    };
+    var go = std.atomic.Value(bool).init(false);
+    const s1 = try std.Thread.spawn(.{}, Stopper.run, .{ &gate, &go });
+    const s2 = try std.Thread.spawn(.{}, Stopper.run, .{ &gate, &go });
+    go.store(true, .release);
+    s1.join();
+    s2.join();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.starts.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.stayed_running.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.exits.load(.acquire));
+}

@@ -26,7 +26,7 @@ const State = struct {
     view: id = null,
     x: id = null,
     port: u16 = 0,
-    label: [112:0]u8 = @splat(0),
+    label: id = null,
     checked: bool = false,
     removable: bool = false,
     hover: bool = false,
@@ -51,6 +51,12 @@ pub fn portOf(view: id) ?u16 {
 
 /// Forgets every row: call before the rows' menu items are removed.
 pub fn reset() void {
+    for (rows[0..row_n]) |*r| {
+        if (r.label != null) {
+            objc.release(r.label);
+            r.label = null;
+        }
+    }
     row_n = 0;
 }
 
@@ -77,9 +83,13 @@ fn attrsOf(size: f64, c: id) id {
 
 const tag = "Default";
 const tag_size: f64 = 11;
+var cached_tag_w: f64 = 0;
 
 fn tagWidth() f64 {
-    return msg(objc.NSSize, objc.nsString(tag), "sizeWithAttributes:", .{attrsOf(tag_size, objc.color("labelColor"))}).width;
+    if (cached_tag_w == 0) {
+        cached_tag_w = msg(objc.NSSize, objc.nsString(tag), "sizeWithAttributes:", .{attrsOf(tag_size, objc.color("labelColor"))}).width;
+    }
+    return cached_tag_w;
 }
 
 /// What the right end of a row holds: the remove button, or the default port's tag.
@@ -89,11 +99,7 @@ fn trailing(removable: bool) f64 {
 
 /// The widest a row needs for its label, so a long model name is not cut when there is room.
 pub fn widthFor(label: []const u8, removable: bool) f64 {
-    var z: [112:0]u8 = undefined;
-    const n = @min(label.len, z.len - 1);
-    @memcpy(z[0..n], label[0..n]);
-    z[n] = 0;
-    const w = msg(objc.NSSize, objc.nsString(&z), "sizeWithAttributes:", .{textAttrs(objc.color("labelColor"))}).width;
+    const w = msg(objc.NSSize, objc.nsText(label), "sizeWithAttributes:", .{textAttrs(objc.color("labelColor"))}).width;
     return std.math.clamp(w + 30 + 8 + trailing(removable), min_width, max_width);
 }
 
@@ -111,9 +117,9 @@ fn drawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     }
     const ink = objc.color(if (r.hover) "selectedMenuItemTextColor" else "labelColor");
     if (r.checked) {
-        if (objc.symbolImage("checkmark", ink)) |img| msg(void, img, "drawInRect:", .{NSRect{ .x = 12, .y = (bounds.h - 11) / 2, .w = 11, .h = 11 }});
+        if (objc.symbolImage(objc.nsString("checkmark"), ink)) |img| msg(void, img, "drawInRect:", .{NSRect{ .x = 12, .y = (bounds.h - 11) / 2, .w = 11, .h = 11 }});
     }
-    const text = objc.nsString(&r.label);
+    const text = r.label;
     const attrs = textAttrs(ink);
     const th = msg(objc.NSSize, text, "sizeWithAttributes:", .{attrs}).height;
     const room = bounds.w - 30 - 8 - trailing(r.removable);
@@ -132,7 +138,7 @@ fn xDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const ink = objc.color("selectedMenuItemTextColor");
     msg(void, objc.withAlpha(ink, if (r.x_hover) 0.42 else 0.22), "setFill", .{});
     msg(void, msg(id, objc.class("NSBezierPath"), "bezierPathWithOvalInRect:", .{bounds}), "fill", .{});
-    if (objc.symbolImage("xmark", ink)) |img| msg(void, img, "drawInRect:", .{NSRect{ .x = 4.5, .y = 4.5, .w = 7, .h = 7 }});
+    if (objc.symbolImage(objc.nsString("xmark"), ink)) |img| msg(void, img, "drawInRect:", .{NSRect{ .x = 4.5, .y = 4.5, .w = 7, .h = 7 }});
 }
 
 fn showX(r: *State) void {
@@ -170,7 +176,7 @@ fn ignoreMove(_: id, _: bool) void {}
 fn fire(self: id, selector: [*:0]const u8) void {
     msg(void, menu, "cancelTracking", .{});
     // After the menu has closed: the action rebuilds the menu these views belong to.
-    msg(void, target, "performSelector:withObject:afterDelay:", .{ objc.sel(selector), self, @as(f64, 0) });
+    msg(void, target, "performSelector:withObject:afterDelay:", .{ objc.selDyn(selector), self, @as(f64, 0) });
 }
 
 fn mouseDown(self: id, _: objc.SEL, _: id) callconv(.c) void {
@@ -223,10 +229,9 @@ pub fn create(app_target: id, top_menu: id, row: Row, w: f64) id {
     if (row_n == rows.len) return null;
     const r = &rows[row_n];
     row_n += 1;
-    r.* = .{ .port = row.port, .checked = row.checked, .removable = row.removable };
-    const n = @min(row.label.len, r.label.len);
-    @memcpy(r.label[0..n], row.label[0..n]);
-    r.label[n] = 0;
+    var label = r.label;
+    _ = objc.keepText(&label, row.label);
+    r.* = .{ .port = row.port, .label = label, .checked = row.checked, .removable = row.removable };
     r.view = msg(id, msg(id, row_class, "alloc", .{}), "initWithFrame:", .{NSRect{ .x = 0, .y = 0, .w = w, .h = height }});
     trackingArea(r.view);
     r.x = msg(id, msg(id, x_class, "alloc", .{}), "initWithFrame:", .{NSRect{ .x = w - 12 - x_size, .y = (height - x_size) / 2, .w = x_size, .h = x_size }});
@@ -248,22 +253,16 @@ pub fn renderPng(list: []const Row, path: [*:0]const u8, dark: bool, hover: ?usi
     for (list) |r| w = @max(w, widthFor(r.label, r.removable));
     const total = height * @as(f64, @floatFromInt(list.len));
     const stack = msg(id, msg(id, objc.class("NSView"), "alloc", .{}), "initWithFrame:", .{NSRect{ .x = 0, .y = 0, .w = w, .h = total }});
+    defer objc.release(stack);
     for (list, 0..) |r, i| {
         const v = create(null, null, r, w) orelse continue;
         msg(void, v, "setFrameOrigin:", .{objc.NSPoint{ .x = 0, .y = total - height * @as(f64, @floatFromInt(i + 1)) }});
         msg(void, stack, "addSubview:", .{v});
+        objc.release(v);
         const st = &rows[row_n - 1];
         st.hover = hover == i;
         st.x_hover = st.hover and x_hover;
         showX(st);
     }
-    const name = if (dark) "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua";
-    msg(void, stack, "setAppearance:", .{msg(id, objc.class("NSAppearance"), "appearanceNamed:", .{objc.nsString(name)})});
-    const bounds = NSRect{ .x = 0, .y = 0, .w = w, .h = total };
-    const rep = msg(id, stack, "bitmapImageRepForCachingDisplayInRect:", .{bounds});
-    if (rep == null) return false;
-    msg(void, stack, "cacheDisplayInRect:toBitmapImageRep:", .{ bounds, rep });
-    const data = msg(id, rep, "representationUsingType:properties:", .{ @as(isize, 4), @as(id, null) });
-    if (data == null) return false;
-    return msg(bool, data, "writeToFile:atomically:", .{ objc.nsString(path), true });
+    return objc.renderViewPng(stack, .{ .x = 0, .y = 0, .w = w, .h = total }, path, dark);
 }

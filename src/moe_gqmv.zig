@@ -2,7 +2,9 @@ const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const trunk = @import("trunk.zig");
 const arch_kernels = @import("arch/kernels.zig");
 const std = @import("std");
+const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
+const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const mlx = @import("mlx.zig");
 const test_support = @import("test_support.zig");
 const attn256MaxDiff = test_support.attn256MaxDiff;
@@ -42,7 +44,7 @@ fn gatherQmvSource(comptime x_per_expert: bool) [:0]const u8 {
         \\
         \\int K = int(K_size);
         \\int N = int(N_size);
-        \\constexpr int VPW = (BITS == 3) ? 8 : 32 / BITS;  // values per pack: a word, or 3 bytes at 3-bit
+        \\const int VPW = (BITS == 3) ? 8 : 32 / BITS;  // values per pack: a word, or 3 bytes at 3-bit
         \\int K_by_p = K / VPW;                    // packs per row
         \\int K_by_w = K * BITS / 32;              // words per row
         \\int K_by_gs = K / GS;                    // quant groups per row
@@ -57,7 +59,7 @@ fn gatherQmvSource(comptime x_per_expert: bool) [:0]const u8 {
         \\// serial dependency; VPW is 16/8/4 for bits 2/4/8, always a multiple of 4.
         \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         \\for (int pack = int(lane); pack < K_by_p; pack += 32) {{
-        \\  uint32_t packed = sushi_qpack<BITS>(w_q, wbase, pack);
+        \\  uint32_t packed = sushi_qpack(w_q, wbase, pack, BITS);
         \\  int k_base = pack * VPW;
         \\  int gi = k_base / GS;                  // GS >= VPW, so one group per word
         \\{s}
@@ -75,7 +77,9 @@ fn gatherQmvSource(comptime x_per_expert: bool) [:0]const u8 {
 const GQMV_BODY_AFFINE =
     \\  float sj = float(scales[gbase + (size_t)gi]);
     \\  float bj = float(biases[gbase + (size_t)gi]);
-    \\  for (int ki = 0; ki < VPW; ki += 4) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int ki = 0; ki < 16; ki += 4) {
+    \\    if (ki >= VPW) break;
     \\    size_t xi = xoff + (size_t)(k_base + ki);
     \\    uint32_t q = packed >> (ki * BITS);
     \\    a0 += float(x[xi + 0]) * (float((q >> (0 * BITS)) & mask) * sj + bj);
@@ -88,10 +92,9 @@ const GQMV_BODY_AFFINE =
 // One packed unit of quantized values as a uint32: a word for 2/4/8-bit; at
 // 3-bit, mx.quantize packs 8 values into 3 bytes (value i at bit 3i), so the
 // unit is a byte triple and the body's `>> (i * BITS)` walk is unchanged.
-const GQMV_AFFINE_HEADER =
-    \\template <int B>
-    \\inline uint32_t sushi_qpack(const device uint32_t* w, size_t wbase_words, int pack) {
-    \\  if (B == 3) {
+pub const GQMV_AFFINE_HEADER =
+    \\inline uint32_t sushi_qpack(const device uint32_t* w, size_t wbase_words, int pack, int bits) {
+    \\  if (bits == 3) {
     \\    const device uchar* wb = (const device uchar*)w + wbase_words * 4 + (size_t)pack * 3;
     \\    return uint32_t(wb[0]) | (uint32_t(wb[1]) << 8) | (uint32_t(wb[2]) << 16);
     \\  }
@@ -122,7 +125,7 @@ fn gatherQmvGateUpSource() [:0]const u8 {
         \\
         \\int K = int(K_size);
         \\int N = int(N_size);
-        \\constexpr int VPW = (BITS == 3) ? 8 : 32 / BITS;
+        \\const int VPW = (BITS == 3) ? 8 : 32 / BITS;
         \\int K_by_p = K / VPW;
         \\int K_by_w = K * BITS / 32;
         \\int K_by_gs = K / GS;
@@ -136,13 +139,13 @@ fn gatherQmvGateUpSource() [:0]const u8 {
         \\// Every lane's packed words are issued up front (KP = K_by_p is a
         \\// template constant): −0.7% per forward in idle same-boot pairs vs
         \\// the runtime-count loop. Same per-lane accumulation order.
-        \\constexpr int IT = (KP + 31) / 32;
-        \\uint32_t pg[IT];
-        \\uint32_t pu[IT];
+        \\const int IT = (KP + 31) / 32;
+        \\uint32_t pg[64];
+        \\uint32_t pu[64];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(lane) + 32 * i;
-        \\  pg[i] = (pack < KP) ? sushi_qpack<BITS>(wg_q, wbase, pack) : 0u;
-        \\  pu[i] = (pack < KP) ? sushi_qpack<BITS>(wu_q, wbase, pack) : 0u;
+        \\  pg[i] = (pack < KP) ? sushi_qpack(wg_q, wbase, pack, BITS) : 0u;
+        \\  pu[i] = (pack < KP) ? sushi_qpack(wu_q, wbase, pack, BITS) : 0u;
         \\}}
         \\// Two independent 4-way accumulator sets: the gate chain and the up
         \\// chain never wait on each other.
@@ -177,7 +180,9 @@ const GQMV_GATEUP_BODY_AFFINE =
     \\  float bjg = float(g_biases[gbase + (size_t)gi]);
     \\  float sju = float(u_scales[gbase + (size_t)gi]);
     \\  float bju = float(u_biases[gbase + (size_t)gi]);
-    \\  for (int ki = 0; ki < VPW; ki += 4) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int ki = 0; ki < 16; ki += 4) {
+    \\    if (ki >= VPW) break;
     \\    size_t xi = xrow + (size_t)(k_base + ki);
     \\    uint32_t qg = packed_g >> (ki * BITS);
     \\    uint32_t qu = packed_u >> (ki * BITS);
@@ -196,7 +201,7 @@ const GQMV_GATEUP_BODY_AFFINE =
     \\  }
 ;
 
-const GQMV_GATEUP_SOURCE = gatherQmvGateUpSource();
+pub const GQMV_GATEUP_SOURCE = gatherQmvGateUpSource();
 var gqmv_gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvGateUpKernel() !mlx.mlx_fast_metal_kernel {
@@ -248,8 +253,7 @@ fn affineQmvPackUnits(K: c_int, bits: u32) c_int {
 }
 
 const GateUpCfgKey = struct { topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
-var gateup_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var gateup_cfg_key: GateUpCfgKey = std.mem.zeroes(GateUpCfgKey);
+var gateup_cfgs = QsaCfgCache(GateUpCfgKey, 1){};
 var gqmv_gateup_engaged: bool = false;
 pub var gqmv_gateup_override: ?bool = null;
 
@@ -294,9 +298,12 @@ pub fn gatherQmvGateUp(
     const N: c_int = wsh[1];
     const K: c_int = @intCast(@divExact(@as(u32, @intCast(wsh[2])) * 32, bits));
     if (@rem(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    const kp = affineQmvPackUnits(K, bits);
+    if (kp < 1 or kp > 64 * 32) return null;
     const ish = mlx.getShape(inds);
     if (ish.len != 1) return null;
     const topk: c_int = ish[0];
+    if (topk <= 0) return null;
     const xsh = mlx.getShape(x);
     var xelems: i64 = 1;
     for (xsh) |d| xelems *= d;
@@ -305,9 +312,10 @@ pub fn gatherQmvGateUp(
     if (@rem(N, sgs_per_tg) != 0) return null;
 
     const key = GateUpCfgKey{ .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd };
-    if (gateup_cfg == null or !std.meta.eql(gateup_cfg_key, key)) {
-        if (gateup_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const gateup_cfg = blk: {
+        if (gateup_cfgs.get(key)) |hit| break :blk hit[0];
         const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const y_shape = [_]c_int{ topk, N };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, N, topk));
@@ -315,14 +323,14 @@ pub fn gatherQmvGateUp(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KP", affineQmvPackUnits(K, bits)));
-        gateup_cfg = config;
-        gateup_cfg_key = key;
-    }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KP", kp));
+        gateup_cfgs.put(key, .{config});
+        break :blk config;
+    };
 
     const sigtab = try swigluSigTable(s, xd, std.heap.c_allocator);
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
     const inputs_arr = [_]mlx.mlx_array{ x, gw, gs_arr, gb, uw, us_arr, ub, inds, sigtab, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -330,7 +338,7 @@ pub fn gatherQmvGateUp(
     const kernel = try getGatherQmvGateUpKernel();
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, gateup_cfg.?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, gateup_cfg, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
@@ -352,7 +360,7 @@ fn gatherQmvGateUpRowsSource() [:0]const u8 {
         \\
         \\int K = int(K_size);
         \\int N = int(N_size);
-        \\constexpr int VPW = (BITS == 3) ? 8 : 32 / BITS;
+        \\const int VPW = (BITS == 3) ? 8 : 32 / BITS;
         \\int K_by_p = K / VPW;
         \\int K_by_w = K * BITS / 32;
         \\int K_by_gs = K / GS;
@@ -363,13 +371,13 @@ fn gatherQmvGateUpRowsSource() [:0]const u8 {
         \\size_t gbase = (size_t)eid * (size_t)N * (size_t)K_by_gs + (size_t)n * (size_t)K_by_gs;
         \\size_t xrow = (size_t)row * (size_t)K;
         \\
-        \\constexpr int IT = (KP + 31) / 32;
-        \\uint32_t pg[IT];
-        \\uint32_t pu[IT];
+        \\const int IT = (KP + 31) / 32;
+        \\uint32_t pg[64];
+        \\uint32_t pu[64];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(lane) + 32 * i;
-        \\  pg[i] = (pack < KP) ? sushi_qpack<BITS>(wg_q, wbase, pack) : 0u;
-        \\  pu[i] = (pack < KP) ? sushi_qpack<BITS>(wu_q, wbase, pack) : 0u;
+        \\  pg[i] = (pack < KP) ? sushi_qpack(wg_q, wbase, pack, BITS) : 0u;
+        \\  pu[i] = (pack < KP) ? sushi_qpack(wu_q, wbase, pack, BITS) : 0u;
         \\}}
         \\float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
         \\float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
@@ -395,7 +403,7 @@ fn gatherQmvGateUpRowsSource() [:0]const u8 {
     });
 }
 
-const GQMV_GATEUP_ROWS_SOURCE = gatherQmvGateUpRowsSource();
+pub const GQMV_GATEUP_ROWS_SOURCE = gatherQmvGateUpRowsSource();
 var gqmv_gateup_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvGateUpRowsKernel() !mlx.mlx_fast_metal_kernel {
@@ -421,8 +429,7 @@ fn getGatherQmvGateUpRowsKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 const GateUpRowsCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
-var gateup_rows_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var gateup_rows_cfg_key: GateUpRowsCfgKey = std.mem.zeroes(GateUpRowsCfgKey);
+var gateup_rows_cfgs = QsaCfgCache(GateUpRowsCfgKey, 1){};
 var gqmv_gateup_rows_engaged: bool = false;
 pub var moe_rows_fused_override: ?bool = null;
 pub var moe_rows_fused_layers: u32 = 0;
@@ -479,6 +486,8 @@ pub fn gatherQmvGateUpRows(
     const N: c_int = wsh[1];
     const K: c_int = @intCast(@divExact(@as(u32, @intCast(wsh[2])) * 32, bits));
     if (@rem(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    const kp = affineQmvPackUnits(K, bits);
+    if (kp < 1 or kp > 64 * 32) return null;
     const ish = mlx.getShape(inds);
     if (ish.len != 2) return null;
     const nrows: c_int = ish[0];
@@ -490,9 +499,10 @@ pub fn gatherQmvGateUpRows(
     if (@rem(N, sgs_per_tg) != 0) return null;
 
     const key = GateUpRowsCfgKey{ .nrows = nrows, .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd };
-    if (gateup_rows_cfg == null or !std.meta.eql(gateup_rows_cfg_key, key)) {
-        if (gateup_rows_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const gateup_rows_cfg = blk: {
+        if (gateup_rows_cfgs.get(key)) |hit| break :blk hit[0];
         const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const y_shape = [_]c_int{ nrows, topk, N };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 3, xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, N, nrows * topk));
@@ -500,15 +510,15 @@ pub fn gatherQmvGateUpRows(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KP", affineQmvPackUnits(K, bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KP", kp));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TOPK", topk));
-        gateup_rows_cfg = config;
-        gateup_rows_cfg_key = key;
-    }
+        gateup_rows_cfgs.put(key, .{config});
+        break :blk config;
+    };
 
     const sigtab = try swigluSigTable(s, xd, std.heap.c_allocator);
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
     const inputs_arr = [_]mlx.mlx_array{ x, gw, gs_arr, gb, uw, us_arr, ub, inds, sigtab, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -516,7 +526,7 @@ pub fn gatherQmvGateUpRows(
     const kernel = try getGatherQmvGateUpRowsKernel();
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, gateup_rows_cfg.?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, gateup_rows_cfg, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
@@ -528,7 +538,7 @@ pub fn gatherQmvGateUpRows(
     return y;
 }
 
-const GQMV_SOURCES = [2][:0]const u8{ gatherQmvSource(false), gatherQmvSource(true) };
+pub const GQMV_SOURCES = [2][:0]const u8{ gatherQmvSource(false), gatherQmvSource(true) };
 const GQMV_NAMES = [2][*:0]const u8{ "sushi_moe_gather_qmv", "sushi_moe_gather_qmv_px" };
 var gqmv_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
@@ -565,11 +575,7 @@ const GqmvCfgKey = struct {
     dtype: mlx.mlx_dtype,
     x_per_expert: bool,
 };
-const GqmvCfgSlot = struct {
-    cfg: ?mlx.mlx_fast_metal_kernel_config = null,
-    key: GqmvCfgKey = std.mem.zeroes(GqmvCfgKey),
-};
-var gqmv_cfg_cache: [2]GqmvCfgSlot = .{ .{}, .{} };
+var gqmv_cfgs = QsaCfgCache(GqmvCfgKey, 1){};
 
 pub var gqmv_engaged: bool = false;
 pub var decode_ladder_engaged: bool = false;
@@ -627,10 +633,10 @@ pub fn gatherQmv(
     // +0.4 ms of CPU graph build per token on a 40-layer MoE, which is roughly 60%
     // of the margin this path was being charged against stock `gather_qmm`.
     const key = GqmvCfgKey{ .topk = topk, .n = N, .bits = bits, .gs = group_size, .dtype = xd, .x_per_expert = x_per_expert };
-    const slot = &gqmv_cfg_cache[@intFromBool(x_per_expert)];
-    if (slot.cfg == null or !std.meta.eql(slot.key, key)) {
-        if (slot.cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const config = blk: {
+        if (gqmv_cfgs.get(key)) |hit| break :blk hit[0];
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         const y_shape = [_]c_int{ topk, N };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, N, topk));
@@ -638,12 +644,12 @@ pub fn gatherQmv(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(group_size)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
-        slot.* = .{ .cfg = cfg, .key = key };
-    }
-    const config = slot.cfg.?;
+        gqmv_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
     const inputs_arr = [_]mlx.mlx_array{ x, w, sc, bi, inds, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -689,25 +695,25 @@ fn gatherQmvDownReduceSource() [:0]const u8 {
         \\
         \\int K = int(K_size);
         \\int N = int(N_size);
-        \\constexpr int VPW = (BITS == 3) ? 8 : 32 / BITS;
+        \\const int VPW = (BITS == 3) ? 8 : 32 / BITS;
         \\int K_by_w = K * BITS / 32;
         \\int K_by_gs = K / GS;
         \\uint mask = (1u << BITS) - 1u;
         \\
         \\uint eid = inds[slot];
         \\size_t xoff = (size_t)slot * (size_t)K;
-        \\threadgroup T slot_vals[uint(TOPK) * uint(ROWS)];
+        \\threadgroup T slot_vals[32 * 4];
         \\uint r = lane / uint(LPR);
         \\uint sub = lane % uint(LPR);
         \\uint n = tile * uint(ROWS) + r;
         \\size_t wbase = (size_t)eid * (size_t)N * (size_t)K_by_w + (size_t)n * (size_t)K_by_w;
         \\size_t gbase = (size_t)eid * (size_t)N * (size_t)K_by_gs + (size_t)n * (size_t)K_by_gs;
         \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        \\constexpr int IT = (KP + LPR - 1) / LPR;
-        \\uint32_t pw[IT];
+        \\const int IT = (KP + LPR - 1) / LPR;
+        \\uint32_t pw[64];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
-        \\  pw[i] = (pack < KP) ? sushi_qpack<BITS>(w_q, wbase, pack) : 0u;
+        \\  pw[i] = (pack < KP) ? sushi_qpack(w_q, wbase, pack, BITS) : 0u;
         \\}}
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
@@ -737,7 +743,7 @@ fn gatherQmvDownReduceSource() [:0]const u8 {
     });
 }
 
-const GQMV_DOWNRED_SOURCE = gatherQmvDownReduceSource();
+pub const GQMV_DOWNRED_SOURCE = gatherQmvDownReduceSource();
 var gqmv_downred_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvDownReduceKernel() !mlx.mlx_fast_metal_kernel {
@@ -765,9 +771,8 @@ fn getGatherQmvDownReduceKernel() !mlx.mlx_fast_metal_kernel {
 /// Lanes per output row in the down+reduce kernels; 32/LPR rows per simdgroup.
 /// 4 spills its hoisted packs, 16 measured the same as 8 on the shipped shapes.
 const DOWNRED_LPR: c_int = 8;
-const DownRedCfgKey = struct { topk: c_int, n: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
-var downred_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var downred_cfg_key: DownRedCfgKey = std.mem.zeroes(DownRedCfgKey);
+const DownRedCfgKey = struct { topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
+var downred_cfgs = QsaCfgCache(DownRedCfgKey, 1){};
 pub var downred_engaged: bool = false;
 pub var downred_override: ?bool = null;
 
@@ -807,6 +812,8 @@ pub fn gatherQmvDownReduce(
     const N: c_int = wsh[1];
     const K: c_int = @intCast(@divExact(@as(u32, @intCast(wsh[2])) * 32, bits));
     if (@rem(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    const kp = affineQmvPackUnits(K, bits);
+    if (kp < 1 or kp > 64 * DOWNRED_LPR) return null;
     const ish = mlx.getShape(inds);
     if (ish.len != 1) return null;
     const topk: c_int = ish[0];
@@ -820,10 +827,11 @@ pub fn gatherQmvDownReduce(
     const rows: c_int = @divExact(32, DOWNRED_LPR);
     if (@rem(N, rows) != 0) return null;
 
-    const key = DownRedCfgKey{ .topk = topk, .n = N, .bits = bits, .gs = group_size, .dtype = xd };
-    if (downred_cfg == null or !std.meta.eql(downred_cfg_key, key)) {
-        if (downred_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const key = DownRedCfgKey{ .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd };
+    const downred_cfg = blk: {
+        if (downred_cfgs.get(key)) |hit| break :blk hit[0];
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         const y_shape = [_]c_int{N};
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 1, xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(N, rows) * topk * 32, 1, 1));
@@ -834,13 +842,13 @@ pub fn gatherQmvDownReduce(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", topk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LPR", DOWNRED_LPR));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KP", affineQmvPackUnits(K, bits)));
-        downred_cfg = cfg;
-        downred_cfg_key = key;
-    }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KP", kp));
+        downred_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
     const inputs_arr = [_]mlx.mlx_array{ x, w, sc, bi, inds, scores, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -848,7 +856,7 @@ pub fn gatherQmvDownReduce(
     const kernel = try getGatherQmvDownReduceKernel();
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, downred_cfg.?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, downred_cfg, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
@@ -867,25 +875,25 @@ fn gatherQmvDownReduceRowsSource() [:0]const u8 {
         \\
         \\int K = int(K_size);
         \\int N = int(N_size);
-        \\constexpr int VPW = (BITS == 3) ? 8 : 32 / BITS;
+        \\const int VPW = (BITS == 3) ? 8 : 32 / BITS;
         \\int K_by_w = K * BITS / 32;
         \\int K_by_gs = K / GS;
         \\uint mask = (1u << BITS) - 1u;
         \\
         \\uint eid = inds[(size_t)row * (size_t)TOPK + slot];
         \\size_t xoff = ((size_t)row * (size_t)TOPK + (size_t)slot) * (size_t)K;
-        \\threadgroup T slot_vals[uint(TOPK) * uint(ROWS)];
+        \\threadgroup T slot_vals[32 * 4];
         \\uint r = lane / uint(LPR);
         \\uint sub = lane % uint(LPR);
         \\uint n = tile * uint(ROWS) + r;
         \\size_t wbase = (size_t)eid * (size_t)N * (size_t)K_by_w + (size_t)n * (size_t)K_by_w;
         \\size_t gbase = (size_t)eid * (size_t)N * (size_t)K_by_gs + (size_t)n * (size_t)K_by_gs;
         \\float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        \\constexpr int IT = (KP + LPR - 1) / LPR;
-        \\uint32_t pw[IT];
+        \\const int IT = (KP + LPR - 1) / LPR;
+        \\uint32_t pw[64];
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
-        \\  pw[i] = (pack < KP) ? sushi_qpack<BITS>(w_q, wbase, pack) : 0u;
+        \\  pw[i] = (pack < KP) ? sushi_qpack(w_q, wbase, pack, BITS) : 0u;
         \\}}
         \\for (int i = 0; i < IT; ++i) {{
         \\  int pack = int(sub) + LPR * i;
@@ -914,7 +922,7 @@ fn gatherQmvDownReduceRowsSource() [:0]const u8 {
     });
 }
 
-const GQMV_DOWNRED_ROWS_SOURCE = gatherQmvDownReduceRowsSource();
+pub const GQMV_DOWNRED_ROWS_SOURCE = gatherQmvDownReduceRowsSource();
 var gqmv_downred_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvDownReduceRowsKernel() !mlx.mlx_fast_metal_kernel {
@@ -939,9 +947,8 @@ fn getGatherQmvDownReduceRowsKernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-const DownRedRowsCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
-var downred_rows_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var downred_rows_cfg_key: DownRedRowsCfgKey = std.mem.zeroes(DownRedRowsCfgKey);
+const DownRedRowsCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
+var downred_rows_cfgs = QsaCfgCache(DownRedRowsCfgKey, 1){};
 var downred_rows_engaged: bool = false;
 
 /// Asked BEFORE the gate/up dispatch: a decline is static per geometry and
@@ -989,6 +996,8 @@ pub fn gatherQmvDownReduceRows(
     const N: c_int = wsh[1];
     const K: c_int = @intCast(@divExact(@as(u32, @intCast(wsh[2])) * 32, bits));
     if (@rem(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    const kp = affineQmvPackUnits(K, bits);
+    if (kp < 1 or kp > 64 * DOWNRED_LPR) return null;
     const ish = mlx.getShape(inds);
     if (ish.len != 2) return null;
     const nrows: c_int = ish[0];
@@ -1003,10 +1012,11 @@ pub fn gatherQmvDownReduceRows(
     const rows: c_int = @divExact(32, DOWNRED_LPR);
     if (@rem(N, rows) != 0) return null;
 
-    const key = DownRedRowsCfgKey{ .nrows = nrows, .topk = topk, .n = N, .bits = bits, .gs = group_size, .dtype = xd };
-    if (downred_rows_cfg == null or !std.meta.eql(downred_rows_cfg_key, key)) {
-        if (downred_rows_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const key = DownRedRowsCfgKey{ .nrows = nrows, .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd };
+    const downred_rows_cfg = blk: {
+        if (downred_rows_cfgs.get(key)) |hit| break :blk hit[0];
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         const y_shape = [_]c_int{ nrows, N };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(N, rows) * topk * 32, nrows, 1));
@@ -1017,13 +1027,13 @@ pub fn gatherQmvDownReduceRows(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", topk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LPR", DOWNRED_LPR));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KP", affineQmvPackUnits(K, bits)));
-        downred_rows_cfg = cfg;
-        downred_rows_cfg_key = key;
-    }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KP", kp));
+        downred_rows_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
     const inputs_arr = [_]mlx.mlx_array{ x, w, sc, bi, inds, scores, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -1031,7 +1041,7 @@ pub fn gatherQmvDownReduceRows(
     const kernel = try getGatherQmvDownReduceRowsKernel();
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, downred_rows_cfg.?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, downred_rows_cfg, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
@@ -1043,7 +1053,7 @@ pub fn gatherQmvDownReduceRows(
     return y;
 }
 
-const SUSHI_QMV_ROWS_SOURCE =
+pub const SUSHI_QMV_ROWS_SOURCE =
     \\using U = float;
     \\auto simd_lid = thread_position_in_threadgroup.x;
     \\auto simd_gid = thread_position_in_threadgroup.y;
@@ -1051,11 +1061,11 @@ const SUSHI_QMV_ROWS_SOURCE =
     \\const int in_vec_size = int(K_size);
     \\const int out_vec_size = int(N_size);
     \\constexpr int packs_per_thread = 2;
-    \\constexpr int pack_factor = BITS == 3 ? 8 : 32 / BITS;
-    \\constexpr int bytes_per_pack = BITS == 3 ? 3 : 4;
-    \\constexpr int values_per_thread = pack_factor * packs_per_thread;
-    \\constexpr int block_size = values_per_thread * 32;
-    \\constexpr int scale_step_per_thread = GS / values_per_thread;
+    \\const int pack_factor = BITS == 3 ? 8 : 32 / BITS;
+    \\const int bytes_per_pack = BITS == 3 ? 3 : 4;
+    \\const int values_per_thread = pack_factor * packs_per_thread;
+    \\const int block_size = values_per_thread * 32;
+    \\const int scale_step_per_thread = GS / values_per_thread;
     \\const device uint8_t* ws = (const device uint8_t*)w_q;
     \\const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
     \\const int in_vec_size_g = in_vec_size / GS;
@@ -1065,12 +1075,13 @@ const SUSHI_QMV_ROWS_SOURCE =
     \\const device T* biases_p = biases + out_row * in_vec_size_g + int(simd_lid) / scale_step_per_thread;
     \\const device T* xp = x + int(tg.z) * in_vec_size + int(simd_lid) * values_per_thread;
     \\device T* yp = y + int(tg.z) * out_vec_size + out_row;
-    \\thread U x_thread[values_per_thread];
+    \\thread U x_thread[16];
     \\thread U result[4] = {0, 0, 0, 0};
     \\for (int k = 0; k < in_vec_size; k += block_size) {
     \\  U sum = 0;
     \\  if (BITS == 3) {
-    \\    for (int i = 0; i < values_per_thread; i += 8) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 16; i += 8) {
     \\      sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3] + xp[i + 4] + xp[i + 5] + xp[i + 6] + xp[i + 7];
     \\      x_thread[i] = xp[i];
     \\      x_thread[i + 1] = xp[i + 1] / 8.0f;
@@ -1082,7 +1093,8 @@ const SUSHI_QMV_ROWS_SOURCE =
     \\      x_thread[i + 7] = xp[i + 7] / 32.0f;
     \\    }
     \\  } else if (BITS == 4) {
-    \\    for (int i = 0; i < values_per_thread; i += 4) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 16; i += 4) {
     \\      sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3];
     \\      x_thread[i] = xp[i];
     \\      x_thread[i + 1] = xp[i + 1] / 16.0f;
@@ -1090,7 +1102,8 @@ const SUSHI_QMV_ROWS_SOURCE =
     \\      x_thread[i + 3] = xp[i + 3] / 4096.0f;
     \\    }
     \\  } else {
-    \\    for (int i = 0; i < values_per_thread; i++) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 8; i++) {
     \\      sum += xp[i];
     \\      x_thread[i] = xp[i];
     \\    }
@@ -1101,7 +1114,8 @@ const SUSHI_QMV_ROWS_SOURCE =
     \\    U biv = biases_p[rr * in_vec_size_g];
     \\    U accum = 0;
     \\    if (BITS == 3) {
-    \\      for (int i = 0; i < values_per_thread / 8; i++) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 2; i++) {
     \\        const device uint8_t* w3 = wl + 3 * i;
     \\        thread U* x3 = x_thread + 8 * i;
     \\        accum += (w3[0] & 0x07) * x3[0];
@@ -1117,11 +1131,13 @@ const SUSHI_QMV_ROWS_SOURCE =
     \\      }
     \\    } else if (BITS == 4) {
     \\      const device uint16_t* w16 = (const device uint16_t*)wl;
-    \\      for (int i = 0; i < (values_per_thread / 4); i++) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; i++) {
     \\        accum += (x_thread[4 * i] * (w16[i] & 0x000f) + x_thread[4 * i + 1] * (w16[i] & 0x00f0) + x_thread[4 * i + 2] * (w16[i] & 0x0f00) + x_thread[4 * i + 3] * (w16[i] & 0xf000));
     \\      }
     \\    } else {
-    \\      for (int i = 0; i < values_per_thread; i++) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 8; i++) {
     \\        accum += x_thread[i] * wl[i];
     \\      }
     \\    }
@@ -1225,8 +1241,8 @@ pub fn msvQmvRows(
         break :blk cfg;
     };
 
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(Nout);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(Nout);
     const inputs = [_]mlx.mlx_array{ x2, w, sc, bi, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -1276,7 +1292,7 @@ fn moeRowsFusedCase(s: mlx.mlx_stream, rnd: std.Random, E: c_int, hid: c_int, in
         const base = perm[r % perm.len] * 17;
         for (0..10) |k| idata[r * 10 + k] = (base + @as(u32, @intCast(k)) * 13) % @as(u32, @intCast(E));
     }
-    const inds = mlx.mlx_array_new_data(idata.ptr, &[_]c_int{ nrows, topk }, 2, .uint32);
+    const inds = try mlx.newData(idata.ptr, &[_]c_int{ nrows, topk }, .uint32);
     defer _ = mlx.mlx_array_free(inds);
     const scores = try attn256RandBf16(rnd, &[_]c_int{ nrows, topk }, s);
     defer _ = mlx.mlx_array_free(scores);
@@ -1341,7 +1357,7 @@ fn moeDownReduceParityCase(s: mlx.mlx_stream, rnd: std.Random, t: anytype, E: us
         defer t.allocator.free(wdata);
         for (wdata) |*v| v.* = rnd.int(u32);
         const w_shape = [_]c_int{ @intCast(E), N, @intCast(words_per_row) };
-        const w = mlx.mlx_array_new_data(wdata.ptr, &w_shape, 3, .uint32);
+        const w = try mlx.newData(wdata.ptr, &w_shape, .uint32);
         defer _ = mlx.mlx_array_free(w);
 
         const sn = E * @as(usize, @intCast(N)) * groups_per_row;
@@ -1356,9 +1372,9 @@ fn moeDownReduceParityCase(s: mlx.mlx_stream, rnd: std.Random, t: anytype, E: us
         const bf = try t.allocator.alloc(f32, sn);
         defer t.allocator.free(bf);
         for (bf) |*v| v.* = rnd.float(f32) - 0.5;
-        const sc_src = mlx.mlx_array_new_data(sf.ptr, &s_shape, 3, .float32);
+        const sc_src = try mlx.newData(sf.ptr, &s_shape, .float32);
         defer _ = mlx.mlx_array_free(sc_src);
-        const bi_src = mlx.mlx_array_new_data(bf.ptr, &s_shape, 3, .float32);
+        const bi_src = try mlx.newData(bf.ptr, &s_shape, .float32);
         defer _ = mlx.mlx_array_free(bi_src);
         try mlx.check(mlx.mlx_astype(&sc, sc_src, .bfloat16, s));
         try mlx.check(mlx.mlx_astype(&bi, bi_src, .bfloat16, s));
@@ -1371,7 +1387,7 @@ fn moeDownReduceParityCase(s: mlx.mlx_stream, rnd: std.Random, t: anytype, E: us
         defer _ = mlx.mlx_array_free(scores);
         var idata: [8]u32 = undefined;
         for (&idata) |*v| v.* = rnd.uintLessThan(u32, @intCast(E));
-        const inds = mlx.mlx_array_new_data(&idata, &sc_shape, 1, .uint32);
+        const inds = try mlx.newData(&idata, &sc_shape, .uint32);
         defer _ = mlx.mlx_array_free(inds);
 
         const mode: QuantMode = .affine;
@@ -1746,12 +1762,18 @@ test "sushi_qmv_rows is mlx_equal per row to stock M=1 qmv at every head shape" 
     const bitss = [_]u32{ 3, 4, 8 };
     const ns = [_]c_int{ 2, 4, 8, 16 };
     const gs: u32 = 64;
-    for (bitss) |bits| {
-        for (shapes) |kn| {
-            const K = kn[0];
-            const Nout = kn[1];
-            const w_bf = try testRandWeightBf16(rnd, &[_]c_int{ Nout, K }, s);
-            defer _ = mlx.mlx_array_free(w_bf);
+    // Each weight is drawn once and quantized at every bits. The 248320-wide head (a 2.5 GB f32 draw) runs at 4 bits
+    // and the row ends only: its width is what it adds, the grid over output rows every bits shares, and the five
+    // narrower shapes hold every bits at every row count.
+    for (shapes) |kn| {
+        const K = kn[0];
+        const Nout = kn[1];
+        const head = Nout == 248320;
+        const w_bf = try testRandWeightBf16(rnd, &[_]c_int{ Nout, K }, s);
+        defer _ = mlx.mlx_array_free(w_bf);
+        try mlx.check(mlx.mlx_array_eval(w_bf));
+        for (bitss) |bits| {
+            if (head and bits != 4) continue;
             var qvec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(qvec);
             try mlx.check(mlx.mlx_quantize(&qvec, w_bf, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, s));
@@ -1765,6 +1787,7 @@ test "sushi_qmv_rows is mlx_equal per row to stock M=1 qmv at every head shape" 
             try mlx.check(mlx.mlx_vector_array_get(&sc, qvec, 1));
             try mlx.check(mlx.mlx_vector_array_get(&bi, qvec, 2));
             for (ns) |nrows| {
+                if (head and nrows != ns[0] and nrows != ns[ns.len - 1]) continue;
                 const x = try attn256RandBf16(rnd, &[_]c_int{ nrows, K }, s);
                 defer _ = mlx.mlx_array_free(x);
                 const got = (try msvQmvRows(s, x, w, sc, bi, bits, gs)) orelse {
@@ -2016,7 +2039,7 @@ test "row kernel declines a CPU stream" {
     defer _ = mlx.mlx_array_free(x);
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    const got = try msvQmvRows(cpu, x, fx.xfm.lm_head_w, fx.xfm.lm_head_s, fx.xfm.lm_head_b, 4, 64);
+    const got = try msvQmvRows(cpu, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 4, 64);
     defer if (got) |y| {
         _ = mlx.mlx_array_free(y);
     };
@@ -2034,10 +2057,10 @@ test "row kernel declines scales and biases with another dtype" {
     defer _ = mlx.mlx_array_free(sc32);
     var bi32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bi32);
-    try mlx.check(mlx.mlx_astype(&sc32, fx.xfm.lm_head_s, .float32, s));
-    try mlx.check(mlx.mlx_astype(&bi32, fx.xfm.lm_head_b, .float32, s));
-    for ([_][2]mlx.mlx_array{ .{ sc32, fx.xfm.lm_head_b }, .{ fx.xfm.lm_head_s, bi32 } }) |pair| {
-        const got = try msvQmvRows(s, x, fx.xfm.lm_head_w, pair[0], pair[1], 4, 64);
+    try mlx.check(mlx.mlx_astype(&sc32, fx.xfm.head.s, .float32, s));
+    try mlx.check(mlx.mlx_astype(&bi32, fx.xfm.head.b, .float32, s));
+    for ([_][2]mlx.mlx_array{ .{ sc32, fx.xfm.head.b }, .{ fx.xfm.head.s, bi32 } }) |pair| {
+        const got = try msvQmvRows(s, x, fx.xfm.head.w, pair[0], pair[1], 4, 64);
         defer if (got) |y| {
             _ = mlx.mlx_array_free(y);
         };
@@ -2055,7 +2078,7 @@ test "row kernel cache reuses alternating full-shape configurations" {
     for ([_]c_int{ 3, 5, 3 }) |rows| {
         const x = try attn256RandBf16(prng.random(), &.{ rows, 2560 }, s);
         defer _ = mlx.mlx_array_free(x);
-        const y = (try msvQmvRows(s, x, fx.xfm.lm_head_w, fx.xfm.lm_head_s, fx.xfm.lm_head_b, 8, 64)) orelse return error.HeadRowsDeclined;
+        const y = (try msvQmvRows(s, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 8, 64)) orelse return error.HeadRowsDeclined;
         defer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_array_eval(y));
     }
@@ -2074,16 +2097,16 @@ test "a streamed quantized slab matches the resident bank through the same kerne
     for ([_]u32{ 4, 8 }) |bits| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        var pack = try expert_stream_mod.writeTinyQuantCheckpoint(alloc, tmp.dir, 0x9e37 + bits, experts, hidden, inter, gs, .{ bits, bits, bits });
+        var pack = try expert_stream_fixtures.writeTinyQuantCheckpoint(alloc, tmp.dir, 0x9e37 + bits, experts, hidden, inter, gs, .{ bits, bits, bits });
         defer pack.deinit();
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
         const path = path_buf[0..path_len];
-        const geom = expert_stream_mod.Geometry{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter };
-        const per_expert = try expert_stream_mod.expertBytesFor(alloc, path, geom, .quantized_split);
+        const geom = expert_plan.Geometry{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter };
+        const per_expert = try expert_plan.expertBytesFor(alloc, path, geom, .quantized_split);
 
         var bank: [expert_stream_mod.quant.component_count]mlx.mlx_array = undefined;
-        for (&bank, 0..) |*value, ci| value.* = pack.residentBank(experts, ci);
+        for (&bank, 0..) |*value, ci| value.* = try pack.residentBank(experts, ci);
         defer for (bank) |value| {
             _ = mlx.mlx_array_free(value);
         };

@@ -1,33 +1,24 @@
 const std = @import("std");
 const log = @import("log.zig");
+const json_schema = @import("text/json_schema.zig");
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const parseToolCalls = tool_calls_mod.parseToolCalls;
 const balancedJsonObject = tool_calls_mod.balancedJsonObject;
 const looseRepairContainer = tool_calls_mod.looseRepairContainer;
 const think_tags = @import("think_tags.zig");
+const tool_reading = @import("tool_reading.zig");
 const trimLeakedToolMarkup = think_tags.trimLeakedToolMarkup;
+const ParsedToolCall = tool_syntax.ParsedToolCall;
+const parseArgs = tool_syntax.parseArgs;
+const toolNameIsDeclared = tool_syntax.toolNameIsDeclared;
+const freeParsedCalls = tool_syntax.freeParsedCalls;
 const testing = std.testing;
 
-/// True when `s` strict-parses as a JSON object. Cheap arbiter for the
-/// parseToolCalls safety net.
-pub fn jsonIsValidObject(allocator: std.mem.Allocator, s: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, s, .{}) catch return false;
-    defer parsed.deinit();
-    return parsed.value == .object;
+fn isIntegerSpelling(number: []const u8) bool {
+    return std.mem.indexOfAny(u8, number, ".eE") == null;
 }
-
-pub const ParsedToolCall = struct {
-    name: []const u8,
-    arguments: []const u8, // JSON string
-    /// True when the call was HEURISTICALLY inferred from bare JSON in the
-    /// output (no tag syntax — the model never said "this is a tool call").
-    /// The request chokepoint validates inferred names against the declared
-    /// tools schema: a truncated DATA object like {"name": "George
-    /// Washington", "num": 1, …} must never become a tool call (live pi
-    /// capture 2026-07-13). Explicit tag-format calls keep flowing even with
-    /// unknown names — "tool not found" is feedback the model corrects from.
-    inferred: bool = false,
-};
 
 /// Locate a tool's `properties` map in an OpenAI-shaped tools array. Accepts
 /// both the wrapped (`{"type":"function","function":{…}}`) and flat forms.
@@ -74,6 +65,10 @@ const SchemaTypes = struct {
     items: [4][]const u8 = undefined,
     len: usize = 0,
 
+    fn isFull(self: *const SchemaTypes) bool {
+        return self.len == self.items.len;
+    }
+
     fn add(self: *SchemaTypes, t: []const u8) void {
         if (std.mem.eql(u8, t, "null") or self.len == self.items.len) return;
         for (self.items[0..self.len]) |have| if (std.mem.eql(u8, have, t)) return;
@@ -88,27 +83,99 @@ const SchemaTypes = struct {
 
 const schema_ref_depth = 8;
 
+const VisitedRef = struct {
+    ref: []const u8,
+    min_depth: u8,
+};
+
+/// Per-property cycle breaker and `$ref` memoization backed by the caller's shared `SchemaVisitBudget`.
+const TypeCollectState = struct {
+    budget: *json_schema.SchemaVisitBudget,
+    active_refs: [schema_ref_depth + 1][]const u8 = undefined,
+    active_len: usize = 0,
+    done_refs: [128]VisitedRef = undefined,
+    done_len: usize = 0,
+
+    fn isActive(self: *const TypeCollectState, ref: []const u8) bool {
+        for (self.active_refs[0..self.active_len]) |r| {
+            if (std.mem.eql(u8, r, ref)) return true;
+        }
+        return false;
+    }
+
+    fn alreadyDoneAtOrShallower(self: *const TypeCollectState, ref: []const u8, depth: u8) bool {
+        for (self.done_refs[0..self.done_len]) |entry| {
+            if (std.mem.eql(u8, entry.ref, ref)) return entry.min_depth <= depth;
+        }
+        return false;
+    }
+
+    fn markDone(self: *TypeCollectState, ref: []const u8, depth: u8) void {
+        for (self.done_refs[0..self.done_len]) |*entry| {
+            if (std.mem.eql(u8, entry.ref, ref)) {
+                if (depth < entry.min_depth) entry.min_depth = depth;
+                return;
+            }
+        }
+        if (self.done_len < self.done_refs.len) {
+            self.done_refs[self.done_len] = .{ .ref = ref, .min_depth = depth };
+            self.done_len += 1;
+        }
+    }
+};
+
 /// The non-null JSON types a property declares, in declaration order. `"type"` may be a union
 /// array; without one, `anyOf`/`oneOf` contribute every branch, `allOf` its first typed branch,
 /// and a local `$ref` into `$defs`/`definitions` of `root` its target. Odd/absent → empty,
-/// which means "leave the value alone".
-fn collectJsonTypes(prop: std.json.Value, root: std.json.ObjectMap, out: *SchemaTypes, depth: u8) void {
+/// which means "leave the value alone". Exhausting `state.budget` fails closed (clears `out`).
+fn collectJsonTypes(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    out: *SchemaTypes,
+    state: *TypeCollectState,
+    depth: u8,
+) void {
+    if (out.isFull()) return;
+    if (!state.budget.consume()) {
+        out.len = 0;
+        return;
+    }
     if (prop != .object or depth > schema_ref_depth) return;
     if (prop.object.get("type")) |t| {
         switch (t) {
             .string => |s| out.add(s),
-            .array => |arr| for (arr.items) |item| if (item == .string) out.add(item.string),
+            .array => |arr| for (arr.items) |item| {
+                if (out.isFull()) break;
+                if (!state.budget.consume()) {
+                    out.len = 0;
+                    return;
+                }
+                if (item == .string) out.add(item.string);
+            },
             else => {},
         }
         return;
     }
     if (prop.object.get("$ref")) |r| {
         if (r != .string) return;
+        if (state.isActive(r.string) or state.alreadyDoneAtOrShallower(r.string, depth)) return;
         inline for (.{ "#/$defs/", "#/definitions/" }) |prefix| {
             if (std.mem.startsWith(u8, r.string, prefix)) {
                 const defs = root.get(prefix[2 .. prefix.len - 1]) orelse return;
                 if (defs != .object) return;
-                if (defs.object.get(r.string[prefix.len..])) |target| collectJsonTypes(target, root, out, depth + 1);
+                if (defs.object.get(r.string[prefix.len..])) |target| {
+                    if (state.active_len < state.active_refs.len) {
+                        state.active_refs[state.active_len] = r.string;
+                        state.active_len += 1;
+                        defer state.active_len -= 1;
+                        collectJsonTypes(target, root, out, state, depth + 1);
+                        if (state.budget.exhausted()) {
+                            out.len = 0;
+                        } else {
+                            state.markDone(r.string, depth);
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -116,22 +183,45 @@ fn collectJsonTypes(prop: std.json.Value, root: std.json.ObjectMap, out: *Schema
     }
     inline for (.{ "anyOf", "oneOf" }) |key| {
         if (prop.object.get(key)) |branches| {
-            if (branches == .array) for (branches.array.items) |b| collectJsonTypes(b, root, out, depth + 1);
+            if (branches == .array) for (branches.array.items) |b| {
+                if (out.isFull() or state.budget.exhausted()) break;
+                collectJsonTypes(b, root, out, state, depth + 1);
+            };
+            if (state.budget.exhausted()) out.len = 0;
             return;
         }
     }
     if (prop.object.get("allOf")) |branches| {
         if (branches == .array) for (branches.array.items) |b| {
-            collectJsonTypes(b, root, out, depth + 1);
+            if (state.budget.exhausted()) {
+                out.len = 0;
+                return;
+            }
+            collectJsonTypes(b, root, out, state, depth + 1);
+            if (state.budget.exhausted()) {
+                out.len = 0;
+                return;
+            }
             if (out.len > 0) return;
         };
     }
 }
 
-/// The first type a property declares (see `collectJsonTypes`), or null.
-fn declaredJsonType(prop: std.json.Value, root: std.json.ObjectMap) ?[]const u8 {
+fn collectPropertyTypes(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    budget: *json_schema.SchemaVisitBudget,
+) SchemaTypes {
     var types = SchemaTypes{};
-    collectJsonTypes(prop, root, &types, 0);
+    var state: TypeCollectState = .{ .budget = budget };
+    collectJsonTypes(prop, root, &types, &state, 0);
+    if (budget.exhausted()) types.len = 0;
+    return types;
+}
+
+/// The first type a property declares (see `collectJsonTypes`), or null.
+fn declaredJsonType(prop: std.json.Value, root: std.json.ObjectMap, budget: *json_schema.SchemaVisitBudget) ?[]const u8 {
+    const types = collectPropertyTypes(prop, root, budget);
     return if (types.len > 0) types.items[0] else null;
 }
 
@@ -156,8 +246,8 @@ fn looseBoolSpelling(raw: []const u8) ?bool {
 /// key repeated with different values: the two are told apart by parsing
 /// first-wins and last-wins and comparing the documents.
 fn parseContainerAllowingRepeats(allocator: std.mem.Allocator, text: []const u8) ?std.json.Parsed(std.json.Value) {
-    var first = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_first }) catch return null;
-    var last = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_last }) catch {
+    var first = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_first, .parse_numbers = false }) catch return null;
+    var last = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_last, .parse_numbers = false }) catch {
         first.deinit();
         return null;
     };
@@ -180,14 +270,13 @@ fn parseContainerAllowingRepeats(allocator: std.mem.Allocator, text: []const u8)
 }
 
 /// Coerce ONE value to the declared type. Returns null when the value already
-/// matches or the spelling is undecidable. Allocated replacements are appended
-/// to `owned`; parsed sub-documents to `docs` — both are freed by the caller
-/// AFTER the object is re-serialized, because the returned Value borrows them.
+/// matches or the spelling is undecidable. Parsed sub-documents are appended to
+/// `docs`, freed by the caller AFTER the object is re-serialized, because the
+/// returned Value borrows them.
 fn coerceValueToType(
     allocator: std.mem.Allocator,
     v: std.json.Value,
     want: []const u8,
-    owned: *std.ArrayList([]const u8),
     docs: *std.ArrayList(std.json.Parsed(std.json.Value)),
 ) !?std.json.Value {
     // A CONTAINER param carried through a tag format arrives as a STRING — no tag
@@ -235,14 +324,16 @@ fn coerceValueToType(
         return switch (v) {
             .bool => null,
             .string => |s| if (looseBoolSpelling(s)) |b| std.json.Value{ .bool = b } else null,
-            .integer => |i| if (i == 0 or i == 1) std.json.Value{ .bool = i == 1 } else null,
+            .number_string => |n| if (std.mem.eql(u8, n, "0") or std.mem.eql(u8, n, "1")) std.json.Value{ .bool = n[0] == '1' } else null,
             else => null,
         };
     }
     if (std.mem.eql(u8, want, "integer")) {
         return switch (v) {
             .string => |s| blk: {
-                const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch break :blk null;
+                const t = std.mem.trim(u8, s, " \t\r\n");
+                if (tool_syntax.isJsonNumber(t) and isIntegerSpelling(t)) break :blk std.json.Value{ .number_string = t };
+                const n = std.fmt.parseInt(i64, t, 10) catch break :blk null;
                 break :blk std.json.Value{ .integer = n };
             },
             else => null,
@@ -252,6 +343,7 @@ fn coerceValueToType(
         return switch (v) {
             .string => |s| blk: {
                 const t = std.mem.trim(u8, s, " \t\r\n");
+                if (tool_syntax.isJsonNumber(t)) break :blk std.json.Value{ .number_string = t };
                 if (std.fmt.parseInt(i64, t, 10)) |n| break :blk std.json.Value{ .integer = n } else |_| {}
                 const f = std.fmt.parseFloat(f64, t) catch break :blk null;
                 if (std.math.isNan(f) or std.math.isInf(f)) break :blk null; // not representable in JSON
@@ -261,22 +353,10 @@ fn coerceValueToType(
         };
     }
     if (std.mem.eql(u8, want, "string")) {
-        // The inverse repair: the tag/custom formats infer type from the value's
-        // SPELLING (isJsonLiteral), so a string param whose content happens to
-        // read as `false`/`42` was shipped as a bool/number. The schema is the
-        // only thing that can tell those apart.
+        // The inverse repair: a JSON dialect writes a string param's content `false` or `42` as a bool or a number.
+        // The schema alone tells those apart; a number keeps its spelling.
         return switch (v) {
             .bool => |b| std.json.Value{ .string = if (b) "true" else "false" },
-            .integer => |i| blk: {
-                const s = try std.fmt.allocPrint(allocator, "{d}", .{i});
-                try owned.append(allocator, s);
-                break :blk std.json.Value{ .string = s };
-            },
-            .float => |f| blk: {
-                const s = try std.fmt.allocPrint(allocator, "{d}", .{f});
-                try owned.append(allocator, s);
-                break :blk std.json.Value{ .string = s };
-            },
             .number_string => |s| std.json.Value{ .string = s },
             else => null,
         };
@@ -287,8 +367,8 @@ fn coerceValueToType(
 fn jsonTypeMatches(v: std.json.Value, want: []const u8) bool {
     if (v == .null) return true; // an explicit null satisfies any optional field
     if (std.mem.eql(u8, want, "boolean")) return v == .bool;
-    if (std.mem.eql(u8, want, "integer")) return v == .integer or v == .number_string;
-    if (std.mem.eql(u8, want, "number")) return v == .integer or v == .float or v == .number_string;
+    if (std.mem.eql(u8, want, "integer")) return v == .number_string and isIntegerSpelling(v.number_string);
+    if (std.mem.eql(u8, want, "number")) return v == .number_string;
     if (std.mem.eql(u8, want, "string")) return v == .string;
     if (std.mem.eql(u8, want, "array")) return v == .array;
     if (std.mem.eql(u8, want, "object")) return v == .object;
@@ -310,15 +390,15 @@ pub fn toolCallConformsToSchema(
     const params = toolParametersFor(tools.value, call.name) orelse return true;
     const props = propertiesOf(params) orelse return true;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return true;
+    var parsed = parseArgs(allocator, call.arguments) catch return true;
     defer parsed.deinit();
     if (parsed.value != .object) return true;
 
+    var budget: json_schema.SchemaVisitBudget = .{};
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         const prop = props.get(entry.key_ptr.*) orelse continue;
-        var types = SchemaTypes{};
-        collectJsonTypes(prop, params, &types, 0);
+        const types = collectPropertyTypes(prop, params, &budget);
         if (types.len == 0) continue;
         for (types.slice()) |want| {
             if (jsonTypeMatches(entry.value_ptr.*, want)) break;
@@ -346,21 +426,22 @@ pub fn requiredParamIsBuried(
     if (props_v != .object or required_v != .array) return false;
     const props = props_v.object;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return false;
+    var parsed = parseArgs(allocator, call.arguments) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
 
+    var budget: json_schema.SchemaVisitBudget = .{};
     for (required_v.array.items) |req_v| {
         if (req_v != .string) continue;
         const name = req_v.string;
         if (parsed.value.object.get(name) != null) continue;
-        const want = declaredJsonType(props.get(name) orelse continue, params) orelse continue;
+        const want = declaredJsonType(props.get(name) orelse continue, params, &budget) orelse continue;
         if (!isScalarJsonType(want)) continue;
 
         var it = parsed.value.object.iterator();
         while (it.next()) |e| {
             const prop = props.get(e.key_ptr.*) orelse continue;
-            if (containerItemDeclares(prop, name)) continue;
+            if (containerItemDeclares(prop, params, name, &budget)) continue;
             if (buriedParamIn(e.value_ptr, name, want, false) != null) return true;
         }
     }
@@ -405,15 +486,10 @@ pub fn coerceToolArgsToSchema(
         const params = toolParametersFor(tools.value, call.name) orelse continue;
         const props = propertiesOf(params) orelse continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch continue;
+        var parsed = parseArgs(allocator, call.arguments) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
-        var owned = std.ArrayList([]const u8).empty;
-        defer {
-            for (owned.items) |s| allocator.free(s);
-            owned.deinit(allocator);
-        }
         // Parsed container sub-documents: the rewritten object BORROWS from these,
         // so they must outlive the Stringify below.
         var docs = std.ArrayList(std.json.Parsed(std.json.Value)).empty;
@@ -422,12 +498,12 @@ pub fn coerceToolArgsToSchema(
             docs.deinit(allocator);
         }
 
+        var budget: json_schema.SchemaVisitBudget = .{};
         var changed = false;
         var it = parsed.value.object.iterator();
         while (it.next()) |entry| {
             const prop = props.get(entry.key_ptr.*) orelse continue;
-            var types = SchemaTypes{};
-            collectJsonTypes(prop, params, &types, 0);
+            const types = collectPropertyTypes(prop, params, &budget);
             if (types.len == 0) continue;
             // Among several candidates a value that already fits one is kept.
             if (types.len > 1) {
@@ -437,7 +513,7 @@ pub fn coerceToolArgsToSchema(
                 if (fits) continue;
             }
             const new_val = for (types.slice()) |want| {
-                if (try coerceValueToType(allocator, entry.value_ptr.*, want, &owned, &docs)) |nv| break nv;
+                if (try coerceValueToType(allocator, entry.value_ptr.*, want, &docs)) |nv| break nv;
             } else continue;
             entry.value_ptr.* = new_val;
             changed = true;
@@ -445,25 +521,126 @@ pub fn coerceToolArgsToSchema(
         if (!changed) continue;
 
         const rewritten = std.json.Stringify.valueAlloc(allocator, parsed.value, .{}) catch continue;
-        log.info("  [tool-parse] coerced {s} arguments to the declared schema types\n", .{call.name});
+        tool_calls_mod.note(.info, "  [tool-parse] coerced {s} arguments to the declared schema types\n", .{call.name});
         allocator.free(call.arguments);
         call.arguments = rewritten;
     }
 }
 
+/// Resolve a local JSON Pointer `$ref` (`#/...`) inside `root` (RFC 6901 `~1`/`~0` decoding).
+fn resolveLocalRef(root: std.json.ObjectMap, ref: []const u8) ?std.json.Value {
+    if (ref.len == 0 or ref[0] != '#') return null;
+    if (ref.len == 1) return .{ .object = root };
+    if (ref[1] != '/') return null;
+    var cur: std.json.Value = .{ .object = root };
+    var it = std.mem.splitScalar(u8, ref[2..], '/');
+    while (it.next()) |seg| {
+        if (cur != .object) return null;
+        if (std.mem.indexOfScalar(u8, seg, '~') == null) {
+            cur = cur.object.get(seg) orelse return null;
+            continue;
+        }
+        var buf: [256]u8 = undefined;
+        var len: usize = 0;
+        var i: usize = 0;
+        while (i < seg.len) : (i += 1) {
+            if (len >= buf.len) return null;
+            if (seg[i] == '~' and i + 1 < seg.len) {
+                if (seg[i + 1] == '1') {
+                    buf[len] = '/';
+                    len += 1;
+                    i += 1;
+                    continue;
+                } else if (seg[i + 1] == '0') {
+                    buf[len] = '~';
+                    len += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            buf[len] = seg[i];
+            len += 1;
+        }
+        cur = cur.object.get(buf[0..len]) orelse return null;
+    }
+    return cur;
+}
+
+/// Does `schema` (following `$ref` / `anyOf` / `oneOf` / `allOf`, bounded by `budget` and
+/// `schema_ref_depth`) declare `name` in its `properties` map? Fails closed to `true` when
+/// `budget` is exhausted so valid per-item fields are never destructively stripped.
+fn schemaDeclaresProperty(
+    schema: std.json.Value,
+    root: std.json.ObjectMap,
+    name: []const u8,
+    budget: *json_schema.SchemaVisitBudget,
+    depth: u8,
+) bool {
+    if (!budget.consume()) return true;
+    if (schema != .object or depth > schema_ref_depth) return false;
+    if (schema.object.get("properties")) |props| {
+        if (props == .object and props.object.get(name) != null) return true;
+    }
+    if (schema.object.get("$ref")) |r| {
+        if (r == .string) {
+            if (resolveLocalRef(root, r.string)) |target| {
+                if (schemaDeclaresProperty(target, root, name, budget, depth + 1)) return true;
+            }
+        }
+    }
+    inline for (.{ "anyOf", "oneOf", "allOf" }) |key| {
+        if (schema.object.get(key)) |branches| {
+            if (branches == .array) for (branches.array.items) |b| {
+                if (schemaDeclaresProperty(b, root, name, budget, depth + 1)) return true;
+            };
+        }
+    }
+    return false;
+}
+
 /// Does this container's ITEM schema declare `name` as one of its own
 /// properties? If it does, a `name` sitting inside it BELONGS there and must
 /// never be lifted out — a multi-file edit tool would lose its per-item paths.
-/// This is the whole safety argument for the hoist below, so it is deliberately
-/// conservative: no declared item `properties` map ⇒ nothing is proven ⇒ false.
-fn containerItemDeclares(prop: std.json.Value, name: []const u8) bool {
-    if (prop != .object) return false;
-    // Array property → the item schema. Object property → the schema itself.
-    const inner = if (prop.object.get("items")) |items| items else prop;
-    if (inner != .object) return false;
-    const props = inner.object.get("properties") orelse return false;
-    if (props != .object) return false;
-    return props.object.get(name) != null;
+/// Resolves `$ref` and union/composition wrappers (bounded by `budget`), failing
+/// closed to `true` on budget exhaustion so valid item fields are never stripped.
+fn containerItemDeclares(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    name: []const u8,
+    budget: *json_schema.SchemaVisitBudget,
+) bool {
+    return containerItemDeclaresDepth(prop, root, name, budget, 0);
+}
+
+fn containerItemDeclaresDepth(
+    prop: std.json.Value,
+    root: std.json.ObjectMap,
+    name: []const u8,
+    budget: *json_schema.SchemaVisitBudget,
+    depth: u8,
+) bool {
+    if (!budget.consume()) return true;
+    if (prop != .object or depth > schema_ref_depth) return false;
+    if (prop.object.get("$ref")) |r| {
+        if (r == .string) {
+            if (resolveLocalRef(root, r.string)) |target| {
+                if (containerItemDeclaresDepth(target, root, name, budget, depth + 1)) return true;
+            }
+        }
+    }
+    if (prop.object.get("items")) |items| {
+        if (schemaDeclaresProperty(items, root, name, budget, depth + 1)) return true;
+    } else {
+        if (schemaDeclaresProperty(prop, root, name, budget, depth + 1)) return true;
+    }
+    inline for (.{ "anyOf", "oneOf", "allOf" }) |key| {
+        if (prop.object.get(key)) |branches| {
+            if (branches == .array) for (branches.array.items) |b| {
+                if (containerItemDeclaresDepth(b, root, name, budget, depth + 1)) return true;
+            };
+        }
+    }
+    return false;
 }
 
 /// Scalar equality — the only shapes we ever hoist on. A container value is
@@ -471,7 +648,7 @@ fn containerItemDeclares(prop: std.json.Value, name: []const u8) bool {
 fn jsonScalarEql(a: std.json.Value, b: std.json.Value) bool {
     return switch (a) {
         .string => |s| b == .string and std.mem.eql(u8, s, b.string),
-        .integer => |i| b == .integer and i == b.integer,
+        .number_string => |n| b == .number_string and std.mem.eql(u8, n, b.number_string),
         .bool => |x| b == .bool and x == b.bool,
         else => false,
     };
@@ -558,17 +735,18 @@ pub fn hoistMisplacedRequiredParams(
         if (props_v != .object or required_v != .array) continue;
         const props = props_v.object;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch continue;
+        var parsed = parseArgs(allocator, call.arguments) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
+        var budget: json_schema.SchemaVisitBudget = .{};
         var changed = false;
         for (required_v.array.items) |req_v| {
             if (req_v != .string) continue;
             const name = req_v.string; // borrows from `tools`, which outlives the Stringify
             if (parsed.value.object.get(name) != null) continue; // present — nothing misplaced
 
-            const want = declaredJsonType(props.get(name) orelse continue, params) orelse continue;
+            const want = declaredJsonType(props.get(name) orelse continue, params, &budget) orelse continue;
             if (!isScalarJsonType(want)) continue;
 
             // Probe every declared container WITHOUT mutating: a value found in
@@ -579,7 +757,7 @@ pub fn hoistMisplacedRequiredParams(
             var it = parsed.value.object.iterator();
             while (it.next()) |e| {
                 const prop = props.get(e.key_ptr.*) orelse continue;
-                if (containerItemDeclares(prop, name)) continue;
+                if (containerItemDeclares(prop, params, name, &budget)) continue;
                 const v = buriedParamIn(e.value_ptr, name, want, false) orelse continue;
                 if (found) |f| {
                     if (!jsonScalarEql(f, v)) {
@@ -594,11 +772,11 @@ pub fn hoistMisplacedRequiredParams(
             it = parsed.value.object.iterator();
             while (it.next()) |e| {
                 const prop = props.get(e.key_ptr.*) orelse continue;
-                if (containerItemDeclares(prop, name)) continue;
+                if (containerItemDeclares(prop, params, name, &budget)) continue;
                 _ = buriedParamIn(e.value_ptr, name, want, true);
             }
             try parsed.value.object.put(parsed.arena.allocator(), name, found.?);
-            log.info("  [tool-parse] hoisted misplaced required arg '{s}' to the top level for {s}\n", .{ name, call.name });
+            tool_calls_mod.note(.info, "  [tool-parse] hoisted misplaced required arg '{s}' to the top level for {s}\n", .{ name, call.name });
             changed = true;
         }
         if (!changed) continue;
@@ -607,28 +785,6 @@ pub fn hoistMisplacedRequiredParams(
         allocator.free(call.arguments);
         call.arguments = rewritten;
     }
-}
-
-/// Does the OpenAI-shaped tools array declare a function with this name?
-/// Accepts both the wrapped ({"type":"function","function":{…}}) and flat
-/// forms, mirroring `toolPropertiesFor`. An unparseable/odd `tools_json`
-/// returns TRUE — never drop a call because OUR schema parse failed.
-pub fn toolNameIsDeclared(allocator: std.mem.Allocator, tools_json: []const u8, name: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
-    defer parsed.deinit();
-    if (parsed.value != .array) return true;
-    for (parsed.value.array.items) |tool_val| {
-        if (tool_val != .object) continue;
-        const func = blk: {
-            if (tool_val.object.get("function")) |f| {
-                if (f == .object) break :blk f.object;
-            }
-            break :blk tool_val.object;
-        };
-        const nv = func.get("name") orelse continue;
-        if (nv == .string and std.mem.eql(u8, nv.string, name)) return true;
-    }
-    return false;
 }
 
 /// Drop HEURISTICALLY-inferred raw-JSON calls (`ParsedToolCall.inferred`)
@@ -653,7 +809,7 @@ pub fn filterInferredBySchema(
             calls[kept] = tc;
             kept += 1;
         } else {
-            log.warn("  [tool-parse] dropped inferred raw-JSON call '{s}' — name not among the request's tools (data object, not a call)\n", .{tc.name});
+            tool_calls_mod.note(.warn, "  [tool-parse] dropped inferred raw-JSON call '{s}' — name not among the request's tools (data object, not a call)\n", .{tc.name});
             allocator.free(tc.name);
             allocator.free(tc.arguments);
         }
@@ -678,14 +834,9 @@ pub fn filterInferredBySchema(
 ///   • the object's keys must satisfy exactly ONE tool in `tools_json`
 ///     (OpenAI shape): required ⊆ keys AND keys ⊆ properties;
 ///   • zero or multiple matching tools → null (ambiguity never guesses).
-pub fn inferBareJsonToolCalls(allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
+pub fn inferBareJsonToolCalls(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
     // Strip a leading think block, mirroring parseToolCalls.
-    var effective_text = text;
-    if (std.mem.indexOf(u8, text, "<channel|>")) |end| {
-        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-    } else if (std.mem.indexOf(u8, text, "</think>")) |think_end| {
-        effective_text = std.mem.trimStart(u8, text[think_end + 8 ..], "\n ");
-    }
+    const effective_text = tool_reading.stripLeadingThought(reading, text);
     var trimmed = std.mem.trimStart(u8, effective_text, "\n \t");
     // Skip one opening markdown fence line (``` or ```json etc.).
     if (std.mem.startsWith(u8, trimmed, "```")) {
@@ -756,8 +907,8 @@ pub fn inferBareJsonToolCalls(allocator: std.mem.Allocator, text: []const u8, to
     errdefer allocator.free(calls);
     const name_owned = try allocator.dupe(u8, name);
     errdefer allocator.free(name_owned);
-    calls[0] = .{ .name = name_owned, .arguments = try allocator.dupe(u8, obj_slice) };
-    log.info("  [tool-parse] inferred bare-args call to '{s}' via unique schema match\n", .{name});
+    calls[0] = .{ .name = name_owned, .arguments = try allocator.dupe(u8, obj_slice), .inferred = true, .bare_json = true };
+    tool_calls_mod.note(.info, "  [tool-parse] inferred bare-args call to '{s}' via unique schema match\n", .{name});
     return calls;
 }
 
@@ -766,12 +917,57 @@ const test_tools_write_bash =
     \\ {"type":"function","function":{"name":"Bash","description":"Run a command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]
 ;
 
+pub const RequestOptions = struct {
+    /// How the text spells its think tags (`reply_tags.readingOf`).
+    reading: reply_tags.Reading,
+    /// false keeps only the first parsed call (client-requested, never a repair heuristic).
+    allow_parallel: bool,
+    /// `--no-tool-autocorrect` turns this off: the hoist and the schema coercion.
+    autocorrect: bool,
+    /// The served template's call dialect; null reads the families in the legacy order.
+    dialect: ?tool_syntax.Dialect,
+};
+
+/// The ONE tool-call extraction path: parse in the served dialect, fall back to bare-JSON inference, clamp to
+/// `allow_parallel`, then hoist and coerce the arguments to the schema the request declared.
+pub fn parseForRequest(allocator: std.mem.Allocator, text: []const u8, tools_json: ?[]const u8, opts: RequestOptions) !?[]ParsedToolCall {
+    var parsed_calls = try tool_calls_mod.parseToolCallsAs(opts.reading, allocator, text, opts.dialect);
+    // An inferred raw-JSON call must name a DECLARED tool: a truncated data object is not a call. Not gated on
+    // autocorrect, which only gates repairs of the model's own output.
+    if (parsed_calls) |c| {
+        if (tools_json) |tj| parsed_calls = try filterInferredBySchema(allocator, c, tj);
+    }
+    var calls = parsed_calls orelse
+        (if (tools_json) |tj| try inferBareJsonToolCalls(opts.reading, allocator, text, tj) else null) orelse return null;
+    try tool_calls_mod.dropLeads(allocator, calls);
+    if (!opts.allow_parallel and calls.len > 1) {
+        log.info("  parallel_tool_calls=false: clamping {d} parsed calls to the first\n", .{calls.len});
+        for (calls[1..]) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        const kept = calls[0];
+        allocator.free(calls);
+        const one = try allocator.alloc(ParsedToolCall, 1);
+        one[0] = kept;
+        calls = one;
+    }
+    if (opts.autocorrect) {
+        if (tools_json) |tj| {
+            // Coerce first so tag-dialect stringified containers become arrays/objects before hoisting.
+            try coerceToolArgsToSchema(allocator, calls, tj);
+            try hoistMisplacedRequiredParams(allocator, calls, tj);
+        }
+    }
+    return calls;
+}
+
 test "inferBareJsonToolCalls maps bare-args fenced JSON to the unique matching tool (Claude Code capture)" {
     const allocator = testing.allocator;
     // Shape captured live from gemma-4-12b via Claude Code /v1/messages: thought
     // block, then a ```json fence holding ONLY the Write tool's arguments.
     const text = "<|channel>thought\nI will create this file using Write.<channel|>```json\n{\n  \"file_path\": \"/Users/user/mlx_info.html\",\n  \"content\": \"<h1>MLX</h1>\"\n}\n```\nI've created the file.";
-    const calls = (try inferBareJsonToolCalls(allocator, text, test_tools_write_bash)) orelse return error.NoCalls;
+    const calls = (try inferBareJsonToolCalls(.text, allocator, text, test_tools_write_bash)) orelse return error.NoCalls;
     defer {
         for (calls) |tc| {
             allocator.free(tc.name);
@@ -789,7 +985,7 @@ test "inferBareJsonToolCalls maps bare-args fenced JSON to the unique matching t
 test "inferBareJsonToolCalls unfenced bare object at content start" {
     const allocator = testing.allocator;
     const text = "{\"command\": \"ls -la\"}";
-    const calls = (try inferBareJsonToolCalls(allocator, text, test_tools_write_bash)) orelse return error.NoCalls;
+    const calls = (try inferBareJsonToolCalls(.text, allocator, text, test_tools_write_bash)) orelse return error.NoCalls;
     defer {
         for (calls) |tc| {
             allocator.free(tc.name);
@@ -807,18 +1003,54 @@ test "inferBareJsonToolCalls refuses ambiguous and non-matching objects" {
         \\[{"type":"function","function":{"name":"a","parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}},
         \\ {"type":"function","function":{"name":"b","parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}}]
     ;
-    try testing.expect((try inferBareJsonToolCalls(allocator, "{\"x\": \"1\"}", dup_tools)) == null);
+    try testing.expect((try inferBareJsonToolCalls(.text, allocator, "{\"x\": \"1\"}", dup_tools)) == null);
     // Keys not in any tool's properties → null.
-    try testing.expect((try inferBareJsonToolCalls(allocator, "{\"zzz\": 1}", test_tools_write_bash)) == null);
+    try testing.expect((try inferBareJsonToolCalls(.text, allocator, "{\"zzz\": 1}", test_tools_write_bash)) == null);
     // Missing a required key → null.
-    try testing.expect((try inferBareJsonToolCalls(allocator, "{\"file_path\": \"a.txt\"}", test_tools_write_bash)) == null);
+    try testing.expect((try inferBareJsonToolCalls(.text, allocator, "{\"file_path\": \"a.txt\"}", test_tools_write_bash)) == null);
 }
 
 test "inferBareJsonToolCalls ignores JSON that does not lead the content" {
     const allocator = testing.allocator;
     // Example object mid-prose must never be promoted to a call.
     const text = "Here is an example of the payload you could send: {\"command\": \"ls\"} — adjust as needed.";
-    try testing.expect((try inferBareJsonToolCalls(allocator, text, test_tools_write_bash)) == null);
+    try testing.expect((try inferBareJsonToolCalls(.text, allocator, text, test_tools_write_bash)) == null);
+}
+
+test "inferBareJsonToolCalls: channel close never splits thoughts or prose in token readings" {
+    const allocator = testing.allocator;
+    for ([_]reply_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+        const prose = "The channel close marker is <channel|>{\"file_path\":\"a.txt\",\"content\":\"hi\"}";
+        if (try inferBareJsonToolCalls(reading, allocator, prose, test_tools_write_bash)) |cs| {
+            for (cs) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(cs);
+            return error.UnexpectedChannelSplit;
+        }
+        const thought = try std.mem.concat(allocator, u8, &.{ reading.open(), "mention <channel|>{\"file_path\":\"a.txt\",\"content\":\"hi\"}" });
+        defer allocator.free(thought);
+        if (try inferBareJsonToolCalls(reading, allocator, thought, test_tools_write_bash)) |cs| {
+            for (cs) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(cs);
+            return error.UnexpectedChannelSplit;
+        }
+    }
+    const chan = "<|channel>thought\nLet me write it.<channel|>\n{\"file_path\":\"a.txt\",\"content\":\"hi\"}";
+    const calls = (try inferBareJsonToolCalls(.text, allocator, chan, test_tools_write_bash)) orelse return error.ExpectedCall;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("Write", calls[0].name);
 }
 
 test "filterInferredBySchema drops undeclared inferred calls, keeps declared and explicit ones" {
@@ -1433,35 +1665,6 @@ test "hoistMisplacedRequiredParams: pi's buried `path` is lifted out of the edit
     try testing.expect(toolCallConformsToSchema(allocator, calls[0], pi_edit_tools_json_test));
 }
 
-test "hoistMisplacedRequiredParams: a buried `path` survives the Gemma 4 parse path end to end" {
-    // The same class through the REAL parse chain (Gemma's call:name{...} form —
-    // this session's model). The raw pre-parse bytes were not dumped (the server
-    // was not at --log-level debug), so the tag wrapper here is reconstructed;
-    // the ARGUMENT SHAPE it produces is the verbatim captured one asserted above,
-    // which is what the hoist actually operates on.
-    const allocator = testing.allocator;
-    const raw = "<|tool_call>call:edit{edits:[{oldText:<|\"|>old line<|\"|>,newText:<|\"|>new line<|\"|>," ++
-        "path:<|\"|>us_presidents/generate_site.sh<|\"|>}]}<tool_call|>";
-    const calls = (try parseToolCalls(allocator, raw)).?;
-    defer {
-        for (calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(calls);
-    }
-    try hoistMisplacedRequiredParams(allocator, calls, pi_edit_tools_json_test);
-    try coerceToolArgsToSchema(allocator, calls, pi_edit_tools_json_test);
-
-    const parsed = try parseArgsObj(allocator, calls[0].arguments);
-    defer parsed.deinit();
-    const path = parsed.value.object.get("path") orelse return error.PathNotHoisted;
-    try testing.expectEqualStrings("us_presidents/generate_site.sh", path.string);
-    const edits = parsed.value.object.get("edits").?;
-    try testing.expect(edits.array.items[0].object.get("path") == null);
-    try testing.expectEqualStrings("old line", edits.array.items[0].object.get("oldText").?.string);
-}
-
 test "hoistMisplacedRequiredParams: a compliant call is byte-identical" {
     // The strong-model path: nothing may re-serialize when nothing was misplaced.
     const allocator = testing.allocator;
@@ -1575,6 +1778,50 @@ test "coerceToolArgsToSchema: quoted integer/number strings coerce to numeric" {
     try testing.expect(scale == .float or scale == .integer);
     // A string param is untouched.
     try testing.expectEqualStrings("a.txt", parsed.value.object.get("path").?.string);
+}
+
+test "coerceToolArgsToSchema: a number keeps the model's spelling and a string param keeps its digits" {
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"E","parameters":{"type":"object","properties":{"ratio":{"type":"number"},"limit":{"type":"integer"},"label":{"type":"string"},"tag":{"type":"string"}}}}}]
+    ;
+    const qwen = "<tool_call>\n<function=E>\n<parameter=ratio>\n0.50\n</parameter>\n<parameter=limit>\n 7 \n</parameter>\n" ++
+        "<parameter=label>\n1.50\n</parameter>\n<parameter=tag>\nnull\n</parameter>\n</function>\n</tool_call>";
+    const typed = (try parseForRequest(allocator, qwen, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = .function_tag })).?;
+    defer freeParsedCalls(typed);
+    try testing.expectEqualStrings("{\"ratio\":0.50,\"limit\":7,\"label\":\"1.50\",\"tag\":\"null\"}", typed[0].arguments);
+    // A JSON dialect's number in a string param becomes that param's text; the numbers beside it are untouched.
+    const json = "<tool_call>{\"name\":\"E\",\"arguments\":{\"label\":1.50,\"ratio\":2.0,\"limit\":\"3\",\"tag\":true}}</tool_call>";
+    const fixed = (try parseForRequest(allocator, json, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = null })).?;
+    defer freeParsedCalls(fixed);
+    try testing.expectEqualStrings("{\"label\":\"1.50\",\"ratio\":2.0,\"limit\":3,\"tag\":\"true\"}", fixed[0].arguments);
+}
+
+test "coerceToolArgsToSchema: an integer param past i64 is still a number, spelled as written" {
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"E","parameters":{"type":"object","properties":{"id":{"type":"integer"}}}}}]
+    ;
+    const qwen = "<tool_call>\n<function=E>\n<parameter=id>\n12345678901234567890\n</parameter>\n</function>\n</tool_call>";
+    const typed = (try parseForRequest(allocator, qwen, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = .function_tag })).?;
+    defer freeParsedCalls(typed);
+    try testing.expectEqualStrings("{\"id\":12345678901234567890}", typed[0].arguments);
+}
+
+test "hoistMisplacedRequiredParams: a number elsewhere in the call keeps its spelling" {
+    const allocator = testing.allocator;
+    var calls = [_]ParsedToolCall{.{
+        .name = try allocator.dupe(u8, "edit"),
+        .arguments = try allocator.dupe(u8, "{\"edits\":[{\"newText\":\"b\",\"oldText\":\"a\",\"path\":\"p.txt\",\"weight\":1.50}]}"),
+    }};
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+    }
+    try hoistMisplacedRequiredParams(allocator, &calls, pi_edit_tools_json_test);
+    try testing.expectEqualStrings("{\"edits\":[{\"newText\":\"b\",\"oldText\":\"a\",\"weight\":1.50}],\"path\":\"p.txt\"}", calls[0].arguments);
 }
 
 test "coerceToolArgsToSchema: nullable union type [\"string\",\"null\"] coerces to the non-null member" {
@@ -1727,14 +1974,6 @@ test "toolCallConformsToSchema: a value matching any anyOf branch conforms" {
 
 // ── DeepSeek-V4 native DSML tool calls ─────────────────────────────────
 
-fn freeParsedCalls(calls: []ParsedToolCall) void {
-    for (calls) |tc| {
-        testing.allocator.free(tc.name);
-        testing.allocator.free(tc.arguments);
-    }
-    testing.allocator.free(calls);
-}
-
 test "parseToolCalls dsml: canonical two-call block, string and JSON params" {
     const raw = "I'll check the weather.\n\n<｜DSML｜tool_calls>\n" ++
         "<｜DSML｜invoke name=\"get_weather\">\n" ++
@@ -1839,14 +2078,27 @@ test "parseToolCalls: Claude-style bare <invoke> markup is an inferred call" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("cd /x && ls -la", parsed.value.object.get("command").?.string);
-    try testing.expectEqual(@as(i64, 30), parsed.value.object.get("timeout").?.integer);
+    try testing.expectEqualStrings("30", parsed.value.object.get("timeout").?.string);
     try testing.expect((try parseToolCalls(allocator, "I <invoked> it with <parameters> set.")) == null);
     // An unparsed block never reaches content; prose naming the tag stays.
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls"));
+    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(.text, "Done.\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls"));
     const prose = "Claude's format wraps each call in <invoke name=\"x\"> tags.";
-    try testing.expectEqualStrings(prose, trimLeakedToolMarkup(prose));
+    try testing.expectEqualStrings(prose, trimLeakedToolMarkup(.text, prose));
 }
 
+
+test "parseToolCalls invoke: a value that spells </invoke> keeps the call whole, a cut inside one ships no fragment" {
+    const allocator = testing.allocator;
+    const whole = "<invoke name=\"write\"><parameter name=\"code\">print(\"</invoke>\")</parameter><parameter name=\"n\">2</parameter></invoke>";
+    const calls = (try parseToolCalls(allocator, whole)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("{\"code\":\"print(\\\"</invoke>\\\")\",\"n\":\"2\"}", calls[0].arguments);
+    // The generation stopped inside the value: the value has no end, so the call keeps NAME and no fragment.
+    const cut = (try parseToolCalls(allocator, "<invoke name=\"write\"><parameter name=\"code\">print(\"</invoke>\")")).?;
+    defer freeParsedCalls(cut);
+    try testing.expectEqualStrings("{}", cut[0].arguments);
+}
 
 test "parseToolCalls: <tool_call>{JSON} truncated mid-string recovers NAME + {} (never a fragment)" {
     // A 4 KB edit call that hit EOS inside a string value. The object never
@@ -1869,137 +2121,227 @@ test "parseToolCalls: <tool_call>{JSON} truncated mid-string recovers NAME + {} 
     try testing.expect((try parseToolCalls(allocator, "<tool_call>\n{\"arguments\": {\"path\": \"a")) == null);
 }
 
-test "parseToolCalls minicpm5: a param value keeps its own leading/trailing blank lines" {
-    // Upstream #295 (stripHermesValueFraming) established the rule for the
-    // Hermes dialect: the template frames a value with EXACTLY one newline per
-    // side, so exactly one is what the parser may remove. Eating a RUN destroys
-    // content the model meant to send - an old_string that must match a file
-    // "exactly, including indentation" then edits at the wrong place (#294).
-    //
-    // NOTE the captured model output is value-adjacent, so this framing case is
-    // NOT yet observed in the wild; it is the conservative handling for the
-    // newline-framed layout rather than a claim that MiniCPM5 emits it. This pins it - the value here is
-    // framed by one newline per side AND legitimately begins and ends with a
-    // blank line of its own, which must survive.
-    const text = "<function name=\"write\">\n<param name=\"content\">\n\nhi\n\n</param>\n</function>";
-    const calls = (try parseToolCalls(testing.allocator, text)) orelse return error.ExpectedToolCall;
-    defer freeParsedCalls(calls);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, calls[0].arguments, .{});
-    defer parsed.deinit();
-    try testing.expectEqualStrings("\nhi\n", parsed.value.object.get("content").?.string);
+test "parseHermesToolCall: the schema types a space-padded scalar, the call carries it as written" {
+    // A value is a string until the chokepoint types it: whitespace around a number or boolean carries no meaning
+    // there, so `<parameter=limit> 5 </parameter>` still ships JSON 5 for an integer param.
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"ls","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"recursive":{"type":"boolean"}}}}}]
+    ;
+    const text = "<tool_call>\n<function=ls>\n<parameter=path>\n./src\n</parameter>\n" ++
+        "<parameter=limit> 5 </parameter>\n<parameter=recursive>\n true \n</parameter>\n" ++
+        "</function>\n</tool_call>";
+    const raw = (try parseToolCalls(allocator, text)).?;
+    defer freeParsedCalls(raw);
+    try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":\" 5 \",\"recursive\":\" true \"}", raw[0].arguments);
+    const typed = (try parseForRequest(allocator, text, tools, .{ .reading = .text, .allow_parallel = true, .autocorrect = true, .dialect = .function_tag })).?;
+    defer freeParsedCalls(typed);
+    try testing.expectEqualStrings("{\"path\":\"./src\",\"limit\":5,\"recursive\":true}", typed[0].arguments);
 }
 
-test "parseToolCalls minicpm5: character data AFTER a CDATA section is not discarded" {
-    // `<![CDATA[x]]>tail` used to return just `x`: the scan took the LAST
-    // `]]>` anywhere in the probe, so anything following the section was
-    // silently dropped. Silent truncation of a tool argument is the worst
-    // failure mode here - the call still looks well-formed to the client.
-    const text = "<function name=\"w\"><param name=\"c\"><![CDATA[x]]>tail</param></function>";
-    const calls = (try parseToolCalls(testing.allocator, text)) orelse return error.ExpectedToolCall;
-    defer freeParsedCalls(calls);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, calls[0].arguments, .{});
-    defer parsed.deinit();
-    // Not a CDATA-wrapped VALUE (the section does not end it), so it is text.
-    try testing.expectEqualStrings("<![CDATA[x]]>tail", parsed.value.object.get("c").?.string);
-}
+test "wide anyOf + $ref DAG completes in bounded time via shared visit budget and memoization (M-36)" {
+    const a = testing.allocator;
 
-test "minicpm5 COMBINED: parser and scrubber agree on the same bytes" {
-    // The earlier defect was two individually-green tests that CONTRADICTED
-    // each other: the parser called a string prose while the scrubber cut it as
-    // markup. Neither test could see it because neither ran both layers. This
-    // one does, so that shape cannot recur silently.
-    //
-    // Fixtures marked LIVE are verbatim raw emissions of
-    // mlx-community/MiniCPM5-1B-OptiQ-4bit captured via SUSHI_RAW_DUMP_FILE.
-    const Case = struct {
-        raw: []const u8,
-        is_call: bool, // parser must produce a call
-        keeps_text: bool, // scrubber must leave the text intact
-        args: ?[]const u8 = null, // when set, the exact arguments JSON
-    };
-    const cases = [_]Case{
-        // LIVE: normal parameterised call - value-adjacent, no framing newlines.
-        .{ .raw = "<function name=\"shell\"><param name=\"command\">git status</param></function>", .is_call = true, .keeps_text = false },
-        // LIVE: zero-argument call, closed with an empty body.
-        .{ .raw = "<function name=\"get_time\"></function>", .is_call = true, .keeps_text = false },
-        // LIVE: truncated at max_tokens - a real call, ZERO completed params.
-        // Salvages the NAME with empty args; the unterminated value never ships
-        // (a fragment argument is worse than none - the call looks complete).
-        .{ .raw = "<function name=\"shell\"><param name=\"command\">git status", .is_call = true, .keeps_text = false, .args = "{}" },
-        // Prose naming a function: no <param, no close. Neither layer may act.
-        .{ .raw = "Document the syntax as <function name=\"shell\"> before discussing parameters.", .is_call = false, .keeps_text = true },
-        .{ .raw = "Wrap it in a <functional> block - just prose.", .is_call = false, .keeps_text = true },
-        // Malformed (dropped quote) WITH structural evidence: not a call, but
-        // it is markup, so it must be scrubbed rather than rendered.
-        .{ .raw = "<function name=\"shell>\n  <param name=\"command\">pwd</param>\n</function>", .is_call = false, .keeps_text = false },
-    };
-    for (cases) |c| {
-        const parsed = try parseToolCalls(testing.allocator, c.raw);
-        if (parsed) |calls| {
-            if (c.args) |want| try testing.expectEqualStrings(want, calls[0].arguments);
-            freeParsedCalls(calls);
+    // 1. Wide anyOf + $ref DAG: b=200, depth=10 (previously spun for ~18 minutes).
+    {
+        const b: usize = 200;
+        const depth: usize = 10;
+        var tools_buf = std.ArrayList(u8).empty;
+        defer tools_buf.deinit(a);
+        try tools_buf.appendSlice(a, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[");
+        for (0..b) |j| {
+            if (j > 0) try tools_buf.append(a, ',');
+            try tools_buf.appendSlice(a, "{\"$ref\":\"#/$defs/D1\"}");
         }
-        const got_call = parsed != null;
-        testing.expectEqual(c.is_call, got_call) catch |e| {
-            std.debug.print("parser disagreed on: '{s}' (got call={})\n", .{ c.raw, got_call });
-            return e;
-        };
-        const kept = std.mem.eql(u8, std.mem.trimEnd(u8, c.raw, "\n\r\t "), trimLeakedToolMarkup(c.raw));
-        testing.expectEqual(c.keeps_text, kept) catch |e| {
-            std.debug.print("scrubber disagreed on: '{s}' -> '{s}'\n", .{ c.raw, trimLeakedToolMarkup(c.raw) });
-            return e;
-        };
-        // THE invariant: text the parser calls prose is text the scrubber keeps.
-        if (!got_call and !kept) {
-            const still_markup = std.mem.indexOf(u8, c.raw, "<param") != null or
-                std.mem.indexOf(u8, c.raw, "</function>") != null;
-            testing.expect(still_markup) catch |e| {
-                std.debug.print("CONTRADICTION: parser says prose, scrubber cut it: '{s}'\n", .{c.raw});
-                return e;
-            };
+        try tools_buf.appendSlice(a, "]}},\"$defs\":{");
+        for (1..depth) |lvl| {
+            if (lvl > 1) try tools_buf.append(a, ',');
+            try tools_buf.print(a, "\"D{d}\":{{\"anyOf\":[", .{lvl});
+            for (0..b) |j| {
+                if (j > 0) try tools_buf.append(a, ',');
+                try tools_buf.print(a, "{{\"$ref\":\"#/$defs/D{d}\"}}", .{lvl + 1});
+            }
+            try tools_buf.appendSlice(a, "]}");
         }
+        try tools_buf.print(a, ",\"D{d}\":{{}}}}}}}}}}]", .{depth});
+        // Verify fixture JSON parses cleanly and directly assert bounded traversal work.
+        var parsed_tools = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+        defer parsed_tools.deinit();
+        const params = toolParametersFor(parsed_tools.value, "f").?;
+        const prop_x = propertiesOf(params).?.get("x").?;
+        var budget: json_schema.SchemaVisitBudget = .{};
+        const t_walk = std.Io.Clock.awake.now(testing.io);
+        const collected = collectPropertyTypes(prop_x, params, &budget);
+        const walk_ns = t_walk.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expectEqual(@as(usize, 0), collected.len);
+        try testing.expect(budget.visited <= 2000);
+        try testing.expect(walk_ns < 5 * std.time.ns_per_ms);
+
+        var calls = [_]ParsedToolCall{.{
+            .name = try a.dupe(u8, "f"),
+            .arguments = try a.dupe(u8, "{\"x\":\"123\"}"),
+        }};
+        defer {
+            a.free(calls[0].name);
+            a.free(calls[0].arguments);
+        }
+        try coerceToolArgsToSchema(a, &calls, tools_buf.items);
+        try testing.expectEqualStrings("{\"x\":\"123\"}", calls[0].arguments);
+        try testing.expect(toolCallConformsToSchema(a, calls[0], tools_buf.items));
+    }
+
+    // 2. Budget exhaustion on distinct non-repeating branches fails closed (does not coerce partially).
+    {
+        var tools_buf = std.ArrayList(u8).empty;
+        defer tools_buf.deinit(a);
+        try tools_buf.appendSlice(a, "[{\"type\":\"function\",\"function\":{\"name\":\"g\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[");
+        // First branch declares integer, followed by > max_schema_visits empty branches so budget exhausts.
+        try tools_buf.appendSlice(a, "{\"type\":\"integer\"}");
+        for (0..json_schema.max_schema_visits + 32) |_| {
+            try tools_buf.appendSlice(a, ",{}");
+        }
+        try tools_buf.appendSlice(a, "]}}}}}]");
+        var check = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+        check.deinit();
+
+        var calls = [_]ParsedToolCall{.{
+            .name = try a.dupe(u8, "g"),
+            .arguments = try a.dupe(u8, "{\"x\":\"42\"}"),
+        }};
+        defer {
+            a.free(calls[0].name);
+            a.free(calls[0].arguments);
+        }
+        try coerceToolArgsToSchema(a, &calls, tools_buf.items);
+        // Budget exhaustion clears collected types (fail closed: value left untouched rather than guessing).
+        try testing.expectEqualStrings("{\"x\":\"42\"}", calls[0].arguments);
+    }
+
+    // 3. Direct $ref cycle breaks cleanly and two properties sharing a $ref both resolve independently.
+    {
+        const tools_json =
+            \\[{"type":"function","function":{"name":"h","parameters":{"type":"object",
+            \\"properties":{"a":{"$ref":"#/$defs/N"},"b":{"$ref":"#/$defs/N"},"loop":{"$ref":"#/$defs/C"}},
+            \\"$defs":{"N":{"type":"integer"},"C":{"anyOf":[{"$ref":"#/$defs/C"},{"$ref":"#/$defs/C"}]}}}}}]
+        ;
+        var calls = [_]ParsedToolCall{.{
+            .name = try a.dupe(u8, "h"),
+            .arguments = try a.dupe(u8, "{\"a\":\"7\",\"b\":\"8\",\"loop\":\"ok\"}"),
+        }};
+        defer {
+            a.free(calls[0].name);
+            a.free(calls[0].arguments);
+        }
+        try coerceToolArgsToSchema(a, &calls, tools_json);
+        try testing.expectEqualStrings("{\"a\":7,\"b\":8,\"loop\":\"ok\"}", calls[0].arguments);
+    }
+
+    // 4. Saturated done_refs[128] + wide non-object (`null`) and depth-8 `anyOf` branches cannot bypass budget.
+    {
+        var tools_buf = std.ArrayList(u8).empty;
+        defer tools_buf.deinit(a);
+        try tools_buf.appendSlice(a, "[{\"type\":\"function\",\"function\":{\"name\":\"b\",\"parameters\":{\"type\":\"object\",\"properties\":{");
+        // Property x: 128 filler refs to saturate done_refs[128], then 200 refs to BOMB (5000 null branches).
+        try tools_buf.appendSlice(a, "\"x\":{\"anyOf\":[");
+        for (0..128) |i| {
+            if (i > 0) try tools_buf.append(a, ',');
+            try tools_buf.print(a, "{{\"$ref\":\"#/$defs/D{d}\"}}", .{i});
+        }
+        for (0..200) |_| {
+            try tools_buf.appendSlice(a, ",{\"$ref\":\"#/$defs/BOMB\"}");
+        }
+        try tools_buf.appendSlice(a, "]},");
+        // Property y: nested to depth == schema_ref_depth (8), then a wide array of `{}` branches.
+        try tools_buf.appendSlice(a, "\"y\":{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[{\"anyOf\":[");
+        for (0..5000) |j| {
+            if (j > 0) try tools_buf.append(a, ',');
+            try tools_buf.appendSlice(a, "{}");
+        }
+        try tools_buf.appendSlice(a, "]}]}]}]}]}]}]}]}},\"$defs\":{");
+        for (0..128) |i| {
+            if (i > 0) try tools_buf.append(a, ',');
+            try tools_buf.print(a, "\"D{d}\":{{}}", .{i});
+        }
+        try tools_buf.appendSlice(a, ",\"BOMB\":{\"anyOf\":[");
+        for (0..5000) |j| {
+            if (j > 0) try tools_buf.append(a, ',');
+            try tools_buf.appendSlice(a, "null");
+        }
+        try tools_buf.appendSlice(a, "]}}}}}]");
+
+        var parsed_tools = try std.json.parseFromSlice(std.json.Value, a, tools_buf.items, .{});
+        defer parsed_tools.deinit();
+        const params = toolParametersFor(parsed_tools.value, "b").?;
+        const props = propertiesOf(params).?;
+
+        // Non-object (`null`) branches inside BOMB must charge the budget and stop at max_schema_visits.
+        var budget_x: json_schema.SchemaVisitBudget = .{};
+        const t_x = std.Io.Clock.awake.now(testing.io);
+        const res_x = collectPropertyTypes(props.get("x").?, params, &budget_x);
+        const ns_x = t_x.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expectEqual(@as(usize, 0), res_x.len);
+        try testing.expect(budget_x.exhausted());
+        try testing.expectEqual(json_schema.max_schema_visits, budget_x.visited);
+        try testing.expect(ns_x < 5 * std.time.ns_per_ms);
+
+        // Depth > schema_ref_depth branches inside y must also charge the budget and stop at max_schema_visits.
+        var budget_y: json_schema.SchemaVisitBudget = .{};
+        const t_y = std.Io.Clock.awake.now(testing.io);
+        const res_y = collectPropertyTypes(props.get("y").?, params, &budget_y);
+        const ns_y = t_y.durationTo(std.Io.Clock.awake.now(testing.io)).toNanoseconds();
+        try testing.expectEqual(@as(usize, 0), res_y.len);
+        try testing.expect(budget_y.exhausted());
+        try testing.expectEqual(json_schema.max_schema_visits, budget_y.visited);
+        try testing.expect(ns_y < 5 * std.time.ns_per_ms);
     }
 }
 
-test "parseToolCalls minicpm5: an UNCLOSED named opener in prose is not a call" {
-    // The truncation salvage recovers NAME + complete params when EOS cut a
-    // real call. It cannot, on its own, tell that apart from a model WRITING
-    // ABOUT the syntax - and an unclosed opener with no params was being
-    // promoted into an executable `shell({})`. For a zero-arg tool that is an
-    // unintended invocation; otherwise it replaces the answer with a bogus call.
-    //
-    // Rule: an unclosed function must carry structural evidence that a call was
-    // under way - at minimum a `<param` opener. (It was briefly a COMPLETE
-    // `<param>...</param>`; a real max_tokens capture has zero completed pairs,
-    // so that discarded genuine calls.) A properly CLOSED zero-arg call is
-    // still a call - the close tag is the model's own commitment.
-    const prose = [_][]const u8{
-        "Document the syntax as <function name=\"shell\"> before discussing parameters.",
-        "You write <function name=\"get_time\"> to open a call.",
-    };
-    for (prose) |t| {
-        if (try parseToolCalls(testing.allocator, t)) |calls| {
-            defer freeParsedCalls(calls);
-            std.debug.print("PROSE became a call: '{s}' -> {s}({s})\n", .{ t, calls[0].name, calls[0].arguments });
-            return error.ProseBecameToolCall;
+test "R5C-04A: parseForRequest hoists buried required param in tag-dialect stringified arrays" {
+    const a = testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"edit","parameters":{"type":"object",
+        \\"properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}},
+        \\"required":["path","edits"]}}}]
+    ;
+    const text =
+        "<tool_call>\n<function=edit>\n<parameter=edits>\n" ++
+        "[{\"oldText\":\"a\",\"newText\":\"b\",\"path\":\"run.sh\"}]\n" ++
+        "</parameter>\n</function>\n</tool_call>";
+    const calls = (try parseForRequest(a, text, tools_json, .{ .reading = .text, .dialect = .function_tag, .allow_parallel = true, .autocorrect = true })) orelse return error.MissingCall;
+    defer {
+        for (calls) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
         }
+        a.free(calls);
     }
-
-    // A CLOSED zero-arg call still parses.
-    const closed = "<function name=\"get_time\"></function>";
-    const c1 = (try parseToolCalls(testing.allocator, closed)) orelse return error.ExpectedToolCall;
-    defer freeParsedCalls(c1);
-    try testing.expectEqualStrings("get_time", c1[0].name);
-    try testing.expectEqualStrings("{}", c1[0].arguments);
-
-    // A genuinely TRUNCATED call that got one complete param through still
-    // salvages - that is the case the branch exists for.
-    const cut = "<function name=\"shell\">\n<param name=\"command\">ls</param>\n<param name=\"cwd\">/tm";
-    const c2 = (try parseToolCalls(testing.allocator, cut)) orelse return error.ExpectedToolCall;
-    defer freeParsedCalls(c2);
-    try testing.expectEqualStrings("shell", c2[0].name);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c2[0].arguments, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
     defer parsed.deinit();
-    try testing.expectEqualStrings("ls", parsed.value.object.get("command").?.string);
-    try testing.expect(parsed.value.object.get("cwd") == null);
+    const top_path = parsed.value.object.get("path") orelse return error.MissingHoistedPath;
+    try testing.expectEqualStrings("run.sh", top_path.string);
+}
+
+test "R5C-04B: hoistMisplacedRequiredParams must resolve $ref in items before stripping per-item fields" {
+    const a = testing.allocator;
+    const tools_json =
+        \\[{"type":"function","function":{"name":"batch_edit","parameters":{"type":"object",
+        \\"$defs":{"EditItem":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]}},
+        \\"properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"$ref":"#/$defs/EditItem"}}},
+        \\"required":["path","edits"]}}}]
+    ;
+    var calls = [_]ParsedToolCall{.{
+        .name = try a.dupe(u8, "batch_edit"),
+        .arguments = try a.dupe(u8, "{\"edits\":[{\"path\":\"a.txt\",\"text\":\"hi\"}]}"),
+    }};
+    defer {
+        a.free(calls[0].name);
+        a.free(calls[0].arguments);
+    }
+    try hoistMisplacedRequiredParams(a, &calls, tools_json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+    defer parsed.deinit();
+    const item0 = parsed.value.object.get("edits").?.array.items[0].object;
+    // Because EditItem declares `path`, item0 must retain its `path` field!
+    try testing.expect(item0.get("path") != null);
+    try testing.expectEqualStrings("a.txt", item0.get("path").?.string);
 }

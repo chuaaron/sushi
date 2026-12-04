@@ -1,4 +1,4 @@
-//! MiMo-V2.6's own chat template, rendered through jinja.cpp: late system turns, tools and XML tool history.
+//! MiMo-V2.6's own chat template, rendered through the template engine: late system turns, tools and XML tool history.
 const std = @import("std");
 const chat = @import("../chat.zig");
 const fixtures = @import("mimo_fixtures.zig");
@@ -92,7 +92,7 @@ test "mimo_v2 template preserves reasoning and XML tool history" {
 
 test "real mimo_v2 template is the committed fixture" {
     const raw = std.c.getenv("MIMO_V2_SOURCE") orelse return error.SkipZigTest;
-    var config = try chat.loadChatConfig(testing.io, testing.allocator, std.mem.span(raw));
+    var config = try chat.loadChatConfig(testing.io, testing.allocator, std.mem.span(raw), "mimo_v2");
     defer config.deinit();
     try testing.expectEqualStrings(fixtures.template, config.chat_template);
 }

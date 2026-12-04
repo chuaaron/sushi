@@ -13,14 +13,21 @@
 //! plan 01 Phase 0 (detangling Trunk state).
 
 const arch_packs = @import("arch/packs.zig");
+const disk_placement = @import("disk_placement.zig");
+const FolderId = @import("folder_identity.zig").FolderId;
 const std = @import("std");
+const test_note = @import("test_note.zig");
 const log = @import("log.zig");
+const pack_state = @import("pack_state.zig");
 // Only the pure JSON contract predicate is referenced — lazy analysis keeps
 // dflash.zig's mlx FFI out of this filesystem-only module.
 const dflash = @import("dflash.zig");
 const mtp = @import("mtp.zig");
-const expert_stream = @import("expert_stream.zig");
+const expert_stream_store = @import("expert_stream/store.zig");
+const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
+const ngram_store = @import("ngram_store.zig");
 const expert_quant = @import("expert_quant.zig");
+const expert_io = @import("expert_io.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const arch_config = @import("arch/config.zig");
 
@@ -49,7 +56,7 @@ fn isSupportedQuantMode(mode: []const u8) bool {
 /// Outcome of reading a candidate's config.json. Discovery treats any
 /// non-`.supported` result as "skip this directory."
 const ConfigPeek = union(enum) {
-    supported: []const u8, // owned dupe of model_type
+    supported: []const u8, // static (`arch_config.discoveredType`)
     unsupported_arch: []const u8, // owned dupe of model_type
     unsupported_quant: []const u8, // owned dupe of quantization.mode
     /// Declares the DFlash config contract — a spec-decode sidecar whatever
@@ -86,10 +93,10 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     if (dflash.isDflashConfigJson(root)) return .drafter;
     const mt_val = root.get("model_type") orelse return .missing_or_unparseable;
     if (mt_val != .string) return .missing_or_unparseable;
-    if (!isSupportedModelType(mt_val.string)) {
+    const supported = arch_config.discoveredType(mt_val.string) orelse {
         const dup = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable;
         return .{ .unsupported_arch = dup };
-    }
+    };
     // Quantization gate: if a model declares a `quantization.mode`, accept
     // only the schemes the loader supports. Models without a quantization
     // block (bf16 / unquantized) pass through.
@@ -103,12 +110,53 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
             }
         }
     }
-    return .{ .supported = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable };
+    return .{ .supported = supported };
 }
 
 /// The set of shard basenames in `model.safetensors.index.json`'s `weight_map`,
 /// or null when there is no usable index (single-file packs, media packs).
-pub fn indexShardSet(io: std.Io, dir: std.Io.Dir) ?std.StringHashMapUnmanaged(void) {
+pub const indexShardSet = disk_placement.indexShardSet;
+
+/// The shards every tensor of which names one of `fragments`, read from the index when `index_usable`, else from each
+/// top-level shard's header (the way the Engram reader finds a table); null when there are no fragments. A shard whose
+/// header cannot be read is not one. Free with `freeShardSet`.
+fn ssdTableShards(io: std.Io, dir: std.Io.Dir, fragments: []const []const u8, index_usable: bool) ?std.StringHashMapUnmanaged(void) {
+    if (fragments.len == 0) return null;
+    if (!index_usable) return ssdTableShardsByHeader(io, dir, fragments);
+    return ssdTableShardsByIndex(io, dir, fragments);
+}
+
+fn namesFragment(name: []const u8, fragments: []const []const u8) bool {
+    for (fragments) |f| if (std.mem.indexOf(u8, name, f) != null) return true;
+    return false;
+}
+
+fn ssdTableShardsByHeader(io: std.Io, dir: std.Io.Dir, fragments: []const []const u8) ?std.StringHashMapUnmanaged(void) {
+    const a = std.heap.page_allocator;
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        var file = dir.openFile(io, entry.name, .{}) catch continue;
+        defer file.close(io);
+        var header = expert_io.SafetensorsHeader.read(a, file.handle) catch continue;
+        defer header.deinit();
+        if (header.parsed.value != .object) continue;
+        var tensors: usize = 0;
+        const only_tables = for (header.parsed.value.object.keys()) |k| {
+            if (std.mem.eql(u8, k, "__metadata__")) continue;
+            if (!namesFragment(k, fragments)) break false;
+            tensors += 1;
+        } else tensors > 0;
+        if (!only_tables) continue;
+        const key = a.dupe(u8, entry.name) catch continue;
+        set.put(a, key, {}) catch a.free(key);
+    }
+    return set;
+}
+
+fn ssdTableShardsByIndex(io: std.Io, dir: std.Io.Dir, fragments: []const []const u8) ?std.StringHashMapUnmanaged(void) {
     const a = std.heap.page_allocator;
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(16 * 1024 * 1024)) catch return null;
     defer a.free(raw);
@@ -117,39 +165,27 @@ pub fn indexShardSet(io: std.Io, dir: std.Io.Dir) ?std.StringHashMapUnmanaged(vo
     if (parsed.value != .object) return null;
     const wm = parsed.value.object.get("weight_map") orelse return null;
     if (wm != .object) return null;
+    var table: std.StringHashMapUnmanaged(bool) = .empty;
+    defer table.deinit(a);
+    var it = wm.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .string) continue;
+        const is_table = namesFragment(e.key_ptr.*, fragments);
+        const got = table.getOrPut(a, e.value_ptr.string) catch return null;
+        got.value_ptr.* = if (got.found_existing) got.value_ptr.* and is_table else is_table;
+    }
     var set: std.StringHashMapUnmanaged(void) = .empty;
-    for (wm.object.values()) |v| {
-        if (v != .string) continue;
-        if (set.contains(v.string)) continue;
-        const key = a.dupe(u8, v.string) catch continue;
-        set.put(a, key, {}) catch {
-            a.free(key);
-            continue;
-        };
-    }
-    // An index none of whose shards exist is stale (the repo was re-sharded
-    // after this index was written); the directory is then the set.
-    var any_present = false;
-    var keys = set.keyIterator();
-    while (keys.next()) |k| {
-        _ = dir.statFile(io, k.*, .{}) catch continue;
-        any_present = true;
-        break;
-    }
-    if (!any_present) {
-        log.warn("model.safetensors.index.json names no shard in this directory; loading every *.safetensors instead\n", .{});
-        freeShardSet(&set);
-        return null;
+    var t = table.iterator();
+    while (t.next()) |e| {
+        if (!e.value_ptr.*) continue;
+        const key = a.dupe(u8, e.key_ptr.*) catch continue;
+        set.put(a, key, {}) catch a.free(key);
     }
     return set;
 }
 
 /// Free a set from `indexShardSet`.
-pub fn freeShardSet(set: *std.StringHashMapUnmanaged(void)) void {
-    var keys = set.keyIterator();
-    while (keys.next()) |k| std.heap.page_allocator.free(k.*);
-    set.deinit(std.heap.page_allocator);
-}
+pub const freeShardSet = disk_placement.freeShardSet;
 
 /// The routed-expert layout this index declares, or null when it declares
 /// neither. A dense (fused) index must also name every PLE shard; the quantized
@@ -158,11 +194,15 @@ pub fn streamingIndexLayout(allocator: std.mem.Allocator, model_type: []const u8
     return streamingIndexLayoutWithFirstMoe(allocator, model_type, raw, layers, factsOf(model_type).stub_first_moe, ple_shards);
 }
 
-fn streamingIndexLayoutWithFirstMoe(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, ple_shards: u16) ?expert_quant.Layout {
-    const layout = expert_quant.layoutFromIndexJsonWithFirstMoe(allocator, model_type, raw, layers, first_moe) orelse return null;
+fn streamingIndexLayoutRange(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, last_moe_excl: ?u16, ple_shards: u16) ?expert_quant.Layout {
+    const layout = expert_quant.layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe, last_moe_excl) orelse return null;
     if (layout != .bf16_fused) return layout;
     if (!fusedPleShardsComplete(allocator, raw, ple_shards)) return null;
     return layout;
+}
+
+fn streamingIndexLayoutWithFirstMoe(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, ple_shards: u16) ?expert_quant.Layout {
+    return streamingIndexLayoutRange(allocator, model_type, raw, layers, first_moe, null, ple_shards);
 }
 
 fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_shards: u16) bool {
@@ -207,15 +247,19 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     const geometry = expert_quant.Geometry{
         .layers = @intCast(meta.num_hidden_layers),
         .experts = @intCast(meta.num_experts),
-        .hidden = meta.hidden_size,
+        .hidden = if (meta.expert_hidden > 0) meta.expert_hidden else meta.hidden_size,
         .intermediate = meta.moe_intermediate_size,
         .first_moe_layer = @intCast(meta.first_moe_layer),
+        .last_moe_layer_excl = meta.last_moe_layer_excl,
+        .exl3_n = if (meta.expert_quant_rate) |r| r.n else 64,
+        .exl3_rates = meta.expert_quant_rates,
+        .tile_order = meta.expert_tile_order,
     };
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
     defer allocator.free(raw);
-    const layout = streamingIndexLayoutWithFirstMoe(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, 128) orelse return null;
+    const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, 128) orelse return null;
     var shards = indexShardSet(io, dir) orelse return null;
     defer freeShardSet(&shards);
     var keys = shards.keyIterator();
@@ -225,14 +269,14 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     }
     switch (layout) {
         .bf16_fused => {
-            var experts = expert_stream.ExpertStore.open(allocator, model_dir, .{
+            var experts = expert_stream_store.ExpertStore.open(allocator, model_dir, .{
                 .layers = geometry.layers,
                 .experts = geometry.experts,
                 .hidden = geometry.hidden,
                 .intermediate = geometry.intermediate,
             }) catch return null;
             experts.deinit();
-            var table = expert_stream.Bf16NgramStore.open(allocator, model_dir) catch return null;
+            var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return null;
             defer table.deinit();
             if (table.dim != 160 or table.rows != 320_001_536) return null;
         },
@@ -242,13 +286,17 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
-        .bf16_individual, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
+        .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
         .exl3_k4 => {
-            const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-            if (stat.kind != .file) return null;
+            if (factsOf(meta.modelType()).expert_source == .language_model_banks) {
+                const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                if (stat.kind != .file) return null;
+            }
+            var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
+            experts.deinit();
         },
     }
     return layout;
@@ -334,10 +382,7 @@ pub fn classifyModelPath(io: std.Io, allocator: std.mem.Allocator, abs_path: []c
             break :blk .unsupported;
         },
         .drafter => .drafter,
-        .supported => |mt| blk: {
-            defer allocator.free(mt);
-            break :blk modelKindFromType(mt);
-        },
+        .supported => |mt| modelKindFromType(mt),
     };
 }
 
@@ -346,6 +391,8 @@ pub const DiscoveredModel = struct {
     id: []const u8,
     /// Absolute path to the model directory.
     path: []const u8,
+    /// The folder's identity: two entries with one are one model.
+    folder: FolderId,
     /// Approximate weight size on disk in bytes (sum of *.safetensors). Used
     /// later by eviction; null if scan failed.
     bytes_on_disk: ?u64,
@@ -354,10 +401,11 @@ pub const DiscoveredModel = struct {
     /// Every regular file in the folder (the n-gram table included), symlinks at their target's size; null if empty.
     bytes_total: ?u64 = null,
     /// `model_type` peeked from config.json (e.g. "qwen4_exp"), so registry stubs
-    /// can advertise arch-derived capabilities before a cold load. Empty
-    /// when unknown.
+    /// can advertise arch-derived capabilities before a cold load. Static, never freed.
     model_type: []const u8 = "",
     streaming_index_complete: bool = false,
+    /// True when discovered from the opt-in Hugging Face Hub cache root (not from an explicit `--model-dir` / `models_dir`).
+    from_hf_cache: bool = false,
 };
 
 pub const DiscoveryResult = struct {
@@ -373,7 +421,6 @@ pub const DiscoveryResult = struct {
         for (self.models) |*m| {
             self.allocator.free(m.id);
             self.allocator.free(m.path);
-            if (m.model_type.len > 0) self.allocator.free(m.model_type);
         }
         self.allocator.free(self.models);
         if (self.roots.len > 0) {
@@ -394,11 +441,218 @@ pub fn discoverModels(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
     return discoverModelsInDir(io, allocator, dir, model_dir);
 }
 
-/// The default models folder is scanned whether or not it exists; a user who never pulled a pack has none, and a
-/// warning would blame a `--model-dir` they did not pass.
+/// Inputs to `resolveHfHubCacheRoot`; separated from `std.c.getenv` so tests never mutate process env.
+pub const HfCacheEnv = struct {
+    hf_hub_cache: ?[]const u8 = null,
+    hf_home: ?[]const u8 = null,
+    xdg_cache_home: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+};
+
+fn expandEnvDir(allocator: std.mem.Allocator, raw: []const u8, home: ?[]const u8) !?[]u8 {
+    const trimmed = trimTrailingSlash(raw);
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) return try allocator.dupe(u8, trimmed);
+    if (home) |h| {
+        const h_trim = trimTrailingSlash(h);
+        if (h_trim.len > 0 and std.fs.path.isAbsolute(h_trim)) {
+            if (std.mem.eql(u8, trimmed, "~")) return try allocator.dupe(u8, h_trim);
+            if (std.mem.startsWith(u8, trimmed, "~/")) {
+                return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ h_trim, trimmed[2..] });
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolve the Hugging Face Hub cache directory following `huggingface_hub` precedence:
+///   HF_HUB_CACHE -> $HF_HOME/hub -> $XDG_CACHE_HOME/huggingface/hub -> $HOME/.cache/huggingface/hub
+/// Returns null if no absolute path can be resolved. Caller frees the returned slice.
+pub fn resolveHfHubCacheRoot(allocator: std.mem.Allocator, env: HfCacheEnv) !?[]u8 {
+    if (env.hf_hub_cache) |v| if (v.len > 0) {
+        return try expandEnvDir(allocator, v, env.home);
+    };
+    if (env.hf_home) |v| if (v.len > 0) {
+        const base = (try expandEnvDir(allocator, v, env.home)) orelse return null;
+        defer allocator.free(base);
+        return try std.fmt.allocPrint(allocator, "{s}/hub", .{base});
+    };
+    if (env.xdg_cache_home) |v| if (v.len > 0) {
+        // Per the XDG Base Directory Specification, a relative XDG_CACHE_HOME is ignored in favor of $HOME/.cache.
+        if (try expandEnvDir(allocator, v, env.home)) |base| {
+            defer allocator.free(base);
+            return try std.fmt.allocPrint(allocator, "{s}/huggingface/hub", .{base});
+        }
+    };
+    if (env.home) |h| if (h.len > 0 and std.fs.path.isAbsolute(h)) {
+        return try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/hub", .{trimTrailingSlash(h)});
+    };
+    return null;
+}
+
+fn readHfCacheEnv() HfCacheEnv {
+    return .{
+        .hf_hub_cache = if (std.c.getenv("HF_HUB_CACHE")) |p| std.mem.span(p) else null,
+        .hf_home = if (std.c.getenv("HF_HOME")) |p| std.mem.span(p) else null,
+        .xdg_cache_home = if (std.c.getenv("XDG_CACHE_HOME")) |p| std.mem.span(p) else null,
+        .home = if (std.c.getenv("HOME")) |p| std.mem.span(p) else null,
+    };
+}
+
+/// Resolve the Hugging Face Hub cache directory from the process environment. Caller frees.
+pub fn hfHubCacheRoot(allocator: std.mem.Allocator) !?[]u8 {
+    return resolveHfHubCacheRoot(allocator, readHfCacheEnv());
+}
+
+const hf_models_prefix = "models--";
+
+/// Decode a Hugging Face cache folder name (`models--<org>--<repo>` or `models--<repo>`) into `<org>/<repo>`
+/// (replacing only the first `--` after `models--`, so repo names containing `--` stay intact).
+pub fn parseHfCacheRepoName(buf: []u8, dir_name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, dir_name, hf_models_prefix)) return null;
+    const rest = dir_name[hf_models_prefix.len..];
+    if (rest.len == 0 or std.mem.indexOfScalar(u8, rest, '/') != null) return null;
+    if (std.mem.indexOf(u8, rest, "--")) |sep| {
+        const org = rest[0..sep];
+        const repo = rest[sep + 2 ..];
+        if (org.len == 0 or repo.len == 0) return null;
+        if (std.mem.eql(u8, org, ".") or std.mem.eql(u8, org, "..")) return null;
+        if (std.mem.eql(u8, repo, ".") or std.mem.eql(u8, repo, "..")) return null;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ org, repo }) catch null;
+    }
+    if (std.mem.eql(u8, rest, ".") or std.mem.eql(u8, rest, "..")) return null;
+    return std.fmt.bufPrint(buf, "{s}", .{rest}) catch null;
+}
+
+/// Encode a Hugging Face repo id (`<org>/<repo>` or `<repo>`) into its HF cache directory name (`models--...`).
+pub fn hfCacheDirName(buf: []u8, repo: []const u8) ?[]const u8 {
+    if (repo.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, repo, '/')) |slash| {
+        const org = repo[0..slash];
+        const name = repo[slash + 1 ..];
+        if (org.len == 0 or name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null;
+        if (std.mem.eql(u8, org, ".") or std.mem.eql(u8, org, "..")) return null;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+        return std.fmt.bufPrint(buf, "{s}{s}--{s}", .{ hf_models_prefix, org, name }) catch null;
+    }
+    if (std.mem.eql(u8, repo, ".") or std.mem.eql(u8, repo, "..")) return null;
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ hf_models_prefix, repo }) catch null;
+}
+
+fn isSafeRevName(rev: []const u8) bool {
+    if (rev.len == 0) return false;
+    if (std.mem.eql(u8, rev, ".") or std.mem.eql(u8, rev, "..")) return false;
+    return std.mem.indexOfAny(u8, rev, "/\\\x00") == null;
+}
+
+fn readRefMain(io: std.Io, repo_dir: std.Io.Dir, buf: *[256]u8) ?[]const u8 {
+    var file = repo_dir.openFile(io, "refs/main", .{}) catch return null;
+    defer file.close(io);
+    var rbuf: [256]u8 = undefined;
+    var rs = file.reader(io, &rbuf);
+    const n = rs.interface.readSliceShort(buf) catch return null;
+    const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
+    return if (isSafeRevName(trimmed)) trimmed else null;
+}
+
+fn snapshotHasConfig(io: std.Io, snaps: std.Io.Dir, rev: []const u8) bool {
+    var sub = snaps.openDir(io, rev, .{}) catch return false;
+    defer sub.close(io);
+    const st = sub.statFile(io, "config.json", .{}) catch return false;
+    return st.kind == .file;
+}
+
+fn isLoadableSnapshot(io: std.Io, snaps: std.Io.Dir, rev: []const u8) bool {
+    var sub = snaps.openDir(io, rev, .{ .iterate = true }) catch return false;
+    defer sub.close(io);
+    const st = sub.statFile(io, "config.json", .{}) catch return false;
+    if (st.kind != .file) return false;
+    return pack_state.ofDir(io, sub, rev).loadable();
+}
+
+/// Choose the snapshot revision under `models--<org>--<repo>/snapshots/`:
+///   1. `refs/main` when it names a loadable snapshot;
+///   2. else the newest loadable snapshot by mtime (tie-broken by rev name descending);
+///   3. else `refs/main` if it names an existing snapshot with `config.json` (so discovery logs why it was skipped).
+fn resolveHfSnapshot(io: std.Io, allocator: std.mem.Allocator, repo_dir: std.Io.Dir) !?[]u8 {
+    var snaps = repo_dir.openDir(io, "snapshots", .{ .iterate = true }) catch return null;
+    defer snaps.close(io);
+
+    var main_buf: [256]u8 = undefined;
+    const main_rev = readRefMain(io, repo_dir, &main_buf);
+    if (main_rev) |rev| {
+        if (isLoadableSnapshot(io, snaps, rev)) return try allocator.dupe(u8, rev);
+    }
+
+    var best_name_buf: [256]u8 = undefined;
+    var best_len: usize = 0;
+    var best_mtime: i128 = std.math.minInt(i128);
+    var it = snaps.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.' or entry.name.len > best_name_buf.len) continue;
+        if (!isSafeRevName(entry.name)) continue;
+        if (!isLoadableSnapshot(io, snaps, entry.name)) continue;
+        const st = snaps.statFile(io, entry.name, .{}) catch continue;
+        const mt: i128 = st.mtime.nanoseconds;
+        const better = best_len == 0 or mt > best_mtime or (mt == best_mtime and std.mem.order(u8, entry.name, best_name_buf[0..best_len]) == .gt);
+        if (better) {
+            @memcpy(best_name_buf[0..entry.name.len], entry.name);
+            best_len = entry.name.len;
+            best_mtime = mt;
+        }
+    }
+    if (best_len > 0) return try allocator.dupe(u8, best_name_buf[0..best_len]);
+    if (main_rev) |rev| {
+        if (snapshotHasConfig(io, snaps, rev)) return try allocator.dupe(u8, rev);
+    }
+    return null;
+}
+
+/// Path to a loadable Hugging Face cache snapshot for `repo` (`<org>/<name>`) under `hub_root`, or null.
+/// Caller frees the returned path.
+pub fn hfCachePackPath(io: std.Io, allocator: std.mem.Allocator, hub_root: []const u8, repo: []const u8) ?[]u8 {
+    if (hub_root.len == 0 or !std.fs.path.isAbsolute(hub_root)) return null;
+    var dir_name_buf: [512]u8 = undefined;
+    const dir_name = hfCacheDirName(&dir_name_buf, repo) orelse return null;
+    var root = std.Io.Dir.openDirAbsolute(io, hub_root, .{}) catch return null;
+    defer root.close(io);
+    var repo_dir = root.openDir(io, dir_name, .{}) catch return null;
+    defer repo_dir.close(io);
+    const rev = (resolveHfSnapshot(io, allocator, repo_dir) catch return null) orelse return null;
+    defer allocator.free(rev);
+    var snaps = repo_dir.openDir(io, "snapshots", .{}) catch return null;
+    defer snaps.close(io);
+    if (!isLoadableSnapshot(io, snaps, rev)) return null;
+    return std.fmt.allocPrint(allocator, "{s}/{s}/snapshots/{s}", .{ trimTrailingSlash(hub_root), dir_name, rev }) catch null;
+}
+
+/// Resolve `repo` in the environment's Hugging Face Hub cache, or null if absent or not loadable. Caller frees.
+pub fn hfCachePackPathFromEnv(io: std.Io, allocator: std.mem.Allocator, repo: []const u8) ?[]u8 {
+    const hub = (hfHubCacheRoot(allocator) catch return null) orelse return null;
+    defer allocator.free(hub);
+    return hfCachePackPath(io, allocator, hub, repo);
+}
+
+/// The default models folder (and default HF Hub cache) are scanned whether or not they exist; a user who never
+/// pulled a pack or used `hf` has none, and a warning would blame a `--model-dir` they did not pass.
 fn isUnusedDefaultRoot(root: []const u8, err: anyerror, home: []const u8) bool {
-    if (err != error.FileNotFound or home.len == 0) return false;
-    return std.mem.startsWith(u8, root, home) and std.mem.eql(u8, root[home.len..], "/.sushi/models");
+    return isUnusedDefaultRootWithEnv(root, err, .{ .home = if (home.len > 0) home else null });
+}
+
+fn isUnusedDefaultRootWithEnv(root: []const u8, err: anyerror, env: HfCacheEnv) bool {
+    if (err != error.FileNotFound) return false;
+    if (env.home) |home| {
+        if (home.len > 0 and std.mem.startsWith(u8, root, home) and std.mem.eql(u8, root[home.len..], "/.sushi/models")) {
+            return true;
+        }
+    }
+    var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    if (resolveHfHubCacheRoot(fba.allocator(), env) catch null) |hf_root| {
+        if (std.mem.eql(u8, trimTrailingSlash(root), trimTrailingSlash(hf_root))) return true;
+    }
+    return false;
 }
 
 /// Scan several roots and merge them into ONE result, first-root-wins on a
@@ -415,8 +669,52 @@ fn isUnusedDefaultRoot(root: []const u8, err: anyerror, home: []const u8) bool {
 /// the second folder can live on an external drive, and unplugging it must not
 /// stop the server serving everything else.
 pub fn discoverModelsMany(io: std.Io, allocator: std.mem.Allocator, roots: []const []const u8) !DiscoveryResult {
-    // Dupe the roots first so the result can carry them (see
-    // `DiscoveryResult.roots`).
+    return discoverModelsWithHf(io, allocator, roots, null);
+}
+
+fn mergeRoot(io: std.Io, allocator: std.mem.Allocator, merged: *std.ArrayList(DiscoveredModel), root: []const u8, mark_hf_cache: bool) !void {
+    const one = discoverModels(io, allocator, root) catch |err| {
+        if (isUnusedDefaultRootWithEnv(root, err, readHfCacheEnv())) {
+            log.debug("models folder {s} does not exist yet\n", .{root});
+        } else {
+            log.warn("--model-dir scan failed ({s}): {s}\n", .{ root, @errorName(err) });
+        }
+        return;
+    };
+    // Transfer ownership per model, freeing only the ones we drop — the
+    // whole result's `deinit` would free the strings we just handed over.
+    defer allocator.free(one.models);
+    var idx: usize = 0;
+    errdefer for (one.models[idx..]) |rem| {
+        allocator.free(rem.id);
+        allocator.free(rem.path);
+    };
+    for (one.models) |entry| {
+        var m = entry;
+        if (mark_hf_cache) m.from_hf_cache = true;
+        var dup = false;
+        for (merged.items) |seen| {
+            if (std.mem.eql(u8, seen.id, m.id) or seen.folder.eql(&m.folder)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            log.warn("[discovery] {s}: already found (same id or folder) in an earlier --model-dir, skipping {s}\n", .{ m.id, m.path });
+            allocator.free(m.id);
+            allocator.free(m.path);
+            idx += 1;
+            continue;
+        }
+        try merged.append(allocator, m);
+        idx += 1;
+    }
+}
+
+/// Scan `roots` (kept in `DiscoveryResult.roots` for subsequent rescans) and, when `hf_root` is non-null and not
+/// already listed in `roots`, also scan the Hugging Face Hub cache at `hf_root` (marking its models `from_hf_cache = true`).
+pub fn discoverModelsWithHf(io: std.Io, allocator: std.mem.Allocator, roots: []const []const u8, hf_root: ?[]const u8) !DiscoveryResult {
+    // Dupe only `roots` so `DiscoveryResult.roots` holds the models_dir boot roots, never the toggled HF cache root.
     var roots_owned: []const []const u8 = &.{};
     if (roots.len > 0) {
         const dupes = try allocator.alloc([]const u8, roots.len);
@@ -441,69 +739,52 @@ pub fn discoverModelsMany(io: std.Io, allocator: std.mem.Allocator, roots: []con
         for (merged.items) |*m| {
             allocator.free(m.id);
             allocator.free(m.path);
-            if (m.model_type.len > 0) allocator.free(m.model_type);
         }
         merged.deinit(allocator);
     }
 
     for (roots) |root| {
-        const one = discoverModels(io, allocator, root) catch |err| {
-            if (isUnusedDefaultRoot(root, err, if (std.c.getenv("HOME")) |h| std.mem.span(h) else "")) {
-                log.debug("models folder {s} does not exist yet\n", .{root});
-            } else {
-                log.warn("--model-dir scan failed ({s}): {s}\n", .{ root, @errorName(err) });
+        try mergeRoot(io, allocator, &merged, root, false);
+    }
+    if (hf_root) |hf| {
+        const hf_trim = trimTrailingSlash(hf);
+        var already_root = false;
+        for (roots) |r| {
+            if (std.mem.eql(u8, trimTrailingSlash(r), hf_trim)) {
+                already_root = true;
+                break;
             }
-            continue;
-        };
-        // Transfer ownership per model, freeing only the ones we drop — the
-        // whole result's `deinit` would free the strings we just handed over.
-        defer allocator.free(one.models);
-        for (one.models) |m| {
-            var dup = false;
-            for (merged.items) |seen| {
-                if (std.mem.eql(u8, seen.id, m.id)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) {
-                log.warn("[discovery] {s}: already found in an earlier --model-dir, skipping {s}\n", .{ m.id, m.path });
-                allocator.free(m.id);
-                allocator.free(m.path);
-                if (m.model_type.len > 0) allocator.free(m.model_type);
-                continue;
-            }
-            try merged.append(allocator, m);
         }
+        if (!already_root) try mergeRoot(io, allocator, &merged, hf, true);
     }
 
     return .{ .models = try merged.toOwnedSlice(allocator), .allocator = allocator, .roots = roots_owned };
 }
 
-/// Folder name that holds the repo's tiny test models (`${SUSHI_MODELS_DIR}/test-fixtures/<name>`).
-const fixtures_dir_name = "test-fixtures";
+/// Folder name that holds the repo's tiny test models (`${SUSHI_MODELS_DIR}/tiny-models/<name>`).
+const fixtures_dir_name = "tiny-models";
 
 /// A folder met BELOW a root that discovery never lists: dot folders and the test fixtures.
-/// A root the user names is not asked, so `--model-dir .../test-fixtures` still lists them.
+/// A root the user names is not asked, so `--model-dir .../tiny-models` still lists them.
 fn skipsBelowRoot(name: []const u8, root: []const u8) bool {
     if (name.len == 0 or name[0] == '.') return true;
     if (!std.mem.eql(u8, name, fixtures_dir_name)) return false;
-    log.debug("[discovery] skip {s} under {s}: test fixtures are not models to serve\n", .{ name, root });
+    log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
     return true;
 }
 
-/// Core scan over an already-open root. Two layouts are recognized:
-///   <root>/<model>/config.json               → id "<model>"
-///   <root>/<org>/<model>/config.json         → id "<org>/<model>"
-/// The second is the HF-style layout `~/.sushi/models` uses (the app's
-/// DownloadManager and `sushi pull` both write there).
+/// Core scan over an already-open root. Three layouts are recognized:
+///   <root>/<model>/config.json                            → id "<model>"
+///   <root>/<org>/<model>/config.json                      → id "<org>/<model>"
+///   <root>/models--<org>--<model>/snapshots/<rev>/config.json → id "<org>/<model>"
+/// The second is the layout `~/.sushi/models` uses (`sushi pull` / Downloads);
+/// the third is the Hugging Face Hub cache layout (`~/.cache/huggingface/hub`).
 pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, model_dir: []const u8) !DiscoveryResult {
     var found = std.ArrayList(DiscoveredModel).empty;
     errdefer {
         for (found.items) |*m| {
             allocator.free(m.id);
             allocator.free(m.path);
-            if (m.model_type.len > 0) allocator.free(m.model_type);
         }
         found.deinit(allocator);
     }
@@ -515,6 +796,8 @@ pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io
 
         const is_model_dir = try tryAddModel(io, allocator, dir, entry.name, "", model_dir, &found);
         if (is_model_dir) continue;
+
+        if (try tryAddHfCacheModel(io, allocator, dir, entry.name, model_dir, &found)) continue;
 
         // No config.json at this level — maybe an org dir (org/repo layout).
         var org = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
@@ -536,6 +819,91 @@ pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io
     };
 }
 
+const ModelCheck = union(enum) {
+    not_model,
+    skipped,
+    accepted: []const u8,
+};
+
+fn checkModelDir(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    parent: std.Io.Dir,
+    leaf_name: []const u8,
+    sub: std.Io.Dir,
+    log_name: []const u8,
+) ModelCheck {
+    const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
+    if (!has_config) return .not_model;
+    const state = pack_state.ofDir(io, sub, log_name);
+    if (!state.loadable()) {
+        log.info("[discovery] skip {s}: {s}\n", .{ log_name, state.reason() });
+        return .skipped;
+    }
+
+    // Filter by supported model_type AND quantization scheme. Catches:
+    //   - partially-downloaded checkpoints (missing/garbage config)
+    //   - unsupported arches
+    //   - unsupported quants (modes outside supported_quant_modes)
+    // before they reach the tokenizer/weight loaders.
+    return switch (peekConfig(io, allocator, parent, leaf_name)) {
+        .missing_or_unparseable => {
+            log.info("[discovery] skip {s}: config.json missing or unparseable\n", .{log_name});
+            return .skipped;
+        },
+        .unsupported_arch => |mt| {
+            defer allocator.free(mt);
+            log.info("[discovery] skip {s}: unsupported model_type '{s}'\n", .{ log_name, mt });
+            return .skipped;
+        },
+        .unsupported_quant => |mode| {
+            defer allocator.free(mode);
+            log.info("[discovery] skip {s}: unsupported quantization mode '{s}' (supported: affine, mxfp4, mxfp8)\n", .{ log_name, mode });
+            return .skipped;
+        },
+        .drafter => {
+            log.info("[discovery] skip {s}: DFlash drafter sidecar, not a standalone model\n", .{log_name});
+            return .skipped;
+        },
+        .supported => |mt| .{ .accepted = mt },
+    };
+}
+
+fn appendDiscoveredModel(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    sub: std.Io.Dir,
+    model_type: []const u8,
+    id: []u8,
+    path: []u8,
+    found: *std.ArrayList(DiscoveredModel),
+) !void {
+    errdefer allocator.free(id);
+    errdefer allocator.free(path);
+    const folder = try FolderId.of(io, path);
+    for (found.items) |seen| {
+        if (std.mem.eql(u8, seen.id, id) or seen.folder.eql(&folder)) {
+            allocator.free(id);
+            allocator.free(path);
+            return;
+        }
+    }
+    const weights = weightBytes(io, sub, model_type);
+    const streaming_index_complete = expert_quant.isExpertStreamingArch(model_type) and
+        streamingIndexComplete(io, allocator, path) != null;
+    const total = folderBytes(io, sub, 3);
+    try found.append(allocator, .{
+        .id = id,
+        .path = path,
+        .folder = folder,
+        .bytes_on_disk = weights.bytes,
+        .bytes_linked = weights.linked,
+        .bytes_total = if (total > 0) total else null,
+        .model_type = model_type,
+        .streaming_index_complete = streaming_index_complete,
+    });
+}
+
 /// Inspect `parent/<name>` as a model-dir candidate; append to `found` if
 /// it holds a supported config.json. Returns true when the dir was
 /// model-shaped (config.json present — even if unsupported), so callers know
@@ -552,85 +920,61 @@ fn tryAddModel(
     var sub = parent.openDir(io, name, .{ .iterate = true }) catch return false;
     defer sub.close(io);
 
-    var bytes: u64 = 0;
-    var linked: u64 = 0;
-    var bytes_ok = false;
-
-    const model_type: []const u8 = blk: {
-        const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
-        if (!has_config) return false;
-
-        // Filter by supported model_type AND quantization scheme. Catches:
-        //   - partially-downloaded checkpoints (missing/garbage config)
-        //   - unsupported arches
-        //   - unsupported quants (modes outside supported_quant_modes)
-        // before they reach the tokenizer/weight loaders.
-        break :blk switch (peekConfig(io, allocator, parent, name)) {
-            .missing_or_unparseable => {
-                log.info("[discovery] skip {s}: config.json missing or unparseable", .{name});
-                return true;
-            },
-            .unsupported_arch => |mt| {
-                defer allocator.free(mt);
-                log.info("[discovery] skip {s}: unsupported model_type '{s}'", .{ name, mt });
-                return true;
-            },
-            .unsupported_quant => |mode| {
-                defer allocator.free(mode);
-                log.info("[discovery] skip {s}: unsupported quantization mode '{s}' (supported: affine, mxfp4, mxfp8)", .{ name, mode });
-                return true;
-            },
-            .drafter => {
-                log.info("[discovery] skip {s}: DFlash drafter sidecar, not a standalone model", .{name});
-                return true;
-            },
-            .supported => |mt| mt, // ownership moves to the DiscoveredModel
-        };
+    const model_type = switch (checkModelDir(io, allocator, parent, name, sub, name)) {
+        .not_model => return false,
+        .skipped => return true,
+        .accepted => |mt| mt,
     };
-    errdefer if (model_type.len > 0) allocator.free(model_type);
-
-    // Compute weight bytes (sum of *.safetensors sizes) — best-effort.
-    if (!bytes_ok) {
-        var sub_iter_dir = parent.openDir(io, name, .{ .iterate = true }) catch null;
-        if (sub_iter_dir) |*sd| {
-            defer sd.close(io);
-            var referenced = indexShardSet(io, sd.*);
-            defer if (referenced) |*r| freeShardSet(r);
-            var sd_iter = sd.iterate();
-            while (sd_iter.next(io) catch null) |sub_entry| {
-                if (sub_entry.kind != .file and sub_entry.kind != .sym_link) continue;
-                if (!std.mem.endsWith(u8, sub_entry.name, ".safetensors")) continue;
-                if (referenced) |r| if (!r.contains(sub_entry.name)) continue;
-                const st = sd.statFile(io, sub_entry.name, .{}) catch continue;
-                if (st.kind != .file) continue;
-                bytes += @intCast(st.size);
-                linked += linkedOutside(io, sd.*, sub_entry, @intCast(st.size));
-                bytes_ok = true;
-            }
-        }
-    }
 
     const id = if (id_prefix.len > 0)
         try std.fmt.allocPrint(allocator, "{s}/{s}", .{ id_prefix, name })
     else
         try allocator.dupe(u8, name);
-    errdefer allocator.free(id);
-    const path = if (id_prefix.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ trimTrailingSlash(model_dir), id_prefix, name })
+    const path = (if (id_prefix.len > 0)
+        std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ trimTrailingSlash(model_dir), id_prefix, name })
     else
-        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimTrailingSlash(model_dir), name });
-    const streaming_index_complete = expert_quant.isExpertStreamingArch(model_type) and
-        streamingIndexComplete(io, allocator, path) != null;
-    const total = folderBytes(io, sub, 3);
-    try found.append(allocator, .{
-        .id = id,
-        .path = path,
-        .bytes_on_disk = if (bytes_ok) bytes else null,
-        .bytes_linked = linked,
-        .bytes_total = if (total > 0) total else null,
-        .model_type = model_type,
-        .streaming_index_complete = streaming_index_complete,
-    });
+        std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimTrailingSlash(model_dir), name })) catch |err| {
+        allocator.free(id);
+        return err;
+    };
+    try appendDiscoveredModel(io, allocator, sub, model_type, id, path, found);
+    return true;
+}
+
+/// Inspect `<root>/models--<org>--<repo>/snapshots/<rev>` (the Hugging Face Hub cache layout).
+/// Returns true whenever `entry_name` is a Hugging Face cache dir (`models--*`, `datasets--*`, `spaces--*`) so the
+/// caller never wastes syscalls descending into `blobs/`, `refs/`, or non-model HF caches.
+fn tryAddHfCacheModel(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    root_dir: std.Io.Dir,
+    entry_name: []const u8,
+    model_dir: []const u8,
+    found: *std.ArrayList(DiscoveredModel),
+) !bool {
+    if (std.mem.startsWith(u8, entry_name, "datasets--") or std.mem.startsWith(u8, entry_name, "spaces--")) return true;
+    var id_buf: [512]u8 = undefined;
+    const id_text = parseHfCacheRepoName(&id_buf, entry_name) orelse return std.mem.startsWith(u8, entry_name, hf_models_prefix);
+    var repo_dir = root_dir.openDir(io, entry_name, .{}) catch return true;
+    defer repo_dir.close(io);
+    const rev = (try resolveHfSnapshot(io, allocator, repo_dir)) orelse return true;
+    defer allocator.free(rev);
+    var snaps = repo_dir.openDir(io, "snapshots", .{}) catch return true;
+    defer snaps.close(io);
+    var sub = snaps.openDir(io, rev, .{ .iterate = true }) catch return true;
+    defer sub.close(io);
+
+    const model_type = switch (checkModelDir(io, allocator, snaps, rev, sub, id_text)) {
+        .not_model, .skipped => return true,
+        .accepted => |mt| mt,
+    };
+
+    const id = try allocator.dupe(u8, id_text);
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}/snapshots/{s}", .{ trimTrailingSlash(model_dir), entry_name, rev }) catch |err| {
+        allocator.free(id);
+        return err;
+    };
+    try appendDiscoveredModel(io, allocator, sub, model_type, id, path, found);
     return true;
 }
 
@@ -641,7 +985,7 @@ fn trimTrailingSlash(s: []const u8) []const u8 {
 }
 
 pub const ProbeResult = struct {
-    /// Owned dupe of the supported model_type.
+    /// The supported model_type, static.
     model_type: []const u8,
     /// Sum of *.safetensors bytes; null if the scan failed.
     bytes_on_disk: ?u64,
@@ -683,6 +1027,32 @@ fn linkedOutside(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Entry, size: u64
     return if (inside) 0 else size;
 }
 
+/// The weight bytes of the model folder `dir`: what the loader reads, the shards `model.safetensors.index.json` names
+/// (every `*.safetensors` when there is no usable index), less a shard holding only tables the arch reads from the SSD
+/// (`Facts.ssd_tables`). The one count discovery, register-by-path and a refresh share.
+fn weightBytes(io: std.Io, dir: std.Io.Dir, model_type: []const u8) struct { bytes: ?u64, linked: u64 } {
+    var bytes: u64 = 0;
+    var linked: u64 = 0;
+    var found = false;
+    var referenced = indexShardSet(io, dir);
+    defer if (referenced) |*r| freeShardSet(r);
+    var ssd_only = ssdTableShards(io, dir, factsOf(model_type).ssd_tables, referenced != null);
+    defer if (ssd_only) |*r| freeShardSet(r);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (referenced) |r| if (!r.contains(entry.name)) continue;
+        if (ssd_only) |r| if (r.contains(entry.name)) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        if (st.kind != .file) continue;
+        bytes += @intCast(st.size);
+        linked += linkedOutside(io, dir, entry, @intCast(st.size));
+        found = true;
+    }
+    return .{ .bytes = if (found) bytes else null, .linked = linked };
+}
+
 /// Validate an arbitrary absolute model directory the way discovery would
 /// (config.json present, supported model_type and quant mode) and report its
 /// weight bytes. Used by /v1/load-model's register-by-path branch for models
@@ -710,28 +1080,11 @@ pub fn probeModelDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
         .drafter => return error.UnsupportedArch,
         .supported => |mt| mt,
     };
-    errdefer allocator.free(model_type);
-
-    var bytes: u64 = 0;
-    var linked: u64 = 0;
-    var total: u64 = 0;
-    var bytes_ok = false;
-    var sub = dir.openDir(io, base, .{ .iterate = true }) catch null;
-    if (sub) |*sd| {
-        defer sd.close(io);
-        total = folderBytes(io, sd.*, 3);
-        var it = sd.iterate();
-        while (it.next(io) catch null) |entry| {
-            if (entry.kind != .file and entry.kind != .sym_link) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-            const st = sd.statFile(io, entry.name, .{}) catch continue;
-            if (st.kind != .file) continue;
-            bytes += @intCast(st.size);
-            linked += linkedOutside(io, sd.*, entry, @intCast(st.size));
-            bytes_ok = true;
-        }
-    }
-    return .{ .model_type = model_type, .bytes_on_disk = if (bytes_ok) bytes else null, .bytes_linked = linked, .bytes_total = if (total > 0) total else null };
+    var sub = dir.openDir(io, base, .{ .iterate = true }) catch return .{ .model_type = model_type, .bytes_on_disk = null };
+    defer sub.close(io);
+    const weights = weightBytes(io, sub, model_type);
+    const total = folderBytes(io, sub, 3);
+    return .{ .model_type = model_type, .bytes_on_disk = weights.bytes, .bytes_linked = weights.linked, .bytes_total = if (total > 0) total else null };
 }
 
 /// Metadata an `unloaded` stub can advertise via `/v1/models` without faulting
@@ -799,6 +1152,11 @@ pub const StubMeta = struct {
     context_cap: u32 = 0,
     quant_bits: u32 = 0,
     expert_quant_rate: ?expert_quant.expert_exl3.Rate = null,
+    expert_quant_codebook: expert_quant.expert_exl3.Codebook = .mul1,
+    expert_quant_rates: ?u128 = null,
+    expert_tile_order: expert_quant.expert_exl3.TileOrder = .pack,
+    trunk_quant_rate: ?expert_quant.expert_exl3.Rate = null,
+    trunk_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
     /// The pack carries an `expert_quant` block: its routed experts are already
     /// packed, at widths this config does not state one number for.
     quantized_experts: bool = false,
@@ -807,8 +1165,10 @@ pub const StubMeta = struct {
     has_mtp: bool = false,
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
+    expert_hidden: u32 = 0,
     moe_intermediate_size: u32 = 0,
     first_moe_layer: u32 = 0,
+    last_moe_layer_excl: ?u16 = null,
     has_vision: bool = false,
     /// Qwen3-VL-family video input: a `video_token_id` alongside `has_vision`
     /// (video piggybacks the vision tower — see src/qwen_vision.zig).
@@ -874,14 +1234,32 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         if (q == .object) meta.quant_bits = jsonU32(q.object, "bits");
     }
     if (root.get("expert_quant")) |q| meta.quantized_experts = q == .object;
-    if (meta.quantized_experts) meta.expert_quant_rate = if (sushi_exl3.parseExpertQuant(root)) |spec| spec.rate else |_| null;
+    if (meta.quantized_experts) if (sushi_exl3.parseExpertQuant(root)) |spec| {
+        meta.expert_quant_rate = spec.rate;
+        meta.expert_quant_codebook = spec.codebook;
+        meta.expert_quant_rates = spec.rates;
+        meta.expert_tile_order = spec.tile_order;
+    } else |_| {};
+    if (root.get("expert_tile_order")) |to| {
+        if (to == .string) if (expert_quant.expert_exl3.TileOrder.fromName(to.string)) |ord| {
+            meta.expert_tile_order = ord;
+        };
+    }
+    if (root.get("trunk_quant")) |b| if (sushi_exl3.parseQuantBlock(b)) |spec| {
+        meta.trunk_quant_rate = spec.rate;
+        meta.trunk_quant_codebook = spec.codebook;
+    } else |_| {};
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
-        cfgU32(root, text_cfg, "n_routed_experts") > 0;
+        cfgU32(root, text_cfg, "n_routed_experts") > 0 or
+        cfgU32(root, text_cfg, "moe_num_experts") > 0;
     meta.num_experts = cfgU32(root, text_cfg, "num_experts");
     if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "n_routed_experts");
     if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "num_local_experts");
+    if (meta.num_experts == 0) meta.num_experts = cfgU32(root, text_cfg, "moe_num_experts");
     meta.num_experts_per_tok = cfgU32(root, text_cfg, "num_experts_per_tok");
+    if (meta.num_experts_per_tok == 0) meta.num_experts_per_tok = cfgU32(root, text_cfg, "moe_top_k");
+    meta.expert_hidden = cfgU32(root, text_cfg, "routed_expert_hidden_size");
     meta.moe_intermediate_size = cfgU32(root, text_cfg, "moe_intermediate_size");
     const mt: []const u8 = if (root.get("model_type")) |v|
         (if (v == .string) v.string else "")
@@ -895,6 +1273,51 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         const cfg = text_cfg orelse root;
         const freq = cfg.get("moe_layer_freq") orelse return .{};
         meta.first_moe_layer = denseMoePrefix(freq, meta.num_hidden_layers) catch return .{};
+    } else {
+        const cfg = text_cfg orelse root;
+        const enum_val: ?[]const u8 = if (cfg.get("moe_layers_enum")) |v| (if (v == .string) v.string else null) else null;
+        if (enum_val) |s| {
+            var it = std.mem.tokenizeScalar(u8, s, ',');
+            var first: ?u32 = null;
+            var last: u32 = 0;
+            var valid = true;
+            while (it.next()) |tok| {
+                const idx = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch {
+                    valid = false;
+                    break;
+                };
+                first = if (first) |f| @min(f, idx) else idx;
+                last = @max(last, idx);
+            }
+            if (valid) if (first) |f| {
+                meta.first_moe_layer = f;
+                if (last + 1 <= meta.num_hidden_layers and last + 1 <= std.math.maxInt(u16))
+                    meta.last_moe_layer_excl = @intCast(last + 1);
+            };
+        } else if (cfg.get("moe_layer_list")) |v| {
+            if (v == .array) {
+                var first: ?u32 = null;
+                var last: u32 = 0;
+                var valid = true;
+                for (v.array.items) |item| {
+                    if (item != .integer) {
+                        valid = false;
+                        break;
+                    }
+                    const idx = std.math.cast(u32, item.integer) orelse {
+                        valid = false;
+                        break;
+                    };
+                    first = if (first) |f| @min(f, idx) else idx;
+                    last = @max(last, idx);
+                }
+                if (valid) if (first) |f| {
+                    meta.first_moe_layer = f;
+                    if (last + 1 <= meta.num_hidden_layers and last + 1 <= std.math.maxInt(u16))
+                        meta.last_moe_layer_excl = @intCast(last + 1);
+                };
+            }
+        }
     }
     // Vision: a `vision_config` block on a non-`_text` arch (the `_text` guard
     // skips text-only quantized checkpoints with a vestigial block).
@@ -945,7 +1368,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 
     var meta = parseStubMeta(allocator, bytes, hasChatTemplate(io, allocator, dir));
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
-    if (@import("model.zig").parseConfigText(io, allocator, trimmed, bytes)) |parsed| {
+    if (@import("model_parse.zig").parseConfigText(io, allocator, trimmed, bytes)) |parsed| {
         var cfg = parsed;
         defer cfg.deinit(allocator);
         meta.context_cap = cfg.contextCap();
@@ -957,7 +1380,8 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
         var gr = gen.reader(io, &gbuf);
         if (gr.interface.allocRemaining(allocator, .limited(1024 * 1024))) |gen_bytes| {
             defer allocator.free(gen_bytes);
-            meta.enable_thinking = @import("model.zig").parseGenerationDefaultsFromJson(gen_bytes).enable_thinking;
+            // A generation_config.json the load would refuse gives the listing no thinking default.
+            meta.enable_thinking = if (@import("model_parse.zig").parseGenerationDefaultsFromJson(gen_bytes)) |gd| gd.enable_thinking else |_| null;
         } else |_| {}
     } else |_| {}
     return meta;
@@ -989,6 +1413,8 @@ fn lessThanById(_: void, a: DiscoveredModel, b: DiscoveredModel) bool {
 const testing = std.testing;
 
 test "discoverModels finds flat and org/repo model dirs" {
+
+    try test_note.needArchs(&.{ "mimo2", "glm5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -996,10 +1422,12 @@ test "discoverModels finds flat and org/repo model dirs" {
 
     try tmp.dir.createDirPath(io, "flat-model");
     try tmp.dir.writeFile(io, .{ .sub_path = "flat-model/config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "flat-model/model.safetensors", .data = "x" });
     // HF-style org/repo layout — the DownloadManager / `sushi pull`
     // convention. Must be discovered with id "org/name".
     try tmp.dir.createDirPath(io, "mlx-community/nested-model");
     try tmp.dir.writeFile(io, .{ .sub_path = "mlx-community/nested-model/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlx-community/nested-model/model.safetensors", .data = "x" });
     // Junk that must not surface: an org dir with a non-model child, and a
     // dot-dir.
     try tmp.dir.createDirPath(io, "empty-org/not-a-model");
@@ -1081,6 +1509,8 @@ fn writeStreamingQuantFixture(io: std.Io, dir: std.Io.Dir, model_type: []const u
 }
 
 test "expert streaming is qwen4_exp only: the same switch_mlp pack is no candidate under another model_type" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var root = std.testing.tmpDir(.{ .iterate = true });
@@ -1125,6 +1555,8 @@ test "expert streaming is qwen4_exp only: the same switch_mlp pack is no candida
 }
 
 test "qwen4 streaming index completeness requires every target bank and PLE shard" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const complete = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"a\",\"model.language_model.layers.0.mlp.experts.down_proj\":\"b\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"c\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":\"d\"}}";
     const missing = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"a\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"c\"}}";
     try std.testing.expectEqual(expert_quant.Layout.bf16_fused, streamingIndexLayout(std.testing.allocator, "qwen4_exp", complete, 1, 2).?);
@@ -1132,6 +1564,8 @@ test "qwen4 streaming index completeness requires every target bank and PLE shar
 }
 
 test "a quantized index is a streaming candidate without any PLE shard" {
+
+    try test_note.needArchs(&.{"qwen4"});
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
     try buf.appendSlice(std.testing.allocator, "{\"weight_map\":{");
@@ -1172,6 +1606,8 @@ test "real qwen checkpoint is a complete streaming discovery candidate" {
 }
 
 test "discoverModelsMany merges roots in order and de-dups by id" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var a_dir = std.testing.tmpDir(.{ .iterate = true });
@@ -1185,12 +1621,16 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
     // does not start. De-dup is not tidiness here.
     try a_dir.dir.createDirPath(io, "org/shared");
     try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try a_dir.dir.writeFile(io, .{ .sub_path = "org/shared/model.safetensors", .data = "x" });
     try a_dir.dir.createDirPath(io, "org/only-in-a");
     try a_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-a/config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
+    try a_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-a/model.safetensors", .data = "x" });
     try b_dir.dir.createDirPath(io, "org/shared");
     try b_dir.dir.writeFile(io, .{ .sub_path = "org/shared/config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+    try b_dir.dir.writeFile(io, .{ .sub_path = "org/shared/model.safetensors", .data = "x" });
     try b_dir.dir.createDirPath(io, "org/only-in-b");
     try b_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-b/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try b_dir.dir.writeFile(io, .{ .sub_path = "org/only-in-b/model.safetensors", .data = "x" });
 
     // `discoverModels` opens by ABSOLUTE path (the openDirAbsolute UB class),
     // and a testing tmpDir is `<cwd>/.zig-cache/tmp/<sub_path>`.
@@ -1243,6 +1683,8 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
 }
 
 test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1267,6 +1709,8 @@ test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
 }
 
 test "discovery counts shard bytes that come through symlinks leaving the pack" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1291,11 +1735,47 @@ test "discovery counts shard bytes that come through symlinks leaving the pack" 
     defer pack_dir.close(io);
     const pack_len = try pack_dir.realPath(io, &pack_buf);
     const probe = try probeModelDir(io, allocator, pack_buf[0..pack_len]);
-    defer allocator.free(probe.model_type);
     try testing.expectEqual(@as(u64, 16), probe.bytes_linked);
 }
 
+test "bytes_on_disk leaves out a shard holding only tables its arch reads from the SSD (Engram), on discovery and by path" {
+    try test_note.needArchs(&.{ "hy4flash", "dsv41" });
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const packs = [_]struct { dir: []const u8, model_type: []const u8, table: []const u8 }{
+        .{ .dir = "hy4", .model_type = "hy_v4_flash", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
+        .{ .dir = "ds", .model_type = "deepseek_v41", .table = "layers.1.engram.embed.weight" },
+    };
+    for (packs) |pk| {
+        var buf: [512]u8 = undefined;
+        try tmp.dir.createDirPath(io, pk.dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/config.json", .{pk.dir}), .data = try std.fmt.bufPrint(buf[256..], "{{\"model_type\":\"{s}\"}}", .{pk.model_type}) });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/model-1.safetensors", .{pk.dir}), .data = "0123" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/engram-1.safetensors", .{pk.dir}), .data = "0123456789abcdef" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/model.safetensors.index.json", .{pk.dir}), .data = try std.fmt.bufPrint(buf[256..], "{{\"weight_map\":{{\"model.norm.weight\":\"model-1.safetensors\",\"{s}\":\"engram-1.safetensors\"}}}}", .{pk.table}) });
+    }
+    var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 2), result.models.len);
+    for (result.models) |m| {
+        try testing.expectEqual(@as(?u64, 4), m.bytes_on_disk);
+        try testing.expect(m.bytes_total.? >= 20);
+    }
+    for (packs) |pk| {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var d = try tmp.dir.openDir(io, pk.dir, .{});
+        defer d.close(io);
+        const n = try d.realPath(io, &path_buf);
+        const probe = try probeModelDir(io, allocator, path_buf[0..n]);
+        try testing.expectEqual(@as(?u64, 4), probe.bytes_on_disk);
+    }
+}
+
 test "bytes_total counts every regular file of the pack, a symlink at its target's size, and bytes_on_disk stays the weights" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1325,12 +1805,13 @@ test "bytes_total counts every regular file of the pack, a symlink at its target
     defer pack_dir.close(io);
     const pack_len = try pack_dir.realPath(io, &pack_buf);
     const probe = try probeModelDir(io, allocator, pack_buf[0..pack_len]);
-    defer allocator.free(probe.model_type);
     try testing.expectEqual(@as(?u64, 4), probe.bytes_on_disk);
     try testing.expectEqual(@as(?u64, want), probe.bytes_total);
 }
 
 test "modelKindFromType labels every family (list TYPE column + run preflight)" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try testing.expectEqual(ModelKind.chat, modelKindFromType("qwen4_exp"));
     try testing.expectEqual(ModelKind.chat, modelKindFromType("mimo_v2"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("gemma4"));
@@ -1455,8 +1936,8 @@ test "trimTrailingSlash" {
 }
 
 test "lessThanById sorts ascending" {
-    const a: DiscoveredModel = .{ .id = "a", .path = "x", .bytes_on_disk = null };
-    const b: DiscoveredModel = .{ .id = "b", .path = "x", .bytes_on_disk = null };
+    const a: DiscoveredModel = .{ .id = "a", .path = "x", .folder = .unset, .bytes_on_disk = null };
+    const b: DiscoveredModel = .{ .id = "b", .path = "x", .folder = .unset, .bytes_on_disk = null };
     try testing.expect(lessThanById({}, a, b));
     try testing.expect(!lessThanById({}, b, a));
     try testing.expect(!lessThanById({}, a, a));
@@ -1483,6 +1964,8 @@ test "isSupportedQuantMode accepts affine, mxfp4 and mxfp8, rejects nvfp4 and un
 }
 
 test "parseStubMeta mimo_v2 reports routed count and image input without video" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const m = parseStubMeta(testing.allocator,
         \\{"model_type":"mimo_v2", "num_hidden_layers":4, "hidden_size":384,
         \\ "n_routed_experts":16, "num_experts_per_tok":4, "moe_intermediate_size":192,
@@ -1497,11 +1980,13 @@ test "parseStubMeta mimo_v2 reports routed count and image input without video" 
 }
 
 test "mimo_v2 streaming discovery validates MXFP4 headers without a PLE table" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const a = testing.allocator;
     try testing.expect(isSupportedModelType("mimo_v2"));
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const bytes = try expert_stream.writeTinyMxfp4Checkpoint(a, tmp.dir, 4, 64, 32);
+    const bytes = try expert_stream_fixtures.writeTinyMxfp4Checkpoint(a, tmp.dir, 4, 64, 32);
     defer a.free(bytes);
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "config.json",
@@ -1527,6 +2012,8 @@ test "real mimo_v2 original checkpoint discovers complete streamed expert header
 }
 
 test "mimo_v2 original source discovery validates individual MXFP4 tensors" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1637,6 +2124,8 @@ test "parseStubMeta extracts dims/ctx/quant/MoE + chat/vision capabilities" {
 }
 
 test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1686,7 +2175,7 @@ test "discovery skips a config.json whose root is not an object and drops a size
     }
 }
 
-/// Test helper: a `<sub>/config.json` of a served arch, enough for discovery to list it.
+/// Test helper: a `<sub>/config.json` of a served arch, with no weights: `pack_state` does not call it loadable.
 pub fn writePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void {
     try dir.createDirPath(io, sub);
     const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/config.json", .{sub});
@@ -1696,15 +2185,22 @@ pub fn writePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void {
     try dir.writeFile(io, .{ .sub_path = path, .data = body });
 }
 
-test "discovery below a root skips test-fixtures and dot folders at every depth, but a named root is scanned" {
+/// `writePackStub` plus the one weights file discovery needs to list the folder.
+pub fn writeLoadablePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void {
+    try writePackStub(io, dir, sub);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/model.safetensors", .{sub}), .data = "x" });
+}
+
+test "discovery below a root skips tiny-models and dot folders at every depth, but a named root is scanned" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try writePackStub(io, tmp.dir, "org/pack");
-    try writePackStub(io, tmp.dir, "test-fixtures/x");
-    try writePackStub(io, tmp.dir, "org/test-fixtures");
-    try writePackStub(io, tmp.dir, ".hidden/y");
+    try writeLoadablePackStub(io, tmp.dir, "org/pack");
+    try writeLoadablePackStub(io, tmp.dir, "tiny-models/x");
+    try writeLoadablePackStub(io, tmp.dir, "org/tiny-models");
+    try writeLoadablePackStub(io, tmp.dir, ".hidden/y");
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
@@ -1713,7 +2209,7 @@ test "discovery below a root skips test-fixtures and dot folders at every depth,
     try std.testing.expectEqual(@as(usize, 1), parent.models.len);
     try std.testing.expectEqualStrings("org/pack", parent.models[0].id);
 
-    const fixtures_root = try std.fmt.allocPrint(allocator, "{s}/test-fixtures", .{root});
+    const fixtures_root = try std.fmt.allocPrint(allocator, "{s}/tiny-models", .{root});
     defer allocator.free(fixtures_root);
     var named = try discoverModelsMany(io, allocator, &.{fixtures_root});
     defer named.deinit();
@@ -1739,6 +2235,8 @@ test "a stub states what its arch wires: the dense prefix from moe_layer_freq, t
 }
 
 test "parseStubMeta: an arch that renders its own chat template is chat-capable without a template file" {
+
+    try test_note.needArchs(&.{"dsv41"});
     const dsv = parseStubMeta(testing.allocator,
         \\{"model_type":"deepseek_v41", "num_hidden_layers":4, "hidden_size":384, "vision_config":{}}
     , false);
@@ -1771,4 +2269,344 @@ test "parseStubMeta: the RoPE the config.json itself declares, native window fir
 
     const flat = parseStubMeta(a, "{\"model_type\":\"qwen4_exp\",\"max_position_embeddings\":32768}", true);
     try std.testing.expectEqual(@as(u32, 32768), flat.rope.native);
+}
+
+fn writeTestShard(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, names: []const []const u8) !void {
+    const a = std.testing.allocator;
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(a);
+    try header.append(a, '{');
+    for (names, 0..) |n, i| {
+        if (i > 0) try header.append(a, ',');
+        const part = try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[{d},{d}]}}", .{ n, i * 4, i * 4 + 4 });
+        defer a.free(part);
+        try header.appendSlice(a, part);
+    }
+    try header.append(a, '}');
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(a);
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, header.items.len, .little);
+    try file.appendSlice(a, &len);
+    try file.appendSlice(a, header.items);
+    try file.appendNTimes(a, 'x', names.len * 4);
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = file.items });
+}
+
+test "a pack with no index leaves out a shard whose every tensor is an arch SSD table" {
+    try test_note.needArchs(&.{ "hy4flash", "dsv41" });
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const packs = [_]struct { dir: []const u8, config: []const u8, table: []const u8 }{
+        .{ .dir = "hy4", .config = "{\"model_type\":\"hy_v4_flash\"}", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
+        .{ .dir = "ds", .config = "{\"model_type\":\"deepseek_v41\"}", .table = "layers.1.engram.embed.weight" },
+    };
+    for (packs) |pk| {
+        const table = pk.table;
+        try tmp.dir.createDirPath(io, pk.dir);
+        var buf: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/config.json", .{pk.dir}), .data = pk.config });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/model.safetensors", .{pk.dir}), .data = "0123" });
+        try writeTestShard(io, tmp.dir, try std.fmt.bufPrint(&buf, "{s}/engram-model.safetensors", .{pk.dir}), &.{table});
+        // A shard holding a trunk tensor beside a table is weights.
+        try writeTestShard(io, tmp.dir, try std.fmt.bufPrint(&buf, "{s}/mixed.safetensors", .{pk.dir}), &.{ table, "model.norm.weight" });
+    }
+    var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.models.len);
+    for (packs) |pk| {
+        var buf: [64]u8 = undefined;
+        const mixed_len = (try tmp.dir.statFile(io, try std.fmt.bufPrint(&buf, "{s}/mixed.safetensors", .{pk.dir}), .{})).size;
+        for (result.models) |m| if (std.mem.eql(u8, m.id, pk.dir)) try std.testing.expectEqual(@as(?u64, 4 + mixed_len), m.bytes_on_disk);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var d = try tmp.dir.openDir(io, pk.dir, .{});
+        defer d.close(io);
+        const n = try d.realPath(io, &path_buf);
+        const probe = try probeModelDir(io, allocator, path_buf[0..n]);
+        try std.testing.expectEqual(@as(?u64, 4 + mixed_len), probe.bytes_on_disk);
+    }
+}
+
+test "a stale index leaves out an arch SSD table shard by its header, not by the stale index's names" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    try tmp.dir.createDirPath(io, "hy4");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hy4/config.json", .data = "{\"model_type\":\"hy_v4_flash\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hy4/model-1.safetensors", .data = "0123" });
+    // The index names no shard present: stale, so the headers decide.
+    try writeTestShard(io, tmp.dir, "hy4/old.safetensors", &.{table});
+    try tmp.dir.writeFile(io, .{ .sub_path = "hy4/model.safetensors.index.json", .data = "{\"weight_map\":{\"model.norm.weight\":\"gone.safetensors\"}}" });
+    var d = try tmp.dir.openDir(io, "hy4", .{ .iterate = true });
+    defer d.close(io);
+    const w = weightBytes(io, d, "hy_v4_flash");
+    try std.testing.expectEqual(@as(?u64, 4), w.bytes);
+}
+
+test "hf cache root: HF_HUB_CACHE > HF_HOME/hub > XDG_CACHE_HOME/huggingface/hub > HOME/.cache/huggingface/hub" {
+    const a = std.testing.allocator;
+    const Case = struct { env: HfCacheEnv, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .env = .{ .hf_hub_cache = "/custom/hub/", .hf_home = "/hf", .xdg_cache_home = "/xdg", .home = "/home" }, .want = "/custom/hub" },
+        .{ .env = .{ .hf_hub_cache = "", .hf_home = "/hf/", .xdg_cache_home = "/xdg", .home = "/home" }, .want = "/hf/hub" },
+        .{ .env = .{ .hf_home = "~/my-hf", .home = "/home" }, .want = "/home/my-hf/hub" },
+        .{ .env = .{ .xdg_cache_home = "/xdg/", .home = "/home" }, .want = "/xdg/huggingface/hub" },
+        .{ .env = .{ .xdg_cache_home = "relative/xdg", .home = "/home" }, .want = "/home/.cache/huggingface/hub" },
+        .{ .env = .{ .home = "/home/" }, .want = "/home/.cache/huggingface/hub" },
+        .{ .env = .{ .hf_hub_cache = "relative/path", .home = "/home" }, .want = null },
+        .{ .env = .{}, .want = null },
+    }) |c| {
+        const got = try resolveHfHubCacheRoot(a, c.env);
+        defer if (got) |g| a.free(g);
+        if (c.want) |w| {
+            try std.testing.expect(got != null);
+            try std.testing.expectEqualStrings(w, got.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]u8, null), got);
+        }
+    }
+    try std.testing.expect(isUnusedDefaultRootWithEnv("/h/.cache/huggingface/hub", error.FileNotFound, .{ .home = "/h" }));
+    try std.testing.expect(isUnusedDefaultRootWithEnv("/hf/hub", error.FileNotFound, .{ .hf_home = "/hf", .home = "/h" }));
+    try std.testing.expect(!isUnusedDefaultRootWithEnv("/h/.cache/huggingface/hub", error.AccessDenied, .{ .home = "/h" }));
+}
+
+test "hf cache repo name: models--org--repo decodes and encodes cleanly, preserving -- in repo names" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("beamster/Qwen3.8-35B-Sushi", parseHfCacheRepoName(&buf, "models--beamster--Qwen3.8-35B-Sushi").?);
+    try std.testing.expectEqualStrings("org/name--with--dashes", parseHfCacheRepoName(&buf, "models--org--name--with--dashes").?);
+    try std.testing.expectEqualStrings("standalone", parseHfCacheRepoName(&buf, "models--standalone").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "datasets--org--ds"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models--"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models--org--"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models----repo"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models--..--repo"));
+
+    try std.testing.expectEqualStrings("models--beamster--Qwen3.8-35B-Sushi", hfCacheDirName(&buf, "beamster/Qwen3.8-35B-Sushi").?);
+    try std.testing.expectEqualStrings("models--org--name--with--dashes", hfCacheDirName(&buf, "org/name--with--dashes").?);
+    try std.testing.expectEqualStrings("models--standalone", hfCacheDirName(&buf, "standalone").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), hfCacheDirName(&buf, "a/b/c"));
+    try std.testing.expectEqual(@as(?[]const u8, null), hfCacheDirName(&buf, "../escape"));
+}
+
+test "discoverModels finds Hugging Face cache snapshots via refs/main, fallback snapshots, symlinks, and first-wins precedence" {
+    try test_note.needArchs(&.{"qwen4"});
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const sushi_rel = "sushi-models";
+    const hf_rel = "hf-hub";
+    try tmp.dir.createDirPath(io, sushi_rel ++ "/beamster/Shadowed");
+    try tmp.dir.writeFile(io, .{ .sub_path = sushi_rel ++ "/beamster/Shadowed/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = sushi_rel ++ "/beamster/Shadowed/model.safetensors", .data = "01234567" });
+
+    // 1. Standard HF cache layout: blobs/<sha> symlinked from snapshots/<rev>/, selected via refs/main.
+    const repo1 = hf_rel ++ "/models--mlx-community--Qwen4-Cached";
+    try tmp.dir.createDirPath(io, repo1 ++ "/blobs");
+    try tmp.dir.createDirPath(io, repo1 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo1 ++ "/snapshots/aaaa1111");
+    try tmp.dir.createDirPath(io, repo1 ++ "/snapshots/bbbb2222");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/blobs/cfg_blob", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/blobs/w_blob", .data = "0123456789ab" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/refs/main", .data = "bbbb2222\n" });
+    try tmp.dir.symLink(io, "../../blobs/cfg_blob", repo1 ++ "/snapshots/bbbb2222/config.json", .{});
+    try tmp.dir.symLink(io, "../../blobs/w_blob", repo1 ++ "/snapshots/bbbb2222/model.safetensors", .{});
+    // Older snapshot aaaa1111 also valid, but refs/main must win.
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/snapshots/aaaa1111/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/snapshots/aaaa1111/model.safetensors", .data = "old" });
+
+    // 2. Fallback when refs/main is absent or hostile (../../escape): picks the loadable snapshot.
+    const repo2 = hf_rel ++ "/models--org--NoRef";
+    try tmp.dir.createDirPath(io, repo2 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo2 ++ "/snapshots/deadbeef");
+    try tmp.dir.createDirPath(io, repo2 ++ "/snapshots/partial_snap");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/refs/main", .data = "../../etc\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/snapshots/partial_snap/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/snapshots/deadbeef/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/snapshots/deadbeef/model.safetensors", .data = "0123" });
+
+    // 3. Same org/repo as in sushi-models: must be shadowed by sushi-models in discoverModelsMany.
+    const repo3 = hf_rel ++ "/models--beamster--Shadowed";
+    try tmp.dir.createDirPath(io, repo3 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo3 ++ "/snapshots/cccc3333");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo3 ++ "/refs/main", .data = "cccc3333\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo3 ++ "/snapshots/cccc3333/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo3 ++ "/snapshots/cccc3333/model.safetensors", .data = "9999" });
+
+    // 4. Unsupported model_type in HF cache must be silently skipped.
+    const repo4 = hf_rel ++ "/models--openai--whisper-tiny";
+    try tmp.dir.createDirPath(io, repo4 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo4 ++ "/snapshots/dddd4444");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo4 ++ "/refs/main", .data = "dddd4444\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo4 ++ "/snapshots/dddd4444/config.json", .data = "{\"model_type\":\"whisper\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo4 ++ "/snapshots/dddd4444/model.safetensors", .data = "0123" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const sushi_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, sushi_rel });
+    defer a.free(sushi_abs);
+    const hf_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, hf_rel });
+    defer a.free(hf_abs);
+
+    var merged = try discoverModelsMany(io, a, &.{ sushi_abs, hf_abs });
+    defer merged.deinit();
+    try std.testing.expectEqual(@as(usize, 3), merged.models.len);
+
+    var saw_shadowed = false;
+    var saw_cached = false;
+    var saw_noref = false;
+    for (merged.models) |m| {
+        if (std.mem.eql(u8, m.id, "beamster/Shadowed")) {
+            saw_shadowed = true;
+            try std.testing.expect(std.mem.startsWith(u8, m.path, sushi_abs));
+            try std.testing.expectEqual(@as(?u64, 8), m.bytes_on_disk);
+        } else if (std.mem.eql(u8, m.id, "mlx-community/Qwen4-Cached")) {
+            saw_cached = true;
+            try std.testing.expect(std.mem.endsWith(u8, m.path, "/models--mlx-community--Qwen4-Cached/snapshots/bbbb2222"));
+            try std.testing.expectEqual(@as(?u64, 12), m.bytes_on_disk);
+            try std.testing.expectEqual(@as(u64, 12), m.bytes_linked);
+            try std.testing.expectEqualStrings("qwen4_exp", m.model_type);
+        } else if (std.mem.eql(u8, m.id, "org/NoRef")) {
+            saw_noref = true;
+            try std.testing.expect(std.mem.endsWith(u8, m.path, "/models--org--NoRef/snapshots/deadbeef"));
+        }
+    }
+    try std.testing.expect(saw_shadowed and saw_cached and saw_noref);
+
+    // Direct lookup via hfCachePackPath for `sushi run` / `sushi list`.
+    const looked = hfCachePackPath(io, a, hf_abs, "mlx-community/Qwen4-Cached") orelse return error.TestUnexpectedResult;
+    defer a.free(looked);
+    try std.testing.expect(std.mem.endsWith(u8, looked, "/models--mlx-community--Qwen4-Cached/snapshots/bbbb2222"));
+    try std.testing.expectEqual(@as(?[]u8, null), hfCachePackPath(io, a, hf_abs, "missing/repo"));
+}
+
+test "discoverModels skips malformed models--* HF cache directories instead of scanning them as org folders" {
+    try test_note.needArchs(&.{"qwen4"});
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const hf_rel = "hf-hub";
+    // Malformed HF cache dirs whose parseHfCacheRepoName returns null must NOT be descended into as <org>/<repo>.
+    try tmp.dir.createDirPath(io, hf_rel ++ "/models--..--evil/child");
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--..--evil/child/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--..--evil/child/model.safetensors", .data = "0123" });
+
+    try tmp.dir.createDirPath(io, hf_rel ++ "/models--org--/blobs");
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--org--/blobs/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--org--/blobs/model.safetensors", .data = "0123" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const hf_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, hf_rel });
+    defer a.free(hf_abs);
+
+    var res = try discoverModels(io, a, hf_abs);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 0), res.models.len);
+}
+
+test "parseStubMeta falls back to moe_layer_list when moe_layers_enum is absent" {
+    const json =
+        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\  "vocab_size":512,"hidden_size":64,"num_hidden_layers":8,
+        \\  "moe_num_experts":4,"moe_top_k":2,"moe_intermediate_size":32,
+        \\  "moe_layer_list":[5,3,6,4]
+        \\}}
+    ;
+    const m = parseStubMeta(std.testing.allocator, json, false);
+    try std.testing.expect(m.found);
+    try std.testing.expectEqualStrings("step5_vl", m.modelType());
+    try std.testing.expectEqual(@as(u32, 3), m.first_moe_layer);
+    try std.testing.expectEqual(@as(?u16, 7), m.last_moe_layer_excl);
+    try std.testing.expect(m.has_vision);
+}
+
+test "streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_table.bin" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "step5")) {
+        test_note.notePartSkipped("step5: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "step5-stq");
+    var dir = try tmp.dir.openDir(io, "step5-stq", .{ .iterate = true });
+    defer dir.close(io);
+
+    // Minimal valid Step-5 pair_major STQ shard for layers 1..3 (first_moe_layer=1, last_moe_layer_excl=3, 4 layers total).
+    // hidden=128, intermediate=128, experts=2, k=2 (n=32), pair_major trellis_pm shape [2, 4, 8, 2, 32] U16 = 8192 bytes, suh/svh [2, 128] F16 = 512 bytes.
+    const cfg =
+        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\  "vocab_size":256,"hidden_size":128,"num_hidden_layers":4,
+        \\  "moe_num_experts":2,"moe_top_k":1,"moe_intermediate_size":128,
+        \\  "moe_layer_list":[1,2]
+        \\},
+        \\"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
+    ;
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
+
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(a);
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(a);
+    try header.appendSlice(a, "{\"__metadata__\":{\"tile_order\":\"pair_major\"}");
+    try index.appendSlice(a, "{\"weight_map\":{");
+    var at: u64 = 0;
+    var first = true;
+    for ([_]u16{ 1, 2 }) |l| {
+        for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
+            const specs = [_]struct { suffix: []const u8, dtype: []const u8, shape: []const u8, bytes: u64 }{
+                .{ .suffix = "g0.trellis_pm", .dtype = "U16", .shape = "[2,4,8,2,32]", .bytes = 2 * 4 * 8 * 2 * 32 * 2 },
+                .{ .suffix = "g0.suh", .dtype = "F16", .shape = "[2,128]", .bytes = 2 * 128 * 2 },
+                .{ .suffix = "g0.svh", .dtype = "F16", .shape = "[2,128]", .bytes = 2 * 128 * 2 },
+            };
+            for (specs) |sp| {
+                var key_buf: [160]u8 = undefined;
+                const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.switch_mlp.{s}.{s}", .{ l, proj, sp.suffix });
+                const h_entry = try std.fmt.allocPrint(a, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[{d},{d}]}}", .{
+                    key, sp.dtype, sp.shape, at, at + sp.bytes,
+                });
+                defer a.free(h_entry);
+                try header.appendSlice(a, h_entry);
+                const i_entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"model.safetensors\"", .{
+                    if (first) "" else ",", key,
+                });
+                defer a.free(i_entry);
+                try index.appendSlice(a, i_entry);
+                at += sp.bytes;
+                first = false;
+            }
+        }
+    }
+    try header.append(a, '}');
+    try index.appendSlice(a, "}}");
+
+    const file_bytes = try a.alloc(u8, 8 + header.items.len + @as(usize, @intCast(at)));
+    defer a.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.items.len, .little);
+    @memcpy(file_bytes[8 .. 8 + header.items.len], header.items);
+    @memset(file_bytes[8 + header.items.len ..], 0);
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes });
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const pack_abs = try std.fmt.allocPrint(a, "{s}/step5-stq", .{root_abs});
+    defer a.free(pack_abs);
+
+    // No ngram_table.bin present — Step-5 STQ must still discover as complete .exl3_k4.
+    try std.testing.expectEqual(@as(?expert_quant.Layout, .exl3_k4), streamingIndexComplete(io, a, pack_abs));
+    var res = try discoverModels(io, a, root_abs);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.models.len);
+    try std.testing.expectEqualStrings("step5_vl", res.models[0].model_type);
+    try std.testing.expect(res.models[0].streaming_index_complete);
 }

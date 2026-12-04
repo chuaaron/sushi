@@ -525,6 +525,13 @@ The default therefore serves two rows only. Widths 3–8 remain available to the
 parity tests and timing override, not the shipping dispatch. The sub-1% cells are
 not evidence of a speedup. Widths 4, 6 and 8 have parity coverage but no timing here.
 
+> [!NOTE]
+> Post-benchmark update on `main`: `S = 1` non-speculative decode now folds via `gdn_decode.stepFoldDecode`
+> (`sushi_gdn_decode_fold`) and `S = 3..9` (`gdn_decode.MAX_SEQ = 9`) fold norm-gate + `conv_in` without `state_seq` via
+> `gdn_decode.stepFoldNocap` (`sushi_gdn_verify_fold_nocap` + `spec_replay`), leaving only `stepFold` (`state_seq` capture)
+> gated to `S == 2` by default (`gdnVerifyFoldFor`). Also note `--prefix-cache-entries` in the historical commands above
+> and below has since been removed (`src/main.zig:1595`).
+
 Parity covers sigmoid and Swish, widths 2–8, both small and real head geometry,
 all outputs and rollback states, the pipeline thread-limit fallback, and keeping
 real lazy inputs unevaluated during the probe. The production-path test also
@@ -800,8 +807,8 @@ Adjacent pairs, change of the first over the second (decode / 4k / 32k decode, 4
 - Prefill is within ~5% for c over b, not resolved (-9.1/-6.8 in one pair, +1.0/-0.7 in the other).
 
 Bills (default flags, kv8, `--mtp`, a 6000-token prompt sent twice, an empty SSD base per boot, `794b4bb0`):
-- The f32 state (arm c) adds 54.0 MB per persisted checkpoint: b `persisted 6008/6008 tokens (1 ssm-cp, 67.4 MB)`, resident 147.8 MB; c
-  `1 ssm-cp, 121.4 MB`, resident 201.8 MB.
+- The f32 state (arm c) adds 54.0 MB per persisted checkpoint: b `persisted 6008/6008 tokens (1 ssm-cp, 67.4 MB)`, on SSD 147.8 MB; c
+  `1 ssm-cp, 121.4 MB`, on SSD 201.8 MB.
 - The admission bill at that request rises 4549 → 4616 MB (+67 MB).
 - Auto context stays 1,048,576 tokens and the boot `active_bytes` stay 47.51 GB on this 128 GB box.
 
@@ -885,9 +892,9 @@ multiply and add tail is the reduce's (`gate[row]`); at one row the router kerne
   (`mtpMoeRows`), 9 to 16 rows and prefill, `--qwen-standin`, shared banks that are not affine8 g64/g128 with K a
   multiple of 128, a gate/up pair at two rates, a prepared-chain bank (hidden 5120). Each declines before any launch.
 - **Proof** (`qwen4_shared.zig`): bytes equal to the production separate chain (`qmatmulBits` rows path, `fusedSwiGLU`,
-  `moeWithGatedShared` / `moeRagged`), real 2560/640/top-10 geometry, 1 to 8 rows, MCG at n64, n32 and n44/n44/n64, spec1
-  grouped at n32/44/64 (down n48), shared g128 and g64, large and small gains, router logit and rider logit, either
-  part's threadgroups first, three launches a layer; one decline test.
+  `moeWithGatedShared` / `moeRagged`), real 2560/640/top-10 geometry, 1 and 8 rows, MCG at n44/n44/n64, spec1 grouped at
+  n32/44/64 (down n48), shared g128 and g64, gain 1, router logit and rider logit, the served launch order, three
+  launches a layer; one decline test.
 - **Chain per layer** (`sushi-ubench run shared.shared_expert_fold --rungs model=qwen4`; this table, ReleaseFast, GPU lock `qwen-fold`, `taskpolicy -a`,
   fans auto, M5 Max, median of 21 interleaved rounds of 8 dependent layers over distinct banks, 64 experts, random
   routes; separate = production shared chain incl. its N=1 logit; uncommitted tree on `a9853b3e`, us):
@@ -951,7 +958,7 @@ linear's own launch; what its two finish dispatches did moves into the neighbour
   to 8 rows, where only the router kernel supplies the logit at one row. The layer now computes the logit as the separate
   chain does and passes it in, so verify widths fold too.
 - **Proof** (`qwen4_shared.zig`): bytes equal to the production separate chain (`sharedProject`, `fusedSwiGLU`,
-  `trunk_stq.matmul`, then `moeWithGatedShared` / `moeRagged`) at 1 to 8 rows, 6-bit and 4-bit shared banks, SPEC1 trunk,
+  `trunk_stq.matmul`, then `moeWithGatedShared` / `moeRagged`) at 1 and 8 rows, one shared trunk rate per chain, SPEC1 trunk,
   one-bank (MCG) and rate-grouped routed layers, logit riding the launch or passed in, three launches a layer; a decline
   test.
 - **Chain per layer** (`sushi-ubench run shared.shared_expert_fold --rungs model=qwen4 --rungs shared=trellis`, K6 shared
@@ -998,6 +1005,10 @@ Ms per forward at 8K context:
 At 1K context the same binaries read 16.50 / 19.80 / 22.29 / 25.32 / 28.46 / 31.70 / 35.80 / 38.79 (466b7ec6) and
 16.75 / 19.84 / 21.79 / 24.62 / 27.44 / 30.56 / 34.58 / 37.23 (8044906b). Context barely moves a verify; rows do.
 
+The seven-row arm is per GPU (`mtp_qmv.rowsArm`): s1x4 on a GPU with matrix units, the tile arm without. Per call,
+K 2560, engine stream: on the M5 Max s1x4 is 3.7% faster at the lm_head (1618 vs 1681 us); on an M1 Max the tile arm
+is (lm_head 248320: 6.00 vs 7.28-7.39 ms; 6144: 317-326 vs 382-394 us; 12288 gs64: 467-510 vs 531-557 us).
+
 - Before: steps of +3.5 / +2.4 / +3.8 / **+5.2** / +2.7 / **+4.4** / +4.6 ms. After (mean of four boots at 1K and 8K, f96a99e9 and
   8044906b): 17.22 / 20.38 / 22.37 / 25.07 / 27.46 / 30.78 / 34.53 / 37.37, steps +3.2 / +2.0 / +2.7 / +2.4 / +3.3 / +3.8 / +2.8.
   The 4-to-5 cliff is gone; 6-to-7 and 7-to-8 are still the high steps. Eight rows cost 37.4 ms instead of 44.5 (-16%).
@@ -1019,8 +1030,7 @@ At 1K context the same binaries read 16.50 / 19.80 / 22.29 / 25.32 / 28.46 / 31.
 - Stage split at f96a99e9, 8K, one boot per stand-in (`QWEN4_STANDIN`; removal is not additive): the part each block costs at 1 / 4 / 8 rows,
   MLP 4.9 / 10.3 / 17.4 ms (1.8 per row: the routed experts are bound per slot), GDN 4.9 / 5.0 / 7.2, hyper-connections 2.8 / 2.5 / 4.8,
   attention 3.1 / 4.3 / 4.7. The routed experts are the remaining slope.
-- Tests: `single-stream verify feature selection` (widths 1..9), the real-pack `single-stream verify optimizations` (prepared graph at
-  2..8), `dense rows ... preserve MLX's bits` (rows 1..8, 9, 16, 32), `qmv8 gs32/64/128 shared rows` (the trunk shapes, arm engaged at 5..7),
+- Tests: `single-stream verify feature selection` (widths 1..9), `dense rows ... preserve MLX's bits` (rows 1..8, 9, 16, 32), `qmv8 gs32/64/128 shared rows` (the trunk shapes, arm engaged at 5..7),
   `gdn_decode.step in gatedDeltaNetProjected` (rollback at every accepted row, f32 and bf16, fused replay against the chain).
 
 Bench on the final tree (`d2a866b4`, binary built 2026-10-22 06:49:59, SHA-256 `648924f9...48e8`), Sushi-2.6bpw, llmprobe 0.6.15
@@ -1060,9 +1070,9 @@ max, die 48-49 C at each boot, 2026-11-05.
   | this change on 3eff69ed, v2.0 (K6) | 16.28 | | | | | | | 33.17 | 38.19 |
 
   The K6 trunk is 1-8% ahead of affine 8 at 1 to 8 rows; at 9 rows it was 14 ms behind (7217 ops against 4328 at 8 rows),
-  and is 5 ms ahead now (6553 ops). (34.7) is one noisy cell. The 9-row step over 8 rows is still 4.8 ms against a 2.5 ms
-  slope: GDN, the prepared HC graph and the shared-expert fold stop at 8 rows.
-- **The single-stream verify features reach 9 rows** (`trf.SINGLE_VERIFY_ROWS_MAX`: the prepared HC graph, and
+  and is 5 ms ahead now (6553 ops). (34.7) is one noisy cell. At that commit, the 9-row step over 8 rows was still 4.8 ms against a 2.5 ms
+  slope because GDN, the prepared HC graph, and the shared-expert fold stopped at 8 rows (subsequently, only `riders_gated.max_rows` remains at `8`, while `trunk.SINGLE_VERIFY_ROWS_MAX` / `gdn_decode.MAX_SEQ` reach `9` and `HC_FUSED_MAX_ROWS` / `GDN_FUSED_MAX_ROWS` reach `16`).
+- **The single-stream verify features reach 9 rows** (`trunk.SINGLE_VERIFY_ROWS_MAX`: the prepared HC graph, and
   `gdn_decode.MAX_SEQ` 9 for the fused GDN step), bytes unchanged. Meter as above, widths 8, 9, 8, 9 per boot, boots
   A B B A, A = 850d8d8b (main) and B = this change on it, die 44-47 C at each boot; second 9-row pass, ms per forward and
   ops: A 38.17 / 38.20 (6553), B 36.31 / 36.58 (5353), -1.7 ms (-4.6%). 8 rows: A 33.51 / 33.63, B 33.50 / 33.50.
@@ -1084,6 +1094,8 @@ max, die 48-49 C at each boot, 2026-11-05.
 ## Flash-Next DFlash2 (`--drafter`) against MTP
 
 Opt-in: MTP is the default and DFlash2 runs only when `--drafter <path>` names the assistant ([qwen4-arch](qwen4-arch.md#dflash2)).
+Because Flash-Next now defaults to **Sushi Cooler**, which refuses `--drafter` at load (`src/arch/flags.zig` `coolerRefusal` via `launchRefusal`, before `qwen4_load.drafterChosen` would trigger `qwen4_cooler.coolerGap`),
+running DFlash2 requires opting out to legacy MLX via `--qwen-mlx-engine` or `qwen_cooler: false` (cut in Sushi 2.0).
 M5 Max on AC, fans max, llmprobe 0.6.15 `--bench-only --rungs 4k,16k,64k,128k --runs 3`, kv8, prefix cache off, `taskpolicy -a`,
 GPU lock per arm, 180 s idle before each arm (300 s before the first of a session that followed a GPU load), arms adjacent.
 llmprobe prints one median per context rung. Decode tok/s:
@@ -1111,6 +1123,123 @@ llmprobe prints one median per context rung. Decode tok/s:
   sample in the request's context bucket it asks for the break-even yield at the rows the request really verified (it
   used the block's 8 rows, which disabled winning requests at 16k and above in the first 2.6bpw adaptive arm). 7 of 54
   requests in the 4bpw arm were still stopped early by first-round one-time costs in the 8-round warm-up.
-- Streamed (`--ssd-budget-gb 32`, Sushi-2.6bpw, a 3.7k-token prompt, untimed, two requests each): DFlash2 27.9 and 30.4
+- Streamed (historical `--ssd-budget-gb 32`, deprecated for `--memory-budget-gb`; Sushi-2.6bpw, a 3.7k-token prompt, untimed, two requests each; live DFlash2 requires `--qwen-mlx-engine`): DFlash2 27.9 and 30.4
   tok/s, MTP (`--mtp`) 22.8 and 29.0.
 
+<a id="cooler-joined-trellis"></a>
+## Flash-Next: joined rows on Sushi Cooler with a trellis trunk
+
+An STQ pack's trunk is a trellis bank, which the joined-row kernels declined: every attention and GDN projection, the
+attention and GDN outputs and the shared expert ran once a row in a batched tick, and on an M5 Ultra the joined
+hyper-connection read and router were gated off too (upstream mlx-serve #534: on the Ultra they lift a joined group and slow a lone row, so they now serve groups of two or more there). A joined group now runs each trellis projection the call a row's
+solo tick runs (a stacked bank where it has one) over every row at once; the rows launch gives each row its one-row
+bytes, and a group past the rows launch (the GEMM arm) or a stack it outgrows runs its rows alone.
+
+M5 Ultra 256 GB, Qwen3.8-Flash-Next STQ 2.75bpw, `--kv-quant 8 --mtp-head-kv-quant --max-concurrent 4 --mtp`, 400-token
+replies, thinking off, one boot, shipping arm A against both changes B in the order A B B A per cell, `taskpolicy -a`,
+GPU lock. Sum of the rows' decode tok/s (each row's own rate), A / B:
+
+| rows | sampled MTP | sampled plain | greedy MTP | greedy plain |
+|---|---|---|---|---|
+| 1 | 127 / 127 | 89 / 89 | 131 / 127 | 90 / 90 |
+| 2 | 105 / 118 | 102 / 116 | 158 / 157 | 103 / 117 |
+| 4 | 117 / 155 | 115 / 155 | 170 / 180 | 116 / 156 |
+
+One row runs no changed code; its MTP rows spread 126 to 133 tok/s on either arm.
+
+Sampled rows drafted only in calibration probes: the planner looked their one-draft price up under a key no round
+recorded (a proposal bit from the draft temperature, where a served request's chain keeps no draft probabilities), so it
+never found one and kept them plain. With the key the rounds record, same boot, A B B A, the old key A against B, sum of
+the rows' tok/s: sampled MTP 2 rows 118.7, 118.8 / 150.5, 154.9 (163 speculative rounds a 400-token reply against 20
+probes); 4 rows 156.1, 154.2 / 157.7 (still calibrating), 169.1; 4-row sampled plain 155 / 155; greedy unchanged. `--qwen-mlx-engine` on the same box and settings read 112 / 155 / 185 (sampled MTP, n=1/2/4) and 87 / 107 / 125 (greedy
+A speculative group's total (any sum of its rows' widths, 2 to 12) reaches values no warm meets, so its rows launch
+compiled inside a request (a TTFT stall, caught by the contract's late cell about one run in four under load): such a
+group runs one of two pipelines, compiled at eight rows or at the 16-row cap, which read the row count at run time
+and give each row the same bytes; a plain group keeps a template value per row count, which the warm joins at every
+count. Same boot, A B B A, the template values against this: greedy MTP 2 rows 158 / 157, 4 rows 179 and 164 / 177,
+4-row sampled plain (no drafts, unchanged code) 155 / 155; a run-time count on every joined group had cost plain ticks
+about 3% (155 against 150), and one cap alone cost a 2-row speculative group about 2%.
+plain). A 4-row plain tick's GPU time (engine kernel profile) went 52 to 38 ms. The batched MTP planner still picks no
+drafts for sampled rows: a 4-row round of two drafts each costs about twice a plain tick (52 against 26 ms), which
+sampled acceptance (~55% a draft) does not repay; greedy rows keep `{2,2,2,2}` rounds.
+
+## Joined verify: the hyper-connection read of every request at once on Sushi Cooler
+
+The joined verify's hyper-connection read (`hcReadJoined`, two a layer) ran as an MLX compiled closure, which declines
+on the engine's own stream, so on Cooler every joined group read each request's rows alone: a 4-request `{2,2,2,2}`
+round issued ~360 HC read launches against ~94 for one request's 12-row forward. It now runs the fused read over every
+request's rows in one launch, each request's bytes unchanged (`a joined verify read on the engine's stream`).
+b8c4b7bd against it, M5 Ultra, Qwen STQ 2.75bpw, `--max-concurrent 4 --prefix-cache-entries 0`, 4 sampled rows x 400
+tokens, same boot sequence A B B A, `taskpolicy -a`, GPU lock: plain 154.9 / 154.5 -> 172.1 / 171.5 tok/s (+11%),
+sampled MTP 154.2 / 154.7 -> 168.1 / 167.1; a `{2,2,2,2}` round 55.5 -> 53.2 ms (verify 46.2 -> 43.9).
+
+## M1 Max 64 GB: what a long-context tool call's prefill actually costs (2026-11-20)
+
+> [!NOTE]
+> Recorded 2026-11-20 measurements on a `1.7.0` server (preserving `--prefix-cache-entries 4` in the historical recipe,
+> since removed in `src/main.zig:1595`). On current `main`, Cooler Qwen4 STQ loads run on the **static ledger**
+> (`bills.ledgerArch == true` -> `src/static_bill.zig`), where `static_bill.admitProtecting` admits requests and
+> `static_prefill_chunk` is fixed once at load (`src/bills.zig:3703,4239`) rather than via `prefillMemoryNeeded` and
+> dynamic per-request `[admission]` chunking (which now apply on `--qwen-mlx-engine` and pre-ledger builds).
+
+A report of "prefill drops to half as the context grows, and decode swings from crawling to fast from tool call to
+tool call" on the served STQ 2.75bpw pack. Measured against a live 1.7.0 server, `~/.sushi/serve-max.sh`'s recipe
+(kv8, `--qwen-gdn 16`, MTP depth pinned 2..2, `--ctx-size 250000 --max-tokens 32000 --prefix-cache-disk 40GB
+--prefix-cache-entries 4 --max-concurrent 4`), cold prompts of random words on `/v1/completions`, `timings` per
+request plus the server log's restore/queue lines. The box is shared with the reporting agent, so cells carry
+contention where noted; nothing here is one-boot-per-arm.
+
+**Cold prefill compute is barely context-dependent.** 4,026 tokens 315.5 tok/s, 16,986 304.0, 34,430 270.1
+(-14% with 8.5x the context; the chunk stayed 4096 and no `[prefill] width` step fired below 150k). The
+mirror of the M5 Max profile (a 4096-row chunk 1,931 ms at 20k, 2,116 at 127k, +9.6%).
+
+**What collapses is the per-turn work around the prefill**: for a 150k-token session each tool call pays a prefix
+restore and an admission wait, and a request's reported `prompt_per_second` divides only the NEW tokens by
+`prompt_ms`, so both land in it.
+
+- Restore, quiet box: 0.74-0.90 s at 159k tokens (4.7-6.0 ms per 1k), 0.12 s at 14k. Linear, and 8-15x the
+  cas-layer fix's 65 ms per 32.7k read on the same class of path ([cas-restore-read](#cas-restore-read)).
+- Restore, contended: 2.4-4.6 s at the same 150-170k prefixes (20-28 ms per 1k). Identical prefixes read 815 ms
+  and 3,336 ms apart: the restore is inference-thread work and waits behind whatever that thread is doing.
+- Admission wait: a held request starts only when memory frees, and a live 150k-token request holds its KV plus
+  its chunk. The current boot logged `[queue] started after 86.5 s` (a 154,957-token prompt) and `303.1 s`
+  (`[admission] held: 154957 tokens need ~5477MB, ~6180MB available beside live requests`).
+- Per-turn at 150k: restore 0.7-0.9 s + prefill 0.3-0.6 s + decode. Reported prefill falls from ~250 tok/s at
+  30k to 8-60 tok/s at 150k+, which is the restore and the wait, not the prefill.
+
+**Per-token decode is flat with context.** The MTP cost table's own w2 samples: 22.8 ms/token at 16-32k, 24.6 at
+128-256k; `one_ms_tok` 24-32 ms at every band. Solo decode 33.3 tok/s median (p10 30.1, p90 39.4, n=98 requests
+with under 15% idle) - the 1.3x spread is acceptance (`per_draft_pct` 62-82%), not context. Under contention the
+same requests read 16.7-19.8 tok/s, and `[spec-stats]` reports `max_gap_ms` up to 13.1 s: a decoder waits for
+another request's whole prefill chunk, then gets its owed ticks in one burst at the boundary (the share never
+narrows a chunk, [server-lifecycle](server-lifecycle.md)).
+
+**Where the bill goes (measured, not derived).** `--log-level debug` now prints `[bill] prefill seq=… fwd=… kv=…
+gross=…` from `prefillMemoryNeeded`, so the terms are read instead of re-derived. Served recipe, STQ 2.75bpw, one
+in-process `sushi bench --code-only --rungs 32k,128k`:
+
+| bill | seq | fwd | envelope | dq-GEMM | dequant | KV | state | ckpt | MTP KV | gross |
+|---|---|---|---|---|---|---|---|---|---|---|
+| one chunk | 4,096 | 4,096 | **1,522 MB** | 103 MB | 8 MB | 0 | 0 | 0 | 0 | **1,630 MB** |
+| request | 155k, cold | 4,096 | 1,522 MB | 103 MB | ~500 MB | 1,900 MB | 410 MB | **898 MB** | 260 MB | ~5,500 MB |
+
+- The chunk is 93% the Cooler rows: 389 KB/row, the peak over kinds being the MTP head's row (274 KB, where
+  `--mtp` runs it over the chunk), the PLE's 195 KB, the rate-grouped MoE's 192 KB, the GDN's 90 KB and the
+  attention layer's 75 KB, plus the trunk's 46 KB and the down GEMM's 64 KB in flight. It does not grow with kv.
+- The request's 5552 MB is what `[admission] held: 154957 tokens need ~5477MB` compared: KV at 12,288 B/token,
+  the linear state at 2.7 KB/token, the MTP head's KV, the packed-cache dequant, the chunk, and 256 MB margin.
+- **A `3851 MB` step-down was an MLX arm, not the engine**: the `[prefill] width 4096 -> 2048 … cost 3851 MB` line came from an MLX-side boot
+  (its envelope is `3 × MLP` plus the 512 MB floor and the mask billed at 5/4), not from the served Cooler engine.
+  On Cooler the same chunk bills 1,630 MB and the width stays 4096 at 155k. Read `[bill]` before blaming a width.
+- Two such requests do not fit in the ~11 GB the box can reach (48.0 GB of weights wired of 64 GB, 3-5 GB
+  reclaimable), so one waits for the other to FINISH - the 86-303 s `[queue]` waits.
+
+Levers, and what each costs: `--ssm-checkpoint-max` (16 -> 4 drops the 898 MB of retained checkpoints a cold
+155k prefill holds to 224 MB (measured, arm B: `ckpt=235339776`), and the tier's stored restore points are untouched - the request bill, and with it
+the serialization, is what moves; launcher 2026-11-20); `--prefill-decode-share` (0.25 -> 0.5 halves a decoder's
+wait during another request's prefill at the same cost to that prefill); `--max-tokens` (32000 -> 8192 removes 24k
+tokens of KV reservation per request, ~0.3 GB); a session kept under ~110k tokens (bills 40% smaller, restore ~0.6 s,
+two requests coexist); `--prefix-cache-mem` (a RAM entry rebinds instead of rehydrating, but it holds the same bytes
+resident, which this box does not have spare). The chunk itself - 93% Cooler rows at 389 KB/row - is the only
+structural item left: tiling the rate-group, PLE or head rows inside a chunk would shrink it, and it needs a
+boot-per-arm measurement ([measurement](process-measurement.md)).

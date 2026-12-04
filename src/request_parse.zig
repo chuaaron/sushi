@@ -1,89 +1,38 @@
-//! Reading a request: the model id out of a raw body or query, the sampling and budget fields, the cache key, the
-//! content parts and the tool definitions. Pure functions of the bytes, so the host tier tests them.
+//! Reading a request: query parameters, sampling and budget fields, cache key,
+//! content parts and tool definitions. Pure functions of the bytes, so the host tier tests them.
 const chat_mod = @import("chat.zig");
 const log = @import("log.zig");
 const std = @import("std");
-const jsonEscape = @import("http.zig").jsonEscape;
+const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
-const json_schema = @import("json_schema.zig");
-const model_settings = @import("model_settings.zig");
+const json_schema = @import("text/json_schema.zig");
 const testing = std.testing;
 
-/// A float body field after `generationFieldFault`: null when omitted, so the resolution chain supplies the default.
-pub fn parseJsonFloatOpt(root: std.json.ObjectMap, key: []const u8) ?f32 {
-    return switch (root.get(key) orelse return null) {
-        .float => |f| @floatCast(f),
-        .integer => |i| @floatFromInt(i),
-        else => null,
-    };
-}
+/// Hard cap on the number of items in a Responses `input` array (and expanded compaction items).
+pub const MAX_INPUT_ITEMS: usize = 8192;
+/// Hard cap on the number of declared function tools in a single request (including namespace members).
+pub const MAX_TOOLS: usize = 512;
 
-/// Optional top_k body field after `generationFieldFault`; null = omitted, 0 disables top-k.
-pub fn parseJsonTopKOpt(root: std.json.ObjectMap, key: []const u8) ?u32 {
-    return switch (root.get(key) orelse return null) {
-        .integer => |i| @intCast(i),
-        .float => |f| @intFromFloat(f),
-        else => null,
-    };
-}
+pub const QueryModel = union(enum) {
+    absent,
+    ok: []const u8,
+    too_long,
+};
 
-/// Plan 05 — extract the `"model":"..."` value from a JSON request body
-/// without doing a full parse. Returns a borrowed slice into `body` (valid
-/// until the body buffer is freed) or null if the field is missing or
-/// malformed. Used by `handleConnection` to route each POST to the right
-/// LoadedModel before invoking the handler.
-///
-/// Cheap (single linear scan, ~tens of nanoseconds for typical bodies);
-/// the per-handler full JSON parse runs immediately after and rejects any
-/// truly malformed body, so robustness here is fine.
-pub fn parseModelFromBody(body: []const u8) ?[]const u8 {
-    var idx: usize = 0;
-    while (idx < body.len) {
-        const key_start = std.mem.indexOfPos(u8, body, idx, "\"model\"") orelse return null;
-        // Must be JSON object key: preceded by `{` or `,` (skipping whitespace).
-        var prev = key_start;
-        while (prev > 0) {
-            prev -= 1;
-            const c = body[prev];
-            if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
-            if (c == '{' or c == ',') break;
-            // Not a top-level key — keep searching after this match.
-            idx = key_start + 1;
-            return parseModelFromBody(body[idx..]);
-        }
-        // Skip past the key + the colon.
-        var pos = key_start + "\"model\"".len;
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t')) pos += 1;
-        if (pos >= body.len or body[pos] != ':') return null;
-        pos += 1;
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\n' or body[pos] == '\r')) pos += 1;
-        if (pos >= body.len) return null;
-        // Accept "string" only — null/numbers/etc fall back to default.
-        if (body[pos] != '"') return null;
-        pos += 1;
-        const val_start = pos;
-        while (pos < body.len and body[pos] != '"') {
-            if (body[pos] == '\\' and pos + 1 < body.len) pos += 1; // skip escape
-            pos += 1;
-        }
-        if (pos >= body.len) return null;
-        return body[val_start..pos];
-    }
-    return null;
-}
+pub const QUERY_MODEL_TOO_LONG = "Query parameter 'model' is too long (maximum 512 bytes)";
 
-/// `?model=<id>` for bodiless GETs (`/props`), percent-decoded into `buf`.
-pub fn queryModel(buf: []u8, raw_path: []const u8) ?[]const u8 {
-    const q = raw_path[(std.mem.indexOfScalar(u8, raw_path, '?') orelse return null) + 1 ..];
+/// `?model=<id>` for bodiless GETs (`/props`, `/v1/models/load-preview`), percent-decoded into `buf`.
+pub fn queryModel(buf: []u8, raw_path: []const u8) QueryModel {
+    const q = raw_path[(std.mem.indexOfScalar(u8, raw_path, '?') orelse return .absent) + 1 ..];
     var it = std.mem.splitScalar(u8, q, '&');
     while (it.next()) |kv| {
         if (!std.mem.startsWith(u8, kv, "model=") or kv.len == "model=".len) continue;
         const v = kv["model=".len..];
-        if (v.len > buf.len) return null;
+        if (v.len > buf.len) return .too_long;
         @memcpy(buf[0..v.len], v);
-        return std.Uri.percentDecodeInPlace(buf[0..v.len]);
+        return .{ .ok = std.Uri.percentDecodeInPlace(buf[0..v.len]) };
     }
-    return null;
+    return .absent;
 }
 
 /// Assistant-history reasoning field on an incoming chat message:
@@ -101,27 +50,9 @@ pub fn messageReasoningFromObj(obj: std.json.ObjectMap) ?[]const u8 {
     return null;
 }
 
-/// A request's `seed`; negative is the llama.cpp "random" convention and means unseeded.
-pub fn parseRequestSeed(v: ?std.json.Value) ?u64 {
-    const i = wholeNumber(v orelse return null) orelse return null;
-    return if (i < 0) null else @as(u64, @intCast(i));
-}
-
 /// Widest string `describeMaxTokens` writes: a 10-digit budget plus
 /// " (launch default)".
 pub const MAX_TOKENS_DESC_LEN: usize = 27;
-
-pub fn ignoreEosRequested(root: std.json.ObjectMap) bool {
-    const v = root.get("ignore_eos") orelse return false;
-    return v == .bool and v.bool;
-}
-
-/// Chat refuses `ignore_eos`: past its end of turn the model writes another turn, whose think
-/// block the non-stream reply merges into the reasoning and the live stream cannot.
-pub fn chatIgnoreEosRejectReason(root: std.json.ObjectMap) ?[]const u8 {
-    if (!ignoreEosRequested(root)) return null;
-    return "'ignore_eos' is supported on /v1/completions only: a chat reply ends at its end of turn";
-}
 
 pub fn parseCancelRequestId(allocator: std.mem.Allocator, body: []const u8) ?u64 {
     if (body.len == 0) return null;
@@ -131,45 +62,57 @@ pub fn parseCancelRequestId(allocator: std.mem.Allocator, body: []const u8) ?u64
     const obj = parsed.value.object;
     const v = obj.get("id") orelse obj.get("request_id") orelse return null;
     return switch (v) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .integer => |i| std.math.cast(u64, i),
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
         .string => |s| std.fmt.parseInt(u64, s, 10) catch null,
         else => null,
     };
 }
 
-const JoinedText = struct { text: []const u8, owned: bool };
+/// A request body read with every number as the client spelled it (`number_string`). Retained
+/// for standalone callers/tests; HTTP handlers parse once via `request_ingress.parseBodyObject`.
+pub fn parseSpelled(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false });
+}
 
-/// Collect every `{"type":"text"}` part of a content array into one string,
-/// in order, '\n'-joined. A single (or no) text part borrows the JSON's
-/// bytes (`owned=false`); 2+ parts allocate (`owned=true`, caller frees).
-///
-/// Multiple text parts are real traffic: opencode plan mode appends its
-/// "Plan Mode - System Reminder" as a SECOND text part on the user message,
-/// and last-wins here dropped the user's actual prompt — the model answered
-/// "What would you like to accomplish?" to every first plan-mode message
-/// (issue #195).
-pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Value) !JoinedText {
-    var single: []const u8 = "";
+/// A finite number from either parse: an integer, a float, or a spelled number.
+pub fn jsonNumber(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .number_string => |n| blk: {
+            const f = std.fmt.parseFloat(f64, n) catch break :blk null;
+            break :blk if (std.math.isFinite(f)) f else null;
+        },
+        else => null,
+    };
+}
+
+/// A chat body's `tools` (from `parseSpelled`), written by the one writer; null when it declares none. Caller frees.
+pub fn chatToolsJson(allocator: std.mem.Allocator, spelled_root: std.json.ObjectMap) !?[]u8 {
+    const tools = spelled_root.get("tools") orelse return null;
+    if (tools != .array or tools.array.items.len == 0) return null;
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
-    var n: usize = 0;
+    try json_text.appendValue(allocator, &buf, tools);
+    return try buf.toOwnedSlice(allocator);
+}
+
+pub const JoinedText = chat_mod.JoinedText;
+pub const TextJoin = chat_mod.TextJoin;
+
+/// Every `{"type":"text"}` part of a content array, joined by `TextJoin`.
+pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Value) !JoinedText {
+    var join: TextJoin = .{};
+    errdefer join.deinit(allocator);
     for (parts) |part| {
         if (part != .object) continue;
         const ptype = part.object.get("type") orelse continue;
         if (ptype != .string or !std.mem.eql(u8, ptype.string, "text")) continue;
         const tv = part.object.get("text") orelse continue;
-        if (tv != .string or tv.string.len == 0) continue;
-        n += 1;
-        if (n == 1) {
-            single = tv.string;
-            continue;
-        }
-        if (n == 2) try buf.appendSlice(allocator, single);
-        try buf.append(allocator, '\n');
-        try buf.appendSlice(allocator, tv.string);
+        if (tv == .string) try join.add(allocator, tv.string);
     }
-    if (n <= 1) return .{ .text = single, .owned = false };
-    return .{ .text = try buf.toOwnedSlice(allocator), .owned = true };
+    return join.finish(allocator);
 }
 
 /// Workload key for hot-cache eviction (#378): `prompt_cache_key` (OpenAI's own
@@ -191,7 +134,30 @@ pub fn requestCacheKey(root: std.json.ObjectMap) u64 {
     };
     if (root.get("system")) |v| return hashTextValue(v) orelse 0;
     if (root.get("instructions")) |v| return hashTextValue(v) orelse 0;
+    if (root.get("systemInstruction") orelse root.get("system_instruction")) |v| return hashGeminiSystemValue(v) orelse 0;
     return 0;
+}
+
+fn hashGeminiSystemValue(v: std.json.Value) ?u64 {
+    return switch (v) {
+        .string => |t| if (t.len == 0) null else std.hash.Wyhash.hash(3, t),
+        .object => |obj| blk: {
+            const parts = obj.get("parts") orelse break :blk null;
+            if (parts != .array) break :blk null;
+            var h = std.hash.Wyhash.init(3);
+            var n: usize = 0;
+            for (parts.array.items) |part| {
+                if (part != .object) continue;
+                const tv = part.object.get("text") orelse continue;
+                if (tv != .string or tv.string.len == 0) continue;
+                if (n > 0) h.update("\n");
+                h.update(tv.string);
+                n += 1;
+            }
+            break :blk if (n == 0) null else h.final();
+        },
+        else => null,
+    };
 }
 
 fn hashTextValue(v: std.json.Value) ?u64 {
@@ -218,8 +184,8 @@ fn hashTextValue(v: std.json.Value) ?u64 {
     return if (n == 0) null else h.final();
 }
 
-pub fn nChoicesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
-    const v = root.get("n") orelse return null;
+/// A request's `n`: absent, null and 1 are served; this server returns a single choice per request.
+pub fn nChoicesFault(v: std.json.Value) ?[]const u8 {
     const n = wholeNumber(v) orelse switch (v) {
         .null => return null,
         else => return "'n' must be the integer 1: this server returns a single choice per request",
@@ -229,112 +195,151 @@ pub fn nChoicesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
     return "'n' > 1 is not supported: this server returns a single choice per request; omit 'n' or set it to 1";
 }
 
-fn numberOf(v: std.json.Value) ?f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| if (std.math.isFinite(f)) f else null,
-        else => null,
-    };
-}
-
 /// A JSON integer, or a float with no fractional part (Python's `json.dumps(7.0)`), as an i64.
+/// Accepts both default-parsed values (`.integer`/`.float`) and `.number_string` from `.parse_numbers = false`.
 pub fn wholeNumber(v: std.json.Value) ?i64 {
     return switch (v) {
         .integer => |i| i,
         .float => |f| if (std.math.isFinite(f) and f == @floor(f) and @abs(f) < 9.0e15) @intFromFloat(f) else null,
+        .number_string => |s| parseWholeNumberString(s),
         else => null,
     };
 }
 
-/// The request value a token budget reads: OpenAI's `max_completion_tokens` supersedes `max_tokens`.
-pub fn requestedMaxTokens(root: std.json.ObjectMap) ?std.json.Value {
-    if (root.get("max_completion_tokens")) |v| if (v != .null) return v;
-    return root.get("max_tokens");
+/// An exact JSON integer (no decimal point or exponent), accepting both `.integer` and `.number_string`.
+pub fn exactInt(v: std.json.Value) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
 }
 
-/// Where a surface spells the fields `generationFieldFault` checks.
-pub const GenerationKeys = struct {
-    max_tokens: []const []const u8 = &.{ "max_completion_tokens", "max_tokens" },
-    /// Null where the surface has no stop field.
-    stop: ?[]const u8 = "stop",
-};
-
-fn fieldFault(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    return std.fmt.bufPrint(buf, fmt, args) catch "a request field has an invalid value";
-}
-
-/// A number field: a value of another type or outside `min..max` is refused, never clamped.
-fn numberFault(buf: []u8, root: std.json.ObjectMap, key: []const u8, min: f64, max: f64) ?[]const u8 {
-    const v = root.get(key) orelse return null;
-    if (v == .null) return null;
-    const n = numberOf(v) orelse return fieldFault(buf, "'{s}' must be a number from {d} to {d}", .{ key, min, max });
-    if (n < min or n > max) return fieldFault(buf, "'{s}' must be a number from {d} to {d}", .{ key, min, max });
+fn parseWholeNumberString(s: []const u8) ?i64 {
+    if (std.fmt.parseInt(i64, s, 10)) |i| return i else |_| {}
+    const f = std.fmt.parseFloat(f64, s) catch return null;
+    if (std.math.isFinite(f) and f == @floor(f) and @abs(f) < 9.0e15) return @intFromFloat(f);
     return null;
 }
 
-const NumberRange = struct { key: []const u8, min: f64, max: f64 };
-// OpenAI's ranges; `top_k` is capped by the sampler's rank search, and 0 turns a filter off.
-const sampling_ranges = [_]NumberRange{
-    .{ .key = "temperature", .min = 0, .max = 2 },
-    .{ .key = "top_p", .min = 0, .max = 1 },
-    .{ .key = "top_k", .min = 0, .max = 1000 },
-    .{ .key = "presence_penalty", .min = -2, .max = 2 },
-    .{ .key = "frequency_penalty", .min = -2, .max = 2 },
-    .{ .key = "repeat_penalty", .min = 0, .max = 10 },
-    .{ .key = "repetition_penalty", .min = 0, .max = 10 },
-    .{ .key = "think_penalty", .min = 0, .max = model_settings.think_penalty_max },
-};
+pub fn fieldFault(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch "a request field has an invalid value";
+}
 
-/// `reasoning_budget_tokens` and Anthropic's `thinking.budget_tokens` are 32-bit integers; -1 is no cap.
-fn reasoningBudgetFault(buf: []u8, root: std.json.ObjectMap) ?[]const u8 {
-    const thinking: ?std.json.ObjectMap = if (root.get("thinking")) |t| (if (t == .object) t.object else null) else null;
-    const sources = [_]struct { name: []const u8, obj: ?std.json.ObjectMap, key: []const u8 }{
-        .{ .name = "reasoning_budget_tokens", .obj = root, .key = "reasoning_budget_tokens" },
-        .{ .name = "thinking.budget_tokens", .obj = thinking, .key = "budget_tokens" },
-    };
-    for (sources) |src| {
-        const v = (src.obj orelse continue).get(src.key) orelse continue;
-        if (v == .null) continue;
-        if (v != .integer or v.integer < std.math.minInt(i32) or v.integer > std.math.maxInt(i32)) {
-            return fieldFault(buf, "'{s}' must be an integer that fits in 32 bits", .{src.name});
+pub fn responsesToolChoiceShape(buf: []u8, tc: std.json.Value) ?[]const u8 {
+    switch (tc) {
+        .null => return null,
+        .string => |s| {
+            const ok = std.mem.eql(u8, s, "auto") or std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "required");
+            if (ok) return null;
+            return fieldFault(buf, "'tool_choice' must be auto, none, required or a function object; got \"{s}\"", .{s[0..@min(s.len, 32)]});
+        },
+        .object => |o| return functionChoiceFault(o),
+        else => return "'tool_choice' must be auto, none, required or a function object",
+    }
+}
+
+/// Chat's `tool_choice`: a mode word or an object `functionChoiceFault` accepts.
+pub fn chatToolChoiceFault(tc: std.json.Value) ?[]const u8 {
+    switch (tc) {
+        .null => {},
+        .object => |o| return functionChoiceFault(o),
+        .string => |s| {
+            const ok = std.mem.eql(u8, s, "auto") or std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "required") or std.mem.eql(u8, s, "any");
+            if (!ok) return "'tool_choice' must be auto, none, required or a function object";
+        },
+        else => return "'tool_choice' must be auto, none, required or a function object",
+    }
+    return null;
+}
+
+/// An object `tool_choice` on chat and Responses: a form `parseToolChoice` honours, a mode (none, auto, any, required)
+/// or a function to call (type function or tool, named flat or under `function`).
+fn functionChoiceFault(o: std.json.ObjectMap) ?[]const u8 {
+    const t = o.get("type") orelse return "'tool_choice.type' is required: none, auto, required or function";
+    if (t != .string) return "'tool_choice.type' must be none, auto, required or function";
+    for ([_][]const u8{ "none", "auto", "any", "required" }) |mode| if (std.mem.eql(u8, t.string, mode)) return null;
+    if (std.mem.eql(u8, t.string, "allowed_tools")) return "'tool_choice.type' allowed_tools is not supported: send only the allowed tools in 'tools' and set 'tool_choice' to their mode";
+    if (!std.mem.eql(u8, t.string, "function") and !std.mem.eql(u8, t.string, "tool")) return "'tool_choice.type' must be none, auto, required or function: this server calls function tools only";
+    const holder = if (o.get("function")) |f| (if (f == .object) f.object else o) else o;
+    const name = holder.get("name") orelse return "'tool_choice.name' is required: the function the model must call";
+    if (name != .string or name.string.len == 0) return "'tool_choice.name' must be the name of a declared function";
+    return null;
+}
+
+/// Anthropic's `tool_choice`: an object typed auto, any, tool or none, `tool` naming a function.
+pub fn anthropicToolChoiceFault(tc: std.json.Value) ?[]const u8 {
+    switch (tc) {
+        .null => {},
+        .object => |o| {
+            const t = o.get("type") orelse return "'tool_choice.type' is required: auto, any, tool or none";
+            if (t != .string) return "'tool_choice.type' must be auto, any, tool or none";
+            if (std.mem.eql(u8, t.string, "tool")) {
+                const name = o.get("name") orelse return "'tool_choice.name' is required when 'tool_choice.type' is tool";
+                if (name != .string or name.string.len == 0) return "'tool_choice.name' must be the name of a declared tool";
+            } else if (!std.mem.eql(u8, t.string, "auto") and !std.mem.eql(u8, t.string, "any") and !std.mem.eql(u8, t.string, "none")) {
+                return "'tool_choice.type' must be auto, any, tool or none";
+            }
+            if (o.get("disable_parallel_tool_use")) |d| if (d != .null and d != .bool) {
+                return "'tool_choice.disable_parallel_tool_use' must be true or false";
+            };
+        },
+        else => return "'tool_choice' must be an object typed auto, any, tool or none",
+    }
+    return null;
+}
+
+/// Each `tool_result` and `tool_use` block of a /v1/messages conversation must carry its required IDs/name
+/// and valid `content` / `is_error` types.
+pub fn toolResultFault(buf: []u8, items: []const std.json.Value) ?[]const u8 {
+    for (items, 0..) |m, mi| {
+        if (m != .object) continue;
+        const content = m.object.get("content") orelse continue;
+        if (content != .array) continue;
+        for (content.array.items, 0..) |block, bi| {
+            if (block != .object) continue;
+            const kind = block.object.get("type") orelse continue;
+            if (kind != .string) continue;
+            if (std.mem.eql(u8, kind.string, "tool_result")) {
+                const tid = block.object.get("tool_use_id") orelse return fieldFault(buf, "'messages[{d}].content[{d}].tool_use_id' is required", .{ mi, bi });
+                if (tid != .string or tid.string.len == 0) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].tool_use_id' must be a non-empty string", .{ mi, bi });
+                }
+                if (block.object.get("content")) |c| switch (c) {
+                    .null, .string, .array => {},
+                    else => return fieldFault(buf, "'messages[{d}].content[{d}].content' must be a string or an array of content parts", .{ mi, bi }),
+                };
+                const flag = block.object.get("is_error") orelse continue;
+                if (flag != .null and flag != .bool) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].is_error' must be true or false", .{ mi, bi });
+                }
+            } else if (std.mem.eql(u8, kind.string, "tool_use")) {
+                const id = block.object.get("id") orelse return fieldFault(buf, "'messages[{d}].content[{d}].id' is required", .{ mi, bi });
+                if (id != .string or id.string.len == 0) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].id' must be a non-empty string", .{ mi, bi });
+                }
+                const name = block.object.get("name") orelse return fieldFault(buf, "'messages[{d}].content[{d}].name' is required", .{ mi, bi });
+                if (name != .string or name.string.len == 0) {
+                    return fieldFault(buf, "'messages[{d}].content[{d}].name' must be a non-empty string", .{ mi, bi });
+                }
+            }
         }
     }
     return null;
 }
 
-pub const MAX_TOP_LOGPROBS: i64 = 20;
+/// Whether a `tool_result` block says its tool failed.
+pub fn toolResultIsError(block: std.json.ObjectMap) bool {
+    const v = block.get("is_error") orelse return false;
+    return v == .bool and v.bool;
+}
 
-/// The first bad value among the fields every generation surface reads the same way, as a message naming the
-/// field. A field that is absent or null is the default; a value of the wrong type or outside its range is
-/// refused, never clamped or read as absent. A `max_tokens` of 0 is the documented "rest of the window".
-pub fn generationFieldFault(buf: []u8, root: std.json.ObjectMap, keys: GenerationKeys) ?[]const u8 {
-    for (keys.max_tokens) |k| {
-        const v = root.get(k) orelse continue;
-        if (v == .null) continue;
-        const n = wholeNumber(v) orelse return fieldFault(buf, "'{s}' must be an integer", .{k});
-        if (n < 0 or n > std.math.maxInt(u32)) return fieldFault(buf, "'{s}' must be an integer from 0 (the rest of the window) to {d}", .{ k, std.math.maxInt(u32) });
-    }
-    for (sampling_ranges) |r| {
-        if (numberFault(buf, root, r.key, r.min, r.max)) |m| return m;
-    }
-    if (root.get("top_logprobs")) |v| if (v != .null) {
-        const n = wholeNumber(v) orelse return "'top_logprobs' must be an integer from 0 to 20";
-        if (n < 0 or n > MAX_TOP_LOGPROBS) return "'top_logprobs' must be an integer from 0 to 20";
-    };
-    if (reasoningBudgetFault(buf, root)) |m| return m;
-    // A negative seed is the documented "unseeded"; an integer wider than i64 is no seed at all.
-    if (root.get("seed")) |v| if (v != .null and wholeNumber(v) == null) return "'seed' must be an integer that fits in 64 bits; a negative one means unseeded";
-    if (keys.stop) |sk| if (root.get(sk)) |v| switch (v) {
-        .null, .string => {},
-        .array => |arr| for (arr.items) |item| {
-            if (item != .string) return fieldFault(buf, "'{s}' must be a string or an array of strings", .{sk});
-        },
-        else => return fieldFault(buf, "'{s}' must be a string or an array of strings", .{sk}),
-    };
-    if (root.get("kv_quant")) |v| if (v != .null and trunk.KVQuantConfig.fromJsonValue(v) == null) {
-        return "'kv_quant' must be one of off, 4, 6 or 8 (0 and 16 also mean off)";
-    };
-    return null;
+/// `tool_choice.disable_parallel_tool_use`: at most one call per reply.
+pub fn disableParallelToolUse(root: std.json.ObjectMap) bool {
+    const tc = root.get("tool_choice") orelse return false;
+    if (tc != .object) return false;
+    const v = tc.object.get("disable_parallel_tool_use") orelse return false;
+    return v == .bool and v.bool;
 }
 
 /// Whether the request declares at least one tool: `tools` null or `[]` is no tools.
@@ -367,10 +372,11 @@ pub fn strictSchemaFault(allocator: std.mem.Allocator, holder: SchemaHolder, has
     var detail: json_schema.Detail = .{};
     var parsed = json_schema.parseExplained(allocator, schema, &detail) catch |err| {
         const what = if (detail.len > 0) detail.text() else @errorName(err);
-        return std.fmt.allocPrint(allocator, "{s}.schema cannot be enforced as a strict schema: unsupported {s}", .{ holder.path, what }) catch null;
+        return std.fmt.allocPrint(allocator, "{s}.schema cannot be enforced as a strict schema: {s}", .{ holder.path, what }) catch null;
     };
-    parsed.deinit();
-    return null;
+    defer parsed.deinit();
+    const relaxed = parsed.relaxed orelse return null;
+    return std.fmt.allocPrint(allocator, "{s}.schema cannot be enforced as a strict schema: {s}", .{ holder.path, relaxed }) catch null;
 }
 
 /// The first entry of a `/detokenize` list that is no id of a `vocab`-sized vocabulary, as a message naming it.
@@ -394,10 +400,9 @@ test "tokenIdFault names the first entry that is no token id" {
     }
 }
 
-const chat_roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool", "function" };
 
 /// A tool name the call markup can carry: no whitespace, quote, angle bracket or control byte, at most 128 long.
-fn toolNameCarriable(name: []const u8) bool {
+pub fn toolNameCarriable(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
     for (name) |c| switch (c) {
         0...0x20, 0x7f, '<', '>', '"' => return false,
@@ -406,127 +411,178 @@ fn toolNameCarriable(name: []const u8) bool {
     return true;
 }
 
-/// The first malformed entry of a `tools` array (OpenAI chat, flat Responses and Anthropic shapes alike), as a
-/// message naming it. `typed` also requires an OpenAI/Responses `type` of "function" where one is given.
-pub fn toolsFault(buf: []u8, tools: std.json.Value, typed: bool) ?[]const u8 {
+/// The surfaces that carry a `tools` array, which differ in the tool types they serve.
+pub const ToolsShape = enum {
+    /// OpenAI chat and completions: function tools.
+    chat,
+    /// OpenAI Responses: function tools and `namespace` tools of function tools.
+    responses,
+    /// Anthropic Messages: custom tools.
+    messages,
+};
+
+fn toolType(tool: std.json.ObjectMap) ?[]const u8 {
+    const t = tool.get("type") orelse return null;
+    return if (t == .string) t.string else null;
+}
+
+/// Unwrap a nested `{"type":"function","function":{...}}` tool object to its inner `"function"` map,
+/// or return `tool` directly when fields live flat on the top-level object.
+pub fn functionHolder(tool: std.json.ObjectMap) std.json.ObjectMap {
+    if (tool.get("function")) |f| if (f == .object) return f.object;
+    return tool;
+}
+
+/// A function tool's own faults: a name the model can call, once, and a schema that is an object. `path` names the
+/// entry (`tools[2]` or `tools[2].tools[0]`); a member holds its name flat, a top-level tool may nest it in `function`.
+fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_ok: bool, seen: *std.StringHashMap(void)) ?[]const u8 {
+    const holder = if (nested_ok) functionHolder(tool) else tool;
+    const name = holder.get("name") orelse return fieldFault(buf, "'{s}' has no function name", .{path});
+    if (name != .string or name.string.len == 0) return fieldFault(buf, "'{s}' needs a function name that is a non-empty string", .{path});
+    if (!toolNameCarriable(name.string)) return fieldFault(buf, "'{s}' names the function \"{s}\", which the model cannot call: a name holds no whitespace, quote or angle bracket and is at most 128 bytes", .{ path, name.string[0..@min(name.string.len, 64)] });
+    const gop = seen.getOrPutAssumeCapacity(name.string);
+    if (gop.found_existing) return fieldFault(buf, "'{s}' repeats the function name \"{s}\"", .{ path, name.string[0..@min(name.string.len, 64)] });
+    for ([_][]const u8{ "parameters", "input_schema" }) |pk| {
+        const p = holder.get(pk) orelse continue;
+        if (p != .object and p != .null) return fieldFault(buf, "'{s}.{s}' must be a JSON schema object", .{ path, pk });
+    }
+    return null;
+}
+
+/// A `namespace` tool's faults: a name, and a non-empty `tools` array of function tools, each served under its own
+/// name. A member of another type is refused, as a top-level tool of that type is.
+fn namespaceFault(buf: []u8, i: usize, ns: std.json.ObjectMap, seen: *std.StringHashMap(void)) ?[]const u8 {
+    const name = ns.get("name") orelse return fieldFault(buf, "'tools[{d}].name' is required: a namespace tool is named", .{i});
+    if (name != .string or name.string.len == 0) return fieldFault(buf, "'tools[{d}].name' must be a non-empty string", .{i});
+    const members = ns.get("tools") orelse return fieldFault(buf, "'tools[{d}].tools' is required: the namespace \"{s}\" holds an array of function tools", .{ i, name.string[0..@min(name.string.len, 64)] });
+    if (members != .array or members.array.items.len == 0) return fieldFault(buf, "'tools[{d}].tools' must be a non-empty array of function tools (the namespace \"{s}\")", .{ i, name.string[0..@min(name.string.len, 64)] });
+    for (members.array.items, 0..) |m, j| {
+        var path_buf: [48]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "tools[{d}].tools[{d}]", .{ i, j }) catch "tools";
+        if (m != .object) return fieldFault(buf, "'{s}' must be an object", .{path});
+        const t = toolType(m.object) orelse return fieldFault(buf, "'{s}.type' must be \"function\": a namespace serves function tools only", .{path});
+        if (!std.mem.eql(u8, t, "function")) return fieldFault(buf, "'{s}' is a \"{s}\" tool: a namespace serves function tools only", .{ path, t[0..@min(t.len, 64)] });
+        if (functionFault(buf, path, m.object, false, seen)) |why| return why;
+    }
+    return null;
+}
+
+/// A Responses tool this server does not run, as a message naming it. A hosted web search is the one a client can
+/// switch off, so its message says how for Codex.
+fn hostedToolFault(buf: []u8, i: usize, t: []const u8) []const u8 {
+    const shown = t[0..@min(t.len, 64)];
+    if (std.mem.startsWith(u8, t, "web_search")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server runs no hosted web search; turn it off in the client (Codex: web_search = \"disabled\" in config.toml)", .{ i, shown });
+    return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves function tools, and namespaces of function tools, only", .{ i, shown });
+}
+
+/// The first malformed entry of a `tools` array, as a message naming it.
+/// Enforces `MAX_TOOLS` across top-level tools and flattened namespace members, and checks duplicate
+/// function names in O(N) via `std.StringHashMap`.
+pub fn toolsFault(buf: []u8, tools: std.json.Value, shape: ToolsShape) ?[]const u8 {
     if (tools == .null) return null;
     if (tools != .array) return "'tools' must be an array";
+    if (tools.array.items.len > MAX_TOOLS) {
+        return fieldFault(buf, "'tools' may have at most {d} tools", .{MAX_TOOLS});
+    }
+    var total_fns: usize = 0;
+    for (tools.array.items) |tool| {
+        if (shape == .responses and tool == .object) {
+            if (toolType(tool.object)) |t| if (std.mem.eql(u8, t, "namespace")) {
+                if (tool.object.get("tools")) |members| if (members == .array) {
+                    total_fns +|= members.array.items.len;
+                    if (total_fns > MAX_TOOLS) {
+                        return fieldFault(buf, "'tools' may have at most {d} tools", .{MAX_TOOLS});
+                    }
+                    continue;
+                };
+            };
+        }
+        total_fns += 1;
+        if (total_fns > MAX_TOOLS) {
+            return fieldFault(buf, "'tools' may have at most {d} tools", .{MAX_TOOLS});
+        }
+    }
+
+    // `total_fns <= MAX_TOOLS` (512): a single StringHashMap(void) table of capacity <= 1024 needs < 18 KiB.
+    var seen_buf: [32 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&seen_buf);
+    var seen = std.StringHashMap(void).init(fba.allocator());
+    if (total_fns > 0) seen.ensureTotalCapacity(@intCast(total_fns)) catch unreachable;
+
     for (tools.array.items, 0..) |tool, i| {
         if (tool != .object) return fieldFault(buf, "'tools[{d}]' must be an object", .{i});
-        if (typed) if (tool.object.get("type")) |t| {
-            if (t != .string or !std.mem.eql(u8, t.string, "function")) return fieldFault(buf, "'tools[{d}].type' must be \"function\"", .{i});
+        var path_buf: [24]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "tools[{d}]", .{i}) catch "tools";
+        if (tool.object.get("type")) |t| switch (shape) {
+            .chat => if (t != .string or !std.mem.eql(u8, t.string, "function")) return fieldFault(buf, "'tools[{d}].type' must be \"function\"", .{i}),
+            .responses => {
+                if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
+                if (std.mem.eql(u8, t.string, "namespace")) {
+                    if (namespaceFault(buf, i, tool.object, &seen)) |why| return why;
+                    continue;
+                }
+                if (!std.mem.eql(u8, t.string, "function")) return hostedToolFault(buf, i, t.string);
+            },
+            // Anthropic's server tools and its own client tools (bash, text editor, computer) carry no schema this
+            // server can hand a model, and it runs none of them: only a custom tool is served.
+            .messages => {
+                if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
+                if (!std.mem.eql(u8, t.string, "custom")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves custom tools only (a name, a description and an input_schema)", .{ i, t.string[0..@min(t.string.len, 64)] });
+            },
         };
-        const holder = if (tool.object.get("function")) |f| (if (f == .object) f.object else tool.object) else tool.object;
-        const name = holder.get("name") orelse return fieldFault(buf, "'tools[{d}]' has no function name", .{i});
-        if (name != .string or name.string.len == 0) return fieldFault(buf, "'tools[{d}]' needs a function name that is a non-empty string", .{i});
-        if (!toolNameCarriable(name.string)) return fieldFault(buf, "'tools[{d}]' names the function \"{s}\", which the model cannot call: a name holds no whitespace, quote or angle bracket and is at most 128 bytes", .{ i, name.string[0..@min(name.string.len, 64)] });
-        for (tools.array.items[0..i]) |prev| {
-            if (prev != .object) continue;
-            const ph = if (prev.object.get("function")) |f| (if (f == .object) f.object else prev.object) else prev.object;
-            const pn = ph.get("name") orelse continue;
-            if (pn == .string and std.mem.eql(u8, pn.string, name.string)) return fieldFault(buf, "'tools[{d}]' repeats the function name \"{s}\"", .{ i, name.string[0..@min(name.string.len, 64)] });
-        }
-        for ([_][]const u8{ "parameters", "input_schema" }) |pk| {
-            const p = holder.get(pk) orelse continue;
-            if (p != .object and p != .null) return fieldFault(buf, "'tools[{d}].{s}' must be a JSON schema object", .{ i, pk });
-        }
+        if (functionFault(buf, path, tool.object, true, &seen)) |why| return why;
     }
     return null;
 }
 
-/// The first bad value among the chat-completions-only fields, as a message naming the field.
-pub fn chatFieldFault(buf: []u8, root: std.json.ObjectMap) ?[]const u8 {
-    if (root.get("messages")) |mv| if (mv == .array) for (mv.array.items, 0..) |m, i| {
-        if (m != .object) continue;
-        const role = m.object.get("role") orelse continue;
-        if (role != .string) continue;
-        for (chat_roles) |r| {
-            if (std.mem.eql(u8, role.string, r)) break;
-        } else return fieldFault(buf, "'messages[{d}].role' must be one of system, developer, user, assistant, tool or function; got \"{s}\"", .{ i, role.string[0..@min(role.string.len, 32)] });
-    };
-    if (root.get("response_format")) |rf| switch (rf) {
-        .null => {},
-        .object => |o| {
-            const t = o.get("type") orelse return "'response_format.type' is required: text, json_object or json_schema";
-            const ok = t == .string and (std.mem.eql(u8, t.string, "text") or std.mem.eql(u8, t.string, "json_object") or std.mem.eql(u8, t.string, "json_schema"));
-            if (!ok) return "'response_format.type' must be text, json_object or json_schema";
-        },
-        else => return "'response_format' must be an object",
-    };
-    if (root.get("tools")) |tv| if (toolsFault(buf, tv, true)) |m| return m;
-    if (root.get("tool_choice")) |tc| switch (tc) {
-        .null, .object => {},
-        .string => |s| {
-            const ok = std.mem.eql(u8, s, "auto") or std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "required") or std.mem.eql(u8, s, "any");
-            if (!ok) return "'tool_choice' must be auto, none, required or a function object";
-        },
-        else => return "'tool_choice' must be auto, none, required or a function object",
-    };
-    return null;
+/// One function a Responses `tools` array offers the model: a top-level function tool, or a member of a `namespace`
+/// tool, which a call to it names back as `namespace`.
+pub const ResponsesFunction = struct { tool: std.json.ObjectMap, namespace: ?[]const u8 };
+
+/// The functions of a Responses `tools` array in declaration order, namespace members flattened in place. A tool of
+/// another type yields nothing: `toolsFault` refuses it before a request is served.
+pub const ResponsesFunctions = struct {
+    tools: []const std.json.Value,
+    at: usize = 0,
+    member: usize = 0,
+
+    pub fn next(self: *ResponsesFunctions) ?ResponsesFunction {
+        while (self.at < self.tools.len) {
+            const tool = self.tools[self.at];
+            const t = if (tool == .object) toolType(tool.object) orelse "" else "";
+            if (std.mem.eql(u8, t, "function")) {
+                self.at += 1;
+                return .{ .tool = tool.object, .namespace = null };
+            }
+            if (std.mem.eql(u8, t, "namespace")) {
+                const members = tool.object.get("tools") orelse .null;
+                const ns_name = tool.object.get("name") orelse .null;
+                if (members == .array and ns_name == .string) while (self.member < members.array.items.len) {
+                    const m = members.array.items[self.member];
+                    self.member += 1;
+                    if (m == .object and std.mem.eql(u8, toolType(m.object) orelse "", "function")) return .{ .tool = m.object, .namespace = ns_name.string };
+                };
+            }
+            self.at += 1;
+            self.member = 0;
+        }
+        return null;
+    }
+};
+
+pub fn responsesFunctions(tools: std.json.Value) ResponsesFunctions {
+    return .{ .tools = if (tools == .array) tools.array.items else &.{} };
 }
 
-test "generationFieldFault names the field a bad value sits in" {
-    const Case = struct { body: []const u8, field: ?[]const u8 };
-    const cases = [_]Case{
-        .{ .body = "{}", .field = null },
-        .{ .body = "{\"max_tokens\":7,\"temperature\":0,\"top_p\":1,\"top_k\":40,\"seed\":-1,\"stop\":[\"a\"],\"kv_quant\":\"off\"}", .field = null },
-        .{ .body = "{\"max_tokens\":7.0,\"seed\":5.0,\"top_k\":0,\"max_completion_tokens\":null,\"kv_quant\":16}", .field = null },
-        .{ .body = "{\"max_tokens\":0}", .field = null },
-        .{ .body = "{\"temperature\":2,\"top_p\":0,\"top_k\":1000,\"presence_penalty\":-2,\"frequency_penalty\":2,\"repeat_penalty\":10,\"top_logprobs\":20,\"seed\":-5,\"max_output_tokens\":0}", .field = null },
-        .{ .body = "{\"stop\":null,\"temperature\":null,\"top_k\":null,\"top_logprobs\":null}", .field = null },
-        .{ .body = "{\"temperature\":-1}", .field = "temperature" },
-        .{ .body = "{\"temperature\":100}", .field = "temperature" },
-        .{ .body = "{\"top_p\":2}", .field = "top_p" },
-        .{ .body = "{\"top_p\":-0.1}", .field = "top_p" },
-        .{ .body = "{\"top_k\":-3}", .field = "top_k" },
-        .{ .body = "{\"top_k\":1001}", .field = "top_k" },
-        .{ .body = "{\"presence_penalty\":3}", .field = "presence_penalty" },
-        .{ .body = "{\"frequency_penalty\":-2.5}", .field = "frequency_penalty" },
-        .{ .body = "{\"repeat_penalty\":11}", .field = "repeat_penalty" },
-        .{ .body = "{\"repetition_penalty\":-1}", .field = "repetition_penalty" },
-        .{ .body = "{\"top_logprobs\":50}", .field = "top_logprobs" },
-        .{ .body = "{\"top_logprobs\":-1}", .field = "top_logprobs" },
-        .{ .body = "{\"top_logprobs\":\"5\"}", .field = "top_logprobs" },
-        .{ .body = "{\"top_logprobs\":2.5}", .field = "top_logprobs" },
-        .{ .body = "{\"seed\":9223372036854775808}", .field = "seed" },
-        .{ .body = "{\"max_tokens\":-1}", .field = "max_tokens" },
-        .{ .body = "{\"max_completion_tokens\":-5}", .field = "max_completion_tokens" },
-        .{ .body = "{\"max_tokens\":4294967296}", .field = "max_tokens" },
-        .{ .body = "{\"think_penalty\":-4}", .field = "think_penalty" },
-        .{ .body = "{\"think_penalty\":1e9}", .field = "think_penalty" },
-        .{ .body = "{\"reasoning_budget_tokens\":-1,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048},\"think_penalty\":20}", .field = null },
-        .{ .body = "{\"reasoning_budget_tokens\":1099511627776}", .field = "reasoning_budget_tokens" },
-        .{ .body = "{\"reasoning_budget_tokens\":\"64\"}", .field = "reasoning_budget_tokens" },
-        .{ .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":99999999999}}", .field = "thinking.budget_tokens" },
-        .{ .body = "{\"max_tokens\":7.9}", .field = "max_tokens" },
-        .{ .body = "{\"max_tokens\":\"7\"}", .field = "max_tokens" },
-        .{ .body = "{\"max_tokens\":true}", .field = "max_tokens" },
-        .{ .body = "{\"max_completion_tokens\":\"7\"}", .field = "max_completion_tokens" },
-        .{ .body = "{\"temperature\":\"hot\"}", .field = "temperature" },
-        .{ .body = "{\"top_p\":true}", .field = "top_p" },
-        .{ .body = "{\"top_k\":\"5\"}", .field = "top_k" },
-        .{ .body = "{\"seed\":\"abc\"}", .field = "seed" },
-        .{ .body = "{\"seed\":1.5}", .field = "seed" },
-        .{ .body = "{\"stop\":5}", .field = "stop" },
-        .{ .body = "{\"stop\":[\"a\",3]}", .field = "stop" },
-        .{ .body = "{\"frequency_penalty\":\"x\"}", .field = "frequency_penalty" },
-        .{ .body = "{\"repeat_penalty\":\"x\"}", .field = "repeat_penalty" },
-        .{ .body = "{\"kv_quant\":5}", .field = "kv_quant" },
-        .{ .body = "{\"kv_quant\":\"5\"}", .field = "kv_quant" },
-        .{ .body = "{\"kv_quant\":true}", .field = "kv_quant" },
-    };
-    for (cases) |c| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{});
-        defer parsed.deinit();
-        var buf: [256]u8 = undefined;
-        const got = generationFieldFault(&buf, parsed.value.object, .{});
-        errdefer std.debug.print("\nbody: {s}\ngot: {?s}\n", .{ c.body, got });
-        if (c.field) |f| {
-            const quoted = try std.fmt.allocPrint(testing.allocator, "'{s}'", .{f});
-            defer testing.allocator.free(quoted);
-            try testing.expect(std.mem.indexOf(u8, got.?, quoted) != null);
-        } else try testing.expectEqual(@as(?[]const u8, null), got);
+/// The function a Responses `tools` array declares under `name`, or null.
+pub fn findResponsesFunction(tools: ?std.json.Value, name: []const u8) ?ResponsesFunction {
+    var it = responsesFunctions(tools orelse return null);
+    while (it.next()) |f| {
+        const holder = if (f.namespace == null) functionHolder(f.tool) else f.tool;
+        const n = holder.get("name") orelse continue;
+        if (n == .string and std.mem.eql(u8, n.string, name)) return f;
     }
+    return null;
 }
 
 test "strictSchemaFault refuses a strict schema the grammar cannot enforce or tools would leave unenforced" {
@@ -545,6 +601,13 @@ test "strictSchemaFault refuses a strict schema the grammar cannot enforce or to
         .{ .body = "{" ++ bad ++ "}", .tools = false, .implied = true, .names = "type 'nonsense'" },
         .{ .body = "{" ++ good ++ "}", .tools = true, .implied = true, .names = null },
         .{ .body = "{\"strict\":false," ++ bad ++ "}", .tools = false, .implied = true, .names = null },
+        // The parser owns what the grammar enforces: a construct it relaxes, or a schema it refuses, is the fault.
+        .{ .body = "{\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"r\":{\"$ref\":\"https://example.com/r.json\"}}}}", .tools = false, .names = "$ref" },
+        .{ .body = "{\"strict\":false,\"schema\":{\"type\":\"object\",\"properties\":{\"r\":{\"$ref\":\"#/$defs/none\"}}}}", .tools = false, .names = null },
+        .{ .body = "{\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{},\"required\":[\"b\"]}}", .tools = false, .names = "'b'" },
+        .{ .body = "{\"strict\":true,\"schema\":{\"type\":\"string\",\"maxLength\":4294967296}}", .tools = false, .names = "'maxLength'" },
+        .{ .body = "{\"strict\":true,\"schema\":{\"type\":\"array\",\"items\":false}}", .tools = false, .names = null },
+        .{ .body = "{\"strict\":true,\"schema\":{\"type\":\"object\",\"required\":[\"b\"],\"additionalProperties\":{\"type\":\"integer\"}}}", .tools = false, .names = null },
     };
     for (cases) |c| {
         var parsed = try std.json.parseFromSlice(std.json.Value, a, c.body, .{});
@@ -557,161 +620,6 @@ test "strictSchemaFault refuses a strict schema the grammar cannot enforce or to
             try testing.expect(std.mem.indexOf(u8, got.?, n) != null);
         } else try testing.expectEqual(@as(?[]u8, null), got);
     }
-}
-
-test "generationFieldFault reads each surface's own spelling" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"stop\":5,\"stop_sequences\":7,\"max_output_tokens\":\"1\"}", .{});
-    defer parsed.deinit();
-    var buf: [256]u8 = undefined;
-    try testing.expectEqual(@as(?[]const u8, null), generationFieldFault(&buf, parsed.value.object, .{ .max_tokens = &.{"max_tokens"}, .stop = null }));
-    try testing.expect(std.mem.indexOf(u8, generationFieldFault(&buf, parsed.value.object, .{ .max_tokens = &.{"max_output_tokens"}, .stop = null }).?, "'max_output_tokens'") != null);
-    try testing.expect(std.mem.indexOf(u8, generationFieldFault(&buf, parsed.value.object, .{ .max_tokens = &.{}, .stop = "stop_sequences" }).?, "'stop_sequences'") != null);
-}
-
-test "a request's max_completion_tokens supersedes its max_tokens" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"max_tokens\":20,\"max_completion_tokens\":7}", .{});
-    defer parsed.deinit();
-    try testing.expectEqual(@as(i64, 7), requestedMaxTokens(parsed.value.object).?.integer);
-    var only = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"max_tokens\":20,\"max_completion_tokens\":null}", .{});
-    defer only.deinit();
-    try testing.expectEqual(@as(i64, 20), requestedMaxTokens(only.value.object).?.integer);
-}
-
-test "chatFieldFault refuses an unknown role, response_format type, malformed tools and tool_choice" {
-    const Case = struct { body: []const u8, field: ?[]const u8 };
-    const cases = [_]Case{
-        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"developer\"}],\"tool_choice\":\"required\"}", .field = null },
-        .{ .body = "{\"messages\":[{\"content\":\"no role\"},5],\"response_format\":null,\"tools\":null}", .field = null },
-        .{ .body = "{\"response_format\":{\"type\":\"json_schema\"},\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"a\"}}}", .field = null },
-        .{ .body = "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a.b/c:d\",\"parameters\":{\"type\":\"object\"}}},{\"name\":\"flat\",\"parameters\":null}]}", .field = null },
-        .{ .body = "{\"messages\":[{\"role\":\"wizard\",\"content\":\"hi\"}]}", .field = "messages[0].role" },
-        .{ .body = "{\"response_format\":{\"type\":\"xml\"}}", .field = "response_format.type" },
-        .{ .body = "{\"response_format\":\"json\"}", .field = "response_format" },
-        .{ .body = "{\"tools\":\"x\"}", .field = "tools" },
-        .{ .body = "{\"tools\":[{\"type\":\"retrieval\"}]}", .field = "tools[0].type" },
-        .{ .body = "{\"tools\":[{\"type\":\"function\",\"function\":{\"description\":\"d\"}}]}", .field = "tools[0]" },
-        .{ .body = "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\",\"parameters\":\"bad\"}}]}", .field = "tools[0].parameters" },
-        .{ .body = "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}},{\"type\":\"function\",\"function\":{\"name\":\"a\"}}]}", .field = "tools[1]" },
-        .{ .body = "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"my tool/v1.2\"}}]}", .field = "tools[0]" },
-        .{ .body = "{\"tool_choice\":\"sometimes\"}", .field = "tool_choice" },
-        .{ .body = "{\"tool_choice\":7}", .field = "tool_choice" },
-    };
-    for (cases) |c| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{});
-        defer parsed.deinit();
-        var buf: [320]u8 = undefined;
-        const got = chatFieldFault(&buf, parsed.value.object);
-        errdefer std.debug.print("\nbody: {s}\ngot: {?s}\n", .{ c.body, got });
-        if (c.field) |f| {
-            const quoted = try std.fmt.allocPrint(testing.allocator, "'{s}'", .{f});
-            defer testing.allocator.free(quoted);
-            try testing.expect(std.mem.indexOf(u8, got.?, quoted) != null);
-        } else try testing.expectEqual(@as(?[]const u8, null), got);
-    }
-}
-
-/// Collapse JSON's optional `\/` escape to `/`. Swift's JSONSerialization
-/// (and PHP's json_encode) escape every slash, and a model id is read out of
-/// the RAW body, so `org\/name` would miss the registry. Returns the input
-/// verbatim (zero-copy) when there is nothing to collapse or the scratch
-/// buffer is too small.
-pub fn unescapeJsonSlashes(buf: []u8, s: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, s, "\\/") == null or s.len > buf.len) return s;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '\\' and i + 1 < s.len and s[i + 1] == '/') continue;
-        buf[n] = s[i];
-        n += 1;
-    }
-    return buf[0..n];
-}
-
-test "JSON-escaped slashes in a model id canonicalize (Swift clients send org\\/name)" {
-    const t = std.testing;
-    var buf: [256]u8 = undefined;
-    try t.expectEqualStrings("ddalcu/gemma-e2b", unescapeJsonSlashes(&buf, "ddalcu\\/gemma-e2b"));
-    // No escapes → the INPUT slice comes back verbatim (zero-copy).
-    const plain = "ddalcu/gemma-e2b";
-    try t.expect(unescapeJsonSlashes(&buf, plain).ptr == plain.ptr);
-    // Only the two-byte sequence `\/` collapses; other backslashes survive.
-    try t.expectEqualStrings("a\\b/c", unescapeJsonSlashes(&buf, "a\\b\\/c"));
-    // Oversized input degrades to verbatim rather than truncating.
-    var tiny: [4]u8 = undefined;
-    try t.expectEqualStrings("x\\/y", unescapeJsonSlashes(tiny[0..2], "x\\/y"));
-}
-
-/// Extract a JSON field's raw value from a JSON body string.
-/// Returns the raw substring for the field value (e.g., the array or object).
-pub fn extractJsonField(body: []const u8, field: []const u8) ?[]const u8 {
-    // Search for "field": or "field" :
-    var pos: usize = 0;
-    while (pos < body.len) {
-        const quote_pos = std.mem.indexOf(u8, body[pos..], "\"") orelse return null;
-        const key_start = pos + quote_pos + 1;
-        if (key_start + field.len >= body.len) return null;
-
-        if (std.mem.eql(u8, body[key_start .. key_start + field.len], field) and
-            body[key_start + field.len] == '"')
-        {
-            // Found the key, skip to colon
-            var i = key_start + field.len + 1;
-            while (i < body.len and (body[i] == ' ' or body[i] == ':' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) {
-                i += 1;
-            }
-            if (i >= body.len) return null;
-
-            // Now extract the value - find matching bracket/brace
-            const start = i;
-            const open = body[start];
-            const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
-            var depth: usize = 1;
-            var j = start + 1;
-            var in_string = false;
-            while (j < body.len and depth > 0) {
-                if (body[j] == '\\' and in_string) {
-                    j += 1; // skip escaped char
-                } else if (body[j] == '"') {
-                    in_string = !in_string;
-                } else if (!in_string) {
-                    if (body[j] == open) depth += 1;
-                    if (body[j] == close) depth -= 1;
-                }
-                j += 1;
-            }
-            if (depth == 0) return body[start..j];
-            return null;
-        }
-        pos = key_start;
-    }
-    return null;
-}
-
-/// Build a llama.cpp-style `timings` JSON object (no surrounding key) from
-/// raw nanosecond counts and token totals. Caller frees. Returns an empty
-/// string when `prefill_ns`, `decode_ns`, AND `tokenize_ns` are all zero
-/// (legacy paths that don't measure timing) so the field can be omitted.
-///
-/// `tokenize_ns` is the wall-clock cost of the synchronous
-/// `renderChatTemplate + tokenizer.encode` step on the request thread.
-/// Phase 4 #1 of `performance-plan.md` calls for instrumentation-first:
-/// before we move tokenize onto a worker thread, we need numbers per
-/// engine / prompt length. Pass 0 for legacy paths that don't measure it
-/// (the field is then omitted from the JSON; existing callers stay shape-
-/// compatible while the new ones surface the metric).
-///
-/// Iteration 2: chat-template render+tokenize wrapper that consults a
-/// per-LoadedModel LRU cache before calling the underlying engine's
-/// encoder. On hit the returned slice is a fresh allocation owned by the
-/// caller (drop-in replacement for the engine encoders). On miss it
-/// stores a copy of the result in the cache.
-/// A bool the client set in `chat_template_kwargs` (the vLLM/SGLang spelling for
-/// template variables); null when absent or not a bool. The one reader of that object.
-pub fn chatTemplateKwargBool(root: std.json.ObjectMap, key: []const u8) ?bool {
-    const kwargs = root.get("chat_template_kwargs") orelse return null;
-    if (kwargs != .object) return null;
-    const v = kwargs.object.get(key) orelse return null;
-    return if (v == .bool) v.bool else null;
 }
 
 /// Wave 1.A — parse the optional per-request `kv_quant` body field. Accepts
@@ -729,67 +637,20 @@ pub fn parseKvQuantOverride(root: std.json.ObjectMap) ?trunk.KVQuantConfig {
     return kq;
 }
 
-/// Serialize a std.json.Value to JSON text, appending to buf.
-pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
-    switch (value) {
-        .null => try buf.appendSlice(allocator, "null"),
-        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |i| {
-            var num_buf: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            var num_buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .string => |s| {
-            const escaped = try jsonEscape(allocator, s);
-            defer allocator.free(escaped);
-            try buf.appendSlice(allocator, escaped);
-        },
-        .array => |arr| {
-            try buf.append(allocator, '[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try buf.append(allocator, ',');
-                try serializeJsonValue(allocator, buf, item);
-            }
-            try buf.append(allocator, ']');
-        },
-        .object => |obj| {
-            try buf.append(allocator, '{');
-            var iter = obj.iterator();
-            var first = true;
-            while (iter.next()) |entry| {
-                if (!first) try buf.append(allocator, ',');
-                first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
-                try buf.append(allocator, ':');
-                try serializeJsonValue(allocator, buf, entry.value_ptr.*);
-            }
-            try buf.append(allocator, '}');
-        },
-        .number_string => |s| try buf.appendSlice(allocator, s),
-    }
-}
-
 /// Convert Anthropic tools format to OpenAI tools format for chat template compatibility.
 pub fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try buf.append(allocator, '[');
-    for (tools_array.items, 0..) |tool_val, i| {
-        if (i > 0) try buf.append(allocator, ',');
+    for (tools_array.items) |tool_val| {
         if (tool_val != .object) continue;
+        if (buf.items.len > 1) try buf.append(allocator, ',');
         const tool = tool_val.object;
         const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";
         const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
-        const esc_n = try jsonEscape(allocator, name);
+        const esc_n = try json_text.jsonEscape(allocator, name);
         defer allocator.free(esc_n);
-        const esc_d = try jsonEscape(allocator, desc);
+        const esc_d = try json_text.jsonEscape(allocator, desc);
         defer allocator.free(esc_d);
         try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
         try buf.appendSlice(allocator, esc_n);
@@ -797,7 +658,7 @@ pub fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.
         try buf.appendSlice(allocator, esc_d);
         try buf.appendSlice(allocator, ",\"parameters\":");
         if (tool.get("input_schema")) |schema_val| {
-            try serializeJsonValue(allocator, &buf, schema_val);
+            try json_text.appendValue(allocator, &buf, schema_val);
         } else {
             try buf.appendSlice(allocator, "{}");
         }
@@ -805,38 +666,6 @@ pub fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.
     }
     try buf.append(allocator, ']');
     return try buf.toOwnedSlice(allocator);
-}
-
-test "extractJsonField extracts array" {
-    const body =
-        \\{"messages":[{"role":"user","content":"hi"}],"temperature":0.7}
-    ;
-    const result = extractJsonField(body, "messages").?;
-    try testing.expect(std.mem.startsWith(u8, result, "["));
-    try testing.expect(std.mem.endsWith(u8, result, "]"));
-}
-
-test "extractJsonField extracts nested object" {
-    const body =
-        \\{"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object"}}}}
-    ;
-    const result = extractJsonField(body, "response_format").?;
-    try testing.expect(std.mem.startsWith(u8, result, "{"));
-    try testing.expect(std.mem.endsWith(u8, result, "}"));
-}
-
-test "extractJsonField returns null for missing field" {
-    const body = "{\"messages\":[]}";
-    try testing.expect(extractJsonField(body, "tools") == null);
-}
-
-test "extractJsonField handles escaped quotes in strings" {
-    const body =
-        \\{"tools":[{"type":"function","function":{"name":"say_\"hello\""}}]}
-    ;
-    const result = extractJsonField(body, "tools").?;
-    try testing.expect(std.mem.startsWith(u8, result, "["));
-    try testing.expect(std.mem.endsWith(u8, result, "]"));
 }
 
 test "content-array text parts JOIN in order — plan-mode's [prompt, reminder] shape (issue #195)" {
@@ -877,8 +706,9 @@ fn cacheKeyOf(body: []const u8) !u64 {
     return requestCacheKey(parsed.value.object);
 }
 
-test "canonicalRole: developer is the system turn; every other role is itself" {
+test "canonicalRole: developer is the system turn, a function result a tool's; every other role is itself" {
     try testing.expectEqualStrings("system", chat_mod.canonicalRole("developer"));
+    try testing.expectEqualStrings("tool", chat_mod.canonicalRole("function"));
     try testing.expectEqualStrings("system", chat_mod.canonicalRole("system"));
     try testing.expectEqualStrings("tool", chat_mod.canonicalRole("tool"));
     try testing.expectEqualStrings("assistant", chat_mod.canonicalRole("assistant"));
@@ -929,34 +759,6 @@ test "requestCacheKey: prompt_cache_key > metadata.user_id > system prompt > ano
     ));
 }
 
-test "nChoicesRejectReason: n>1 earns an honest 400, single-choice spellings pass" {
-    const allocator = std.testing.allocator;
-    const cases = [_]struct { body: []const u8, rejected: bool }{
-        // Absent, explicit null, and the two spellings of "one choice" pass.
-        .{ .body = "{}", .rejected = false },
-        .{ .body = "{\"n\":null}", .rejected = false },
-        .{ .body = "{\"n\":1}", .rejected = false },
-        .{ .body = "{\"n\":1.0}", .rejected = false },
-        // Anything else is a request for multi-choice (or garbage) — reject
-        // instead of the silent one-choice no-op.
-        .{ .body = "{\"n\":2}", .rejected = true },
-        .{ .body = "{\"n\":0}", .rejected = true },
-        .{ .body = "{\"n\":\"2\"}", .rejected = true },
-    };
-    for (cases) |case| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.body, .{});
-        defer parsed.deinit();
-        const reason = nChoicesRejectReason(parsed.value.object);
-        try std.testing.expectEqual(case.rejected, reason != null);
-    }
-    // n=0 and n=-1 are not "more than one".
-    for ([_][]const u8{ "{\"n\":0}", "{\"n\":-1}" }) |body| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-        defer parsed.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, nChoicesRejectReason(parsed.value.object).?, "positive integer") != null);
-    }
-}
-
 test "messageReasoningFromObj: reasoning_content round-trip, reasoning fallback, empty dropped" {
     const t = std.testing;
     const allocator = t.allocator;
@@ -986,26 +788,18 @@ test "messageReasoningFromObj: reasoning_content round-trip, reasoning fallback,
     }
 }
 
-test "the model id is the key, not a value spelled \"model\"" {
-    try testing.expectEqualStrings("a/b", parseModelFromBody("{\"model\":\"a/b\",\"messages\":[]}").?);
-    try testing.expectEqualStrings("m", parseModelFromBody("{\"role\":\"model\", \"model\" :\n \"m\"}").?);
-    try testing.expect(parseModelFromBody("{\"model\":null}") == null);
-    try testing.expect(parseModelFromBody("{\"messages\":[]}") == null);
-}
-
-test "?model= is percent-decoded out of a bodiless GET and a missing or empty one is null" {
+test "?model= is percent-decoded out of a bodiless GET, distinguishes absent vs oversized" {
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("org/name x", queryModel(&buf, "/props?x=1&model=org%2Fname%20x").?);
-    try testing.expect(queryModel(&buf, "/props") == null);
-    try testing.expect(queryModel(&buf, "/props?model=") == null);
+    try testing.expectEqualStrings("org/name x", queryModel(&buf, "/props?x=1&model=org%2Fname%20x").ok);
+    try testing.expect(queryModel(&buf, "/props") == .absent);
+    try testing.expect(queryModel(&buf, "/props?model=") == .absent);
+    var long_path: [13 + 65]u8 = undefined;
+    @memcpy(long_path[0..13], "/props?model=");
+    @memset(long_path[13..], 'a');
+    try testing.expect(queryModel(&buf, &long_path) == .too_long);
 }
 
-test "a seed is a non-negative integer, a cancel id is a number or a numeric string" {
-    try testing.expectEqual(@as(?u64, 7), parseRequestSeed(.{ .integer = 7 }));
-    try testing.expectEqual(@as(?u64, 7), parseRequestSeed(.{ .float = 7.0 }));
-    try testing.expectEqual(@as(?u64, null), parseRequestSeed(.{ .integer = -1 }));
-    try testing.expectEqual(@as(?u64, null), parseRequestSeed(.{ .string = "7" }));
-    try testing.expectEqual(@as(?u64, null), parseRequestSeed(null));
+test "a cancel id is a number or a numeric string" {
     const a = testing.allocator;
     try testing.expectEqual(@as(?u64, 12), parseCancelRequestId(a, "{\"id\":12}"));
     try testing.expectEqual(@as(?u64, 12), parseCancelRequestId(a, "{\"request_id\":\"12\"}"));
@@ -1014,10 +808,139 @@ test "a seed is a non-negative integer, a cancel id is a number or a numeric str
     try testing.expectEqual(@as(?u64, null), parseCancelRequestId(a, "[1]"));
 }
 
-test "chat_template_kwargs answers only a bool" {
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"chat_template_kwargs\":{\"enable_thinking\":false,\"n\":1}}", .{});
-    defer parsed.deinit();
-    try testing.expectEqual(@as(?bool, false), chatTemplateKwargBool(parsed.value.object, "enable_thinking"));
-    try testing.expectEqual(@as(?bool, null), chatTemplateKwargBool(parsed.value.object, "n"));
-    try testing.expectEqual(@as(?bool, null), chatTemplateKwargBool(parsed.value.object, "absent"));
+test "chatToolsJson reads the body's own top-level tools, whatever else names tools before them" {
+    const want = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"maximum\":1e22}}}}}]";
+    const bodies = [_][]const u8{
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"tools\"}],\"tools\":" ++ want ++ "}",
+        "{\"messages\":[],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"tools\"}},\"tools\":" ++ want ++ "}",
+        "{\"messages\":[],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"properties\":{\"tools\":{\"type\":\"array\"}}}}},\"tools\":" ++ want ++ "}",
+        "{\"messages\":[],\"metadata\":{\"tools\":[\"x\"]},\"tools\":" ++ want ++ "}",
+        "{\"messages\":[],\"\\u0074ools\":" ++ want ++ "}",
+    };
+    for (bodies) |body| {
+        const spelled = try parseSpelled(testing.allocator, body);
+        defer spelled.deinit();
+        const got = (try chatToolsJson(testing.allocator, spelled.value.object)).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+    const none = try parseSpelled(testing.allocator, "{\"messages\":[],\"tools\":[]}");
+    defer none.deinit();
+    try testing.expect((try chatToolsJson(testing.allocator, none.value.object)) == null);
 }
+
+test "toolResultIsError reads the flag, and disableParallelToolUse the Anthropic parallel clamp" {
+    const Case = struct { body: []const u8, error_flag: bool, no_parallel: bool };
+    const cases = [_]Case{
+        .{ .body = "{}", .error_flag = false, .no_parallel = false },
+        .{ .body = "{\"is_error\":true,\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}}", .error_flag = true, .no_parallel = true },
+        .{ .body = "{\"is_error\":false,\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":false}}", .error_flag = false, .no_parallel = false },
+        .{ .body = "{\"is_error\":null,\"tool_choice\":{\"type\":\"auto\"}}", .error_flag = false, .no_parallel = false },
+    };
+    for (cases) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(c.error_flag, toolResultIsError(parsed.value.object));
+        try testing.expectEqual(c.no_parallel, disableParallelToolUse(parsed.value.object));
+    }
+}
+
+test "M-44: toolsFault enforces max tools cap across top-level and namespace tools" {
+    const a = testing.allocator;
+    // Exactly MAX_TOOLS (512) unique tools is accepted (proves stack StringHashMap capacity).
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        try body.append(a, '[');
+        var tmp: [96]u8 = undefined;
+        for (0..MAX_TOOLS) |i| {
+            if (i > 0) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"function\":{{\"name\":\"fn_{d}\"}}}}", .{i}));
+        }
+        try body.append(a, ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(?[]const u8, null), toolsFault(&buf, parsed.value, .chat));
+    }
+    // Duplicate at the tail of a full MAX_TOOLS list is still caught in O(N).
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        try body.append(a, '[');
+        var tmp: [96]u8 = undefined;
+        for (0..MAX_TOOLS) |i| {
+            if (i > 0) try body.append(a, ',');
+            const idx = if (i == MAX_TOOLS - 1) 0 else i;
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"function\":{{\"name\":\"fn_{d}\"}}}}", .{idx}));
+        }
+        try body.append(a, ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        const why = toolsFault(&buf, parsed.value, .chat) orelse return error.ExpectedDuplicateFault;
+        try testing.expect(std.mem.indexOf(u8, why, "repeats") != null);
+    }
+    // MAX_TOOLS + 1 unique top-level tools must be rejected by cap.
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        try body.append(a, '[');
+        var tmp: [96]u8 = undefined;
+        for (0..MAX_TOOLS + 1) |i| {
+            if (i > 0) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"function\":{{\"name\":\"fn_{d}\"}}}}", .{i}));
+        }
+        try body.append(a, ']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        const why = toolsFault(&buf, parsed.value, .chat) orelse return error.ExpectedToolsCapFault;
+        try testing.expect(std.mem.indexOf(u8, why, "'tools'") != null);
+    }
+    // 2 namespaces totaling MAX_TOOLS + 1 unique member functions must also be rejected by cap.
+    {
+        var body = std.ArrayList(u8).empty;
+        defer body.deinit(a);
+        var tmp: [96]u8 = undefined;
+        try body.appendSlice(a, "[{\"type\":\"namespace\",\"name\":\"ns0\",\"tools\":[");
+        for (0..300) |i| {
+            if (i > 0) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"name\":\"m_{d}\"}}", .{i}));
+        }
+        try body.appendSlice(a, "]},{\"type\":\"namespace\",\"name\":\"ns1\",\"tools\":[");
+        for (300..MAX_TOOLS + 1) |i| {
+            if (i > 300) try body.append(a, ',');
+            try body.appendSlice(a, try std.fmt.bufPrint(&tmp, "{{\"type\":\"function\",\"name\":\"m_{d}\"}}", .{i}));
+        }
+        try body.appendSlice(a, "]}]");
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        const why = toolsFault(&buf, parsed.value, .responses) orelse return error.ExpectedNamespaceToolsCapFault;
+        try testing.expect(std.mem.indexOf(u8, why, "'tools'") != null);
+    }
+}
+
+test "requestCacheKey hashes Gemini systemInstruction text parts" {
+    const a = testing.allocator;
+    var p1 = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"systemInstruction":{"parts":[{"text":"alpha"},{"text":"beta"}]}}
+    , .{});
+    defer p1.deinit();
+    var p2 = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"system":"alpha\nbeta"}
+    , .{});
+    defer p2.deinit();
+    var p3 = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"systemInstruction":{"parts":[{"text":"other"}]}}
+    , .{});
+    defer p3.deinit();
+    const k1 = requestCacheKey(p1.value.object);
+    const k2 = requestCacheKey(p2.value.object);
+    const k3 = requestCacheKey(p3.value.object);
+    try testing.expect(k1 != 0);
+    try testing.expectEqual(k1, k2);
+    try testing.expect(k1 != k3);
+}
+

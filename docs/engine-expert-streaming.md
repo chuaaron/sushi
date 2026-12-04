@@ -1,29 +1,46 @@
-# Engine: expert streaming (`--ssd-budget-gb` / per-model `ssd_budget_gb`)
+# Engine: expert streaming (`--memory-budget-gb` / `memory_budget_gb`; legacy `--ssd-budget-gb` / `ssd_budget_gb`)
 
 How a checkpoint whose routed experts do not fit in memory is served from SSD: the budget ledger, the per-layer LRU,
-the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_stream.zig`,
-`src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
+the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_plan.zig`,
+`src/streaming_budget.zig`, `src/expert_stream.zig`, `src/expert_stream/`, `src/expert_io.zig` or `src/glm5/glm5_stream.zig`.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md),
-[mimo2-arch](mimo2-arch.md), [glm5-arch](glm5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
+[mimo2-arch](mimo2-arch.md), [glm5-arch](glm5-arch.md), [hy4-flash-arch](hy4-flash-arch.md), [step5-arch](step5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
 
 ## Code map
 
 | File | Role |
 |---|---|
-| `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge, zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `BudgetLedger` (`--ssd-budget-gb`), MTP refusal |
+| `src/expert_plan.zig` | Host-tier MLX-free cache plan (`Span`, `TensorLayout`, `CachePlan`), byte/bill math (`expertBytes`, `mxfp4ExpertBytes`, `exl3ExpertBytes`, `expertBillFor`/`expertBillFromCatalog`, `servedShape`, `makesGroupedUnion`), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), MTP-under-streaming policy/refusal, `CacheProfile` / `profileAllot`, warm ranking (`rankedWarm`/`unrankedGroupedWarm`), and pick-tolerance / cache-bias helpers (`substituteMisses`, `biasPenalty`) |
+| `src/streaming_budget.zig` | Host-tier MLX-free budget parsers (`parseMemoryBudgetGbTenths`, `parseSsdBudgetGb`), conflict/deprecation checks, budget/fit admission (`expertCacheRefusal`, `expertCacheFitForLoad`, `streamedBudgetThatFits`), mode-switching precedence (`resolveBudget`, `resolveBudgetChecked`), RAM-tier defaults (`RamTier`, `ramDefaultBudget`, `ramDefaultAtLoad`, `limitsDefault`), pure pack/total-memory solver (`StreamingGeometry`, `packFromGeometry`, `planFromPack`, `evaluateWeightsBudget`, `solveMemoryBudgetForPack`, `resolveStreamedColdLoadGate`, `resolveStreamedVision`, `resolveExpertCache`, `applyStreamingPlan`) |
+| `src/expert_stream.zig` | Top-level streaming orchestrator (`Engine`, `Prepared`, `FillWaitHook`/`FillWaitGuard`, `lent_total`/`lentReading`, `prepareHost*`, `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit`, `borrowLayer`/`restoreLayer`, `warmCache`) |
+| `src/expert_stream/cache.zig` | Host-tier MLX/IO-free per-layer LRU & spec-map core (`GroupCache`, `RouteScratch`, `CacheSnapshot`, `CacheUndo`, `refreshSpecMap`, `specMatches`, `specPickHeld`, `clampCacheToReady`) |
+| `src/expert_stream/metrics.zig` | Host-tier MLX/IO-free timing & route telemetry (`Clock`, `RouteDetail`, `RouteClass`, `Breakdown`, `LayerStats`, `BREAKDOWN_EVERY`) |
+| `src/expert_stream/store.zig` | Shard/safetensors byte-span store (`ExpertStore`, `SlabSpec`, `Component`, `profiledAllot`) |
+| `src/expert_stream/slabs.zig` | Metal zero-copy slab lifecycle, rate-grouped pools, kept scales, and per-layer state (`SlabOperand`, `GroupedLayer`, `KeptScales`, `LayerState`, `FusedViews`, `slab_release_timeouts`) |
+| `src/expert_stream/txn.zig` | RAII fill/staged/alias transactions & fill scratch (`FillScratch`, `Staged`, `FillTxn`, `AliasTransaction`) |
+| `src/expert_stream/prefetch.zig` | Background SSD prefetch worker, read-rate probe, and async split prefill tasks (`Prefetcher`, `PrefillTask`, `AsyncTask`, `ProbeReading`, `FILL_WORKERS`) |
+| `src/expert_stream_fixtures_test.zig` | Test-only tiny safetensors expert and quantized pack checkpoint writers (`writeTinyExpertCheckpoint`, `TinyQuantPack`, `writeTinyQuantCheckpoint`, `writeTinyMxfp4Checkpoint`) |
+| `src/ngram_store.zig` | `Bf16NgramStore`: BF16 safetensors n-gram embedding table reader used by Flash-Next PLE and model discovery |
 | `src/expert_store.zig` | `QuantStore`: every routed bank of every layout as per-expert byte spans in the source shards, opened once per load from the safetensors index; `src/expert_quant.zig` re-exports it. EXL3/STQ key and span reading is `src/exl3/pack.zig`; the `--drop-expert` set it bills against is `src/expert_drop.zig` |
-| `src/expert_io.zig` | SSD→Metal I/O: F_NOCACHE positioned-read `FillPool`, `PageSlab` epoch leases, verified zero-copy `importSlab` |
+| `src/expert_usage.zig` | Per-layer routed-expert usage (`expert_usage.json`), `--drop-expert` ranking (`granularity = 8`), and ranked cache warm order |
+| `src/expert_stats.zig` | process counters every engine's `finishForward` adds to (routes, hits, fill bytes and time, every SSD read, the live engines' cache bytes); `/metrics`, `/metrics.json` `expert_stream` and the dashboard's Expert streaming card read them ([server-http-apis](server-http-apis.md#expert-stream-counters)) |
+| `src/expert_io.zig` | SSD→Metal I/O: F_NOCACHE positioned-read `FillPool`, `PageSlab` epoch leases, verified zero-copy `importSlab` (MLX wraps the slab, or the engine of our own when the stream that asks is the engine's: [engine-own-forward](engine-own-forward.md)) |
+| `src/prefetch_plan.zig` | `PrefetchCredit` read-rate credit accounting and candidate ranking (`rankWanted`) for `--ssd-prefetch` |
 | `src/expert_bf16_kernels.zig` | bf16 selected-expert kernels over a slab |
+| `src/hy4flash/hy4_model.zig` | Hy4-Flash streamed STQ/BF16 expert routing (`moeStqStreamed`, cache-bias penalty, `hostPicksAsync`, `startPrefillSplit`/`finishPrefillSplit`) |
+| `src/step5/step5_model.zig` | Step-5 streamed STQ (`exl3_k4`) and 3D split BF16 (`bf16_split`) expert routing (`moeStqStreamed`, `moeBf16Streamed`, trailing dense `last_moe_layer_excl`, cache-bias penalty, `fills_slabs_in_place`) |
+| `src/dsv41/dsv41_stream.zig` | DeepSeek-V4.1 STQ (`StqStream`: async `specGrouped` queueing, late settle, prefetch) and MXFP4 (`mxfp4_w123`) slab streaming |
 | `src/glm5/glm5_stream.zig` | GLM's routed experts over the engine (BF16, FP8 or EXL3 slabs), the native teacher's capture budget |
+| `src/cooler_warm.zig` | Served warm driver (`warmServed`), `Engine.setWarmCacheOnly`, `archWarmDryPipelines`, and `warmSamplerPipelines` |
 | `src/imatrix.zig` | imatrix capture on the streamed forward |
 | `src/hidden_capture.zig` | block-boundary residual capture under `kld capture` |
 
 ## What streams
 
 One engine (`expert_stream.Engine`) streams every served model, keyed by the checkpoint's routed-expert layout, and
-one plan (`model_load.planExpertStreaming`) sizes it for `serve`/`run`, the registry's cold-load gate and `sushi kld`.
+one plan (`model_load/streaming.planExpertStreaming`) sizes it for `serve`/`run`, the registry's cold-load gate and `sushi kld`.
 Each forward runs its own resident expert kernels on slab-local ids, so a streamed forward is bit-identical to the
 resident one; the ledger bills from the stored headers, a slot sized to the widest layer rate. The trunk (and MiMo's
 coarse lm_head) stays resident; with no budget a pack loads resident.
@@ -32,22 +49,29 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next | Sushi EXL3 pack | `exl3_k4` | streams | streams |
 | Qwen3.8-Flash-Next | BF16 source (335 GB) | `bf16_fused` | streams; required | streams (the teacher) |
+| DeepSeek-V4.1 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
+| DeepSeek-V4.1 | Original / MXFP4 source | `mxfp4_w123` | streams; required | streams (layer-major source capture, `dsv41/kld_capture.zig`) |
+| Hy4-Flash | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams |
+| Hy4-Flash | BF16 source | `bf16_fused` | streams; required | streams (the teacher, incl. `--layer-major`, `hy4_kld_capture.zig`) |
+| Step-5 (experimental) | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
+| Step-5 (experimental) | BF16 source (`1089 GiB` routed, layers `3..90`, `last_moe_layer_excl = 91`) | `bf16_split` | streams; required | streams (the teacher, incl. `--layer-major`, `step5_kld_capture.zig`) |
 | MiMo-V2.6-Flash | Sushi EXL3 pack | `exl3_k4` beside the FP8 trunk | streams | streams |
 | MiMo-V2.6-Flash | original checkpoint | `mxfp4_individual` | streams; required | streams (the teacher) |
 | GLM-5.3-Flash | Sushi EXL3 pack | `exl3_k4` | streams | streams (a BF16-latent student reference) |
 | GLM-5.3-Flash | BF16 source (643 GB) | `bf16_individual` | streams; required | native streamed teacher |
 | GLM-5.3-Flash | FP8 release | `fp8_individual` beside its FP8 trunk | streams (hermetic proof only) | refused |
 
-- Rate-group (`.gN`) EXL3 packs stream on Flash-Next ([below](#rate-groups)); on MiMo, and for pruned layers, they are
+- **`bf16_split` and `last_moe_layer_excl`:** `ExpertSource.split_bf16_banks` / `Layout.bf16_split` (`src/expert_store.zig`) streams three separate 3D BF16 banks (`model.layers.{L}.moe.{gate,up,down}_proj.weight`, validated by dtype, rank 3, shape, and exact bytes). Generic `ModelConfig` MoE bounds (`first_k_dense_replace..last_moe_layer_excl`, with `last_moe_layer_excl = null` defaulting to `num_hidden_layers`) allow trailing dense layers (such as Step-5 layer `91`) to allocate zero expert slabs and skip store/pack-index validation cleanly.
+- Rate-group (`.gN`) EXL3 packs stream on Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5 ([below](#rate-groups)); on MiMo, and for pruned layers, they are
   refused by name (`Exl3RateGroupsStreamingUnsupported`, `Exl3RaggedStreamingUnsupported`) and serve resident. GLM
   serves no rate groups at all (`Exl3RateGroupsUnsupported`).
-- Vision is off under streaming unless asked for, except DeepSeek-V4.1, which loads it by default ([below](#vision)); a streamed model without the tower serves text only.
+- Vision is off under streaming unless asked for, except DeepSeek-V4.1, Hy4-Flash, and Step-5, which load it by default (`vision_on_streamed`, [below](#vision)); a streamed model without the tower serves text only.
 - GLM's routed experts go through `glm5_stream.Stream`: BF16 source experts through the clamped `gather_mm`
   composite, EXL3 banks through the resident `routedExl3` dispatch; router ids become slot ids, scores, clamps and
   the FP32 reduction are untouched, and each layer completes before its slabs are reused.
 - The FP8 release's experts stream as stored: e4m3 codes plus f32 block-128 scales. A layer's routed slots
   dequantize to bf16(code x scale) through `fp8_block` and run the BF16 composite; the copies and gathered codes (at
-  most every expert of one layer, about 21.7 GB) are billed beside the trunk (`model_load.fp8ExpertScratchBytes`).
+  most every expert of one layer, about 21.7 GB) are billed beside the trunk (`model_load/streaming.fp8ExpertScratchBytes`).
   Its capture is refused: the release is a block quantization of the BF16 source, which stays the only teacher.
 - The FP8 release is verified by hermetic tests only, with no live boot, KLD or speed number: the checkpoint is no
   longer on the box.
@@ -66,48 +90,55 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 <a id="vision"></a>
 ## Vision (`--vision`)
 
-- **A streamed load leaves the tower off by default (DeepSeek-V4.1 excepted)** and logs what it would cost (`[vision] off under expert
+- **A streamed load leaves the tower off by default (DeepSeek-V4.1, Hy4-Flash, and Step-5 excepted)** and logs what it would cost (`[vision] off under expert
   streaming; pass --vision to load the tower (+X GB, -N slots/layer)`); an image is then a 400 naming `--vision`.
   `--vision` or a per-model `vision: true` loads it (`--no-vision` > `--vision`/`vision` > default; both flags at
-  once are refused). A resident load keeps its tower on by default and takes `--vision` as a no-op. DeepSeek-V4.1 is the
-  exception: its streamed default is ON (`visionChoiceFor`), billed in the same `vision` term, and a budget too small for
-  it is refused (`SsdBudgetBelowVision`) until raised or `--no-vision` is passed.
+  once are refused). A resident load keeps its tower on by default and takes `--vision` as a no-op. DeepSeek-V4.1, Hy4-Flash, and Step-5 are
+  the exceptions: all three declare `vision_on_streamed = true`, so their streamed default is ON (`visionChoiceFor`), billed in the same `vision` term, and a budget too small for
+  it is refused (`SsdBudgetBelowVision`, naming `--memory-budget-gb`) until raised or `--no-vision` is passed.
 - **The tower is resident and billed in the ledger** (`vision` term, `resolveStreamedVision`): the expert cache
   shrinks by its weights. A budget that cannot hold it beside two slots per layer is `SsdBudgetBelowVision` (503).
 - **The encode transient is not reserved.** The load proves the largest single image the tower's processor admits
-  (`request_media.largestImageEncodeBytes`) beside the budget: `budget + planned KV + that encode <= wired limit`, else
-  `SsdBudgetExceedsWiredLimit`. Every request is then billed live like a resident one (`towerFitFault`); its vision
+  (`arch_media.largestImageEncodeBytes`) beside the budget: `budget + planned KV + that encode <= wired limit`, else
+  `SsdBudgetExceedsWiredLimit`. Every request is then billed live like a resident one (`request_media.towerFitFault`); its vision
   tokens ride the prompt's admission bill.
 - The forward splices the rows the same way streamed or resident (the embedding step is shared): greedy bytes match.
 - `/props settings.vision` reports `loaded`, `source` and the streamed tower and encode bytes.
 
 | Model | Tower (stored) | Largest image (patches) | Encode bill |
 |---|---:|---|---:|
-| Qwen3.8-Flash-Next packs, BF16 source | 897,862,112 B (597,327,776 B billed, [requantized](qwen4-arch.md#vision-tower)) | 1,003,520 px default bound (3,920) | 1.77 GB |
+| Qwen3.8-Flash-Next packs, BF16 source | 897,862,112 B (597,327,776 B billed, [requantized](qwen4-arch.md#vision-tower)) | 1,003,520 px default bound (3,920) | 1.77 GB (`D97` wide arena on Cooler) |
+| DeepSeek-V4.1 packs / source | ~0.97 GB BF16 (501,303,296 B / 0.50 GB billed, [requantized](dsv41-memory.md#vision-requant)) | `max_tokens = 1024`, `downsample = 3` (9,198) | `dsv41_vision.encodeScratchBytes` (`D97` wide arena on Cooler) |
+| Hy4-Flash STQ / BF16 | 0.93 GB BF16 / 0.63 GB affine 8 (`vision_quant`, [held as stored](hy4-flash-arch.md#vision-tower-and-merger)) | 1536² `ENGINE_MAX_PIXELS` cap (9,216) | `hy4_encode_plan.need` `D97` wide arena (`hy4_media.mediaBill` per request) |
+| Step-5 STQ / BF16 | 3.690 GiB BF16 / 1.908 GiB affine 8 (`vision_quant`, [step5-arch](step5-arch.md)) | 3024 px cap (`504²` crops + `728²` overview) | `step5_encode_plan` `D97` wide arena |
 | MiMo-V2.6-Flash 2.3bpw | 1,457,188,864 B | 1536² engine cap (9,216) | 2.26 GB |
 | GLM-5.3-Flash 2.3/2.5bpw (affine tower) | 493,389,824 B | 8,000 merged tokens (32,000) | ~5.8 GB |
 | GLM-5.3-Flash BF16 source | 1,127,254,016 B | 8,000 merged tokens (32,000) | ~5.8 GB |
 
 ## Budget
 
-- `expert_stream.budgetLedger`, one `[expert-stream] ssd budget` boot line. `--ssd-budget-gb N` is a TOTAL resident
-  target of N GiB = trunk + MTP + vision tower (under `--vision`) + the all-experts union workspace + selected slab +
-  bounce + the MLX buffer pool a model caps for itself (`StoreShape.pool_bytes`, DeepSeek only; others keep the
-  RAM/16 cap outside the ledger); the remainder is a uniform per-layer LRU. The ledger refuses a budget under two slots per layer, and under
-  one expert of every rate group of a grouped layer (`SsdBudgetBelowResident`, `StoreShape.layer_floor_bytes`).
+- **`--memory-budget-gb <n[.d]>` (canonical, total RAM budget)** (`streaming_budget.solveMemoryBudgetForPack`, `memory_budget_gb` in `model-settings.json`): accepts positive integers or 1-decimal-digit GiB values (`0.1..512.0`, stored as exact tenths `1..5120`, exact bytes `(tenths * GiB) / 10`). Given total RAM budget `B`, the solver deducts the exact non-weight load/serving overhead (planned KV/arena/static terms, vision encode, and warmup) and finds the largest whole-slot weights budget `W <= B` such that `planFromPack(W)` succeeds and all three checks (`W + expertStreamingBesideBudgetBytes`, `expertStreamingFitNeed` without `active`, and `loadRequirementBytes`) are `<= B` — eliminating the planner-vs-preflight gap. If the full resident pack + serving fits inside `B`, it stops at the exact resident weights need (`W_resident`, zero workspace/bounce) and leaves leftover room for context. If even the minimum viable plan exceeds `B`, it refuses naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) with weights/scratch, expert cache floor, and serving/KV/arena breakdown.
+- **A union workspace exists only where the served shape bills one** (`expert_plan.makesGroupedUnion`,
+  `servedShape`): an arch that routes within its cache (Hy4 and Step-5, `union_within_cache` / `expert_union_within_cache`) makes none at the load, uniform or
+  rate-grouped, and a route wider than a pool is `RouteWiderThanCache`. A streamed Hy4 STQ load once made the
+  rate-grouped workspace of every kept expert on no bill; its prefill and decode now partition picks against each rate
+  group's actual per-layer pool capacity (`Engine.layerPools`), so every batch fits inside every rate-group pool
+  without a union workspace (including multi-rate packs, profiled cold layers, and page-padded pools). A resident pack
+  still makes it for the layers it releases (`unionPending`).
+- **`--ssd-budget-gb <n>` (deprecated in 1.x; removed in Sushi 2.0)**: preserves weights-only 1.x semantics bit-for-bit (`expert_plan.budgetLedger`: N GiB = trunk + MTP + vision tower + all-experts union workspace + selected slab + bounce + MLX pool + kept scales + expert LRU cache; KV cache, prefill, and static-bill arena sit beside it). Emits a yellow deprecation warning on TTY stderr (plain text on non-TTY and in the log file sink). Passing both `--memory-budget-gb` and `--ssd-budget-gb` (or setting both `memory_budget_gb` and `ssd_budget_gb` in `model-settings.json`) is rejected immediately.
 - **Resident**: a budget that holds every routed expert (`StoreShape.all_bytes`, set when every routed layer is
   rate-grouped) beside the trunk, MTP and tower bills no union workspace, selected slab or bounce. The engine sizes
   every pool to its whole layer, reads all of them at load (`[expert-stream] resident:` line; no 80% warm) and maps
   each expert to its slot (`LayerState.resident_map`), so a DeepSeek STQ route takes its slots on the GPU with no
   host read of the picks (`Engine.residentRoute`). Same bytes out as the streamed path (tested on the tiny STQ pack).
-- Precedence: `--ssd-budget-gb` > setting > the RAM default (DeepSeek only: `model_load.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming all three. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 192 and 256 GB, each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode.
+- Precedence: explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`, switching modes cleanly over any saved setting via `streaming_budget.resolveBudget`) > `model-settings.json` (`memory_budget_gb` or `ssd_budget_gb`) > the RAM default (DeepSeek, Hy4-Flash, and Step-5, the archs whose `serveDefaults` set `ram_budget`: `streaming_budget.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming `--memory-budget-gb` / `memory_budget_gb`. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192, 256 and 512 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load/streaming.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
   An explicit launch flag always beats `model-settings.json` ([server-lifecycle](server-lifecycle.md#settings)).
 - The load's fit check prices serving at the per-request ladder's floor rung (512), since a request picks its own
   rung against free memory; a pinned chunk is priced as given; an explicit
-  `--prefill-chunk` only lowers the floor the load proves.
-- **A streamed Flash-Next bills no expert fill peak** (`model_load.billedFillPeakBytes`); MiMo and GLM keep theirs. The
+  `--prefill-chunk-min` sets the floor the load proves.
+- **Streamed Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5 bill no expert fill peak** (`bills.billedFillPeakBytes`); MiMo and GLM keep theirs. The
   fill peak (`fillPeakBytes`: two union workspaces, a cache layer, a batch) rode on top of a budget that already holds
-  the union workspace and the bounce. M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
+  the union workspace and the bounce. DeepSeek-V4.1, Hy4-Flash, and Step-5 declare `fills_slabs_in_place = true` in their `arch.zig` `config_facts` because `expert_stream.Engine` fills their preallocated zero-copy Metal slabs in place (including Step-5's `bf16_split` and `exl3_k4` layouts); `bills.loadStagingBytes` bills `workspace_bytes` once at load (plus `expertPoolBytes()` where used — full union workspace on DeepSeek and Hy4/Step-5 `--layer-major` capture, ~0.64 MiB `union_meta_bytes` or 0 on served Hy4/Step-5 with `union_within_cache = true`). M1 Max, `--ssd-budget-gb 23`, kv8, lean: a cold 8k prompt peaked 1,224 MiB over
   the loaded weights and a 45k 1,683, the resident pack's own peak, against bills of 3,270 and 3,821 that carried it.
 - Admission `budget + planned KV (+ the largest image encode under --vision) <= wired limit`; the refusal names the
   `iogpu.wired_limit_mb` that would admit.
@@ -120,12 +151,8 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 
 - `GroupCache`: plain per-layer LRU, prefill misses at MRU, every HIT of a route touched before any admit, surplus
   misses fall to the union workspace. Batched decode rides the union path.
-- **MTP is on by default on a Sushi EXL3 Qwen pack** (`admission.streamedMtpHead`, the arch's `streamed_mtp_head`): the head and its own routed experts
-  load resident (`ModelConfig.stream_mtp_head`, billed in the ledger and its KV in the session bill), verify rows take
-  the streamed decode path, and the PLE window rolls back like a resident verify. `--no-mtp` or `"mtp": false` loads
-  without it (`[mtp] off`). Any other streamed model or layout refuses an explicit `--mtp`
-  (`ExpertStreamingMtpUnsupported`), drops a settings `mtp: true` with a warning and resolves the default off;
-  grouped multi-request verify stays resident-only; `enable_mtp:true` without a loaded head is a named 400.
+- **Host-route scratch (`Engine.route_scratch`)**: `Engine` owns one `RouteScratch` (debug-guarded by `in_route`) reused across host routes (`prepareSlab`, `prepareGrouped`, `prepareSplit`, `prepareBorrowed`) via `GroupCache.resolveInto` (skipping `union_slots`/`remapped` when `!workspace`); `prefetchFill` and `bulkFillGrouped` keep the owning `GroupCache.resolve`.
+- **MTP/drafters stay resident on supported streamed packs** (`admission.streamedMtpHead`, the arch's `streamed_mtp_head`): Qwen3.8 EXL3/STQ (`.exl3_k4`), DeepSeek-V4.1 STQ & MXFP4-W123 (DSpark), Hy4-Flash STQ & BF16 (DFly2), and Step-5 STQ & BF16 (MTP-3 on `.exl3_k4` and `.bf16_split`) keep their head/drafter resident (`ModelConfig.stream_mtp_head`, billed in the ledger and session bill) and verify on the streamed decode path (`--no-mtp` or `"mtp": false` loads without it, `[mtp] off`). Any other streamed model or layout (MiMo, GLM, Qwen BF16 fused) refuses an explicit `--mtp` (`ExpertStreamingMtpUnsupported`), drops a settings `mtp: true` with a warning, and resolves the default off; grouped multi-request verify on Qwen stays resident-only; `enable_mtp:true` without a loaded head is a named 400.
 - **DFlash2 on a streamed Flash-Next**: a drafter named with `--drafter` loads resident and its bytes join the trunk in the ledger, so the expert
   cache is cut from the budget that remains (`planExpertStreamingWith`; Sushi-2.6bpw at 32 GiB: 342 -> 326 slots/layer). Its 2..8-row
   verify rides the same streamed decode path as an MTP verify (greedy bank byte-equal to serial, stream == non-stream).
@@ -134,8 +161,19 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   bill). Without one, every layer gets the same bytes ([dsv41-memory](dsv41-memory.md)).
 - **Dropped experts** (`--drop-expert n`, [dsv41-arch](dsv41-arch.md#drop-expert)): the plan, the ledger, the profile split, the per-group
   pools and the union bank count the kept experts only; a route that names a dropped id is `ExpertDropped`, and the warm skips them.
+  The ranking keeps each rate group's most-used expert (a group's last is never dropped; the next least-used goes
+  instead, so `n` stays exact), read from the pack by `expert_store.loadDrop`, which the plan and the engine share.
+  An arch's router never picks one: DeepSeek's bias is -inf there, and a softmax router adds `Engine.dropMask` (0 or -inf
+  in the logits' dtype) before its top-k, so the kept picks and their renormalized weights are the unmasked ones. The
+  load line states the share of the list's routed rows the kept experts held (`DropSet.kept_share`); under half, its
+  answers are a speed reading only. A layer past the list (an MTP head) keeps every expert.
+- **Resident route.** A resident rate-grouped layer maps its picks to slots on the GPU (`Engine.residentRoute`), in
+  DeepSeek's stream and the trunk's streamed MoE alike, so its decode reads no picks on the host; a lossy pick or an
+  imatrix capture keeps the host route. The contract's drop cell holds a resident one-row request to no host route.
+  On Sushi Cooler the route hands nothing over early: no host read follows it, the engine's kicks already start the
+  GPU, and a pass per layer leaves the GPU idle at each boundary (the drop cell counts `Stats.handovers`).
 - **Lending pools** (`Engine.borrowLayer`, `restoreLayer`, from `borrow_from` on): a whole rate-grouped layer's pool can be
-  released (its bank dropped, its slabs unmapped once MLX lets go; MLX's active bytes fall by the pool) and later
+  released (its bank dropped, its slabs unmapped once their holder lets go; the active bytes fall by the pool) and later
   rebuilt with the experts it held. A released layer's routes read every distinct pick into the union workspace and
   run on the union bank, the same bytes out. DeepSeek's STQ prefill borrows its decoder layers' pools for its working
   set ([dsv41-memory](dsv41-memory.md#borrow)); the engine publishes the bytes still lendable to
@@ -148,13 +186,13 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   instead fills every pool of every layer with its most used experts, the most used last so they leave the LRU last
   (`rankedWarm`). DeepSeek STQ 1.75bpw, `--no-mtp` serial, reqC (5.4k prompt) twice after the warm request: the first
   600 tokens rebuilt 2062 layers before and 1106 after, 43.4 -> 46.5 tok/s (80% of each pool by usage: 1315 rebuilds,
-  45.6); the second pass, with no misses, is 50.2 either way. Greedy text byte-identical.
+  45.6); the second pass, with no misses, is 50.2 either way. Greedy text byte-identical. The `cache warm complete` line's `slots=` is what the warm filled: every slot ranked by usage, 80% by lowest id.
 
 <a id="rate-groups"></a>
-## Rate groups under streaming (Flash-Next)
+## Rate groups under streaming
 
 A layer whose experts carry several rates ([pack-format](pack-format.md#rate-groups-per-expert-rates-uneven-expert-counts))
-has no single slot size, so it keeps one slot pool per rate group instead of one uniform LRU.
+has no single slot size, so it keeps one slot pool per rate group instead of one uniform LRU (supported on Qwen3.8-Flash-Next, DeepSeek-V4.1, and Hy4-Flash).
 
 - **Pools.** Each group owns a `GroupCache` over its own experts and a slab region sized in its own rate; the layer's
   nine slabs hold the pools back to back (trellis flat per projection, one scale row per slot). The cache plan and the
@@ -187,13 +225,20 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   (in the `[expert-stream] forward=` line) counts the routes.
   Measured on the STQ 1.75bpw pack (default SSD budget, M5 Max on AC, one boot per arm, a cold llmprobe code prompt):
   prefill 1383 / 1451 tok/s staged against 1242 / 1372 tok/s with the fill read whole, at 32k / 64k tokens.
+- **An expert's scales are read from the SSD once** (`KeptScales`, `Engine.keepScales`; DeepSeek STQ on Sushi Cooler,
+  `arch_config.expertKeepsScales`). A miss reads six scale vectors of a few kilobytes beside three trellis pieces of
+  megabytes, and a small read costs its latency, not its bytes: stage 0 of a wide route took 0.14 ms a missed expert
+  (9 ms on a layer with sixty misses) with nothing on the GPU, since every group's GEMM waits for the scales. The engine
+  keeps the scales of each expert it has read (44.5 KB an expert on the 1.75bpw pack, 0.68 GB for all of them, billed
+  whole in the ledger) and a later miss of that expert copies them and reads its trellis only. An expert the load's
+  cache warm brought in is kept at its first miss. Same bytes in the slabs, so the same output.
 - The breakdown line's `copy_ms` / `unions` time the host copies of a union route: cached hits copied into the
   workspace and admitted misses copied back. A read-ahead (the next router on this layer's rows) was measured and cut:
   it guessed about a quarter of a 1024-row chunk's picks and did not move cold prefill.
 - **Grouped layers queue from their own map**: `specRoute` serves a uniform cache map only; a rate-grouped layer's map
   is `Engine.specGrouped` (the global slot of each ready expert of its pools, one GPU copy per layer, refreshed with
   its host copy), used by DeepSeek-V4.1 STQ ([dsv41-arch](dsv41-arch.md#stq)). The lossy pick reaches DeepSeek's grouped
-  layers through `Engine.swapGroupedMisses` (below) and keeps the waiting schedule. The load-time warm of a pack without a usage file preloads the lowest expert ids, which fill group 0 first.
+  layers through `Engine.swapGroupedMisses` (below) and keeps the waiting schedule. The load-time warm of a pack without a usage file preloads the lowest kept expert ids per rate group, capped at each pool's `gl.slots[g]` and `floor(0.8 * slots_per_layer)` total (`unrankedGroupedWarm`), so no rate group overflows its pool.
 - Rate groups on MiMo stay resident-only; GLM serves none.
 
 ## Decode schedule
@@ -202,6 +247,8 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   submitted with `mlx_async_eval` as soon as it is built, and at decode widths (<= 16 rows) the shared expert is
   submitted between the ids and the blocking read, so the GPU runs it during the host round trip. Same ops, same
   order; output is bit-identical.
+- Hy4-Flash's streamed STQ layer (`moeStqStreamed`) waits for the GPU at its picks on wide prefill (`rows > DECODE_ROWS_MAX`, `hostPicks` with `evalPoint`, regardless of `use_split`) and frees each batch's host asks before waiting between batches (`gi + 1 < n_groups`), while narrow forwards (`hostPicksAsync`, `max_groups > 1`) declare `plan.choose` on `groupCount > 1` so dry recording covers both zero-wait single-batch and multi-batch paths without host-ring overflow. Its last batch is not waited for: the next layer's picks read or forward readout waits for it.
+- **Overlapping wide split prefill (`startPrefillSplit` / `finishPrefillSplit`)**: in `hy4_model.moeStqStreamed`, when `prefillSplitAsync` holds (wide split route on engine stream, not dry, no `--drop-expert`, and not during `engine.warm_cache_only`), Hy4 waits on `last_moe_acc` (`mlx.engine.waitWritten`) / pending readers, calls `engine.startPrefillSplit` (`src/expert_stream.zig`) before reading router picks, and finishes with `engine.finishPrefillSplit`, overlapping SSD expert fills for layer `l` with earlier GPU work (`lat_down`, `moeShared`, and prior routed accumulation).
 - DeepSeek-V4.1 STQ (`dsv41_stream.StqStream`) at decode widths queues each layer's routed chain from its GPU map
   (`Engine.specGrouped`) and the host settles it one layer late, after the next layer is submitted: it reads the picks,
   resolves them in the pools (`prepareHost`: fills, LRU and stats move here only) and keeps the queued chain when
@@ -224,13 +271,22 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   Its reads are metered (`prefetch_plan.PrefetchCredit`): `Engine.finishForward` refills a credit from the forward's wall time and its demand fill bytes
   only (`pct x max read rate x wall - demand`, the leftover carried at most one round's grant), each job spends its share of the grant (a round's grant over the
   layers a prediction can target) plus what earlier jobs left, and a read is one whole expert or none. A job ranks the distinct experts its rows want
-  (`rankWanted`: rows that want it, then the predicted pick score, then the earlier row) and reads down that order while the credit holds; the ones left over count in
-  `experts_skipped`. `Engine.probeReadRate` measures the maximum before the cache warm and leaves no trace in the caches or the engine's totals. A target that `Engine.canPrefetch` refuses is not predicted at all (that includes a round whose credit and job slice hold less than the smallest expert: a starved prefetch runs no GEMV and queues no job), and a prediction whose candidates the pool already holds queues and wakes nothing (the line's `jobs queued` counts only jobs with something to read). `[expert-stream] prefetch: ...` is the engagement line (jobs queued, read, experts read, skipped for lack of credit). Measurements: [dsv41-arch](dsv41-arch.md#stq).
+  (`rankWanted`: rows that want it, then the predicted pick score, then the earlier row; under `--expert-cache-bias`, prediction ranks with the layer's host cache penalty over `top_k` candidates so uncached experts the biased router will skip are not queued) and reads down that order while the credit holds; the ones left over count in
+  `experts_skipped`. `Engine.probeReadRate` pre-faults one layer's probe slots and measures `fill_ns` before the cache warm, clamping random picks per rate group to `gl.slots[g]` and leaving no trace in the caches or the engine's totals. A target that `Engine.canPrefetch` refuses is not predicted at all (when unreserved credit holds at least one expert but `slice + share` falls short, `nextAffords` carries the skipped layer's unspent share into `slice` so a later layer in the round can spend it, and queuing reserves `min_bytes` until the worker settles so consecutive layers do not burst-queue against the same credit), and a prediction whose candidates the pool already holds queues and wakes nothing while carrying its share forward (the line's `jobs queued` counts only jobs with something to read). `[expert-stream] prefetch: ...` is the engagement line (jobs queued, read, experts read, skipped for lack of credit). Measurements: [dsv41-arch](dsv41-arch.md#stq).
   The host's wait is `specGrouped` of the targeted layer (the settle's `prepareHost` finds the job done) and the job's SSD read is
   the time it waits out: a map read mid-job lists the job's experts as misses, so the settle would rebuild the layer; the wait stays.
 - A rate-grouped route (`prepareGrouped`) must be able to undo its cache moves when it fails before writing a slab: a group whose
   experts all sit ready logs the ages its resolve will touch (`CacheUndo.touched`, `Engine.age_log`), any group with a miss copies
   the pool first (`CacheUndo.full`, counted in `Engine.cache_snapshots`). A hit-only route copies nothing.
+- **A fill that has written into a pool never puts the old map back.** Once a slot it took holds a new byte (a read
+  begun, or a kept scale copied in), a failure empties the slots it took (`invalidateUnready`); only a failure before
+  the first write restores the map. The route, the bulk warm (`bulkFillGrouped`) and a prefetch job all hold to it.
+- **Cached-only warm clamping & dry Metal pipeline discovery** (`Engine.setWarmCacheOnly`, `cooler_warm.warmServed`): during `cooler_warm.warmServed` (except the billed
+  `longest` request), `prepareSlab` clamps uncached expert occurrences on the host to ready cached experts inside the
+  same rate-group pool (or layer cache for non-grouped layers), `Engine.prefetch` becomes a no-op (after quiescing
+  in-flight jobs when enabled), and Hy4's `prefillSplitAsync` falls back to `prepareHostWide`. If a pool holds zero
+  ready slots, its picks pass through unclamped.
+  - **Dry pipeline discovery (`warmDryPipelines`)**: `cooler_warm.warmServed` calls `archWarmDryPipelines` (`src/cooler_warm.zig` -> `hy4flash/arch.zig` -> `hy4_plan.makeWarmPipelines`), which runs `coveringProbes` with `core.dry_makes = true` and `expert_stream.prepareDrySplit` (`src/expert_stream.zig`), compiling all served Metal pipelines without GPU execution or SSD expert reads. When dry discovery covers them (`dry_covered`), `warmServed` skips `narrow` (`1..narrow_max`), `wide`, `beside`, and `narrowAfterOn` warm forwards and executes only the unclamped `longest` request (`setWarmCacheOnly(false)`, checked by `WarmOverBill`), `warmSamplerPipelines`, sampled/penalized short requests, indexer boundary, joined rounds/rows, and `imageRequest`.
 - At decode widths each layer's experts are queued from a GPU copy of the cache map (`Engine.specRoute`: expert →
   slot, -1 where not ready) before the host reads the router ids. The host keeps that result only when every routed
   id resolved to the slot the GPU gathered (`specMatches`), else rebuilds it; a union workspace always rebuilds. The
@@ -251,7 +307,7 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 
 - On a cache miss at decode widths, a routed expert may be replaced by the best cached expert outside the row's top-k
   when its router probability is at least `(1-n)` times the missed one's (`ln(1-n)` on the logit difference). The substitute keeps the
-  missed expert's routing weight. `expert_stream.substituteMisses`; skipped under imatrix capture.
+  missed expert's routing weight. `expert_plan.substituteMisses`; skipped under imatrix capture.
 - A sigmoid router (MiMo) feeds the pick log sigmoid(logit), unbiased (its correction bias only selects), so the
   same gap test reads sigma_sub >= (1-n) sigma_miss (`routerSwapLogits`; -logaddexp(0, -x), finite where sigmoid
   underflows). A raw sigmoid logit gap is not a probability ratio.
@@ -270,6 +326,35 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   a span over `DECODE_ROWS_MAX` (16) rows, a prefill chunk, stays exact. `kld compare` takes the pick on the
   one-row steps that score the generated tokens; its prompt prefill is exact.
 - A streamed GLM has no pick: `glm5_stream` always fetches a miss, so the flag does nothing there.
+
+<a id="cache-bias"></a>
+## Cache-favoring pick (`--expert-cache-bias <n>`, 0..2, default 0 = exact)
+
+An arch takes it where `ExpertStreamTraits.cache_bias` says so (DeepSeek-V4.1, Qwen3.8, Hy4-Flash); the settings page and
+its reason read that trait.
+
+- DeepSeek-V4.1 and Qwen3.8 STQ, decode widths (DSpark and MTP verify rows included, up to `DECODE_ROWS_MAX`): the pick
+  scores an expert the layer's cache lacks `n` lower (`Engine.cachePenalty`, f32 `[experts]` rebuilt with the GPU cache
+  map in `LayerState.refreshSpec`), so a cached near-tie wins. The weights stay the unbiased scores: a bias changes the
+  pick, never a weight.
+- DeepSeek adds the penalty to its router's bias, in sqrt-softplus score units, on the GPU, and the routed chain is
+  still queued ahead of the host (`canQueue` stays true). Qwen's softmax router picks on logits plus the penalty
+  (`trunk_moe.cachePenalizedRouting`, `moeRoutingChainOn`; `n` is in router logits, a probability factor of e^-n) and
+  weights the picked experts by the plain softmax; it queues no chain of its own, so the gain is fewer SSD reads.
+- Hy4-Flash STQ, decode widths (`hy4_model.moeStqStreamed`, rows up to `DECODE_ROWS_MAX`): the same penalty is added to
+  `e_score_correction_bias` (`hy4_forward.cacheBiased`), the bias row `hy4_route.pick` reads, in sigmoid score units
+  (0..1), so a bias near 1 or above makes every decode pick a held expert. The weights stay the unbiased sigmoids. The
+  picks are read on the host as before. A prefill chunk routes exactly; an exact boot keeps the route's bytes. The SSD
+  prefix namespace names a non-zero bias (`hy4_prefix.diskLayoutKey`, `cbias<hex>`).
+- A tolerance above 0 swaps on the host and keeps nothing queued, so a boot with both ignores the bias (and says so).
+- Prefill chunks, image rows and layers without a pooled map route exactly. `ExpertStreamTraits.cache_bias` names the
+  archs whose router takes it; another arch's engine keeps the bias 0. The prefix-cache namespace names a non-zero bias
+  (`-cbias`, and `-pick` for a tolerance: `dsv41_prefix.layoutKey`, `qwen4_prefix.diskLayoutKey`), so its states never mix with an exact boot's. A load whose arch has no such pick says so (`[expert-bias] ignored`).
+  `kld compare` takes it; `capture` refuses the flag and ignores a model setting, with a log line.
+- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias", offered only to an STQ
+  pack of a `cache_bias` arch that streams); the flag outranks it. `ModelConfig.expertCacheBias` resolves it per load and
+  the load hands it to its own engine (`Options.cache_bias`) and namespace, so a second resident model never reads
+  another's bias.
 - Output depends on cache state, so it is not reproducible across runs or prompt histories. `kld capture` refuses a
   non-zero tolerance: the teacher is exact routing. Numbers: [quality-kld](quality-kld.md#lossy-expert-pick).
 
@@ -297,9 +382,16 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   share of a 17.9k new-text prompt's reads from 26% to 34% (`reads_direct`/`reads`) and moved neither the fill rate nor prefill
   (new text 1,370 against ~1,359 tok/s at 17.9k, 1,403 against ~1,404 at 31.5k, two boots, `--ssd-budget-gb 108`):
   the reads are bound by the SSD at ~8.5 GB/s, not by the bounce copy.
+- **The fill rate is the SSD beside a working GPU, not the pool's width** (`256a6d4a`, pack revision 2.0, a 25.8k-token
+  prefill, one load an arm): 10.2 to 11.8 GB/s a chunk at 4 workers, 10.4 to 12.0 at 8, 10.8 to 12.0 at 16. Uncached
+  1 and 6 MiB reads on the same shards alone run 13.7 to 14.1 GB/s at 4, 8 and 16 threads, and the load's cache fill,
+  with the GPU idle, 13.1 GB/s. `FILL_WORKERS` stays 4.
 - The `[expert-stream] forward=` line ends with `bounced_gb` (bytes read through the bounce buffer since boot) and
   `reshuffled_gb` (tile bytes the CPU permuted); a pair-major pack on aligned shards shows both falling to the share
   of reads that cannot be direct, `reshuffled_gb` at 0.
+- The `[expert-stream] forward=` and `route forward=` lines (forwards 1, 2 and every `BREAKDOWN_EVERY`) print only while
+  some layer streams: a load whose every active layer routes through its resident map (`Engine.allResident`) logs them
+  at `--log-level debug` only, as their counters are all zero.
 - `FillPool` workers park on their condition without broadcasting: `submit` signals after every push, and a
   broadcast before the wait makes idle workers wake each other forever.
 - `PageSlab` epoch leases (`free → filling → ready → leased → readers_complete → reclaimable`, CPU writes only in
@@ -325,7 +417,7 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   experts ...`, `GLM serving streams FP8 source experts ...`); `every real streamed pack and source on this box
   plans a streamed load` plans each pack on the box.
 - Live (main `1e484c10` plus this change): GLM-5.3-Flash-Sushi-2.3bpw `kld compare --limit 1` on the 4x512 BF16
-  teacher scores the same every field streamed at `--ssd-budget-gb 32` (81 slots/layer) and resident, with the BF16
+  teacher scores the same every field streamed with a 32 GiB cache (81 slots/layer) and resident, with the BF16
   latent (KLD 0.044647, top-1 489/512) and with `--kv-quant 8` (KLD 0.042316, top-1 492/512).
 - Cross-day comparisons must match forwards on `hits` + `fill_bytes_per_row` (the SSD's delivered rate drifts).
 - `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` serves any pack with the ORIGINAL bf16 n-gram table so `kld compare`
@@ -349,6 +441,9 @@ tokens x top-k exactly on every layer; the two load-time warmup forwards add a f
   A layer-major run resumes with its sums: each committed batch leaves `imatrix-<windows>.safetensors` (raw
   accumulators) in `<out>.partial`, and a resume without the matching file is refused (`GlmLayerMajorImatrixStateMissing`).
   Only BF16 experts are observed; any other layout is refused (`GlmImatrixNeedsBf16Experts`).
+- **DeepSeek-V4.1**: the layer-major capture ([quality-kld](quality-kld.md#dsv41-capture)) feeds the same collector from the
+  router's global ids (`layers.{L}.ffn.experts.{gate_up_proj,down_proj}[.rows]`); `SUSHI_IMATRIX_OUT` names the file, else it is
+  `imatrix.safetensors` in the capture's `calib/` directory. The down inputs carry the route weight, as the forward applies it.
 - **Hidden capture** (`SUSHI_HIDDEN_OUT=<abs dir>`): `sushi kld capture` (no prefix cache, no warmup) appends every
   prompt token's residual at each block boundary (`boundary-XX.bin`, raw bf16 [tokens, hidden]; 00 = layer 0's input,
   b = layer b-1's output), then its ids (`tokens.bin`, u32); `forwardMoeWith` and the native GLM teacher (all four
@@ -359,6 +454,6 @@ tokens x top-k exactly on every layer; the two load-time warmup forwards add a f
 ## Discovery
 
 A dense qwen4_exp checkpoint with a complete streaming index registers as a streaming stub
-(`streamingStubMarker`); `/v1/models` carries `streaming`, `streaming_required`, `ssd_budget_gb` at top level and
+(`streamingStubMarker`); `/v1/models` carries `streaming`, `streaming_required`, `memory_budget_gb` (when set), `ssd_budget_gb` at top level and
 `input_modalities: ["text"]` when it must stream. Guards: `tests/qwen4/test_bf16_streaming.sh`,
 `tests/test_cold_load.sh` [5].

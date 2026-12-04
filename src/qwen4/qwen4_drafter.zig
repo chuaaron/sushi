@@ -1,10 +1,12 @@
 //! Flash-Next's drafters: the in-checkpoint MTP head (`Head`, `Cache`) behind `arch/drafter.zig`.
 const qwen4_cost_profile = @import("qwen4_cost_profile.zig");
 const std = @import("std");
-const qwen4_forward = @import("qwen4_forward.zig");
+const dflash_policy = @import("../dflash_policy.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const mtp_mod = @import("../mtp.zig");
+const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const Trunk = trunk_mod.Trunk;
 const KVCache = trunk_mod.KVCache;
@@ -15,9 +17,18 @@ pub const head_kind: spec_types.Kind = .mtp;
 /// Flash-Next verifies a DFlash2 block by rows that cost expert bytes, so the round picks its rows.
 pub const dflash_adaptive_rows = true;
 
+/// Verify forward ms by rows (index = rows, 0 unused) on an M5 Max, Qwen3.8-Flash-Next-SushiTrellisQ-2.75, kv8:
+/// the decode meter's mean over 1K and 8K context, two boots each. Rows past 8 continue at the 2..8 slope.
+pub const dflash_verify_ms = [_]f32{ 0, 17.22, 20.38, 22.37, 25.07, 27.46, 30.78, 34.53, 37.37 };
+/// What a DFlash2 round pays however many rows it verifies: the drafter, head/selector, accept and append.
+pub const dflash_fixed_ms: f32 = 4.0;
+pub const dflash_cost_ladder: dflash_policy.CostLadder = .{
+    .verify_ms = &dflash_verify_ms,
+    .fixed_ms = dflash_fixed_ms,
+};
+
 /// Chains of several requests build in one head forward.
 pub const batches_head_rows = true;
-pub const nextDflash = @import("../dflash_round.zig").nextDflash;
 
 /// The head and its history live on the Trunk (`qwen4_mtp`, module-owned, so single-flight); row r of the
 /// history is (pre-mixer stream at position r, token r+1), query position r+1.
@@ -28,21 +39,41 @@ pub fn headOf(xfm: *Trunk, mtp_enabled: bool, _: ?*anyopaque) ?Head {
     return if (mtp_enabled and xfm.arch_state.qwen4.mtp != null) xfm else null;
 }
 
-pub const buildBatchedChains = @import("qwen4_mtp_batch.zig").build;
+const qwen4_mtp_batch = @import("qwen4_mtp_batch.zig");
+
+pub fn forwardBatchedStep(
+    _: Head,
+    target: *Trunk,
+    caches: []const *const Cache,
+    rows: []const spec_types.MtpBatchRowView,
+    step_idx: u32,
+    to: u32,
+    want: mtp_mod.StepWant,
+    outs: []mtp_mod.StepOut,
+) !void {
+    var states: [32]*qwen4_mtp.Qwen4MtpState = undefined;
+    if (caches.len > states.len) return error.MtpBatchTooWide;
+    for (caches, states[0..caches.len]) |c, *dst| dst.* = c.batchState();
+    return qwen4_mtp_batch.forwardStep(target, states[0..caches.len], rows, step_idx, to, want, outs);
+}
+
+pub fn draftSelectBatched(_: Head, target: *Trunk, stacked_x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
+    return qwen4_mtp.qwen4DraftSelectBatched(target, stacked_x, suppress_mask);
+}
 
 /// The in-checkpoint head plus this request's own half of it.
 pub const Cache = struct {
     t: *Trunk,
-    st: *qwen4_forward.Qwen4MtpState,
+    st: *qwen4_mtp.Qwen4MtpState,
     allocator: std.mem.Allocator,
 
     /// Installs this request's state on the head.
     pub fn activate(self: *const Cache) void {
-        qwen4_forward.qwen4MtpActivate(self.t, self.st);
+        qwen4_mtp.qwen4MtpActivate(self.t, self.st);
     }
 
-    pub fn batchState(self: *const Cache) *qwen4_forward.Qwen4MtpState {
-        qwen4_forward.qwen4MtpRelease(self.t, self.st);
+    pub fn batchState(self: *const Cache) *qwen4_mtp.Qwen4MtpState {
+        qwen4_mtp.qwen4MtpRelease(self.t, self.st);
         return self.st;
     }
 
@@ -64,9 +95,25 @@ pub const Cache = struct {
         return if (persistEnabled()) self.t else null;
     }
 
+    /// The head's KV and QSA history at the request's reserved rows, billed as `bills.mtpHeadKvBytesPerToken` per reserved token.
+    pub fn reserve(self: *const Cache, hold: trunk_mod.Hold, s: mlx.mlx_stream) !void {
+        self.activate();
+        const m = &self.t.arch_state.qwen4.mtp.?;
+        if (self.t.arch_state.qwen4.plans != null) {
+            var live = qwen4_mtp.qwen4MtpLiveModule(m);
+            try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(hold.reserve, hold.end)));
+            return;
+        }
+        const kv_cache = &m.cache;
+        kv_cache.reserve(@intCast(hold.reserve));
+        kv_cache.bound(@intCast(hold.end));
+        try kv_cache.growToReservation(s);
+        @import("qwen4_qsa_state.zig").reserveQsaHistory((&m.entry)[0..1], hold);
+    }
+
     pub fn truncate(self: *const Cache, len: usize, _: mlx.mlx_stream) !void {
         self.activate();
-        try qwen4_forward.qwen4MtpTruncate(self.t, len);
+        try qwen4_mtp.qwen4MtpTruncate(self.t, len);
     }
 
     /// How far the head's position has drifted from where the next round would read it: a serial block advances the
@@ -81,19 +128,22 @@ pub const Cache = struct {
     /// gap, so it starts over.
     pub fn reseedAfterForcedCommit(self: *const Cache) !void {
         self.activate();
-        try qwen4_forward.qwen4MtpReset(self.t);
+        try qwen4_mtp.qwen4MtpReset(self.t);
     }
 
     pub fn deinit(self: *const Cache) void {
-        qwen4_forward.qwen4MtpRelease(self.t, self.st);
+        qwen4_mtp.qwen4MtpRelease(self.t, self.st);
         self.st.deinit();
         self.allocator.destroy(self.st);
     }
 
-    /// Adds this cache's storage to a prefill eval batch, so the chunk's graph is freed with the chunk.
+    /// Adds this cache's storage, its KV and its state, to a prefill eval batch, so the chunk's graph is freed with
+    /// the chunk.
     pub fn appendEvalArrays(self: *const Cache, vec: mlx.mlx_vector_array) void {
         self.activate();
-        self.t.arch_state.qwen4.mtp.?.cache.appendEvalArrays(vec);
+        const m = &self.t.arch_state.qwen4.mtp.?;
+        m.cache.appendEvalArrays(vec);
+        @import("../ssm_cache.zig").appendEvalArrays(vec, &m.entry);
     }
 };
 
@@ -121,10 +171,10 @@ pub fn moduleOwned(_: Head) bool {
 }
 
 pub fn makeCache(t: Head, allocator: std.mem.Allocator) !Cache {
-    const st = try allocator.create(qwen4_forward.Qwen4MtpState);
+    const st = try allocator.create(qwen4_mtp.Qwen4MtpState);
     errdefer allocator.destroy(st);
-    st.* = try qwen4_forward.qwen4MtpStateNew(t);
-    qwen4_forward.qwen4MtpActivate(t, st);
+    st.* = try qwen4_mtp.qwen4MtpStateNew(t);
+    qwen4_mtp.qwen4MtpActivate(t, st);
     return .{ .t = t, .st = st, .allocator = allocator };
 }
 
@@ -138,48 +188,60 @@ pub fn forward(t: Head, _: *Trunk, cache: *Cache, id_arr: mlx.mlx_array, hidden:
 fn step(t: Head, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, want: mtp_mod.StepWant, mrope_ctx: ?mtp_mod.MropeContext) !mtp_mod.StepOut {
     // `.mixed` is NOT `.none`: a rerank draft still needs the mixer output, which is the vector the lm_head
     // consumes. `hidden_next` is the PRE-mixer stream here and would be a silent shape error there.
-    const project: qwen4_forward.Qwen4MtpProject = switch (want) {
+    const project: qwen4_mtp.Qwen4MtpProject = switch (want) {
         .logits => .last_row,
         .mixed => .mixed_last_row,
         .none => .none,
     };
-    const out = try qwen4_forward.qwen4MtpForward(t, hidden, id_arr, rope_offset + 1, mrope_ctx, project);
+    const out = try qwen4_mtp.qwen4MtpForward(t, hidden, id_arr, rope_offset + 1, mrope_ctx, project);
     return .{ .logits = out.logits, .hidden_next = out.stream, .rerank_x = out.mixed };
 }
 
 pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, hidden: mlx.mlx_array, rope_offset: c_int, mrope_ctx: ?mtp_mod.MropeContext, allocator: std.mem.Allocator) !void {
-    var ids_buf: [mtp_mod.MAX_DEPTH + 1]i32 = undefined;
-    const on_heap = token_ids.len > ids_buf.len;
-    const ids_i32 = if (on_heap) try allocator.alloc(i32, token_ids.len) else ids_buf[0..token_ids.len];
-    defer if (on_heap) allocator.free(ids_i32);
-    for (token_ids, 0..) |tok, i| ids_i32[i] = @intCast(tok);
-    const shape = [_]c_int{@intCast(token_ids.len)};
-    const id_arr = mlx.mlx_array_new_data(ids_i32.ptr, &shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(id_arr);
+    const plan_mod = @import("qwen4_plan_exec.zig");
+    const store_mod = @import("qwen4_store.zig");
     cache.activate();
-    const out = try step(t, id_arr, hidden, rope_offset, .none, mrope_ctx);
-    _ = mlx.mlx_array_free(out.hidden_next);
+    if (t.arch_state.qwen4.plans != null and @import("../tensor/plan/plan_api.zig").session.mode == .off) {
+        if (t.arch_state.qwen4.mtp) |*m| {
+            var live = qwen4_mtp.qwen4MtpLiveModule(m);
+            try store_mod.reserveMtpLive(t, &live, @max(live.cache.end_tokens, live.seq_offset.* + token_ids.len));
+        }
+    }
+    const narrow_max: usize = @intCast(plan_mod.narrowMaxRows(t));
+    var ex = try plan_mod.beginExec(t, token_ids.len > narrow_max);
+    errdefer plan_mod.abortExec(&ex);
+    {
+        var ids_buf: [mtp_mod.MAX_DEPTH + 1]i32 = undefined;
+        const on_heap = token_ids.len > ids_buf.len;
+        const ids_i32 = if (on_heap) try allocator.alloc(i32, token_ids.len) else ids_buf[0..token_ids.len];
+        defer if (on_heap) allocator.free(ids_i32);
+        for (token_ids, 0..) |tok, i| ids_i32[i] = @intCast(tok);
+        const shape = [_]c_int{@intCast(token_ids.len)};
+        const id_arr = (try plan_mod.idsInput(t, ids_i32)) orelse try mlx.newData(ids_i32.ptr, &shape, .int32);
+        defer _ = mlx.mlx_array_free(id_arr);
+        const out = try step(t, id_arr, hidden, rope_offset, .none, mrope_ctx);
+        _ = mlx.mlx_array_free(out.hidden_next);
+    }
+    try plan_mod.endExec(&ex);
 }
 
 /// Built lazily on the first ask: `loadQwen4Mtp` runs while the Trunk is still under construction and its
 /// lm_head, which the coarse head is a copy of, is not assigned yet.
 pub fn canRerankDrafts(t: Head) bool {
-    return qwen4_forward.qwen4DraftRerankReady(t);
+    return qwen4_mtp.qwen4DraftRerankReady(t);
 }
 
 /// `x` is the MIXER output the target's lm_head consumes, never the pre-mixer `[B,S,hc*H]` stream.
 pub fn draftSelect(t: Head, _: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
-    return qwen4_forward.qwen4DraftSelect(t, x, suppress_mask);
+    return qwen4_mtp.qwen4DraftSelect(t, x, suppress_mask);
 }
 
 pub fn draftShortlist(t: Head, _: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !?mtp_mod.Shortlist {
-    return qwen4_forward.qwen4DraftShortlist(t, x, suppress_mask);
+    return qwen4_mtp.qwen4DraftShortlist(t, x, suppress_mask);
 }
 
-pub const evCosts = qwen4_cost_profile.evCosts;
-
-pub fn costProfile(t: Head, _: *const Trunk, kv: trunk_mod.KVQuantConfig) mtp_mod.MtpCostProfile {
-    return qwen4_cost_profile.qwen4G17CostProfileForKv(t, kv);
+pub fn costSurface(t: Head, _: *const Trunk, kv: trunk_mod.KVQuantConfig) spec_kind.MtpCostSurface {
+    return qwen4_cost_profile.qwen4G17CostSurfaceForKv(t, kv);
 }
 
 pub fn evSeed(t: Head) ?spec_types.EvSeed {
@@ -201,4 +263,16 @@ test "MTP head persistence kill switch: only a literal 0 turns it off" {
     try std.testing.expect(persistFromEnv(""));
     try std.testing.expect(persistFromEnv("1"));
     try std.testing.expect(!persistFromEnv("0"));
+}
+
+test "qwen4 DFlash2 cost ladder pins measured verify curve and break-even drafts" {
+    const c = dflash_cost_ladder.costs();
+    try std.testing.expectEqual(@as(f32, 1), c[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.15), c[2], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.37), c[4], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.95), c[8], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.42), dflash_cost_ladder.breakEvenDrafts(2), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.69), dflash_cost_ladder.breakEvenDrafts(4), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.40), dflash_cost_ladder.breakEvenDrafts(8), 0.01);
+    try std.testing.expectEqual(@as(u32, 3), dflash_policy.chooseRows(&[_]f32{ 0.4, 0.4, 0.4 }, &c).rows);
 }

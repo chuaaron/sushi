@@ -16,7 +16,9 @@
 //! in-process HTTP client: spawning curl would fork the resident MLX process.
 
 const std = @import("std");
-const chat = @import("chat.zig");
+const builtin = @import("builtin");
+const io_util = @import("io_util.zig");
+const json_text = @import("text/json_text.zig");
 const effort_mod = @import("effort.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
@@ -26,6 +28,7 @@ const repl_tools = @import("repl_tools.zig");
 const repl_input = @import("repl_input.zig");
 const update = @import("update.zig");
 const hf_pull = @import("hf_pull.zig");
+const pack_state = @import("pack_state.zig");
 const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
 const model_settings = @import("model_settings.zig");
@@ -82,66 +85,12 @@ pub fn parseFlagFloat(text: []const u8) ?f32 {
     return if (std.math.isFinite(v)) v else null;
 }
 
-test "launch flag values: a bad value is null, never a default" {
-    try testing.expectEqual(@as(?u32, 32), parseFlagInt(u32, "32", 0));
-    try testing.expectEqual(@as(?u32, 0), parseFlagInt(u32, "0", 0));
-    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "0", 1));
-    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "many", 0));
-    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "-1", 0));
-    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "", 0));
-    try testing.expectEqual(@as(?i32, -1), parseFlagInt(i32, "-1", -1));
-    try testing.expectEqual(@as(?i32, null), parseFlagInt(i32, "-2", -1));
-    try testing.expectEqual(@as(?u16, null), parseFlagInt(u16, "70000", 0));
-    try testing.expectEqual(@as(?f32, 0.5), parseFlagFloat("0.5"));
-    try testing.expectEqual(@as(?f32, null), parseFlagFloat("warm"));
-    try testing.expectEqual(@as(?f32, null), parseFlagFloat("inf"));
-}
-
-/// The refusal for an explicit `--prefix-cache-entries` below `--max-concurrent` (0 disables reuse and is not below it).
-pub fn prefixCacheEntriesRefusal(buf: []u8, entries: ?u32, max_concurrent: u32) ?[]const u8 {
-    const n = entries orelse return null;
-    if (n == 0 or n >= max_concurrent) return null;
-    return std.fmt.bufPrint(buf, "--prefix-cache-entries {d} is below --max-concurrent {d}; raise --prefix-cache-entries to at least {d}, or leave it out", .{ n, max_concurrent, max_concurrent }) catch "--prefix-cache-entries is below --max-concurrent";
-}
-
-/// The hot-cache capacity every load copies: an explicit `--prefix-cache-entries` as given (the refusal above keeps it at or
-/// over `--max-concurrent`), the default raised to `--max-concurrent` when that is higher; 0 stays off.
-pub fn prefixCacheCapacity(entries: ?u32, default: u32, max_concurrent: u32) u32 {
-    if (entries) |n| return n;
-    return if (default > 0 and default < max_concurrent) max_concurrent else default;
-}
-
-test "the prefix-cache capacity every load copies follows --max-concurrent only when --prefix-cache-entries is unset" {
-    try testing.expectEqual(@as(u32, 64), prefixCacheCapacity(null, 32, 64));
-    try testing.expectEqual(@as(u32, 32), prefixCacheCapacity(null, 32, 8));
-    try testing.expectEqual(@as(u32, 0), prefixCacheCapacity(0, 32, 64));
-    try testing.expectEqual(@as(u32, 100), prefixCacheCapacity(100, 32, 64));
-}
-
-test "--prefix-cache-entries below --max-concurrent is refused naming both; unset, zero and enough are not" {
-    var buf: [160]u8 = undefined;
-    try testing.expectEqualStrings(
-        "--prefix-cache-entries 2 is below --max-concurrent 4; raise --prefix-cache-entries to at least 4, or leave it out",
-        prefixCacheEntriesRefusal(&buf, 2, 4).?,
-    );
-    try testing.expect(prefixCacheEntriesRefusal(&buf, null, 64) == null);
-    try testing.expect(prefixCacheEntriesRefusal(&buf, 0, 64) == null);
-    try testing.expect(prefixCacheEntriesRefusal(&buf, 4, 4) == null);
-    try testing.expect(prefixCacheEntriesRefusal(&buf, 32, 1) == null);
-}
-
-test "--log-level: only the four levels parse" {
-    try testing.expect(log.Level.fromString("debug") != null);
-    try testing.expect(log.Level.fromString("verbose") == null);
-    try testing.expect(log.Level.fromString("") == null);
-}
-
 // ── Alias table ─────────────────────────────────────────────────────────
 
 pub const Alias = packs.Alias;
 
 /// The Hugging Face org every `pull` and `run` download comes from.
-pub const HF_ORG = "beamster";
+pub const HF_ORG = download_progress.default_org;
 
 /// The published Sushi packs, each declared in its arch's `packs` slot (`src/<arch>/arch.zig`) with the memory tiers
 /// the README and docs/usage.md state; `sushi list` shows them in the arch gate's order.
@@ -163,11 +112,9 @@ pub const Resolved = struct {
     repo: []const u8,
 };
 
-/// Whether `repo` is `beamster/<repo>`.
+/// Whether `repo` is a valid `beamster/<repo>` (shared strict validator with downloads/server).
 pub fn isBeamsterRepo(repo: []const u8) bool {
-    const prefix = HF_ORG ++ "/";
-    return repo.len > prefix.len and std.ascii.startsWithIgnoreCase(repo, prefix) and
-        std.mem.indexOfScalarPos(u8, repo, prefix.len, '/') == null;
+    return download_progress.validRepo(HF_ORG, repo);
 }
 
 /// The GB of installed RAM a tier is stated in: whole GiB, rounded down (a 64 GB Mac reports ~68.7e9 bytes).
@@ -176,7 +123,7 @@ pub fn installedGb(bytes: u64) u64 {
 }
 
 /// `fits`: the machine meets the pack's documented tier. `may_stream`: below it, where the pack may still run
-/// with `--ssd-budget-gb`; nothing promises it does.
+/// with `--memory-budget-gb`; nothing promises it does.
 pub const Verdict = enum {
     fits,
     may_stream,
@@ -184,7 +131,7 @@ pub const Verdict = enum {
     pub fn label(self: Verdict) []const u8 {
         return switch (self) {
             .fits => "fits",
-            .may_stream => "may stream (--ssd-budget-gb)",
+            .may_stream => "may stream (--memory-budget-gb)",
         };
     }
 };
@@ -213,7 +160,7 @@ pub fn recommendedAlias(family: []const u8, ram_gb: u64) ?Alias {
 pub fn tierWarning(buf: []u8, repo: []const u8, ram_gb: u64) ?[]const u8 {
     const a = aliasForRepo(repo) orelse return null;
     if (verdictFor(a, ram_gb) == .fits) return null;
-    return std.fmt.bufPrint(buf, "warning: {s}:{s} is below the documented {d} GB for this pack (this Mac has {d} GB); it may run with --ssd-budget-gb", .{ a.name, a.tag, a.tier_gb, ram_gb }) catch null;
+    return std.fmt.bufPrint(buf, "warning: {s}:{s} is below the documented {d} GB for this pack (this Mac has {d} GB); it may run with --memory-budget-gb", .{ a.name, a.tag, a.tier_gb, ram_gb }) catch null;
 }
 
 /// "name:tag" → "name"; a ':' before a '/' is part of the name (a host:port).
@@ -277,9 +224,30 @@ pub fn parsePullArgs(rest: []const []const u8) error{ MissingModel, UnexpectedAr
     return rest[0];
 }
 
-/// `sushi list` takes no arguments.
-pub fn parseListArgs(rest: []const []const u8) error{UnexpectedArgument}!void {
-    if (rest.len > 0) return error.UnexpectedArgument;
+pub const ListOptions = struct {
+    hf_cache: bool = false,
+};
+
+/// `sushi list [--hf-cache]`
+pub fn parseListArgs(rest: []const []const u8) error{UnexpectedArgument}!ListOptions {
+    var opts: ListOptions = .{};
+    for (rest) |arg| {
+        if (std.mem.eql(u8, arg, "--hf-cache")) {
+            opts.hf_cache = true;
+        } else {
+            return error.UnexpectedArgument;
+        }
+    }
+    return opts;
+}
+
+/// Whether CLI commands consult the Hugging Face Hub cache: `--hf-cache` flag > `server.hf_cache` > false (off).
+pub fn hfCacheEnabled(allocator: std.mem.Allocator, io: std.Io, flag_on: bool) bool {
+    if (flag_on) return true;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
+    defer file.deinit();
+    return model_settings.hfCache(false, model_settings.server(&file).hf_cache).value;
 }
 
 /// `~/.sushi/models/<org>/<repo>` — the single models root shared with
@@ -320,8 +288,8 @@ pub fn shouldDefaultModelsRoot(in: RootDefaulting) bool {
     return !in.has_explicit_model;
 }
 
-fn homeDir() []const u8 {
-    return std.mem.span(std.c.getenv("HOME") orelse return "/tmp");
+fn homeDirOptional() []const u8 {
+    return io_util.homeDir() orelse "";
 }
 
 // ── HF tree listing ─────────────────────────────────────────────────────
@@ -397,15 +365,48 @@ pub const PullEvent = hf_pull.PullEvent;
 
 extern "c" fn waitid(idtype: c_int, id: c_uint, info: *anyopaque, options: c_int) c_int;
 
-/// Blocks until `pid` exits without reaping it, so the pid a caller holds cannot be reused until `wait` reaps it.
-fn waitExitedUnreaped(pid: std.posix.pid_t) void {
+/// Waits until `pid` exits without reaping it, so the pid a caller holds cannot be reused until `wait` reaps it.
+/// A stop SIGTERMs the child while this waits: a pull ends on the stop in every phase, not only during a file
+/// download, even when the peer accepted the request and never answers.
+fn waitExitedUnreaped(pid: std.posix.pid_t, stop: ?*const std.atomic.Value(bool)) void {
     const P_PID = 1;
     const WEXITED = 0x04;
     const WNOWAIT = 0x20;
-    var info: [256]u8 align(8) = undefined;
-    while (waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT) != 0) {
-        if (std.c._errno().* != @intFromEnum(std.c.E.INTR)) return;
+    const WNOHANG = 0x01;
+    var info: std.c.siginfo_t = undefined;
+    while (true) {
+        if (stop) |st| {
+            if (st.load(.monotonic)) _ = std.c.kill(pid, .TERM);
+        }
+        info = std.mem.zeroes(std.c.siginfo_t);
+        if (waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT | WNOHANG) != 0) {
+            if (std.c._errno().* != @intFromEnum(std.c.E.INTR)) return;
+        } else if (info.pid == pid) return;
+        var ts = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
+        _ = std.c.nanosleep(&ts, null);
     }
+}
+
+/// Runs a spawned curl to its end with the reporter holding its pid. The wait honours the caller's stop flag, so a
+/// Stop ends the curl even when nothing else signals it; the pid stays unreaped until the wait below, so the signal
+/// can never reach another process. `PullCancelled` when the stop asked for the end.
+fn runCurlChild(io: std.Io, child: *std.process.Child, reporter: Reporter) !std.process.Child.Term {
+    if (!reporter.event(.{ .child = child.id })) {
+        child.kill(io);
+        _ = reporter.event(.{ .child = null });
+        return error.PullCancelled;
+    }
+    waitExitedUnreaped(child.id.?, reporter.stop);
+    _ = reporter.event(.{ .child = null });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code == 0) return term,
+        else => {},
+    }
+    // Only a curl the stop cut short ends here as cancelled; one that finished cleanly is the next event's to
+    // report, so a finished file is still verified and put in place.
+    const stopped = if (reporter.stop) |st| st.load(.monotonic) else false;
+    return if (stopped) error.PullCancelled else term;
 }
 
 const HfEnv = pack_update.HfEnv;
@@ -448,9 +449,16 @@ const HfAuth = struct {
     }
 };
 
+/// A peer that accepts and never answers must not hold a pull: every curl bounds its connect and aborts a transfer
+/// that stays under a kilobyte a second for a minute. A file download gets no total `--max-time` (a large shard may
+/// take hours); a listing or a commit lookup is one small document and gets one too.
+const curl_stall_bounds = [_][]const u8{ "--connect-timeout", "5", "--speed-limit", "1024", "--speed-time", "60" };
+const curl_doc_bounds = [_][]const u8{ "--connect-timeout", "5", "--max-time", "30" };
+
 /// Appends the shared curl argv prefix and the Hugging Face credentials.
 fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, auth: HfAuth) !void {
     try list.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "--retry-delay", "2" });
+    try list.appendSlice(allocator, &curl_stall_bounds);
     try auth.appendArgs(list, allocator);
 }
 
@@ -464,39 +472,153 @@ pub fn statusKind(code: u16) enum { ok, not_found, failed } {
 
 const Fetched = struct { status: u16, body: []u8 };
 
+var curl_out_seq = std.atomic.Value(u32).init(0);
+
+/// Runs one curl to completion with its stdout in a temp file: a listing runs to megabytes, and a pipe nobody drains
+/// while the wait runs would block curl. The pid reaches the reporter while it runs, so a stop ends it.
+fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter) ![]u8 {
+    const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+    const out = try std.fmt.allocPrint(allocator, "{s}/sushi-curl-{d}-{d}", .{ tmp_dir, std.c.getpid(), curl_out_seq.fetchAdd(1, .monotonic) });
+    defer allocator.free(out);
+    var file = try std.Io.Dir.cwd().createFile(io, out, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer std.Io.Dir.cwd().deleteFile(io, out) catch {};
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .{ .file = file },
+        .stderr = .ignore,
+    }) catch {
+        file.close(io);
+        return error.FetchFailed;
+    };
+    file.close(io);
+    errdefer child.kill(io);
+    const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
+        error.PullCancelled => return error.PullCancelled,
+        else => return error.FetchFailed,
+    };
+    switch (term) {
+        .exited => |code| if (code != 0) return error.FetchFailed,
+        else => return error.FetchFailed,
+    }
+    return std.Io.Dir.cwd().readFileAlloc(io, out, allocator, .limited(64 * 1024 * 1024)) catch return error.FetchFailed;
+}
+
 /// GET an HTTPS document via curl and return its status and body. No `-f`: the status is ours to read.
-/// `quick` bounds the wait to a few seconds and skips the retries, for a listing that must never hang.
-fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool) !Fetched {
+/// `quick` bounds the wait to a few seconds and skips the retries; a pull's calls also hand curl's pid to the
+/// reporter and abort on a stalled peer.
+fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, reporter: Reporter) !Fetched {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "curl", "-sL" });
-    try argv.appendSlice(allocator, if (quick)
-        &.{ "--connect-timeout", "3", "--max-time", "6" }
-    else
-        &.{ "--retry", "3", "--retry-delay", "2" });
+    if (quick) {
+        try argv.appendSlice(allocator, &.{ "--connect-timeout", "3", "--max-time", "6" });
+    } else {
+        try argv.appendSlice(allocator, &curl_doc_bounds);
+        try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
+    }
     var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
     defer auth.deinit(allocator, io);
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
-    const result = std.process.run(allocator, io, .{
-        .argv = argv.items,
-        .stdout_limit = .limited(64 * 1024 * 1024),
-    }) catch return error.FetchFailed;
-    defer allocator.free(result.stderr);
-    defer allocator.free(result.stdout);
-    switch (result.term) {
-        .exited => |code| if (code != 0) return error.FetchFailed,
-        else => return error.FetchFailed,
+    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    defer allocator.free(stdout);
+    const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
+    const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
+    return .{ .status = code, .body = try allocator.dupe(u8, stdout[0..cut]) };
+}
+
+const FetchedPage = struct { status: u16, body: []u8, next_link: ?[]u8 };
+
+/// GET an HTTPS document via curl, also capturing response headers to extract `Link: rel="next"` pagination.
+fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter: Reporter) !FetchedPage {
+    const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+    const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-curl-hdr-{d}-{d}", .{ tmp_dir, std.c.getpid(), curl_out_seq.fetchAdd(1, .monotonic) });
+    defer allocator.free(hdr_path);
+    var hdr_file = try std.Io.Dir.cwd().createFile(io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    hdr_file.close(io);
+    defer std.Io.Dir.cwd().deleteFile(io, hdr_path) catch {};
+
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "curl", "-sL", "-D", hdr_path });
+    try argv.appendSlice(allocator, &curl_doc_bounds);
+    try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
+    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
+    defer auth.deinit(allocator, io);
+    try auth.appendArgs(&argv, allocator);
+    try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
+    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    defer allocator.free(stdout);
+    const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
+    const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
+    const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(1024 * 1024)) catch return error.FetchFailed;
+    defer allocator.free(hdr_bytes);
+    const body = try allocator.dupe(u8, stdout[0..cut]);
+    errdefer allocator.free(body);
+    const next_link: ?[]u8 = if (hf_pull.parseNextLink(hdr_bytes)) |raw| try allocator.dupe(u8, raw) else null;
+    return .{ .status = code, .body = body, .next_link = next_link };
+}
+
+const max_tree_pages: usize = 1000;
+
+/// Fetches every page of `/api/models/<repo>/tree/main?recursive=true`, following `Link: rel="next"`
+/// until exhausted before returning the combined file list.
+fn fetchTreeFiles(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, reporter: Reporter) ![]hf_pull.RepoFile {
+    var all_files = std.ArrayList(hf_pull.RepoFile).empty;
+    errdefer {
+        for (all_files.items) |f| {
+            allocator.free(f.path);
+            allocator.free(f.oid);
+        }
+        all_files.deinit(allocator);
     }
-    const cut = std.mem.lastIndexOfScalar(u8, result.stdout, '\n') orelse return error.FetchFailed;
-    const code = std.fmt.parseInt(u16, std.mem.trim(u8, result.stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
-    return .{ .status = code, .body = try allocator.dupe(u8, result.stdout[0..cut]) };
+    var seen_urls: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen_urls.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen_urls.deinit(allocator);
+    }
+
+    var current_url: ?[]u8 = try hf_pull.hfUrl(allocator, base, "/api/models/{s}/tree/main?recursive=true", .{repo});
+    defer if (current_url) |u| allocator.free(u);
+    var pages: usize = 0;
+    while (current_url) |url| {
+        if (pages >= max_tree_pages) return error.FetchFailed;
+        const gop = try seen_urls.getOrPut(allocator, url);
+        if (gop.found_existing) return error.FetchFailed;
+        current_url = null;
+        pages += 1;
+
+        const page = try curlGetPage(allocator, io, url, reporter);
+        defer allocator.free(page.body);
+        defer if (page.next_link) |nl| allocator.free(nl);
+        switch (statusKind(page.status)) {
+            .ok => {},
+            .not_found => return error.NotFound,
+            .failed => return error.FetchFailed,
+        }
+        const page_files = try parseTreeJson(allocator, page.body);
+        defer allocator.free(page_files);
+        all_files.ensureUnusedCapacity(allocator, page_files.len) catch |err| {
+            for (page_files) |f| {
+                allocator.free(f.path);
+                allocator.free(f.oid);
+            }
+            return err;
+        };
+        all_files.appendSliceAssumeCapacity(page_files);
+
+        const raw_next = page.next_link orelse break;
+        current_url = hf_pull.resolveNextLink(allocator, base, raw_next) catch return error.FetchFailed;
+    }
+    return all_files.toOwnedSlice(allocator);
 }
 
 /// GET a small HTTPS document (the tree listing) via curl; returns its body.
 /// Quiet on failure: callers report (the REPL health poll EXPECTS failures while the server boots).
-fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
-    const got = try curlGet(allocator, io, url, false);
+fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter: Reporter) ![]u8 {
+    const got = try curlGet(allocator, io, url, false, reporter);
     errdefer allocator.free(got.body);
     return switch (statusKind(got.status)) {
         .ok => got.body,
@@ -519,7 +641,10 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
     var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
     defer auth.deinit(allocator, io);
     try curlBaseArgs(&argv, allocator, auth);
-    if (expect) |e| hf_pull.claimPartial(io, partial, e) catch {};
+    if (expect) |e| {
+        const discarded = hf_pull.claimPartial(io, partial, e) catch false;
+        if (discarded) reporter.say("restarted {s} from zero: its partial was for another revision", .{e.path});
+    }
     try argv.appendSlice(allocator, &.{ "--create-dirs", "-C", "-", "-o", partial });
     if (show_progress) {
         try argv.append(allocator, "--progress-bar");
@@ -534,14 +659,10 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
         .stdout = .ignore,
         .stderr = if (show_progress) .inherit else .ignore,
     }) catch return error.DownloadFailed;
-    if (!reporter.event(.{ .child = child.id })) {
-        child.kill(io);
-        _ = reporter.event(.{ .child = null });
-        return error.PullCancelled;
-    }
-    waitExitedUnreaped(child.id.?);
-    _ = reporter.event(.{ .child = null });
-    const term = child.wait(io) catch return error.DownloadFailed;
+    const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
+        error.PullCancelled => return error.PullCancelled,
+        else => return error.DownloadFailed,
+    };
     switch (term) {
         .exited => |code| if (code != 0) return error.DownloadFailed,
         else => return error.DownloadFailed,
@@ -565,60 +686,14 @@ fn fileSizeAt(io: std.Io, dir_path: []const u8, rel: []const u8) ?u64 {
     return st.size;
 }
 
-/// True when the model directory already holds a COMPLETE, loadable
-/// checkpoint. "config.json exists" is NOT enough: an interrupted `pull`
-/// (Ctrl-C mid-weights) leaves config.json + *.partial, and treating that
-/// as present skipped the resume and fed a weightless dir to the loader
-/// (live SIGSEGV — see tests/test_partial_download.sh). Complete means: no
-/// .partial leftovers anywhere (top level or one subdir deep, e.g.
-/// mtp/weights.safetensors.partial) and no `pull_marker`, plus config.json AND at least one
-/// .safetensors.
-pub fn modelPresent(io: std.Io, dir_path: []const u8) bool {
-    if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return false;
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-    return modelPresentInDir(io, dir);
-}
-
-fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
-    var has_config = false;
-    var has_safetensors = false;
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        switch (entry.kind) {
-            .file => {
-                if (std.mem.endsWith(u8, entry.name, ".partial") or std.mem.eql(u8, entry.name, pull_marker)) return false;
-                if (std.mem.eql(u8, entry.name, "config.json")) has_config = true;
-                if (std.mem.endsWith(u8, entry.name, ".safetensors")) has_safetensors = true;
-            },
-            .directory => {
-                // One level deep is enough for the pull layouts (mtp/ is the
-                // only subdir the chat-default selection downloads into).
-                var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-                defer sub.close(io);
-                var sit = sub.iterate();
-                while (sit.next(io) catch null) |se| {
-                    if (se.kind == .file and std.mem.endsWith(u8, se.name, ".partial")) return false;
-                }
-            },
-            else => {},
-        }
-    }
-    return has_config and has_safetensors;
-}
-
-/// Present for the whole of a pull and removed only after the last file verifies: a refused request (HTTP 429)
-/// leaves no `.partial`, so the files alone cannot tell an interrupted pull from a finished one. A pack pulled
-/// before the marker existed never has it and keeps the `.partial` rule.
-pub const pull_marker = ".pull-incomplete";
-
-fn setPullMarker(io: std.Io, dest_dir: []const u8, on: bool) !void {
+/// Sets the marker, which carries the repo being pulled (`pack_state.repoOf` reads it back), or clears it when `repo` is null.
+fn setPullMarker(io: std.Io, dest_dir: []const u8, repo: ?[]const u8) !void {
     var dir = try std.Io.Dir.cwd().createDirPathOpen(io, dest_dir, .{});
     defer dir.close(io);
-    if (on) {
-        try dir.writeFile(io, .{ .sub_path = pull_marker, .data = "" });
+    if (repo) |r| {
+        try dir.writeFile(io, .{ .sub_path = pack_state.pull_marker, .data = r });
     } else {
-        dir.deleteFile(io, pull_marker) catch |err| if (err != error.FileNotFound) return err;
+        dir.deleteFile(io, pack_state.pull_marker) catch |err| if (err != error.FileNotFound) return err;
     }
 }
 
@@ -628,19 +703,15 @@ fn setPullMarker(io: std.Io, dest_dir: []const u8, on: bool) !void {
 pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, dest_dir: []const u8, reporter: Reporter, show_progress: bool) !void {
     reporter.say("pulling manifest for {s}", .{resolved.repo});
     const base = hf_pull.endpoint();
-    const tree_url = try hf_pull.hfUrl(allocator, base, "/api/models/{s}/tree/main?recursive=true", .{resolved.repo});
-    defer allocator.free(tree_url);
-    const tree_json = curlFetch(allocator, io, tree_url) catch |err| {
-        if (err == error.NotFound) {
+    const files = fetchTreeFiles(allocator, io, base, resolved.repo, reporter) catch |err| {
+        if (err == error.PullCancelled) return error.PullCancelled;
+        if (err == error.InvalidTree) {
+            reporter.say("error: unexpected listing for {s}", .{resolved.repo});
+        } else if (err == error.NotFound) {
             reporter.say("error: {s} was not found on Hugging Face: it may not be published yet (or it is private or gated: set HF_TOKEN or run `hf auth login`)", .{resolved.repo});
         } else {
-            reporter.say("error: could not list {s} (check the name, your network, or HF_TOKEN / `hf auth login` for gated repos)", .{resolved.repo});
+            reporter.say("error: could not list {s} (it timed out or the connection failed; check the name, your network, or HF_TOKEN / `hf auth login` for gated repos)", .{resolved.repo});
         }
-        return error.PullFailed;
-    };
-    defer allocator.free(tree_json);
-    const files = parseTreeJson(allocator, tree_json) catch {
-        reporter.say("error: unexpected listing for {s}", .{resolved.repo});
         return error.PullFailed;
     };
     defer freeRepoFiles(allocator, files);
@@ -660,7 +731,7 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     }
     reporter.say("{d} files, {d} MB total", .{ wanted, total_bytes / (1024 * 1024) });
     if (!reporter.event(.{ .listed = .{ .files = wanted, .bytes = total_bytes, .present = hf_pull.bytesPresent(io, dest_dir, wanted_files.items) } })) return error.PullCancelled;
-    setPullMarker(io, dest_dir, true) catch {
+    setPullMarker(io, dest_dir, resolved.repo) catch {
         reporter.say("error: cannot write to {s}", .{dest_dir});
         return error.PullFailed;
     };
@@ -674,9 +745,13 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     defer to_hash.deinit(allocator);
     var hash_slot = std.ArrayList(usize).empty;
     defer hash_slot.deinit(allocator);
+    var dest = std.Io.Dir.openDirAbsolute(io, dest_dir, .{}) catch {
+        reporter.say("error: cannot read {s}", .{dest_dir});
+        return error.PullFailed;
+    };
+    defer dest.close(io);
     for (wanted_files.items, actions, 0..) |f, *act, i| {
-        const prior: ?hf_pull.RepoFile = if (old) |m| m.find(f.path) else null;
-        act.* = hf_pull.decide(f, prior, old != null, fileSizeAt(io, dest_dir, f.path));
+        act.* = hf_pull.decide(f, priorRow(io, dest, dest_dir, old, f.path), old != null, fileSizeAt(io, dest_dir, f.path));
         if (act.* == .hash) {
             try to_hash.append(allocator, f);
             try hash_slot.append(allocator, i);
@@ -694,10 +769,11 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     // Files are replaced from here on: a manifest left behind would vouch for bytes that are about to change.
     hf_pull.removeManifest(io, dest_dir);
 
-    for (wanted_files.items, actions, 1..) |f, act, idx| {
+    for (wanted_files.items, actions, 1..) |*f, act, idx| {
         if (!reporter.event(.{ .file = .{ .index = idx, .path = f.path, .size = f.size, .skip = act == .skip } })) return error.PullCancelled;
         if (act == .skip) {
             reporter.say("[{d}/{d}] {s} — already complete", .{ idx, wanted, f.path });
+            sealVerified(io, dest, reporter, f) catch return error.PullFailed;
             continue;
         }
         const dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, f.path });
@@ -705,7 +781,7 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         reporter.say("[{d}/{d}] pulling {s} ({d} MB)", .{ idx, wanted, f.path, f.size / (1024 * 1024) });
         const url = try hf_pull.hfUrl(allocator, base, "/{s}/resolve/main/{s}", .{ resolved.repo, f.path });
         defer allocator.free(url);
-        curlDownload(allocator, io, url, dest_path, show_progress, f, reporter) catch |err| {
+        curlDownload(allocator, io, url, dest_path, show_progress, f.*, reporter) catch |err| {
             if (err == error.PullCancelled) return err;
             if (err == error.DownloadCorrupt) {
                 reporter.say("error: {s} does not match its Hugging Face checksum (partial deleted — rerun to download it again)", .{f.path});
@@ -714,30 +790,57 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
             }
             return error.PullFailed;
         };
+        sealVerified(io, dest, reporter, f) catch return error.PullFailed;
     }
 
     if (old) |m| {
         const gone = hf_pull.removeDropped(io, dest_dir, m, files);
         if (gone > 0) reporter.say("removed {d} files the repo no longer has", .{gone});
     }
-    const commit = repoCommit(allocator, io, base, resolved.repo);
+    const commit = repoCommit(allocator, io, base, resolved.repo, reporter) catch return error.PullCancelled;
     defer if (commit) |c| allocator.free(c);
     hf_pull.writeManifest(allocator, io, dest_dir, .{ .repo = resolved.repo, .commit = commit orelse "", .files = wanted_files.items }) catch {
         reporter.say("error: cannot write {s}/{s}", .{ dest_dir, hf_pull.manifest_name });
         return error.PullFailed;
     };
-    setPullMarker(io, dest_dir, false) catch {
-        reporter.say("error: cannot finish {s}: remove {s}/{s} by hand", .{ resolved.repo, dest_dir, pull_marker });
+    setPullMarker(io, dest_dir, null) catch {
+        reporter.say("error: cannot finish {s}: remove {s}/{s} by hand", .{ resolved.repo, dest_dir, pack_state.pull_marker });
         return error.PullFailed;
     };
     reporter.say("success: {s} ready", .{resolved.repo});
 }
 
-/// The commit the repo's main branch is at, or null when the API does not say.
-fn repoCommit(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8) ?[]u8 {
+/// The previous record's row for `path`, unless it cannot vouch for the file: a sealed file that no longer stats as the
+/// record sealed it, or one a v1 record lists, which was never fingerprinted. That file is hashed (once, then sealed),
+/// never skipped on the record's word.
+fn priorRow(io: std.Io, dest: std.Io.Dir, dest_dir: []const u8, old: ?hf_pull.Manifest, path: []const u8) ?hf_pull.RepoFile {
+    const row = (old orelse return null).find(io, dest_dir, path) orelse return null;
+    if (row.seal == null and hf_pull.sealsPath(path)) return null;
+    return if (hf_pull.sealCheck(io, dest, row) == .holds) row else null;
+}
+
+/// Records `f`'s stat now, right after its content was verified, unless it is a small text file a user edits by hand.
+fn sealVerified(io: std.Io, dest: std.Io.Dir, reporter: Reporter, f: *hf_pull.RepoFile) !void {
+    if (!hf_pull.sealsPath(f.path)) return;
+    const st = dest.statFile(io, f.path, .{}) catch |err| {
+        reporter.say("error: cannot read {s} after verifying it ({t})", .{ f.path, err });
+        return err;
+    };
+    f.seal = hf_pull.Seal.of(st);
+}
+
+/// The commit the repo's main branch is at, or null when the API does not say. A stopped pull ends here as cancelled;
+/// a lookup that failed says so, so a bound that fires is never a silent end.
+fn repoCommit(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, reporter: Reporter) error{PullCancelled}!?[]u8 {
     const url = hf_pull.hfUrl(allocator, base, "/api/models/{s}", .{repo}) catch return null;
     defer allocator.free(url);
-    const got = curlFetch(allocator, io, url) catch return null;
+    const got = curlFetch(allocator, io, url, reporter) catch |err| switch (err) {
+        error.PullCancelled => return error.PullCancelled,
+        else => {
+            reporter.say("warning: could not read the revision of {s} (the pull's files are complete)", .{repo});
+            return null;
+        },
+    };
     defer allocator.free(got);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, got, .{}) catch return null;
     defer parsed.deinit();
@@ -773,10 +876,20 @@ pub fn resolveRelativeDir(allocator: std.mem.Allocator, io: std.Io, path: []cons
     return allocator.dupe(u8, buf[0..n]) catch null;
 }
 
+pub const EnsureModelOptions = struct {
+    /// null = follow `server.hf_cache` in model-settings.json (default off);
+    /// true = `--hf-cache` flag; false = never consult HF cache.
+    use_hf_cache: ?bool = null,
+};
+
 /// Resolve + download-if-missing; returns the local model dir (owned).
 /// Exits the process with a friendly message on unknown names, and on a repo of another org that is not
 /// already on disk (downloads come from the `beamster` org only).
 pub fn ensureModelAvailable(allocator: std.mem.Allocator, io: std.Io, name: []const u8) ![]u8 {
+    return ensureModelAvailableWithOptions(allocator, io, name, .{});
+}
+
+pub fn ensureModelAvailableWithOptions(allocator: std.mem.Allocator, io: std.Io, name: []const u8, opts: EnsureModelOptions) ![]u8 {
     // A path that exists locally is used as-is.
     if (std.fs.path.isAbsolute(name)) return allocator.dupe(u8, name);
     if (resolveRelativeDir(allocator, io, name)) |abs| return abs;
@@ -785,10 +898,26 @@ pub fn ensureModelAvailable(allocator: std.mem.Allocator, io: std.Io, name: []co
         printKnownAliases(io);
         std.process.exit(1);
     };
-    const dest = try modelDestPath(allocator, homeDir(), resolved.repo);
+    const root = try modelsRootPath(allocator, try io_util.requireHomeDir());
+    defer allocator.free(root);
+    if (catalogPackPath(io, allocator, root, resolved.repo)) |found| return found;
+    const use_hf = opts.use_hf_cache orelse hfCacheEnabled(allocator, io, false);
+    if (use_hf) {
+        if (model_discovery.hfCachePackPathFromEnv(io, allocator, resolved.repo)) |found| return found;
+    }
+    if (!isBeamsterRepo(resolved.repo)) {
+        if (!use_hf) {
+            if (model_discovery.hfCachePackPathFromEnv(io, allocator, resolved.repo)) |found| {
+                defer allocator.free(found);
+                log.err("'{s}' is in your Hugging Face cache ({s}), which is off by default.\n", .{ name, found });
+                log.err("Run with --hf-cache (or enable Hugging Face Hub cache in Settings) to use it.\n", .{});
+                std.process.exit(1);
+            }
+        }
+        refuseOrg(io, name);
+    }
+    const dest = try pullFolder(io, allocator, root, resolved.repo);
     errdefer allocator.free(dest);
-    if (modelPresent(io, dest)) return dest;
-    if (!isBeamsterRepo(resolved.repo)) refuseOrg(io, name);
     warnBelowTier(resolved.repo);
     try pullRepo(allocator, io, resolved, dest, stderr_reporter, true);
     return dest;
@@ -814,10 +943,11 @@ pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !void
         },
         error.NotBeamster => refuseOrg(io, name),
     };
-    const dir = try modelDestPath(allocator, homeDir(), resolved.repo);
+    const root = try modelsRootPath(allocator, try io_util.requireHomeDir());
+    defer allocator.free(root);
+    const dir = try pullFolder(io, allocator, root, resolved.repo);
     defer allocator.free(dir);
-    // Always against the manifest: a folder an older pull left short carries no `pull_marker` and looks complete.
-    if (!modelPresent(io, dir)) warnBelowTier(resolved.repo);
+    if (!pack_state.of(io, dir).loadable()) warnBelowTier(resolved.repo);
     try pullRepo(allocator, io, resolved, dir, stderr_reporter, true);
     log.info("model at {s}\n", .{dir});
     log.info("run it: sushi run {s}\n", .{name});
@@ -903,7 +1033,7 @@ fn fetchSizeViaCurl(ctx: *anyopaque, repo: []const u8) FetchOutcome {
     const env: *const ListEnv = @ptrCast(@alignCast(ctx));
     const url = hf_pull.hfUrl(env.allocator, hf_pull.endpoint(), "/api/models/{s}?blobs=true", .{repo}) catch return .offline;
     defer env.allocator.free(url);
-    const got = curlGet(env.allocator, env.io, url, true) catch return .offline;
+    const got = curlGet(env.allocator, env.io, url, true, stderr_reporter) catch return .offline;
     defer env.allocator.free(got.body);
     return switch (statusKind(got.status)) {
         .ok => .{ .size = parseRepoSize(env.allocator, got.body) catch return .offline },
@@ -932,11 +1062,65 @@ pub fn fetchRepoSize(allocator: std.mem.Allocator, io: std.Io, repo: []const u8)
     return fetchSizeViaCurl(&env, repo);
 }
 
+/// One repo's document for the server's Downloads catalog: its size for the page and its files for the space
+/// pre-check, which bills the listed bytes a folder already holds instead of the folder's own bytes.
+pub const RepoListing = struct { size: u64, files: []hf_pull.RepoFile };
+
+pub const ListingOutcome = union(enum) { listed: RepoListing, not_found, offline };
+
+pub fn fetchRepoListing(allocator: std.mem.Allocator, io: std.Io, repo: []const u8) ListingOutcome {
+    var env = ListEnv{ .allocator = allocator, .io = io };
+    return fetchListingViaCurl(&env, repo);
+}
+
+fn fetchListingViaCurl(ctx: *anyopaque, repo: []const u8) ListingOutcome {
+    const env: *const ListEnv = @ptrCast(@alignCast(ctx));
+    const url = hf_pull.hfUrl(env.allocator, hf_pull.endpoint(), "/api/models/{s}?blobs=true", .{repo}) catch return .offline;
+    defer env.allocator.free(url);
+    const got = curlGet(env.allocator, env.io, url, true, stderr_reporter) catch return .offline;
+    defer env.allocator.free(got.body);
+    switch (statusKind(got.status)) {
+        .ok => {},
+        .not_found => return .not_found,
+        .failed => return .offline,
+    }
+    const files = parseRepoFiles(env.allocator, got.body) catch return .offline;
+    var size: u64 = 0;
+    for (files) |f| size +|= f.size;
+    return .{ .listed = .{ .size = size, .files = files } };
+}
+
+/// The files a Hugging Face model document lists (`/api/models/<repo>?blobs=true`, `siblings`) and their sizes,
+/// as the tree listing gives them to the pull.
+pub fn parseRepoFiles(allocator: std.mem.Allocator, json: []const u8) ![]hf_pull.RepoFile {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidModelInfo;
+    const siblings = parsed.value.object.get("siblings") orelse return error.InvalidModelInfo;
+    if (siblings != .array) return error.InvalidModelInfo;
+    var files: std.ArrayList(hf_pull.RepoFile) = .empty;
+    errdefer {
+        for (files.items) |f| allocator.free(f.path);
+        files.deinit(allocator);
+    }
+    for (siblings.array.items) |item| {
+        if (item != .object) continue;
+        const name = item.object.get("rfilename") orelse continue;
+        if (name != .string) continue;
+        const size = item.object.get("size") orelse continue;
+        if (size != .integer or size.integer <= 0) continue;
+        const path = try allocator.dupe(u8, name.string);
+        errdefer allocator.free(path);
+        try files.append(allocator, .{ .path = path, .size = @intCast(size.integer) });
+    }
+    return files.toOwnedSlice(allocator);
+}
+
 /// The org's public Sushi repos, or null when Hugging Face gave no usable answer.
 pub fn fetchOrgPacks(allocator: std.mem.Allocator, io: std.Io) ?[][]u8 {
     const url = hf_pull.hfUrl(allocator, hf_pull.endpoint(), "/api/models?author={s}&limit=500", .{HF_ORG}) catch return null;
     defer allocator.free(url);
-    const got = curlGet(allocator, io, url, true) catch return null;
+    const got = curlGet(allocator, io, url, true, stderr_reporter) catch return null;
     defer allocator.free(got.body);
     if (statusKind(got.status) != .ok) return null;
     return download_progress.parseOrgPacks(allocator, got.body, HF_ORG) catch null;
@@ -953,15 +1137,40 @@ pub fn catalogRow(a: Alias, outcome: FetchOutcome, downloaded: bool) CatalogRow 
 
 /// Where a catalog pack sits on disk, or null when it is not downloaded. Caller frees.
 pub fn catalogPackPath(io: std.Io, allocator: std.mem.Allocator, root: []const u8, repo: []const u8) ?[]u8 {
-    const org_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, repo }) catch return null;
-    if (modelPresent(io, org_path)) return org_path;
+    const org_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, root, "/"), repo }) catch return null;
+    if (pack_state.of(io, org_path).loadable()) return org_path;
     allocator.free(org_path);
-    // `hf download --local-dir ~/.sushi/models/<pack>` (docs/usage.md) lands without the org folder.
+    // `hf download --local-dir ~/.sushi/models/<pack>` lands without the org folder.
     const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return null;
-    const flat_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, repo[slash + 1 ..] }) catch return null;
-    if (modelPresent(io, flat_path)) return flat_path;
+    const flat_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, root, "/"), repo[slash + 1 ..] }) catch return null;
+    if (pack_state.of(io, flat_path).loadable()) return flat_path;
     allocator.free(flat_path);
     return null;
+}
+
+/// The folder under `root`, in either layout, that says it holds `repo` while it cannot load (a pull of it stopped or
+/// failed). Caller frees.
+pub fn stoppedPackPath(io: std.Io, allocator: std.mem.Allocator, root: []const u8, repo: []const u8) ?[]u8 {
+    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return null;
+    const trimmed = std.mem.trimEnd(u8, root, "/");
+    for ([_][]const u8{ repo, repo[slash + 1 ..] }) |rel| {
+        const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel }) catch return null;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        if (pack_state.repoOf(arena_state.allocator(), io, path)) |held| {
+            if (std.mem.eql(u8, held, repo)) return path;
+        }
+        allocator.free(path);
+    }
+    return null;
+}
+
+/// The folder a pull of `repo` fills under `root`: the finished pack's, else the one a stopped pull of it left, else
+/// `<root>/<org>/<repo>`. Caller frees.
+pub fn pullFolder(io: std.Io, allocator: std.mem.Allocator, root: []const u8, repo: []const u8) ![]u8 {
+    if (catalogPackPath(io, allocator, root, repo)) |found| return found;
+    if (stoppedPackPath(io, allocator, root, repo)) |stopped| return stopped;
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, root, "/"), repo });
 }
 
 const UpdateJob = struct {
@@ -987,11 +1196,21 @@ fn isCatalogName(name: []const u8) bool {
     return false;
 }
 
-/// `sushi list` — the Sushi packs with this Mac's verdict, then the other models on disk under ~/.sushi/models.
-/// With Hugging Face unreachable it lists only the local models.
-pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
-    const root = try modelsRootPath(allocator, homeDir());
+fn markSeen(sa: std.mem.Allocator, seen: *std.StringHashMapUnmanaged(void), name: []const u8) !void {
+    const key = try sa.dupe(u8, name);
+    errdefer sa.free(key);
+    try seen.put(sa, key, {});
+}
+
+/// `sushi list` — the Sushi packs with this Mac's verdict, then the other models on disk under ~/.sushi/models
+/// (and, when `--hf-cache` or `server.hf_cache` opts in, the Hugging Face Hub cache). With Hugging Face unreachable it
+/// lists only the local models.
+pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !void {
+    const root = try modelsRootPath(allocator, try io_util.requireHomeDir());
     defer allocator.free(root);
+    const use_hf = hfCacheEnabled(allocator, io, opts.hf_cache);
+    const hf_root = if (use_hf) model_discovery.hfHubCacheRoot(allocator) catch null else null;
+    defer if (hf_root) |hr| allocator.free(hr);
 
     var out_buf: [4096]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
@@ -1012,7 +1231,8 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
             if (p) |pp| allocator.free(pp);
         };
         for (aliases, 0..) |a, i| {
-            paths[i] = catalogPackPath(io, allocator, root, a.repo);
+            paths[i] = catalogPackPath(io, allocator, root, a.repo) orelse
+                if (hf_root) |hr| model_discovery.hfCachePackPath(io, allocator, hr, a.repo) else null;
             rows[i] = catalogRow(a, outcomes[i], paths[i] != null);
         }
         // Each downloaded pack asks Hugging Face for its revision at the same time, so a slow answer costs one wait.
@@ -1033,42 +1253,81 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
         try w.writeAll(offline_note);
     }
 
-    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch {
-        if (!online) try w.print("no models yet (looked in {s})\ntry: sushi pull {s}\n", .{ root, packs.aliases[0].name });
-        return;
-    };
-    defer dir.close(io);
+    var seen_arena = std.heap.ArenaAllocator.init(allocator);
+    defer seen_arena.deinit();
+    const sa = seen_arena.allocator();
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
 
     var count: usize = 0;
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (!treeEntryDescends(entry.kind)) continue;
-        if (entry.name.len == 0 or entry.name[0] == '.') continue;
-        var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-        defer sub.close(io);
-        if (isModelDir(io, &sub)) {
-            if (online and isCatalogName(entry.name)) continue;
-            try printLocalHeader(w, count);
-            try printModelRow(io, allocator, w, &sub, entry.name, root, check_packs);
-            count += 1;
-            continue;
+    var root_opened = false;
+    if (std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(io);
+        root_opened = true;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (!treeEntryDescends(entry.kind)) continue;
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+            defer sub.close(io);
+            if (isModelDir(io, &sub)) {
+                try markSeen(sa, &seen, entry.name);
+                if (online and isCatalogName(entry.name)) continue;
+                try printLocalHeader(w, count);
+                try printModelRow(io, allocator, w, &sub, entry.name, root, check_packs);
+                count += 1;
+                continue;
+            }
+            // org/ level: one more hop down.
+            var sub_it = sub.iterate();
+            while (sub_it.next(io) catch null) |sub_entry| {
+                if (!treeEntryDescends(sub_entry.kind)) continue;
+                var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
+                defer leaf.close(io);
+                if (!isModelDir(io, &leaf)) continue;
+                var name_buf: [512]u8 = undefined;
+                const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
+                try markSeen(sa, &seen, full);
+                if (online and isCatalogName(full)) continue;
+                try printLocalHeader(w, count);
+                try printModelRow(io, allocator, w, &leaf, full, root, check_packs);
+                count += 1;
+            }
         }
-        // org/ level: one more hop down.
-        var sub_it = sub.iterate();
-        while (sub_it.next(io) catch null) |sub_entry| {
-            if (!treeEntryDescends(sub_entry.kind)) continue;
-            var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
-            defer leaf.close(io);
-            if (!isModelDir(io, &leaf)) continue;
-            var name_buf: [512]u8 = undefined;
-            const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
-            if (online and isCatalogName(full)) continue;
-            try printLocalHeader(w, count);
-            try printModelRow(io, allocator, w, &leaf, full, root, check_packs);
-            count += 1;
+    } else |_| {}
+
+    if (hf_root) |hr| if (!std.mem.eql(u8, hr, root)) {
+        // Quiet `[discovery] skip ...` info lines so non-MLX / partial repos in the HF cache don't spam stderr.
+        const prev_level = log.getLevel();
+        if (@intFromEnum(prev_level) > @intFromEnum(log.Level.warn)) log.setLevel(.warn);
+        defer log.setLevel(prev_level);
+        if (model_discovery.discoverModels(io, allocator, hr)) |found_val| {
+            var found = found_val;
+            defer found.deinit();
+            for (found.models) |m| {
+                if (seen.contains(m.id)) continue;
+                if (online and isCatalogName(m.id)) continue;
+                var leaf = std.Io.Dir.openDirAbsolute(io, m.path, .{ .iterate = true }) catch continue;
+                defer leaf.close(io);
+                try markSeen(sa, &seen, m.id);
+                try printLocalHeader(w, count);
+                try printModelRowAt(io, allocator, w, &leaf, m.id, m.path, check_packs);
+                count += 1;
+            }
+        } else |_| {}
+    };
+
+    if (count == 0 and !online) {
+        if (!root_opened) {
+            try w.print("no models yet (looked in {s})\n", .{root});
+            // A build whose archs ship no pack yet (Hy4-Flash alone) has no name to suggest.
+            if (packs.aliases.len > 0) try w.print("try: sushi pull {s}\n", .{packs.aliases[0].name});
+        } else if (packs.aliases.len > 0) {
+            try w.print("(none) — try: sushi pull {s}\n", .{packs.aliases[0].name});
+        } else {
+            try w.writeAll("(none)\n");
         }
     }
-    if (count == 0 and !online) try w.print("(none) — try: sushi pull {s}\n", .{packs.aliases[0].name});
 }
 
 fn printLocalHeader(w: *std.Io.Writer, count: usize) !void {
@@ -1089,23 +1348,24 @@ fn isModelDir(io: std.Io, dir: *std.Io.Dir) bool {
 }
 
 fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *std.Io.Dir, name: []const u8, root: []const u8, check_updates: bool) !void {
+    const abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, name });
+    defer allocator.free(abs);
+    return printModelRowAt(io, allocator, w, dir, name, abs, check_updates);
+}
+
+fn printModelRowAt(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *std.Io.Dir, name: []const u8, abs: []const u8, check_updates: bool) !void {
     const bytes = dirBytesOneLevel(io, dir);
-    // TYPE from the same classification serving uses (chat, embed, drafter,
-    // unsupported) so the list is honest about which rows `run` can actually
-    // chat with.
-    const abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, name }) catch null;
-    defer if (abs) |a| allocator.free(a);
-    const kind_label: []const u8 = blk: {
-        const a = abs orelse break :blk "?";
-        const kind = model_discovery.classifyModelPath(io, allocator, a) orelse break :blk "?";
-        break :blk kind.label();
-    };
+    const state = pack_state.of(io, abs);
     var size_buf: [32]u8 = undefined;
-    try w.print("{s: <56} {s: <12} {s: >10}\n", .{ name, kind_label, formatSize(&size_buf, bytes) });
+    try w.print("{s: <56} {s: <12} {s: >10}\n", .{ name, localRowType(io, allocator, abs, &state), formatSize(&size_buf, bytes) });
+    if (!state.loadable()) {
+        try w.print("  {s}\n", .{state.reason()});
+        return;
+    }
     if (!check_updates) return;
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    switch (pack_update.checkPack(arena_state.allocator(), io, &known_packs, abs orelse return)) {
+    switch (pack_update.checkPack(arena_state.allocator(), io, &known_packs, abs)) {
         .available => |u| {
             try w.writeAll("  ");
             try pack_update.listLine(w, u);
@@ -1114,9 +1374,17 @@ fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, di
     }
 }
 
+/// The TYPE of a local row: what serving would classify a loadable folder as (chat, drafter, unsupported), and the
+/// state of one that cannot load (partial, changed), so the list never calls an unfinished pack a chat model.
+fn localRowType(io: std.Io, allocator: std.mem.Allocator, abs: []const u8, state: *const pack_state.State) []const u8 {
+    if (!state.loadable()) return state.label();
+    const kind = model_discovery.classifyModelPath(io, allocator, abs) orelse return "?";
+    return kind.label();
+}
+
 /// Sum file bytes in a model dir INCLUDING one level of subdirectories —
 /// media bundles keep their weights in transformer/ vae/ text_encoder/ etc.
-/// (the same one-level layout assumption `modelPresent` makes). Top-level-
+/// (the same one-level layout assumption `pack_state` makes). Top-level-
 /// only summing showed a 7 GB FLUX bundle as "6 KB".
 fn dirBytesOneLevel(io: std.Io, dir: *std.Io.Dir) u64 {
     var bytes: u64 = 0;
@@ -1207,11 +1475,29 @@ pub const ReplOptions = struct {
     /// `write_file` and `edit_file` inside the tools' folder; off unless asked for, and only ever
     /// offered together with `tools`.
     edit: bool = false,
+    /// API key forwarded as `Authorization: Bearer` on local REPL requests (`--api-key` / `--api-key-env` / `SUSHI_API_KEY`).
+    api_key: ?[]const u8 = null,
 
     pub fn toolsJson(o: ReplOptions, vision: bool) ?[]const u8 {
         return if (o.tools) repl_tools.definitionsJson(vision, o.edit) else null;
     }
 };
+
+fn nonEmpty(s: ?[]const u8) ?[]const u8 {
+    const v = s orelse return null;
+    return if (v.len > 0) v else null;
+}
+
+fn resolveReplApiKeyWithEnv(explicit: ?[]const u8, global_key: ?[]const u8, env_key: ?[]const u8) ?[]const u8 {
+    return nonEmpty(explicit) orelse nonEmpty(global_key) orelse nonEmpty(env_key);
+}
+
+/// Resolves the API key for local `sushi run` / REPL HTTP requests: explicit option, else server launch
+/// `--api-key`/`--api-key-env`, else `SUSHI_API_KEY` environment variable.
+pub fn resolveReplApiKey(explicit: ?[]const u8) ?[]const u8 {
+    const env_val: ?[]const u8 = if (std.c.getenv("SUSHI_API_KEY")) |v| std.mem.span(v) else null;
+    return resolveReplApiKeyWithEnv(explicit, @import("server_state.zig").g_api_key, env_val);
+}
 
 /// The one switch for the prompt-lookup drafts in MTP rounds and GLM DFlash2; `--no-mtp` is a separate flag and never implies it.
 pub fn isNoMtpLookupFlag(arg: []const u8) bool {
@@ -1284,7 +1570,7 @@ pub const ThinkCommand = union(enum) { show, set: Think, refuse: []const u8 };
 
 /// `/think [effort]`; null when the line is not that command. An empty
 /// `accepted` (the server listed none) leaves the whole vocabulary to the server.
-pub fn parseThinkCommand(line: []const u8, accepted: []const effort_mod.Effort) ?ThinkCommand {
+pub fn parseThinkCommand(line: []const u8, accepted: []const effort_mod.EffortArm) ?ThinkCommand {
     if (!std.mem.startsWith(u8, line, "/think")) return null;
     const rest = line["/think".len..];
     if (rest.len > 0 and rest[0] != ' ') return null;
@@ -1295,7 +1581,7 @@ pub fn parseThinkCommand(line: []const u8, accepted: []const effort_mod.Effort) 
 }
 
 /// The effort `e` selects among the server's listed words (`effort_mod.selectEffort`); null = refused.
-pub fn acceptedEffort(e: effort_mod.Effort, accepted: []const effort_mod.Effort) ?effort_mod.Effort {
+pub fn acceptedEffort(e: effort_mod.Effort, accepted: []const effort_mod.EffortArm) ?effort_mod.Effort {
     if (accepted.len == 0) return e;
     return effort_mod.selectEffort(accepted, e);
 }
@@ -1313,7 +1599,7 @@ pub fn writeEffortRefusal(w: *std.Io.Writer, word: []const u8, model_id: []const
 }
 
 /// The server's `[effort]` line, when `/think` re-routed `asked`. False when the word was accepted as itself.
-pub fn writeEffortReroute(w: *std.Io.Writer, model_id: []const u8, asked: effort_mod.Effort, accepted: []const effort_mod.Effort) !bool {
+pub fn writeEffortReroute(w: *std.Io.Writer, model_id: []const u8, asked: effort_mod.Effort, accepted: []const effort_mod.EffortArm) !bool {
     if (accepted.len == 0) return false;
     const pick = effort_mod.selectEffortPick(accepted, asked) orelse return false;
     const from = pick.rerouted_from orelse return false;
@@ -1321,7 +1607,7 @@ pub fn writeEffortReroute(w: *std.Io.Writer, model_id: []const u8, asked: effort
     return true;
 }
 
-fn writeResponseEffortNotice(w: *std.Io.Writer, head: anytype) !void {
+fn writeResponseEffortNotice(w: *std.Io.Writer, head: std.http.Client.Response.Head) !void {
     var it = head.iterateHeaders();
     while (it.next()) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "x-sushi-effort-notice")) continue;
@@ -1348,6 +1634,7 @@ pub const ModelEfforts = struct {
     id: []u8,
     /// Empty when the row lists none.
     efforts: []effort_mod.Effort,
+    arms: effort_mod.Arms = .{},
     /// The row lists the `vision` capability.
     vision: bool = false,
 
@@ -1371,13 +1658,18 @@ pub fn parseModelEfforts(allocator: std.mem.Allocator, body: []const u8) !ModelE
         if (v != .string) continue;
         if (effort_mod.parseEffort(v.string)) |e| try efforts.append(allocator, e);
     };
+    const arch: ?[]const u8 = blk: {
+        if (row.get("meta")) |mv| if (mv == .object) if (mv.object.get("architecture")) |av| if (av == .string and av.string.len > 0) break :blk av.string;
+        if (row.get("architecture")) |av| if (av == .string and av.string.len > 0) break :blk av.string;
+        break :blk null;
+    };
     var vision = false;
     if (row.get("capabilities")) |caps| if (caps == .array) for (caps.array.items) |v| {
         if (v == .string and std.mem.eql(u8, v.string, "vision")) vision = true;
     };
     const efforts_owned = try efforts.toOwnedSlice(allocator);
     errdefer allocator.free(efforts_owned);
-    return .{ .id = try allocator.dupe(u8, id), .efforts = efforts_owned, .vision = vision };
+    return .{ .id = try allocator.dupe(u8, id), .efforts = efforts_owned, .arms = effort_mod.armsForOffered(arch, efforts_owned), .vision = vision };
 }
 
 /// /v1/chat/completions request body for the REPL conversation so far;
@@ -1405,17 +1697,17 @@ fn buildChatBody(allocator: std.mem.Allocator, history: []const Turn, think: Thi
     for (history, 0..) |turn, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, "{\"role\":");
-        try chat.appendJsonString(allocator, &out, turn.role);
+        try json_text.appendJsonString(allocator, &out, turn.role);
         try out.appendSlice(allocator, ",\"content\":");
         if (turn.images.len == 0) {
-            try chat.appendJsonString(allocator, &out, turn.content);
+            try json_text.appendJsonString(allocator, &out, turn.content);
         } else {
             try out.appendSlice(allocator, "[{\"type\":\"text\",\"text\":");
-            try chat.appendJsonString(allocator, &out, turn.content);
+            try json_text.appendJsonString(allocator, &out, turn.content);
             try out.append(allocator, '}');
             for (turn.images) |url| {
                 try out.appendSlice(allocator, ",{\"type\":\"image_url\",\"image_url\":{\"url\":");
-                try chat.appendJsonString(allocator, &out, url);
+                try json_text.appendJsonString(allocator, &out, url);
                 try out.appendSlice(allocator, "}}");
             }
             try out.append(allocator, ']');
@@ -1423,7 +1715,7 @@ fn buildChatBody(allocator: std.mem.Allocator, history: []const Turn, think: Thi
         if (turn.tool_calls_json) |calls| try out.print(allocator, ",\"tool_calls\":{s}", .{calls});
         if (turn.tool_call_id) |id| {
             try out.appendSlice(allocator, ",\"tool_call_id\":");
-            try chat.appendJsonString(allocator, &out, id);
+            try json_text.appendJsonString(allocator, &out, id);
         }
         try out.append(allocator, '}');
     }
@@ -1588,7 +1880,10 @@ pub fn parseReplLine(allocator: std.mem.Allocator, line: []const u8) ?ReplDelta 
         stats.prompt_per_second = jsonNumber(t.object.get("prompt_per_second"));
         stats.eval_count = jsonCount(t.object.get("predicted_n"));
         const ms = jsonNumber(t.object.get("predicted_ms"));
-        if (ms > 0) stats.eval_duration_ns = @intFromFloat(ms * 1e6);
+        const ns = ms * 1e6;
+        if (std.math.isFinite(ns) and ns > 0 and ns < @as(f64, @floatFromInt(std.math.maxInt(u64)))) {
+            stats.eval_duration_ns = @intFromFloat(ns);
+        }
     };
     const reasoning_owned = if (reasoning) |r| allocator.dupe(u8, r) catch {
         freeToolCalls(allocator, tool_calls);
@@ -1639,8 +1934,10 @@ pub fn runToolTurn(allocator: std.mem.Allocator, history: *std.ArrayList(Turn), 
     var round: usize = 0;
     while (true) : (round += 1) {
         const offered = if (round < max_tool_rounds) tools else null;
-        if (tools != null and round == max_tool_rounds)
-            try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, tool_cap_nudge) });
+        if (tools != null and round == max_tool_rounds) {
+            try history.ensureUnusedCapacity(allocator, 1);
+            history.appendAssumeCapacity(.{ .role = "user", .content = try allocator.dupe(u8, tool_cap_nudge) });
+        }
         const body = try buildReplChatBody(allocator, history.items, think, offered);
         defer allocator.free(body);
         const reply = try driver.complete(driver.ptr, body);
@@ -1698,11 +1995,11 @@ fn toolCallsJson(allocator: std.mem.Allocator, calls: []const ToolCall) ![]u8 {
     for (calls, 0..) |c, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, "{\"id\":");
-        try chat.appendJsonString(allocator, &out, c.id);
+        try json_text.appendJsonString(allocator, &out, c.id);
         try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
-        try chat.appendJsonString(allocator, &out, c.name);
+        try json_text.appendJsonString(allocator, &out, c.name);
         try out.appendSlice(allocator, ",\"arguments\":");
-        try chat.appendJsonString(allocator, &out, c.arguments);
+        try json_text.appendJsonString(allocator, &out, c.arguments);
         try out.appendSlice(allocator, "}}");
     }
     try out.append(allocator, ']');
@@ -1740,26 +2037,24 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
 
+    const api_key = resolveReplApiKey(opts.api_key);
+
     const models_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/models", .{port});
     defer allocator.free(models_url);
-    var models_body: std.Io.Writer.Allocating = .init(allocator);
-    defer models_body.deinit();
-    const models_info: ?ModelEfforts = if (client.fetch(.{ .location = .{ .url = models_url }, .keep_alive = false, .response_writer = &models_body.writer })) |_|
-        parseModelEfforts(allocator, models_body.written()) catch null
-    else |_|
-        null;
+    const models_info: ?ModelEfforts = fetchReplModels(allocator, io, models_url, api_key);
     defer if (models_info) |m| m.deinit(allocator);
     const accepted: []const effort_mod.Effort = if (models_info) |m| m.efforts else &.{};
+    const arms: []const effort_mod.EffortArm = if (models_info) |m| m.arms.slice() else &.{};
     var think = opts.think;
     if (think == .effort) {
         const asked = think.effort;
-        think = .{ .effort = acceptedEffort(asked, accepted) orelse {
+        think = .{ .effort = acceptedEffort(asked, arms) orelse {
             try writeEffortRefusal(w, @tagName(asked), if (models_info) |m| m.id else "this model", accepted);
             try w.writeAll("\n");
             try w.flush();
             return error.ReplThinkUnsupported;
         } };
-        _ = try writeEffortReroute(w, if (models_info) |m| m.id else "this model", asked, accepted);
+        _ = try writeEffortReroute(w, if (models_info) |m| m.id else "this model", asked, arms);
     }
     // /health answers 200 only once the launch model is loaded and its boot is
     // done, so an ok /health is the post-load moment. `run` quieted the log to warn on a TTY,
@@ -1783,13 +2078,14 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         .allocator = allocator,
         .io = io,
         .url = chat_url,
+        .api_key = api_key,
         .w = w,
         .input = &input,
         .tools = .{ .allocator = allocator, .io = io, .root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator), .vision = vision, .writable = opts.tools and opts.edit },
     };
     defer allocator.free(driver.tools.root);
     var state_buf: [512]u8 = undefined;
-    try writeReadyBanner(w, vision, port, formatPromptStatus(&state_buf, driver.tools.root, homeDir(), opts.tools));
+    try writeReadyBanner(w, vision, port, formatPromptStatus(&state_buf, driver.tools.root, homeDirOptional(), opts.tools));
     var version_buf: [64]u8 = undefined;
     try writeUpdateNotice(w, update.availableVersion(&version_buf), update.homebrewInstall());
     try w.flush();
@@ -1806,20 +2102,20 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
     }
 
     while (true) {
-        try writePrompt(w, formatPromptStatus(&state_buf, driver.tools.root, homeDir(), opts.tools));
+        try writePrompt(w, formatPromptStatus(&state_buf, driver.tools.root, homeDirOptional(), opts.tools));
         try w.flush();
         const line = input.readLine(allocator, w) catch break orelse break;
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         if (std.mem.eql(u8, trimmed, "/bye") or std.mem.eql(u8, trimmed, "/exit") or std.mem.eql(u8, trimmed, "/quit")) break;
-        if (parseThinkCommand(trimmed, accepted)) |cmd| {
+        if (parseThinkCommand(trimmed, arms)) |cmd| {
             switch (cmd) {
                 .show => try writeThinkSetting(w, think, accepted),
                 .set => |t| {
                     think = t;
                     try writeThinkSetting(w, think, accepted);
                     const word = std.mem.trim(u8, trimmed["/think".len..], " \t");
-                    if (effort_mod.parseEffort(word)) |asked| _ = try writeEffortReroute(w, if (models_info) |m| m.id else "this model", asked, accepted);
+                    if (effort_mod.parseEffort(word)) |asked| _ = try writeEffortReroute(w, if (models_info) |m| m.id else "this model", asked, arms);
                 },
                 .refuse => |word| try writeEffortRefusal(w, word, if (models_info) |m| m.id else "this model", accepted),
             }
@@ -1869,7 +2165,8 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
 
         const mark = history.items.len;
         const images = try pending_images.toOwnedSlice(allocator);
-        try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, trimmed), .images = images });
+        try history.ensureUnusedCapacity(allocator, 1);
+        history.appendAssumeCapacity(.{ .role = "user", .content = try allocator.dupe(u8, trimmed), .images = images });
         driver.requests = 0;
         runToolTurn(allocator, &history, think, opts.toolsJson(vision), driver.turnDriver()) catch |err| {
             try w.print("\n[error: {s}]\n", .{@errorName(err)});
@@ -1953,8 +2250,8 @@ fn changeToolFolder(allocator: std.mem.Allocator, io: std.Io, w: *std.Io.Writer,
     if (arg.len > 0) {
         const path = try unquotePath(allocator, arg);
         defer allocator.free(path);
-        switch (try repl_tools.changeRoot(allocator, io, tools.root, homeDir(), path)) {
-            .refused => |msg| return w.print("cannot /cd to {s}: {s}\n", .{ path, msg }),
+        switch (try repl_tools.changeRoot(allocator, io, tools.root, homeDirOptional(), path)) {
+            .missing, .refused => |msg| return w.print("cannot /cd to {s}: {s}\n", .{ path, msg }),
             .ok => |root| {
                 allocator.free(tools.root);
                 tools.root = root;
@@ -1970,7 +2267,7 @@ fn attachImage(allocator: std.mem.Allocator, w: *std.Io.Writer, tools: repl_tool
     if (!tools.vision) return w.writeAll("this model cannot see images\n");
     const path = try unquotePath(allocator, arg);
     defer allocator.free(path);
-    const url = switch (try repl_tools.loadUserImage(allocator, tools.io, tools.root, homeDir(), path)) {
+    const url = switch (try repl_tools.loadUserImage(allocator, tools.io, tools.root, homeDirOptional(), path)) {
         .ok => |u| u,
         .refused => |msg| return w.print("cannot attach {s}: {s}\n", .{ path, msg }),
     };
@@ -1979,24 +2276,65 @@ fn attachImage(allocator: std.mem.Allocator, w: *std.Io.Writer, tools: repl_tool
     try w.print("attached {s}; it goes with your next message\n", .{path});
 }
 
+/// Upper bound on a single SSE line in terminal chat / one-shot prompt (16 MiB).
+pub const max_sse_line_bytes: usize = 16 * 1024 * 1024;
+
+/// Reads one `\n`-delimited SSE line into a reusable growing buffer, returning null on clean EOF.
+/// Surfaces `error.SseLineTooLong` when a line exceeds `max_bytes` instead of silently truncating or dropping.
+fn readSseLine(r: *std.Io.Reader, line_buf: *std.Io.Writer.Allocating, max_bytes: usize) !?[]const u8 {
+    line_buf.clearRetainingCapacity();
+    const limit = std.Io.Limit.limited(std.math.add(usize, max_bytes, 1) catch std.math.maxInt(usize));
+    const n = r.streamDelimiterLimit(&line_buf.writer, '\n', limit) catch |err| switch (err) {
+        error.StreamTooLong => return error.SseLineTooLong,
+        else => |e| return e,
+    };
+    const next = r.peekByte() catch |err| switch (err) {
+        error.EndOfStream => return if (n == 0) null else line_buf.written(),
+        else => |e| return e,
+    };
+    if (next == '\n') r.toss(1);
+    return line_buf.written();
+}
+
+fn fetchReplModels(allocator: std.mem.Allocator, io: std.Io, models_url: []const u8, api_key: ?[]const u8) ?ModelEfforts {
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    const auth = if (api_key) |k| std.fmt.allocPrint(allocator, "Bearer {s}", .{k}) catch return null else null;
+    defer if (auth) |v| allocator.free(v);
+    var models_body: std.Io.Writer.Allocating = .init(allocator);
+    defer models_body.deinit();
+    const res = client.fetch(.{
+        .location = .{ .url = models_url },
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = if (auth) |v| .{ .override = v } else .omit,
+        },
+        .response_writer = &models_body.writer,
+    }) catch return null;
+    if (res.status != .ok) return null;
+    return parseModelEfforts(allocator, models_body.written()) catch null;
+}
+
 /// The live `TurnDriver`: streams from the in-process server and prints one
 /// dim line per tool call.
 const ReplDriver = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     url: []const u8,
+    api_key: ?[]const u8 = null,
     w: *std.Io.Writer,
     input: *repl_input.Input,
     tools: repl_tools.Context,
     requests: usize = 0,
-    /// Set once a file tool has run: from then on a `fetch_url` that can carry data out needs the user's yes.
+    /// Set once a file tool has run: from then on any non-allowlisted outbound host needs the user's yes.
     file_content_seen: bool = false,
 
     fn complete(ptr: *anyopaque, body: []const u8) anyerror!Reply {
         const d: *ReplDriver = @ptrCast(@alignCast(ptr));
         if (d.requests > 0) try d.w.writeAll("\n");
         d.requests += 1;
-        return streamOneTurn(d.allocator, d.io, d.url, body, d.w);
+        return streamOneTurnWithKey(d.allocator, d.io, d.url, body, d.api_key, d.w);
     }
 
     fn runTool(ptr: *anyopaque, name: []const u8, args_json: []const u8) anyerror!repl_tools.Output {
@@ -2007,10 +2345,10 @@ const ReplDriver = struct {
         try d.w.flush();
         if (try repl_tools.fetchNeedingApproval(d.allocator, name, args_json, d.file_content_seen)) |url| {
             defer d.allocator.free(url);
-            const question = try std.fmt.allocPrint(d.allocator, "\nThe model wants to fetch {s}\nThis URL can carry what it read from your files to that site. Allow?", .{url});
+            const question = try std.fmt.allocPrint(d.allocator, "\nThe model wants to contact {s}\nLocal files have been read in this session, so outbound requests to non-allowlisted hosts require your approval. Allow?", .{url});
             defer d.allocator.free(question);
             if (!try d.input.confirm(d.allocator, d.w, question))
-                return .{ .text = try d.allocator.dupe(u8, "refused: the user did not allow this fetch because the URL could send file contents out; use a URL without a query string and with a short path") };
+                return .{ .text = try d.allocator.dupe(u8, "refused: the user did not allow this outbound request while local file contents are in the session") };
         }
         if (repl_tools.isFileTool(name)) d.file_content_seen = true;
         return repl_tools.run(d.tools, name, args_json);
@@ -2024,6 +2362,12 @@ const ReplDriver = struct {
 /// POST the body, stream SSE, print content deltas as they arrive.
 /// Returns the full assistant reply and its tool calls (owned).
 fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8, w: *std.Io.Writer) !Reply {
+    return streamOneTurnWithKey(allocator, io, url, body, resolveReplApiKey(null), w);
+}
+
+fn streamOneTurnWithKey(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8, api_key: ?[]const u8, w: *std.Io.Writer) !Reply {
+    const auth = if (api_key) |k| try std.fmt.allocPrint(allocator, "Bearer {s}", .{k}) else null;
+    defer if (auth) |v| allocator.free(v);
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
     var req = try client.request(.POST, try std.Uri.parse(url), .{
@@ -2032,6 +2376,7 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .accept_encoding = .{ .override = "identity" },
+            .authorization = if (auth) |v| .{ .override = v } else .omit,
         },
     });
     defer req.deinit();
@@ -2042,6 +2387,7 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
     try req.connection.?.flush();
     var head_buffer: [8192]u8 = undefined;
     var response = try req.receiveHead(&head_buffer);
+    if (response.head.status == .ok) try writeResponseEffortNotice(w, response.head);
     var out_buf: [64 * 1024]u8 = undefined;
     const r = response.reader(&out_buf);
     if (response.head.status != .ok) {
@@ -2054,8 +2400,10 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
         try w.flush();
         return error.ReplHttpStatus;
     }
-    try writeResponseEffortNotice(w, response.head);
+    return readReplStreamWithLimit(allocator, r, w, max_sse_line_bytes);
+}
 
+fn readReplStreamWithLimit(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer, max_line_bytes: usize) !Reply {
     var full = std.ArrayList(u8).empty;
     errdefer full.deinit(allocator);
     var calls = std.ArrayList(ToolCall).empty;
@@ -2070,9 +2418,10 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
     // The model's text reaches the terminal only through these: a page it read can steer what it emits.
     var thought_filter: repl_tools.TermFilter = .{};
     var answer_filter: repl_tools.TermFilter = .{};
+    var line_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer line_buf.deinit();
 
-    while (true) {
-        const line = r.takeDelimiter('\n') catch break orelse break;
+    while (try readSseLine(r, &line_buf, max_line_bytes)) |line| {
         if (line.len == 0) continue;
         const delta = parseReplLine(allocator, line) orelse continue;
         defer delta.deinit(allocator);
@@ -2136,984 +2485,12 @@ fn mergeToolCallDelta(allocator: std.mem.Allocator, calls: *std.ArrayList(ToolCa
     try calls.append(allocator, .{ .index = tc.index, .id = id, .name = name, .arguments = args });
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────
-
-const testing = std.testing;
-
-test "cli: --no-mtp-lookup is its own flag, not --no-mtp" {
-    try testing.expect(isNoMtpLookupFlag("--no-mtp-lookup"));
-    for ([_][]const u8{ "--no-mtp", "--mtp", "--no-mtp-lookups", "--mtp-lookup" }) |other| {
-        try testing.expect(!isNoMtpLookupFlag(other));
-    }
-}
-
-test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
-    // Bare alias picks the family default.
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next").?.repo);
-    // Tagged alias, case-insensitive.
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:2.75bpw").?.repo);
-    // The packs the 2.75bpw one replaced are no longer short names.
-    try testing.expect(resolveShortName("qwen3.8-flash-next:2.6bpw") == null);
-    try testing.expect(resolveShortName("qwen3.8-flash-next:3bpw") == null);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", resolveShortName("QWEN3.8-FLASH-NEXT:4BPW").?.repo);
-    // :latest behaves like bare.
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:latest").?.repo);
-    // MiMo's one published pack, bare or tagged.
-    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", resolveShortName("mimo-v2.6-flash").?.repo);
-    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", resolveShortName("MiMo-V2.6-Flash:2.3bpw").?.repo);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
-    try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
-    try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
-    try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("GLM-5.3-Flash:2.4bpw").?.repo);
-    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", resolveShortName("deepseek-v4.1-flash").?.repo);
-    try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", resolveShortName("DeepSeek-V4.1-Flash:1.75bpw").?.repo);
-    // Direct org/repo passthrough, tag stripped, hf.co prefixes stripped.
-    try testing.expectEqualStrings("org/repo", resolveShortName("org/repo").?.repo);
-    try testing.expectEqualStrings("org/repo", resolveShortName("org/repo:latest").?.repo);
-    try testing.expectEqualStrings("org/repo", resolveShortName("hf.co/org/repo").?.repo);
-    try testing.expectEqualStrings("org/repo", resolveShortName("https://huggingface.co/org/repo").?.repo);
-    // Unknown alias-shaped name → null; upstream families are not served.
-    try testing.expect(resolveShortName("doesnotexist") == null);
-    try testing.expect(resolveShortName("qwen3.8-flash-next:nosuchtag") == null);
-    try testing.expect(resolveShortName("unlisted-pack") == null);
-}
-
-test "pull: a listed path that leaves the pack folder is never downloaded" {
-    for ([_][]const u8{ "mtp/../x", "mtp/../../../x", "../x", "/etc/x", "mtp//x" }) |p| try testing.expect(!wantedFile(p));
-    for ([_][]const u8{ "config.json", "mtp/weights.safetensors", "model-00001.safetensors" }) |p| try testing.expect(wantedFile(p));
-}
-
-test "pull: only the beamster org, an alias or beamster/<repo>, before anything downloads" {
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", (try checkPullable("qwen3.8-flash-next:2.75bpw")).repo);
-    try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("beamster/Some-Pack")).repo);
-    try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("hf.co/beamster/Some-Pack:latest")).repo);
-    try testing.expectEqualStrings("Beamster/Some-Pack", (try checkPullable("Beamster/Some-Pack")).repo);
-    try testing.expectError(error.NotBeamster, checkPullable("someone/else"));
-    try testing.expectError(error.NotBeamster, checkPullable("https://huggingface.co/Qwen/Qwen3.8-Flash-Next"));
-    try testing.expectError(error.NotBeamster, checkPullable("beamster-fake/pack"));
-    try testing.expectError(error.NotBeamster, checkPullable("beamster/a/b"));
-    try testing.expectError(error.UnknownModel, checkPullable("unlisted-pack"));
-    try testing.expect(!isBeamsterRepo("beamster/"));
-    try testing.expect(!isBeamsterRepo("beamster"));
-}
-
-test "pull and list reject stray arguments" {
-    try testing.expectEqualStrings("m", try parsePullArgs(&.{"m"}));
-    try testing.expectError(error.MissingModel, parsePullArgs(&.{}));
-    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
-    try parseListArgs(&.{});
-    try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
-}
-
-test "memory tiers: installed RAM rounds down to whole GB and picks fits or may stream" {
-    const gb: u64 = 1 << 30;
-    try testing.expectEqual(@as(u64, 64), installedGb(68_719_476_736));
-    try testing.expectEqual(@as(u64, 63), installedGb(64 * gb - 1));
-    try testing.expectEqual(@as(u64, 48), installedGb(51_539_607_552));
-    try testing.expectEqual(@as(u64, 128), installedGb(128 * gb + 12345));
-    const q2 = resolveShortName("qwen3.8-flash-next:2bpw").?.repo;
-    const a2 = aliasForRepo(q2).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(a2, 32));
-    try testing.expectEqual(Verdict.may_stream, verdictFor(a2, 47));
-    try testing.expectEqual(Verdict.fits, verdictFor(a2, 48));
-    const a275 = aliasForRepo(resolveShortName("qwen3.8-flash-next:2.75bpw").?.repo).?;
-    const a4 = aliasForRepo(resolveShortName("qwen3.8-flash-next:4bpw").?.repo).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(a275, 63));
-    try testing.expectEqual(Verdict.fits, verdictFor(a275, 64));
-    try testing.expectEqual(Verdict.may_stream, verdictFor(a4, 95));
-    try testing.expectEqual(Verdict.fits, verdictFor(a4, 96));
-    for ([_][]const u8{ "mimo-v2.6-flash", "glm-5.3-flash" }) |name| {
-        const a = aliasForRepo(resolveShortName(name).?.repo).?;
-        try testing.expectEqual(Verdict.may_stream, verdictFor(a, 96));
-        try testing.expectEqual(Verdict.fits, verdictFor(a, 128));
-    }
-    // The 80 GiB expert-cache launch fits a 96 GB Mac at a 93,000 MB GPU limit; below it the pack may stream.
-    const dsv41 = aliasForRepo(resolveShortName("deepseek-v4.1-flash").?.repo).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 95));
-    try testing.expectEqual(Verdict.fits, verdictFor(dsv41, 96));
-    const glm2 = aliasForRepo(resolveShortName("glm-5.3-flash:2bpw").?.repo).?;
-    try testing.expectEqual(Verdict.may_stream, verdictFor(glm2, 95));
-    try testing.expectEqual(Verdict.fits, verdictFor(glm2, 96));
-}
-
-test "list recommends one pack per family from the tier table" {
-    const q = "qwen3.8-flash-next";
-    try testing.expect(recommendedAlias(q, 16) == null);
-    try testing.expectEqualStrings("2bpw", recommendedAlias(q, 32).?.tag);
-    try testing.expectEqualStrings("2bpw", recommendedAlias(q, 48).?.tag);
-    try testing.expectEqualStrings("2.75bpw", recommendedAlias(q, 64).?.tag);
-    try testing.expectEqualStrings("2.75bpw", recommendedAlias(q, 95).?.tag);
-    try testing.expectEqualStrings("4bpw", recommendedAlias(q, 96).?.tag);
-    try testing.expectEqualStrings("4bpw", recommendedAlias(q, 128).?.tag);
-    try testing.expect(recommendedAlias("mimo-v2.6-flash", 96) == null);
-    try testing.expectEqualStrings("2.3bpw", recommendedAlias("mimo-v2.6-flash", 128).?.tag);
-    try testing.expect(recommendedAlias("glm-5.3-flash", 95) == null);
-    try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 96).?.tag);
-    try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 127).?.tag);
-    try testing.expectEqualStrings("2.4bpw", recommendedAlias("glm-5.3-flash", 128).?.tag);
-    try testing.expect(recommendedAlias("deepseek-v4.1-flash", 95) == null);
-    try testing.expectEqualStrings("1.75bpw", recommendedAlias("deepseek-v4.1-flash", 96).?.tag);
-}
-
-test "pull warns only below the documented tier, naming --ssd-budget-gb" {
-    var buf: [256]u8 = undefined;
-    try testing.expect(tierWarning(&buf, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", 64) == null);
-    try testing.expect(tierWarning(&buf, "beamster/unlisted-pack", 8) == null);
-    const warn = tierWarning(&buf, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", 48).?;
-    try testing.expect(std.mem.indexOf(u8, warn, "documented 64 GB") != null);
-    try testing.expect(std.mem.indexOf(u8, warn, "--ssd-budget-gb") != null);
-    const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", 64).?;
-    try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 96 GB") != null);
-}
-
-const FakeFetch = struct {
-    reachable: bool,
-    /// The repo the API does not return (an unpublished pack).
-    missing: []const u8 = "",
-
-    fn fetch(ctx: *anyopaque, repo: []const u8) FetchOutcome {
-        const self: *const FakeFetch = @ptrCast(@alignCast(ctx));
-        if (!self.reachable) return .offline;
-        if (std.mem.eql(u8, repo, self.missing)) return .not_found;
-        return .{ .size = @as(u64, repo.len) << 30 };
-    }
-};
-
-test "list: Hugging Face unreachable falls back to the local models, with no sizes" {
-    var down = FakeFetch{ .reachable = false };
-    var outcomes: [aliases.len]FetchOutcome = undefined;
-    try testing.expect(!fetchCatalogSizes(&down, &FakeFetch.fetch, &outcomes));
-    var up = FakeFetch{ .reachable = true };
-    try testing.expect(fetchCatalogSizes(&up, &FakeFetch.fetch, &outcomes));
-    for (outcomes) |outcome| try testing.expect(outcome == .size);
-}
-
-test "list: a pack the API does not return is listed as not yet published, without a size" {
-    var api = FakeFetch{ .reachable = true, .missing = "beamster/GLM-5.3-Flash-Sushi-2bpw" };
-    var outcomes: [aliases.len]FetchOutcome = undefined;
-    try testing.expect(fetchCatalogSizes(&api, &FakeFetch.fetch, &outcomes));
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = catalogRow(a, outcomes[i], false);
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, 96, &rows);
-    var found: usize = 0;
-    var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "glm-5.3-flash:2bpw")) continue;
-        found += 1;
-        try testing.expect(std.mem.indexOf(u8, line, "(not yet published)") != null);
-        try testing.expect(std.mem.indexOf(u8, line, "?") != null);
-        try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
-    }
-    try testing.expectEqual(@as(usize, 1), found);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "(not yet published)") == std.mem.lastIndexOf(u8, w.buffered(), "(not yet published)"));
-}
-
-test "pull: Hugging Face's 401/403/404 mean a missing repo, other failures mean try later" {
-    try testing.expect(statusKind(200) == .ok);
-    try testing.expect(statusKind(401) == .not_found);
-    try testing.expect(statusKind(403) == .not_found);
-    try testing.expect(statusKind(404) == .not_found);
-    try testing.expect(statusKind(429) == .failed);
-    try testing.expect(statusKind(503) == .failed);
-}
-
-test "list on a 64 GB Mac: sizes, downloaded, verdicts, and Qwen 2.75bpw recommended" {
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = i == 1 };
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, installedGb(68_719_476_736), &rows);
-    const out = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, out, "This Mac: 64 GB") != null);
-    var lines = std.mem.splitScalar(u8, out, '\n');
-    var recommended: usize = 0;
-    while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
-        recommended += 1;
-        try testing.expect(std.mem.startsWith(u8, line, "qwen3.8-flash-next:2.75bpw"));
-        try testing.expect(std.mem.indexOf(u8, line, "yes") != null);
-        try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
-    }
-    try testing.expectEqual(@as(usize, 1), recommended);
-    try testing.expect(std.mem.indexOf(u8, out, "may stream (--ssd-budget-gb)") != null);
-}
-
-test "list: a pack size is the sum of its Hugging Face blob sizes" {
-    try testing.expectEqual(@as(u64, 600), try parseRepoSize(testing.allocator,
-        \\{"siblings":[{"rfilename":"config.json","size":100},{"rfilename":"model.safetensors","size":500},{"rfilename":"x"}]}
-    ));
-    try testing.expectError(error.InvalidModelInfo, parseRepoSize(testing.allocator, "[]"));
-    try testing.expectError(error.InvalidModelInfo, parseRepoSize(testing.allocator, "not json"));
-}
-
-test "cli: every short name is a published Sushi pack" {
-    for (aliases) |a| try testing.expect(isBeamsterRepo(a.repo));
-    for (aliases) |a| try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/MiMo-V2.6-Flash-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-"));
-}
-
-test "cli: modelDestPath layout" {
-    const allocator = testing.allocator;
-    const p = try modelDestPath(allocator, "/Users/x", "org/repo");
-    defer allocator.free(p);
-    try testing.expectEqualStrings("/Users/x/.sushi/models/org/repo", p);
-}
-
-test "cli: shouldDownload chat-default selection" {
-    try testing.expect(shouldDownload("config.json"));
-    try testing.expect(shouldDownload("model.safetensors"));
-    try testing.expect(shouldDownload("model-00001-of-00002.safetensors"));
-    try testing.expect(shouldDownload("tokenizer.json"));
-    try testing.expect(shouldDownload("chat_template.jinja"));
-    try testing.expect(shouldDownload("mtp/weights.safetensors"));
-    try testing.expect(shouldDownload("GLM-5.3-Flash-DFlash2/model.safetensors"));
-    try testing.expect(shouldDownload("GLM-5.3-Flash-DFlash2/config.json"));
-    try testing.expect(!shouldDownload("GLM-5.3-Flash-DFlash2/README.md"));
-    try testing.expect(!shouldDownload("GLM-5.3-Flash-DFlash2/assets/demo.png"));
-    try testing.expect(!shouldDownload("GLM-5.3-Flash-DFlash2-other/model.safetensors"));
-    try testing.expect(!shouldDownload("dflash2/model.safetensors")); // the derived runtime cache is never downloaded
-    try testing.expect(!shouldDownload(".gitattributes"));
-    try testing.expect(!shouldDownload("README.md"));
-    try testing.expect(!shouldDownload("assets/demo.png"));
-    try testing.expect(!shouldDownload("banner.png"));
-    try testing.expect(!shouldDownload("vae/weights.safetensors")); // media subdirs are app-bundle territory
-    // A `.bin` the engine READS (qwen4_exp ngram_table) is needed; torch-format
-    // shadow weights are a second copy of the same model. Same rule as the app's
-    // `DownloadManager.selectNeededFiles` — keep them in sync.
-    try testing.expect(shouldDownload("ngram_table.bin"));
-    try testing.expect(!shouldDownload("pytorch_model-00001-of-00002.bin"));
-    try testing.expect(!shouldDownload("consolidated.pth"));
-    try testing.expect(!shouldDownload("flax_model.msgpack"));
-}
-
-test "cli: modelPresentInDir requires a COMPLETE checkpoint" {
-    // Regression: an interrupted `pull` (Ctrl-C mid-weights) leaves
-    // config.json + model.safetensors.partial. modelPresent used to return
-    // true on config.json alone, so the rerun skipped the resume and fed a
-    // weightless dir to the loader (SIGSEGV). Present now means: no .partial
-    // leftovers anywhere (top level or one subdir deep), and config.json +
-    // >=1 .safetensors.
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    // config.json alone (weights never started): not present.
-    try tmp.dir.createDirPath(io, "a");
-    try tmp.dir.writeFile(io, .{ .sub_path = "a/config.json", .data = "{}" });
-    {
-        var d = try tmp.dir.openDir(io, "a", .{ .iterate = true });
-        defer d.close(io);
-        try testing.expect(!modelPresentInDir(io, d));
-    }
-
-    // config.json + interrupted weights: not present (the user's live repro).
-    try tmp.dir.writeFile(io, .{ .sub_path = "a/model.safetensors.partial", .data = "x" });
-    {
-        var d = try tmp.dir.openDir(io, "a", .{ .iterate = true });
-        defer d.close(io);
-        try testing.expect(!modelPresentInDir(io, d));
-    }
-
-    // Complete single-file checkpoint: present.
-    try tmp.dir.createDirPath(io, "b");
-    try tmp.dir.writeFile(io, .{ .sub_path = "b/config.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b/model.safetensors", .data = "x" });
-    {
-        var d = try tmp.dir.openDir(io, "b", .{ .iterate = true });
-        defer d.close(io);
-        try testing.expect(modelPresentInDir(io, d));
-    }
-
-    // Complete weights but another file still partial (e.g. tokenizer.json):
-    // not present — resume must finish the pull.
-    try tmp.dir.writeFile(io, .{ .sub_path = "b/tokenizer.json.partial", .data = "x" });
-    {
-        var d = try tmp.dir.openDir(io, "b", .{ .iterate = true });
-        defer d.close(io);
-        try testing.expect(!modelPresentInDir(io, d));
-    }
-
-    // Interrupted sidecar one subdir deep (mtp/weights.safetensors.partial):
-    // not present.
-    try tmp.dir.createDirPath(io, "c/mtp");
-    try tmp.dir.writeFile(io, .{ .sub_path = "c/config.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "c/model.safetensors", .data = "x" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "c/mtp/weights.safetensors.partial", .data = "x" });
-    {
-        var d = try tmp.dir.openDir(io, "c", .{ .iterate = true });
-        defer d.close(io);
-        try testing.expect(!modelPresentInDir(io, d));
-    }
-}
-
-test "cli: a pull cut short without a .partial file is not a present model" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
-    defer testing.allocator.free(root);
-    const pack = try std.fmt.allocPrint(testing.allocator, "{s}/pack", .{root});
-    defer testing.allocator.free(pack);
-
-    try tmp.dir.createDirPath(io, "pack");
-    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-00001.safetensors", .data = "x" });
-    // Packs pulled before the marker existed are complete.
-    try testing.expect(modelPresent(io, pack));
-
-    try setPullMarker(io, pack, true);
-    try testing.expect(!modelPresent(io, pack));
-
-    try setPullMarker(io, pack, false);
-    try testing.expect(modelPresent(io, pack));
-    try setPullMarker(io, pack, false);
-}
-
-test "cli: parseTreeJson uses lfs size and skips directories" {
-    const allocator = testing.allocator;
-    const files = try parseTreeJson(allocator,
-        \\[{"type":"directory","path":"mtp","size":0},
-        \\ {"type":"file","path":"config.json","size":1234},
-        \\ {"type":"file","path":"model.safetensors","size":135,"lfs":{"size":5300000000,"sha256":"x"}}]
-    );
-    defer freeRepoFiles(allocator, files);
-    try testing.expectEqual(@as(usize, 2), files.len);
-    try testing.expectEqualStrings("config.json", files[0].path);
-    try testing.expectEqual(@as(u64, 1234), files[0].size);
-    try testing.expectEqual(@as(u64, 5_300_000_000), files[1].size);
-}
-
-test "cli: buildReplChatBody and parseReplLine speak /v1/chat/completions SSE" {
-    const allocator = testing.allocator;
-    const history = [_]Turn{
-        .{ .role = "user", .content = "hi \"there\"\n" },
-        .{ .role = "assistant", .content = "hello" },
-    };
-    const body = try buildReplChatBody(allocator, &history, .model_default, null);
-    defer allocator.free(body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-    const msgs = parsed.value.object.get("messages").?.array.items;
-    try testing.expectEqual(@as(usize, 2), msgs.len);
-    try testing.expectEqualStrings("hi \"there\"\n", msgs[0].object.get("content").?.string);
-    try testing.expect(parsed.value.object.get("stream").?.bool);
-    try testing.expect(parsed.value.object.get("stream_options").?.object.get("include_usage").?.bool);
-
-    const d1 = parseReplLine(allocator, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hey\"},\"finish_reason\":null}]}").?;
-    defer allocator.free(d1.content);
-    try testing.expectEqualStrings("Hey", d1.content);
-    try testing.expect(!d1.done);
-
-    const d2 = parseReplLine(allocator, "data: {\"choices\":[],\"usage\":{\"completion_tokens\":50},\"timings\":{\"predicted_n\":50,\"predicted_ms\":2000.0}}").?;
-    defer allocator.free(d2.content);
-    try testing.expect(!d2.done);
-    try testing.expectEqual(@as(u64, 50), d2.stats.eval_count);
-    try testing.expectEqual(@as(u64, 2_000_000_000), d2.stats.eval_duration_ns);
-    var stats_buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("[50 tokens, 25.0 tok/s]", formatReplStats(&stats_buf, d2.stats));
-
-    const cold = parseReplLine(allocator, "data: {\"choices\":[],\"timings\":{\"prompt_n\":4204,\"cached_n\":0,\"prompt_ms\":4934.272,\"prompt_per_second\":852.3,\"predicted_n\":128,\"predicted_ms\":4309.764}}").?;
-    defer allocator.free(cold.content);
-    try testing.expectEqual(@as(u64, 4204), cold.stats.prompt_n);
-    try testing.expectEqualStrings("[prefill 4204 tok, 852.3 tok/s | 128 tokens, 29.7 tok/s]", formatReplStats(&stats_buf, cold.stats));
-
-    const warm = parseReplLine(allocator, "data: {\"choices\":[],\"timings\":{\"prompt_n\":4204,\"cached_n\":4192,\"prompt_ms\":40.0,\"prompt_per_second\":300.0,\"predicted_n\":128,\"predicted_ms\":4309.764}}").?;
-    defer allocator.free(warm.content);
-    try testing.expectEqualStrings("[prefill 12 tok (4192 cached), 300.0 tok/s | 128 tokens, 29.7 tok/s]", formatReplStats(&stats_buf, warm.stats));
-    try testing.expectEqualStrings("", formatReplStats(&stats_buf, d1.stats));
-
-    const d3 = parseReplLine(allocator, "data: [DONE]").?;
-    defer allocator.free(d3.content);
-    try testing.expect(d3.done);
-
-    const d4 = parseReplLine(allocator, "data: {\"error\":{\"message\":\"boom\",\"type\":\"x\"}}").?;
-    defer allocator.free(d4.content);
-    defer if (d4.err) |e| allocator.free(e);
-    try testing.expect(d4.done);
-    try testing.expectEqualStrings("boom", d4.err.?);
-
-    // SSE comments and keepalives carry no event.
-    try testing.expect(parseReplLine(allocator, ": keepalive") == null);
-}
-
-test "cli: --think requires an effort word" {
-    for ([_]?[]const u8{ null, "", "--port", "hello", "invalid" }) |word|
-        try testing.expectError(error.Usage, parseThinkFlag(word));
-    try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .xhigh }, .consumed = true }, try parseThinkFlag("xhigh"));
-    try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .off }, .consumed = true }, try parseThinkFlag("off"));
-    try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .off }, .consumed = true }, try parseThinkFlag("none"));
-}
-
-test "cli: /think shows, sets an accepted word, and refuses the rest" {
-    const qwen = [_]effort_mod.Effort{ .off, .low, .medium, .xhigh };
-    try testing.expectEqual(@as(?ThinkCommand, null), parseThinkCommand("/thinking about it", &qwen));
-    var notice: [160]u8 = undefined;
-    var nw: std.Io.Writer = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "Qwen3.8-Flash-Next", .high, &qwen));
-    try testing.expectEqualStrings("[effort] Qwen3.8-Flash-Next has no `high` effort; served at `xhigh`\n", nw.buffered());
-    nw = .fixed(&notice);
-    try testing.expect(!try writeEffortReroute(&nw, "Qwen3.8-Flash-Next", .low, &qwen));
-    try testing.expect(!try writeEffortReroute(&nw, "MiMo", .high, &.{ .off, .on }));
-    const glm = [_]effort_mod.Effort{ .low, .high, .max };
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .high } }), parseThinkCommand("/think medium", &glm));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .max } }), parseThinkCommand("/think xhigh", &glm));
-    nw = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "GLM-5.3-Flash", .medium, &glm));
-    try testing.expectEqualStrings("[effort] GLM-5.3-Flash has no `medium` effort; served at `high`\n", nw.buffered());
-    nw = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "GLM-5.3-Flash", .xhigh, &glm));
-    try testing.expectEqualStrings("[effort] GLM-5.3-Flash has no `xhigh` effort; served at `max`\n", nw.buffered());
-    try testing.expect(!try writeEffortReroute(&nw, "GLM-5.3-Flash", .off, &glm));
-    try testing.expectEqual(@as(?ThinkCommand, null), parseThinkCommand("hello", &qwen));
-    try testing.expectEqual(@as(?ThinkCommand, .show), parseThinkCommand("/think", &qwen));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .medium } }), parseThinkCommand("/think medium", &qwen));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .off } }), parseThinkCommand("/think  off ", &qwen));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think high", &qwen));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think max", &qwen));
-    try testing.expectEqualStrings("hgih", parseThinkCommand("/think hgih", &qwen).?.refuse);
-    // A server that lists no efforts leaves the whole vocabulary to it.
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .max } }), parseThinkCommand("/think max", &.{}));
-
-    var buf: [256]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try writeEffortRefusal(&w, "high", "Qwen3.8-Flash-Next-EXL3-K4", &qwen);
-    try testing.expectEqualStrings("reasoning effort 'high' is not supported by Qwen3.8-Flash-Next-EXL3-K4; use one of: off, low, medium, xhigh", w.buffered());
-    w = .fixed(&buf);
-    try writeThinkSetting(&w, .{ .effort = .low }, &qwen);
-    try testing.expectEqualStrings("thinking: low (options: off, low, medium, xhigh)", w.buffered());
-    w = .fixed(&buf);
-    try writeThinkSetting(&w, .model_default, &qwen);
-    try testing.expectEqualStrings("thinking: model default (options: off, low, medium, xhigh)", w.buffered());
-}
-
-test "cli: the REPL chat body carries the thinking setting" {
-    const allocator = testing.allocator;
-    const history = [_]Turn{.{ .role = "user", .content = "hi" }};
-    const Case = struct { think: Think, enable: ?bool, effort: ?[]const u8 };
-    for ([_]Case{
-        .{ .think = .model_default, .enable = null, .effort = null },
-        .{ .think = .on, .enable = true, .effort = null },
-        .{ .think = .{ .effort = .low }, .enable = null, .effort = "low" },
-        .{ .think = .{ .effort = .off }, .enable = null, .effort = "off" },
-    }) |c| {
-        const body = try buildReplChatBody(allocator, &history, c.think, null);
-        defer allocator.free(body);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-        defer parsed.deinit();
-        const root = parsed.value.object;
-        if (c.enable) |e| try testing.expectEqual(e, root.get("enable_thinking").?.bool) else try testing.expect(root.get("enable_thinking") == null);
-        if (c.effort) |e| try testing.expectEqualStrings(e, root.get("reasoning_effort").?.string) else try testing.expect(root.get("reasoning_effort") == null);
-    }
-}
-
-test "cli: the REPL reads the model's efforts from /v1/models and streams reasoning deltas" {
-    const allocator = testing.allocator;
-    const info = try parseModelEfforts(allocator,
-        \\{"object":"list","data":[{"id":"MiMo","capabilities":["chat","vision"],"reasoning_efforts":["off","low","max"]},{"id":"other"}]}
-    );
-    defer info.deinit(allocator);
-    try testing.expectEqualStrings("MiMo", info.id);
-    try testing.expectEqualSlices(effort_mod.Effort, &.{ .off, .low, .max }, info.efforts);
-    try testing.expect(info.vision);
-    const bare = try parseModelEfforts(allocator, "{\"data\":[{\"id\":\"old\",\"capabilities\":[\"chat\"]}]}");
-    defer bare.deinit(allocator);
-    try testing.expectEqual(@as(usize, 0), bare.efforts.len);
-    try testing.expect(!bare.vision);
-
-    const d = parseReplLine(allocator, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}").?;
-    defer allocator.free(d.content);
-    defer if (d.reasoning) |r| allocator.free(r);
-    try testing.expectEqualStrings("hmm", d.reasoning.?);
-    try testing.expectEqualStrings("", d.content);
-}
-
-test "cli: tools and editing are off by default; --tool, --edit, /tool, /edit and /image parse" {
-    const defaults: ReplOptions = .{};
-    try testing.expect(!defaults.tools);
-
-    try testing.expectEqual(@as(?bool, true), parseToolSwitch("on"));
-    try testing.expectEqual(@as(?bool, false), parseToolSwitch("off"));
-    try testing.expectEqual(@as(?bool, null), parseToolSwitch("yes"));
-
-    try testing.expectEqual(@as(?ToolCommand, .show), parseToolCommand("/tool"));
-    try testing.expectEqual(@as(?ToolCommand, .{ .set = true }), parseToolCommand("/tool on"));
-    try testing.expectEqual(@as(?ToolCommand, .{ .set = false }), parseToolCommand("/tool  off "));
-    try testing.expectEqualStrings("maybe", parseToolCommand("/tool maybe").?.refuse);
-    try testing.expectEqual(@as(?ToolCommand, null), parseToolCommand("/tools on"));
-    try testing.expectEqual(@as(?ToolCommand, null), parseToolCommand("/toolbox"));
-    try testing.expectEqual(@as(?ToolCommand, null), parseToolCommand("tool on"));
-
-    try testing.expectEqual(@as(?ToolCommand, .show), parseEditCommand("/edit"));
-    try testing.expectEqual(@as(?ToolCommand, .{ .set = true }), parseEditCommand("/edit on"));
-    try testing.expectEqual(@as(?ToolCommand, .{ .set = false }), parseEditCommand("/edit  off "));
-    try testing.expectEqualStrings("maybe", parseEditCommand("/edit maybe").?.refuse);
-    try testing.expectEqual(@as(?ToolCommand, null), parseEditCommand("/editor on"));
-    try testing.expectEqual(@as(?ToolCommand, null), parseEditCommand("edit on"));
-    try testing.expect(!@as(ReplOptions, .{}).edit);
-    // The pack the REPL offers grows the write pair only when both switches are on.
-    try testing.expectEqual(@as(?[]const u8, null), @as(ReplOptions, .{}).toolsJson(false));
-    try testing.expect(std.mem.indexOf(u8, @as(ReplOptions, .{ .tools = true }).toolsJson(false).?, "write_file") == null);
-    try testing.expect(std.mem.indexOf(u8, @as(ReplOptions, .{ .tools = true, .edit = true }).toolsJson(false).?, "edit_file") != null);
-
-    try testing.expectEqualStrings("shot.png", parseImageCommand("/image shot.png").?);
-    try testing.expectEqualStrings("", parseImageCommand("/image").?);
-    try testing.expectEqual(@as(?[]const u8, null), parseImageCommand("/images x"));
-    try testing.expectEqual(@as(?[]const u8, null), parseImageCommand("look at shot.png"));
-    const allocator = testing.allocator;
-    for ([_][2][]const u8{
-        .{ "'My Shot.png'", "My Shot.png" },
-        .{ "\"My Shot.png\"", "My Shot.png" },
-        .{ "My\\ Shot\\ 2.png", "My Shot 2.png" },
-        .{ "plain.png", "plain.png" },
-    }) |c| {
-        const got = try unquotePath(allocator, c[0]);
-        defer allocator.free(got);
-        try testing.expectEqualStrings(c[1], got);
-    }
-}
-
-test "cli: the ready banner shows the folder, the tools state, /cd and the browser chat page" {
-    for ([_]bool{ false, true }) |vision| {
-        var buf: [512]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        try writeReadyBanner(&w, vision, 18800, "~/project · tools off");
-        const text = w.buffered();
-        try testing.expect(std.mem.indexOf(u8, text, "chat in your browser: http://127.0.0.1:18800/chat\n") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "/tool on") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "~/project · tools off") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "/cd <folder>") != null);
-        try testing.expectEqual(vision, std.mem.indexOf(u8, text, "/image") != null);
-    }
-}
-
-test "cli: the REPL names a newer release and /update, or brew for a Homebrew install, and says nothing without one" {
-    var buf: [256]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try writeUpdateNotice(&w, null, false);
-    try testing.expectEqualStrings("", w.buffered());
-    try writeUpdateNotice(&w, "1.1.0", false);
-    try testing.expectEqualStrings(">>> sushi 1.1.0 is available: /update installs it and restarts this chat on the same model\n", w.buffered());
-    w = .fixed(&buf);
-    try writeUpdateNotice(&w, "1.1.0", true);
-    try testing.expectEqualStrings(">>> sushi 1.1.0 is available: run brew upgrade sushi\n", w.buffered());
-}
-
-test "cli: the prompt status shows the tools' folder (~ for home, the tail when long) and the tools state" {
-    const Case = struct { root: []const u8, tools: bool, want: []const u8 };
-    for ([_]Case{
-        .{ .root = "/Users/me", .tools = false, .want = "~ · tools off" },
-        .{ .root = "/Users/me/project", .tools = true, .want = "~/project · tools on" },
-        .{ .root = "/Users/meg/project", .tools = false, .want = "/Users/meg/project · tools off" },
-        .{ .root = "/opt/data", .tools = true, .want = "/opt/data · tools on" },
-        .{ .root = "/", .tools = false, .want = "/ · tools off" },
-        .{ .root = "/Users/me/work/clients/acme/backend/services/billing", .tools = true, .want = "…/acme/backend/services/billing · tools on" },
-        .{ .root = "/Volumes/x/a-single-folder-name-longer-than-the-limit-allows", .tools = false, .want = "…/a-single-folder-name-longer-than-the-limit-allows · tools off" },
-    }) |c| {
-        var buf: [256]u8 = undefined;
-        try testing.expectEqualStrings(c.want, formatPromptStatus(&buf, c.root, "/Users/me", c.tools));
-    }
-    var buf: [256]u8 = undefined;
-    try testing.expectEqualStrings("/Users/me/p · tools off", formatPromptStatus(&buf, "/Users/me/p", "", false));
-
-    var out: [256]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&out);
-    try writePrompt(&w, "~/project · tools on");
-    try testing.expectEqualStrings("\x1b[2m~/project · tools on\x1b[0m >>> ", w.buffered());
-}
-
-test "cli: /cd parses its folder argument" {
-    try testing.expectEqualStrings("", parseCdCommand("/cd").?);
-    try testing.expectEqualStrings("src", parseCdCommand("/cd  src ").?);
-    try testing.expectEqualStrings("~/My Folder", parseCdCommand("/cd ~/My Folder").?);
-    try testing.expectEqual(@as(?[]const u8, null), parseCdCommand("/cdx"));
-    try testing.expectEqual(@as(?[]const u8, null), parseCdCommand("cd src"));
-}
-
-test "cli: /cd moves the file tools' folder, and a refused /cd keeps it" {
-    const allocator = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "proj/my sub");
-    var tools: repl_tools.Context = .{ .allocator = allocator, .io = io, .root = try tmp.dir.realPathFileAlloc(io, "proj", allocator), .vision = false };
-    defer allocator.free(tools.root);
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try changeToolFolder(allocator, io, &w, &tools, "'my sub'");
-    try testing.expect(std.mem.endsWith(u8, tools.root, "/proj/my sub"));
-    try changeToolFolder(allocator, io, &w, &tools, "missing");
-    try testing.expect(std.mem.endsWith(u8, tools.root, "/proj/my sub"));
-    try changeToolFolder(allocator, io, &w, &tools, "..");
-    try testing.expect(std.mem.endsWith(u8, tools.root, "/proj"));
-    try changeToolFolder(allocator, io, &w, &tools, "");
-    try testing.expect(std.mem.endsWith(u8, tools.root, "/proj"));
-
-    const text = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, text, "cannot /cd to missing: no such folder\n") != null);
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "file tools read under "));
-}
-
-test "cli: a relative /image follows /cd and stays in the folder; an absolute one may leave it" {
-    const allocator = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "proj/shots");
-    try tmp.dir.writeFile(io, .{ .sub_path = "proj/shots/pic.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "desk.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" });
-    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(base);
-    const desk_abs = try std.fmt.allocPrint(allocator, "{s}/desk.png", .{base});
-    defer allocator.free(desk_abs);
-    var tools: repl_tools.Context = .{ .allocator = allocator, .io = io, .root = try tmp.dir.realPathFileAlloc(io, "proj", allocator), .vision = true };
-    defer allocator.free(tools.root);
-    var pending = std.ArrayList([]const u8).empty;
-    defer {
-        for (pending.items) |i| allocator.free(i);
-        pending.deinit(allocator);
-    }
-
-    var buf: [2048]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try attachImage(allocator, &w, tools, "pic.png", &pending);
-    try testing.expectEqual(@as(usize, 0), pending.items.len);
-    try changeToolFolder(allocator, io, &w, &tools, "shots");
-    try attachImage(allocator, &w, tools, "pic.png", &pending);
-    try testing.expectEqual(@as(usize, 1), pending.items.len);
-    try attachImage(allocator, &w, tools, "../../proj/shots/pic.png", &pending);
-    try testing.expectEqual(@as(usize, 1), pending.items.len);
-    try attachImage(allocator, &w, tools, desk_abs, &pending);
-    try testing.expectEqual(@as(usize, 2), pending.items.len);
-
-    const text = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, text, "cannot attach pic.png: no such file") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "attached pic.png; it goes with your next message\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "cannot attach ../../proj/shots/pic.png: ") != null);
-}
-
-test "cli: the chat body carries tools only while they are on, plus tool turns and image parts" {
-    const allocator = testing.allocator;
-    const images = [_][]const u8{"data:image/png;base64,AAAA"};
-    const history = [_]Turn{
-        .{ .role = "user", .content = "what is this?", .images = &images },
-        .{ .role = "assistant", .content = "", .tool_calls_json = "[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"x\\\"}\"}}]" },
-        .{ .role = "tool", .content = "1. result", .tool_call_id = "call_1" },
-    };
-    const tools = repl_tools.definitionsJson(false, false);
-    for ([_]?[]const u8{ tools, null }) |offered| {
-        const body = try buildReplChatBody(allocator, &history, .model_default, offered);
-        defer allocator.free(body);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-        defer parsed.deinit();
-        const root = parsed.value.object;
-        if (offered != null) {
-            try testing.expectEqual(@as(usize, 5), root.get("tools").?.array.items.len);
-        } else {
-            try testing.expect(root.get("tools") == null);
-        }
-        const msgs = root.get("messages").?.array.items;
-        const parts = msgs[0].object.get("content").?.array.items;
-        try testing.expectEqualStrings("what is this?", parts[0].object.get("text").?.string);
-        try testing.expectEqualStrings("data:image/png;base64,AAAA", parts[1].object.get("image_url").?.object.get("url").?.string);
-        const call = msgs[1].object.get("tool_calls").?.array.items[0].object;
-        try testing.expectEqualStrings("web_search", call.get("function").?.object.get("name").?.string);
-        try testing.expectEqualStrings("tool", msgs[2].object.get("role").?.string);
-        try testing.expectEqualStrings("call_1", msgs[2].object.get("tool_call_id").?.string);
-        try testing.expectEqualStrings("1. result", msgs[2].object.get("content").?.string);
-    }
-    // A REPL started with tools off sends none.
-    const plain = try buildReplChatBody(allocator, history[2..], .model_default, (ReplOptions{}).toolsJson(true));
-    defer allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "\"tools\"") == null);
-}
-
-test "cli: parseReplLine reads streamed tool calls" {
-    const allocator = testing.allocator;
-    const d = parseReplLine(allocator,
-        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_7_0","type":"function","function":{"name":"fetch_url","arguments":"{\"url\":\"https://ziglang.org\"}"}}]}}]}
-    ).?;
-    defer d.deinit(allocator);
-    try testing.expectEqual(@as(usize, 1), d.tool_calls.len);
-    try testing.expectEqualStrings("call_7_0", d.tool_calls[0].id);
-    try testing.expectEqualStrings("fetch_url", d.tool_calls[0].name);
-    try testing.expectEqualStrings("{\"url\":\"https://ziglang.org\"}", d.tool_calls[0].arguments);
-}
-
-/// Scripted server + tool runner for the tool loop.
-const StubServer = struct {
-    allocator: std.mem.Allocator,
-    /// Tool calls returned while tools are offered, per round; then a final answer.
-    rounds_with_calls: usize,
-    call_name: []const u8 = "web_search",
-    tool_image: bool = false,
-    requests: usize = 0,
-    requests_with_tools: usize = 0,
-    ran: std.ArrayList(u8) = .empty,
-    last_body: ?[]u8 = null,
-
-    fn complete(ptr: *anyopaque, body: []const u8) anyerror!Reply {
-        const s: *StubServer = @ptrCast(@alignCast(ptr));
-        s.requests += 1;
-        if (s.last_body) |b| s.allocator.free(b);
-        s.last_body = try s.allocator.dupe(u8, body);
-        const offered = std.mem.indexOf(u8, body, "\"tools\":[") != null;
-        if (offered) s.requests_with_tools += 1;
-        if (offered and s.requests <= s.rounds_with_calls) {
-            const calls = try s.allocator.alloc(ToolCall, 1);
-            calls[0] = .{
-                .id = try std.fmt.allocPrint(s.allocator, "call_{d}", .{s.requests}),
-                .name = try s.allocator.dupe(u8, s.call_name),
-                .arguments = try s.allocator.dupe(u8, "{\"query\":\"q\"}"),
-            };
-            return .{ .content = try s.allocator.dupe(u8, ""), .tool_calls = calls };
-        }
-        return .{ .content = try s.allocator.dupe(u8, "final answer"), .tool_calls = &.{} };
-    }
-
-    fn runTool(ptr: *anyopaque, name: []const u8, args: []const u8) anyerror!repl_tools.Output {
-        const s: *StubServer = @ptrCast(@alignCast(ptr));
-        _ = args;
-        try s.ran.appendSlice(s.allocator, name);
-        try s.ran.append(s.allocator, ' ');
-        return .{
-            .text = try s.allocator.dupe(u8, "result text"),
-            .image = if (s.tool_image) try s.allocator.dupe(u8, "data:image/png;base64,BBBB") else null,
-        };
-    }
-
-    fn driver(s: *StubServer) TurnDriver {
-        return .{ .ptr = s, .complete = complete, .runTool = runTool };
-    }
-
-    fn deinit(s: *StubServer) void {
-        s.ran.deinit(s.allocator);
-        if (s.last_body) |b| s.allocator.free(b);
-    }
-};
-
-fn freeHistory(allocator: std.mem.Allocator, history: *std.ArrayList(Turn)) void {
-    for (history.items) |t| t.deinit(allocator);
-    history.deinit(allocator);
-}
-
-fn roles(allocator: std.mem.Allocator, history: []const Turn) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    for (history) |t| {
-        try out.appendSlice(allocator, t.role);
-        try out.append(allocator, ' ');
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-test "cli: the tool loop runs calls client-side until the model answers" {
-    const allocator = testing.allocator;
-    var stub: StubServer = .{ .allocator = allocator, .rounds_with_calls = 2 };
-    defer stub.deinit();
-    var history = std.ArrayList(Turn).empty;
-    defer freeHistory(allocator, &history);
-    try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, "latest zig?") });
-    try runToolTurn(allocator, &history, .model_default, repl_tools.definitionsJson(false, false), stub.driver());
-
-    try testing.expectEqual(@as(usize, 3), stub.requests);
-    try testing.expectEqual(@as(usize, 3), stub.requests_with_tools);
-    try testing.expectEqualStrings("web_search web_search ", stub.ran.items);
-    const r = try roles(allocator, history.items);
-    defer allocator.free(r);
-    try testing.expectEqualStrings("user assistant tool assistant tool assistant ", r);
-    try testing.expectEqualStrings("call_1", history.items[2].tool_call_id.?);
-    try testing.expectEqualStrings("result text", history.items[2].content);
-    try testing.expectEqualStrings("final answer", history.items[5].content);
-    try testing.expect(history.items[5].tool_calls_json == null);
-}
-
-test "cli: the tool loop stops offering tools after 8 rounds and asks for an answer" {
-    const allocator = testing.allocator;
-    var stub: StubServer = .{ .allocator = allocator, .rounds_with_calls = 100 };
-    defer stub.deinit();
-    var history = std.ArrayList(Turn).empty;
-    defer freeHistory(allocator, &history);
-    try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, "dig forever") });
-    try runToolTurn(allocator, &history, .model_default, repl_tools.definitionsJson(false, false), stub.driver());
-
-    try testing.expectEqual(@as(usize, max_tool_rounds + 1), stub.requests);
-    try testing.expectEqual(@as(usize, max_tool_rounds), stub.requests_with_tools);
-    try testing.expect(std.mem.indexOf(u8, stub.last_body.?, "\"tools\"") == null);
-    try testing.expect(std.mem.indexOf(u8, stub.last_body.?, "\"tool_choice\":\"none\"") != null);
-    try testing.expectEqualStrings("final answer", history.items[history.items.len - 1].content);
-    try testing.expectEqualStrings("user", history.items[history.items.len - 2].role);
-    try testing.expectEqualStrings(tool_cap_nudge, history.items[history.items.len - 2].content);
-}
-
-test "cli: a tool image reaches the next request as a user image part; tools off sends none" {
-    const allocator = testing.allocator;
-    var stub: StubServer = .{ .allocator = allocator, .rounds_with_calls = 1, .call_name = "view_image", .tool_image = true };
-    defer stub.deinit();
-    var history = std.ArrayList(Turn).empty;
-    defer freeHistory(allocator, &history);
-    try history.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, "look at cat.png") });
-    try runToolTurn(allocator, &history, .model_default, repl_tools.definitionsJson(true, false), stub.driver());
-    const r = try roles(allocator, history.items);
-    defer allocator.free(r);
-    try testing.expectEqualStrings("user assistant tool user assistant ", r);
-    try testing.expectEqualStrings("data:image/png;base64,BBBB", history.items[3].images[0]);
-    try testing.expect(std.mem.indexOf(u8, stub.last_body.?, "data:image/png;base64,BBBB") != null);
-
-    var off: StubServer = .{ .allocator = allocator, .rounds_with_calls = 5 };
-    defer off.deinit();
-    var h2 = std.ArrayList(Turn).empty;
-    defer freeHistory(allocator, &h2);
-    try h2.append(allocator, .{ .role = "user", .content = try allocator.dupe(u8, "hi") });
-    try runToolTurn(allocator, &h2, .model_default, null, off.driver());
-    try testing.expectEqual(@as(usize, 1), off.requests);
-    try testing.expectEqual(@as(usize, 0), off.requests_with_tools);
-    try testing.expectEqualStrings("", off.ran.items);
-}
-
-test "cli: formatSize" {
-    var buf: [32]u8 = undefined;
-    try testing.expectEqualStrings("5.2 GB", formatSize(&buf, 5_600_000_000));
-    try testing.expectEqualStrings("35 MB", formatSize(&buf, 36_700_160));
-    try testing.expectEqualStrings("2 KB", formatSize(&buf, 2048));
-}
-
-test "cli: formatMemorySummary reports real, free and total on one line" {
-    var buf: [160]u8 = undefined;
-    const gb: u64 = 1024 * 1024 * 1024;
-    // Post-load line: process footprint ("real"), headroom for a new large
-    // allocation ("free"), physical RAM ("total"), each through formatSize.
-    const line = try formatMemorySummary(&buf, 20 * gb + gb / 2, 6 * gb + gb / 2, 32 * gb);
-    try testing.expectEqualStrings("[mem] real 20.5 GB, free 6.5 GB, total 32.0 GB", line);
-    // Sub-GB figures ride formatSize's MB arm instead of reading "0.0 GB".
-    const small = try formatMemorySummary(&buf, 512 * 1024 * 1024, gb, 2 * gb);
-    try testing.expectEqualStrings("[mem] real 512 MB, free 1.0 GB, total 2.0 GB", small);
-}
-
-test "cli: dirBytesOneLevel counts weight subdirs (FLUX bundle showed 6 KB)" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    // Media-bundle shape: small top-level config + the actual weights one
-    // level down in transformer/ and vae/ (the modelPresent layout).
-    try tmp.dir.createDirPath(io, "m/transformer");
-    try tmp.dir.createDirPath(io, "m/vae");
-    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{}" }); // 2 bytes
-    try tmp.dir.writeFile(io, .{ .sub_path = "m/transformer/w.safetensors", .data = "0123456789" }); // 10
-    try tmp.dir.writeFile(io, .{ .sub_path = "m/vae/w.safetensors", .data = "0123" }); // 4
-
-    var m = try tmp.dir.openDir(io, "m", .{ .iterate = true });
-    defer m.close(io);
-    try testing.expectEqual(@as(u64, 16), dirBytesOneLevel(io, &m));
-}
-
-test "cli: a serving boot with no model named falls back to the shared models root" {
-    // `sushi serve` and `sushi run <m>` already default the discovery
-    // root; the `--serve` FLAG form did not, so a bare `sushi --serve`
-    // booted a server that had discovered nothing and could only answer 503 —
-    // never what anyone meant by "serve".
-    try testing.expect(shouldDefaultModelsRoot(.{ .subcommand = true, .serve_mode = true, .has_explicit_model = false }));
-    try testing.expect(shouldDefaultModelsRoot(.{ .subcommand = false, .serve_mode = true, .has_explicit_model = false }));
-
-    // `--model <path> --serve` asked for ONE model. Quietly registering the
-    // other 28 on disk is a different server than the one requested.
-    try testing.expect(!shouldDefaultModelsRoot(.{ .subcommand = false, .serve_mode = true, .has_explicit_model = true }));
-    // `sushi run <model>` names a model AND wants the picker populated —
-    // the subcommand's existing behavior, which this must not change.
-    try testing.expect(shouldDefaultModelsRoot(.{ .subcommand = true, .serve_mode = true, .has_explicit_model = true }));
-
-    // Not serving at all (one-shot `--prompt`) never scans a root.
-    try testing.expect(!shouldDefaultModelsRoot(.{ .subcommand = false, .serve_mode = false, .has_explicit_model = true }));
-    try testing.expect(!shouldDefaultModelsRoot(.{ .subcommand = false, .serve_mode = false, .has_explicit_model = false }));
-}
-
-test "cli: an unparsed argument is classified, never silently ignored" {
-    // `--flag=value`: main.zig's flag loop matches names EXACTLY and takes the
-    // value as the NEXT argument, so the '='-joined form is not a near-miss,
-    // it is a shape we have never accepted. It used to fall out of the loop in
-    // silence — `--model=<path>` booted a healthy-looking headless server that
-    // then auto-picked a different model and crashed on it.
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", false));
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--port=1234", false));
-    // Even in last position the '=' hint is the useful one.
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", true));
-
-    // A flag in the LAST position fell out because its value is missing —
-    // the loop's `flag_value.follows` guard is the only way to reach here.
-    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("--model", true));
-    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("-h", true));
-
-    // Anything else is simply not a flag we know.
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--frobnicate", false));
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("stray", false));
-    // An '=' outside a flag is not the equals form.
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", false));
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", true));
-
-    // Every reason carries actionable advice, and the equals-form one names
-    // the shape that actually works.
-    for ([_]ArgReject{ .equals_form, .missing_value, .unknown }) |r| {
-        try testing.expect(r.hint().len > 0);
-    }
-    try testing.expect(std.mem.indexOf(u8, ArgReject.equals_form.hint(), "separate argument") != null);
-}
-
-test "cli: list tree walk descends into symlinked model dirs" {
-    // Moving a big checkpoint to an external drive and symlinking it back is
-    // a supported layout (the H3 mirrors live that way): model_discovery's
-    // walk accepts .sym_link entries, but `list` had its own private walk
-    // that silently skipped them — both MiniMax mirrors vanished from `list`
-    // while the server kept serving them. Both loops route through ONE
-    // predicate now.
-    try testing.expect(treeEntryDescends(.directory));
-    try testing.expect(treeEntryDescends(.sym_link));
-    try testing.expect(!treeEntryDescends(.file));
-}
-
 pub fn isPromptFlag(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--prompt") or std.mem.eql(u8, arg, "-p");
 }
 
 pub fn buildPromptBody(allocator: std.mem.Allocator, prompt: []const u8, think: Think, sampling: PromptSampling) ![]u8 {
     return buildChatBody(allocator, &.{.{ .role = "user", .content = prompt }}, think, null, sampling);
-}
-
-test "cli: one-shot prompt aliases" {
-    try testing.expect(isPromptFlag("--prompt"));
-    try testing.expect(isPromptFlag("-p"));
-    try testing.expect(!isPromptFlag("--prompt=hi"));
-}
-
-test "cli: one-shot request preserves prompt and sampling with every thinking arm" {
-    const a = testing.allocator;
-    const prompt = "\n  literal \\\" text\t\x00🦀\n";
-    const arms = [_]Think{ .model_default, .on, .{ .effort = .off }, .{ .effort = .low }, .{ .effort = .medium }, .{ .effort = .xhigh } };
-    for (arms) |think| {
-        const body = try buildPromptBody(a, prompt, think, .{ .max_tokens = 37, .temperature = 0.25, .top_p = 0.75, .top_k = 12 });
-        defer a.free(body);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
-        defer parsed.deinit();
-        const root = parsed.value.object;
-        try testing.expectEqualStrings(prompt, root.get("messages").?.array.items[0].object.get("content").?.string);
-        try testing.expect(root.get("max_tokens") != null);
-        try testing.expectEqual(@as(i64, 37), root.get("max_tokens").?.integer);
-        try testing.expectEqual(@as(f64, 0.25), root.get("temperature").?.float);
-        try testing.expect(root.get("stream").?.bool);
-        try testing.expectEqual(@as(f64, 0.75), root.get("top_p").?.float);
-        try testing.expectEqual(@as(i64, 12), root.get("top_k").?.integer);
-        switch (think) {
-            .model_default => {
-                try testing.expect(root.get("enable_thinking") == null);
-                try testing.expect(root.get("reasoning_effort") == null);
-            },
-            .on => try testing.expect(root.get("enable_thinking").?.bool),
-            .effort => |e| try testing.expectEqualStrings(@tagName(e), root.get("reasoning_effort").?.string),
-        }
-    }
 }
 
 /// The one-shot client uses the same request and decode policy as the HTTP API.
@@ -3142,6 +2519,9 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
     try req.connection.?.flush();
     var head_buffer: [8192]u8 = undefined;
     var response = try req.receiveHead(&head_buffer);
+    var out_buf: [16 * 1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    if (response.head.status == .ok) try writeResponseEffortNotice(&stdout.interface, response.head);
     var read_buffer: [64 * 1024]u8 = undefined;
     const r = response.reader(&read_buffer);
     if (response.head.status != .ok) {
@@ -3151,9 +2531,6 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
         return error.PromptHttpStatus;
     }
 
-    var out_buf: [16 * 1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    try writeResponseEffortNotice(&stdout.interface, response.head);
     var buffered: std.Io.Writer.Allocating = .init(allocator);
     defer buffered.deinit();
     const target = if (stream) &stdout.interface else &buffered.writer;
@@ -3164,7 +2541,9 @@ pub fn runPrompt(allocator: std.mem.Allocator, io: std.Io, port: u16, body: []co
 
 fn readPromptStream(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer) !void {
     var in_thought = false;
-    while (try r.takeDelimiter('\n')) |line| {
+    var line_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer line_buf.deinit();
+    while (try readSseLine(r, &line_buf, max_sse_line_bytes)) |line| {
         const delta = parseReplLine(allocator, line) orelse continue;
         defer delta.deinit(allocator);
         if (delta.err) |e| {
@@ -3187,205 +2566,35 @@ fn readPromptStream(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.
     return error.PromptStreamIncomplete;
 }
 
-test "cli: one-shot stream preserves reasoning and content without terminal markup" {
-    var r: std.Io.Reader = .fixed(
-        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n" ++
-            "data: {\"choices\":[{\"delta\":{\"content\":\"  answer\\n\"}}]}\n\n" ++
-            "data: [DONE]\n\n",
-    );
-    var w: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer w.deinit();
-    try readPromptStream(testing.allocator, &r, &w.writer);
-    try testing.expectEqualStrings("<think>\nhmm\n</think>\n\n  answer\n", w.written());
-}
+const self_mod = @This();
 
-test "cli: one-shot incomplete stream is a failure" {
-    var r: std.Io.Reader = .fixed("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
-    var w: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer w.deinit();
-    try testing.expectError(error.PromptStreamIncomplete, readPromptStream(testing.allocator, &r, &w.writer));
-}
-
-test "cli: one-shot generation error is a failure even with a done marker" {
-    var r: std.Io.Reader = .fixed("data: {\"error\":{\"message\":\"decode failed\"}}\n\ndata: [DONE]\n\n");
-    var w: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer w.deinit();
-    try testing.expectError(error.PromptGenerationFailed, readPromptStream(testing.allocator, &r, &w.writer));
-}
-
-test "cli: one-shot and REPL omission keep the model default" {
-    const a = testing.allocator;
-    const prompt = try buildPromptBody(a, "hello", .model_default, .{});
-    defer a.free(prompt);
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, prompt, .{});
-    defer parsed.deinit();
-    const effort = parsed.value.object.get("reasoning_effort");
-    try testing.expect(effort == null);
-    const repl = try buildReplChatBody(a, &.{.{ .role = "user", .content = "hello" }}, .model_default, null);
-    defer a.free(repl);
-    const parsed_repl = try std.json.parseFromSlice(std.json.Value, a, repl, .{});
-    defer parsed_repl.deinit();
-    try testing.expect(parsed_repl.value.object.get("reasoning_effort") == null);
-    try testing.expect(parsed_repl.value.object.get("enable_thinking") == null);
-}
-
-
-test "thinking policy CLI: MiMo takes every thinking level as on, Qwen and GLM only their own words" {
-    try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .on }, .consumed = true }, try parseThinkFlag("on"));
-    try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .minimal }, .consumed = true }, try parseThinkFlag("minimal"));
-    const mimo = [_]effort_mod.Effort{ .off, .on };
-    for ([_][]const u8{ "/think on", "/think minimal", "/think low", "/think medium", "/think high", "/think xhigh", "/think max" }) |line| {
-        try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .on } }), parseThinkCommand(line, &mimo));
+pub const test_hooks = if (builtin.is_test) struct {
+    pub const HfEnv = self_mod.HfEnv;
+    pub const resolveHfToken = self_mod.resolveHfToken;
+    pub const HfAuth = self_mod.HfAuth;
+    pub const setPullMarker = self_mod.setPullMarker;
+    pub const priorRow = self_mod.priorRow;
+    pub const sealVerified = self_mod.sealVerified;
+    pub const wantedFile = self_mod.wantedFile;
+    pub const packChecksFor = self_mod.packChecksFor;
+    pub const treeEntryDescends = self_mod.treeEntryDescends;
+    pub const isModelDir = self_mod.isModelDir;
+    pub const printModelRow = self_mod.printModelRow;
+    pub const dirBytesOneLevel = self_mod.dirBytesOneLevel;
+    pub const resolveReplApiKeyWithEnv = self_mod.resolveReplApiKeyWithEnv;
+    pub const changeToolFolder = self_mod.changeToolFolder;
+    pub const attachImage = self_mod.attachImage;
+    pub const fetchReplModels = self_mod.fetchReplModels;
+    pub const streamOneTurn = self_mod.streamOneTurn;
+    pub const readReplStreamWithLimit = self_mod.readReplStreamWithLimit;
+    pub const readPromptStream = self_mod.readPromptStream;
+    pub fn hfAuthInit(allocator: std.mem.Allocator, io: std.Io, env: self_mod.HfEnv, tmp_dir: []const u8) !self_mod.HfAuth {
+        return self_mod.HfAuth.init(allocator, io, env, tmp_dir);
     }
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .off } }), parseThinkCommand("/think none", &mimo));
-    try testing.expectEqual(@as(?effort_mod.Effort, .on), acceptedEffort(.high, &mimo));
-    try testing.expect(parseThinkCommand("/think off", &.{ .low, .high, .max }).? == .refuse);
-    try testing.expect(parseThinkCommand("/think minimal", &.{ .low, .high, .max }).? == .refuse);
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think high", &.{ .off, .low, .medium, .xhigh }));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think max", &.{ .off, .low, .medium, .xhigh }));
-    try testing.expect(parseThinkCommand("/think minimal", &.{ .off, .low, .medium, .xhigh }).? == .refuse);
-    try testing.expectEqual(@as(?effort_mod.Effort, null), acceptedEffort(.on, &.{ .off, .low, .medium, .xhigh }));
-}
-
-test "list: a downloaded pack with a newer published revision gets an update line under its row" {
-    var rows: [aliases.len]CatalogRow = undefined;
-    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = 1 << 30, .downloaded = true };
-    rows[aliases.len - 1].update = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" };
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try writeCatalog(&w, 96, &rows);
-    const out = w.buffered();
-    try testing.expect(std.mem.endsWith(u8, out, "  update available: 2.0 (you have 1.0) — sushi pull example-pack\n"));
-    try testing.expectEqual(std.mem.indexOf(u8, out, "update available"), std.mem.lastIndexOf(u8, out, "update available"));
-}
-
-test "hf token: env var, then HF_TOKEN_PATH, then HF_HOME/token, then the default file, then none" {
-    const a = testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    try tmp.dir.createDirPath(io, "home/.cache/huggingface");
-    try tmp.dir.createDirPath(io, "hfhome");
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.cache/huggingface/token", .data = "default-tok\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "hfhome/token", .data = "  home-tok \r\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "explicit", .data = "path-tok" });
-    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
-    defer a.free(home);
-    const hf_home = try std.fmt.allocPrint(a, "{s}/hfhome", .{root});
-    defer a.free(hf_home);
-    const explicit = try std.fmt.allocPrint(a, "{s}/explicit", .{root});
-    defer a.free(explicit);
-
-    const Case = struct { env: HfEnv, want: ?[]const u8 };
-    const cases = [_]Case{
-        .{ .env = .{ .token = " env-tok\n", .token_path = explicit, .hf_home = hf_home, .home = home }, .want = "env-tok" },
-        .{ .env = .{ .token = "", .token_path = explicit, .hf_home = hf_home, .home = home }, .want = "path-tok" },
-        .{ .env = .{ .token_path = explicit, .hf_home = hf_home, .home = home }, .want = "path-tok" },
-        .{ .env = .{ .hf_home = hf_home, .home = home }, .want = "home-tok" },
-        .{ .env = .{ .home = home }, .want = "default-tok" },
-    };
-    for (cases) |c| {
-        const got = try resolveHfToken(a, io, c.env);
-        defer if (got) |g| a.free(g);
-        try testing.expectEqualStrings(c.want.?, got.?);
+    pub fn hfAuthDeinit(self: *self_mod.HfAuth, allocator: std.mem.Allocator, io: std.Io) void {
+        self.deinit(allocator, io);
     }
-    // The first path set is the only one read: a missing file there is no token, not a fall-through.
-    const missing = try std.fmt.allocPrint(a, "{s}/nope", .{root});
-    defer a.free(missing);
-    try testing.expect(try resolveHfToken(a, io, .{ .token_path = missing, .hf_home = hf_home, .home = home }) == null);
-    try testing.expect(try resolveHfToken(a, io, .{ .home = root }) == null);
-}
-
-test "hf token: an empty or blank token file is no token" {
-    const a = testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "empty", .data = "" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "blank", .data = " \n\t\n" });
-    for ([_][]const u8{ "empty", "blank" }) |name| {
-        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, name });
-        defer a.free(path);
-        try testing.expect(try resolveHfToken(a, io, .{ .token_path = path, .home = root }) == null);
+    pub fn hfAuthAppendArgs(self: self_mod.HfAuth, list: *std.ArrayList([]const u8), allocator: std.mem.Allocator) !void {
+        return self.appendArgs(list, allocator);
     }
-}
-
-test "hf auth: a token becomes a private header file for curl, never an argument, and goes away with it" {
-    const a = testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "secret-tok\n" });
-    const token_path = try std.fmt.allocPrint(a, "{s}/token", .{root});
-    defer a.free(token_path);
-
-    var auth = try HfAuth.init(a, io, .{ .token_path = token_path, .home = root }, root);
-    var argv = std.ArrayList([]const u8).empty;
-    defer argv.deinit(a);
-    try auth.appendArgs(&argv, a);
-    try testing.expectEqual(@as(usize, 2), argv.items.len);
-    try testing.expectEqualStrings("-H", argv.items[0]);
-    try testing.expect(argv.items[1][0] == '@');
-    try testing.expect(std.mem.indexOf(u8, argv.items[1], "secret-tok") == null);
-    const header_path = argv.items[1][1..];
-    const body = try std.Io.Dir.cwd().readFileAlloc(io, header_path, a, .limited(4096));
-    defer a.free(body);
-    try testing.expectEqualStrings("Authorization: Bearer secret-tok\n", body);
-    const st = try std.Io.Dir.cwd().statFile(io, header_path, .{});
-    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
-    auth.deinit(a, io);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, header_path, .{}));
-
-    var anon = try HfAuth.init(a, io, .{ .home = root }, root);
-    defer anon.deinit(a, io);
-    var none = std.ArrayList([]const u8).empty;
-    defer none.deinit(a);
-    try anon.appendArgs(&none, a);
-    try testing.expectEqual(@as(usize, 0), none.items.len);
-}
-
-test "resolveRelativeDir: a relative directory becomes its absolute real path, anything else is left alone" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDir(io, "pack", .default_dir);
-
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buf);
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_len = try tmp.dir.realPath(io, &tmp_buf);
-    const rel = try std.fs.path.relative(a, cwd_buf[0..cwd_len], null, cwd_buf[0..cwd_len], tmp_buf[0..tmp_len]);
-    defer a.free(rel);
-    const rel_pack = try std.fs.path.join(a, &.{ rel, "pack" });
-    defer a.free(rel_pack);
-    try std.testing.expect(!std.fs.path.isAbsolute(rel_pack));
-
-    const abs = resolveRelativeDir(a, io, rel_pack) orelse return error.TestUnexpectedResult;
-    defer a.free(abs);
-    const want = try std.fs.path.join(a, &.{ tmp_buf[0..tmp_len], "pack" });
-    defer a.free(want);
-    try std.testing.expectEqualStrings(want, abs);
-
-    try std.testing.expect(resolveRelativeDir(a, io, want) == null);
-    try std.testing.expect(resolveRelativeDir(a, io, "qwen3.8-flash-next") == null);
-    try std.testing.expect(resolveRelativeDir(a, io, "") == null);
-}
-
-test "list: pack update lookups run unless the settings file turns pack_update_check off" {
-    var on = try model_settings.parse(std.testing.allocator, "{}");
-    defer on.deinit();
-    try std.testing.expect(packChecksFor(&on));
-    var off = try model_settings.parse(std.testing.allocator, "{\"server\":{\"pack_update_check\":false}}");
-    defer off.deinit();
-    try std.testing.expect(!packChecksFor(&off));
-    var other = try model_settings.parse(std.testing.allocator, "{\"server\":{\"update_check\":false}}");
-    defer other.deinit();
-    try std.testing.expect(packChecksFor(&other));
-}
+} else struct {};

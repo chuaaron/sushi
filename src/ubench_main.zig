@@ -34,8 +34,13 @@ const registry = [_]report.Bench{
     exl3_ubench.grouped_decode,
     exl3_ubench.moe_layer,
     exl3_ubench.prefill_gemm,
+    exl3_ubench.dense_i8_prefill,
+    exl3_ubench.moe_i8_prefill,
+    exl3_ubench.exl3_row32_i8_bench,
     exl3_ubench.trunk_rows,
+    exl3_ubench.wo_pair,
     exl3_ubench.trunk_launches,
+    exl3_ubench.trunk_hy4,
     exl3_ubench.routed_t1,
 } ++ [_]report.Bench{
     exl3_ubench.exl3_rate_groups,
@@ -234,7 +239,7 @@ fn runBenches(a: std.mem.Allocator, io: std.Io, ra: report.RunArgs) !void {
         try writeStdout(io, aw.written());
         const file = try std.fmt.allocPrint(a, "{s}-{s}-{s}.json", .{ result.bench, result.stamps.commit[0..@min(7, result.stamps.commit.len)], result.stamps.time });
         const path = try std.fs.path.join(a, &.{ out_dir, file });
-        try std.Io.Dir.cwd().createDirPath(io, out_dir);
+        try io_util.makeDirPath(io, out_dir);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try report.toJson(a, result) });
         log.info("[ubench] {s}\n", .{path});
         if (std.mem.startsWith(u8, result.validity, "invalid:")) all_valid = false;

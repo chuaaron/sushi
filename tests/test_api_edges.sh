@@ -77,23 +77,42 @@ req POST /v1/chat/completions "{\"model\":\"m\",\"messages\":[$U],\"top_k\":1,\"
 # a value the sampler cannot honour as given is refused naming the field, never clamped
 for f in 'temperature|"temperature":-1' 'temperature|"temperature":100' 'top_p|"top_p":2' 'top_k|"top_k":-3' 'top_k|"top_k":5000' \
          'seed|"seed":9223372036854775808' 'max_tokens|"max_tokens":-5' 'presence_penalty|"presence_penalty":3' \
-         'repeat_penalty|"repeat_penalty":-1' 'top_logprobs|"logprobs":true,"top_logprobs":50' 'think_penalty|"think_penalty":99'; do
+         'repeat_penalty|"repeat_penalty":-1' 'logprobs|"logprobs":true' 'top_logprobs|"top_logprobs":3' 'think_penalty|"think_penalty":99' \
+         'logit_bias|"logit_bias":{"1":-100}' \
+         'min_p|"min_p":1.5' 'typical_p|"typical_p":0.9' 'tfs_z|"tfs_z":0.95' 'top_a|"top_a":0.1' 'mirostat|"mirostat":2' \
+         'dry_multiplier|"dry_multiplier":0.8' 'xtc_probability|"xtc_probability":0.5'; do
     key=${f%%|*}; field=${f#*|}
     [[ "$key" == max_tokens ]] && cap="" || cap=',"max_tokens":5'
     req POST /v1/chat/completions "{\"model\":\"m\",\"messages\":[$U],$field$cap,$NT_CHAT}"
     [[ "$R" == 400 && "$(echo "$BODY" | J 'd["error"]["message"]')" == *"'$key'"* ]] && ok "out-of-range $field is refused naming $key" || bad "out-of-range $field" "$R ${BODY:0:120}"
 done
-for f in '"max_tokens":0' '"temperature":2,"top_p":0,"top_k":1000' '"logit_bias":{"1":-100}' '"presence_penalty":2,"frequency_penalty":-2' '"seed":-1'; do
+for f in '"max_tokens":0' '"temperature":2,"top_p":0,"top_k":1000' '"logit_bias":{}' '"think_penalty":0' '"presence_penalty":2,"frequency_penalty":-2' '"seed":-1' \
+         '"min_p":0.05,"temperature":0.8' '"min_p":1' '"service_tier":"auto"' \
+         '"typical_p":1,"tfs_z":1,"top_a":0,"mirostat":0,"dry_multiplier":0,"xtc_probability":0'; do
     [[ "$f" == '"max_tokens"'* ]] && cap="" || cap=',"max_tokens":5'
     req POST /v1/chat/completions "{\"model\":\"m\",\"messages\":[$U],$f$cap,$NT_CHAT}"
     [[ "$R" == 200 && -n "$(echo "$BODY" | J "$GENERATED")" ]] && ok "edge value $f answers" || bad "edge value $f" "$R ${BODY:0:120}"
 done
 req POST /v1/messages "{\"model\":\"m\",\"max_tokens\":5,\"temperature\":5,\"messages\":[$U]}"
 expect_status 400 "messages: temperature 5 is refused"
-req POST /v1/completions "{\"model\":\"m\",\"prompt\":\"$N hi\",\"max_tokens\":5,\"logprobs\":99}"
-expect_status 400 "completions: logprobs 99 is refused"
+req POST /v1/completions "{\"model\":\"m\",\"prompt\":\"$N hi\",\"max_tokens\":5,\"logprobs\":1}"
+expect_status 400 "completions: logprobs 1 is refused"
 req POST /v1/responses '{"model":"m","max_output_tokens":-3,"input":"hi"}'
 expect_status 400 "responses: negative max_output_tokens is refused"
+# a field the server cannot honour is a 400 that names it, never ignored
+named400() { [[ "$R" == 400 && "$(echo "$BODY" | J 'd["error"]["message"]')" == *"'$1'"* ]] && ok "$2" || bad "$2" "$R ${BODY:0:120}"; }
+req POST /v1/messages "{\"model\":\"m\",\"max_tokens\":5,\"min_p\":0.1,\"messages\":[$U]}"
+named400 min_p "messages: min_p (not an Anthropic field) is refused by name"
+req POST /v1/completions "{\"model\":\"m\",\"prompt\":\"$N hi\",\"max_tokens\":5,\"suffix\":\"}\"}"
+named400 suffix "completions: suffix is refused by name"
+req POST /v1/completions "{\"model\":\"m\",\"prompt\":\"$N hi\",\"max_tokens\":5,\"best_of\":3}"
+named400 best_of "completions: best_of 3 is refused by name"
+req POST /v1/completions "{\"model\":\"m\",\"prompt\":\"$N hi\",\"max_tokens\":5,\"min_p\":2}"
+named400 min_p "completions: min_p 2 is refused by name"
+req POST /v1/responses '{"model":"m","max_output_tokens":5,"min_p":-1,"input":"hi"}'
+named400 min_p "responses: min_p -1 is refused by name"
+req POST /v1/completions "{\"model\":\"m\",\"prompt\":\"$N hi\",\"max_tokens\":5,\"best_of\":1,\"suffix\":null,\"min_p\":0.05}"
+[[ "$R" == 200 ]] && ok "completions: best_of 1, a null suffix and min_p answer" || bad "completions: best_of 1, a null suffix and min_p" "$R ${BODY:0:120}"
 
 for f in '"temperature":"hot"' '"top_p":true' '"seed":"abc"' '"stop":5' '"max_tokens":"7"' '"kv_quant":5' '"n":0'; do
     req POST /v1/chat/completions "{\"model\":\"m\",\"messages\":[$U],$f,$NT_CHAT}"
@@ -135,6 +154,16 @@ req POST /v1/responses "{\"model\":\"m\",\"max_output_tokens\":20,\"text\":{\"fo
 expect_status 400 "responses: strict text.format schema the grammar cannot parse"
 req POST /v1/responses "{\"model\":\"m\",\"max_output_tokens\":20,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"x\",\"strict\":true,\"schema\":$GOODSCHEMA}},\"tools\":[{\"type\":\"function\",\"name\":\"noop\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"input\":\"hi\"}"
 expect_status 400 "responses: strict text.format beside tools is refused"
+req POST /v1/chat/completions "{\"model\":\"m\",\"messages\":[$U],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{},\"required\":[\"b\"]}}},\"max_tokens\":20}"
+expect_status 400 "chat: a strict schema no value meets is refused"
+[[ "$(echo "$BODY" | J 'd["error"]["message"]')" == *"required 'b'"* ]] && ok "chat: the refusal names the key" || bad "chat: the refusal names the key" "${BODY:0:160}"
+req POST /v1/messages "{\"model\":\"m\",\"max_tokens\":20,\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"string\",\"maxLength\":4294967296}}},\"messages\":[$U]}"
+expect_status 400 "messages: a count past u32 is refused, not wrapped"
+# A required key outside `properties` takes the additionalProperties schema: the mask makes it present and an integer.
+req POST /v1/chat/completions '{"model":"m","messages":[{"role":"user","content":"'"$N"' Give a JSON object with a key a."}],"response_format":{"type":"json_schema","json_schema":{"name":"x","strict":true,"schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a","n"],"additionalProperties":{"type":"integer"}}}},"max_tokens":60,"temperature":0,'"$NT_CHAT"'}'
+C=$(echo "$BODY" | J "$CONTENT")
+echo "$C" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert type(d["a"]) is int and type(d["n"]) is int and all(type(v) is int for v in d.values())' 2>/dev/null \
+    && ok "a required key outside properties is enforced with the additionalProperties schema" || bad "required key outside properties" "${C:0:160}"
 req POST /v1/chat/completions '{"model":"m","messages":[{"role":"user","content":"'"$N"' Describe a cat."}],"response_format":{"type":"json_schema","json_schema":{"name":"x","strict":true,"schema":{"type":"object","properties":{"kind":{"type":"string","enum":["cat","dog"]},"legs":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}},"meta":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}},"required":["kind","legs","tags","meta"],"additionalProperties":false}}},"max_tokens":160,"temperature":0,'"$NT_CHAT"'}'
 C=$(echo "$BODY" | J "$CONTENT")
 echo "$C" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["kind"] in ("cat","dog") and isinstance(d["legs"],int) and isinstance(d["tags"],list) and isinstance(d["meta"]["ok"],bool) and set(d)=={"kind","legs","tags","meta"}' 2>/dev/null \
@@ -195,7 +224,6 @@ req POST /v1/responses '{"model":"m","input":"hi","background":true}';  expect_s
 req POST /v1/responses '{"model":"m","input":"hi","previous_response_id":"resp_nope"}'; expect_status 404 "responses: unknown previous_response_id"
 req POST /v1/responses '{"model":"m","input":"'"$N"' Give a person with name and age.","text":{"format":{"type":"json_schema","name":"p","schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"]}}},"max_output_tokens":120,"temperature":0,'"$NT_RESP"'}'
 echo "$BODY" | python3 -c 'import sys,json; d=json.load(sys.stdin); t=[c["text"] for o in d["output"] if o["type"]=="message" for c in o["content"]][0]; j=json.loads(t); assert isinstance(j["age"],int)' 2>/dev/null && ok "responses: text.format json_schema enforced" || bad "responses json_schema" "${BODY:0:160}"
-req POST /v1/messages "{\"model\":\"m\",\"messages\":[$U]}";           expect_status 400 "messages: max_tokens required"
 
 echo "=== alive ==="
 req GET /health; expect_status 200 "server alive after every edge"

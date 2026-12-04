@@ -4,34 +4,41 @@
 //! The app edits the file; the server owns applying it. A malformed file is
 //! logged and treated as empty: a settings typo must never stop a load.
 const std = @import("std");
-const kv_quant = @import("kv_quant.zig");
+const io_util = @import("io_util.zig");
+const kv_quant = @import("kv_quant_config.zig");
 const log = @import("log.zig");
 const default_port = @import("default_port.zig");
-const mtp_acceptance = @import("mtp_acceptance.zig");
 const effort = @import("effort.zig");
-const settings_resolve = @import("settings_resolve.zig");
+const setting_source = @import("setting_source.zig");
+const sched_policy = @import("sched_policy.zig");
+const loop_spec = @import("loop_spec.zig");
 
-const Source = settings_resolve.Source;
+const Source = setting_source.Source;
 
 /// `--preserve-thinking on|off`; null = not given. Read per render, where a
 /// request's `chat_template_kwargs.preserve_thinking` outranks it.
 pub var preserve_thinking_flag: ?bool = null;
 
-/// `--think-penalty <lambda>`; null = not given. A request's `think_penalty` outranks it.
-pub var think_penalty_flag: ?f32 = null;
-/// The largest think penalty any source may set, in logits.
-pub const think_penalty_max: f32 = 20;
-
 /// What a load picks for a key with no flag and no file value; the load sites and the settings API read these.
 pub const default_mtp = true;
-pub const default_mtp_acceptance: mtp_acceptance.Mode = .exact;
-pub const default_mtp_greedy_tail = false;
 pub const default_preserve_thinking = true;
-pub const default_think_penalty: f32 = 0;
+pub const default_max_request_mb: u32 = 128;
+pub const max_request_mb_limit: u32 = 1024;
+/// The safety margin under the GPU memory limit, in GiB: `--wired-margin-gib` and `server.wired_margin_gib` share it.
+/// Defaults to `0` (auto: leave other apps' measured GPU floor + 512 MiB slack unplanned under a declared wired limit).
+pub const default_wired_margin_gib: u32 = 0;
+pub const default_static_wired_margin_gib: u32 = default_wired_margin_gib;
+pub const wired_margin_gib_min: u32 = 0;
+pub const wired_margin_gib_max: u32 = 32;
+
+/// `--expert-cache-bias <n>`; null = not given. It outranks a model's `expert_cache_bias`.
+pub var expert_cache_bias_flag: ?f32 = null;
+/// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
+pub const expert_cache_bias_max: f32 = 2;
 
 /// The manual context: `--ctx-size` > `ctx_size` > auto. 0 = auto, i.e. not given, on both sides.
-pub fn contextPick(flag: u32, setting: u32) settings_resolve.Setting(u32) {
-    return settings_resolve.resolve(u32, if (flag > 0) flag else null, if (setting > 0) setting else null, 0);
+pub fn contextPick(flag: u32, setting: u32) setting_source.Setting(u32) {
+    return setting_source.resolve(u32, if (flag > 0) flag else null, if (setting > 0) setting else null, 0);
 }
 
 /// Whether a load arms the MTP head, and whether requests then default to it on any arch.
@@ -40,7 +47,7 @@ pub const MtpChoice = struct {
     source: Source,
 
     pub fn resolve(flag: ?bool, setting: ?bool, default: bool) MtpChoice {
-        const p = settings_resolve.resolve(bool, flag, setting, default);
+        const p = setting_source.resolve(bool, flag, setting, default);
         return .{ .on = p.value, .source = p.source };
     }
 
@@ -55,7 +62,7 @@ pub const MtpChoice = struct {
     }
 
     pub fn sourceName(self: MtpChoice) []const u8 {
-        return settings_resolve.sourceLabel(self.source, if (self.on) "--mtp" else "--no-mtp");
+        return setting_source.sourceLabel(self.source, if (self.on) "--mtp" else "--no-mtp");
     }
 };
 
@@ -75,12 +82,32 @@ pub const VisionChoice = struct {
 
     /// `default_on` is false for a streamed load, whose tower and encode reserve come out of the expert cache.
     pub fn resolve(flag: ?bool, setting: ?bool, default_on: bool) VisionChoice {
-        const p = settings_resolve.resolve(bool, flag, setting, default_on);
+        const p = setting_source.resolve(bool, flag, setting, default_on);
         return .{ .on = p.value, .source = p.source };
     }
 
     pub fn sourceName(self: VisionChoice) []const u8 {
-        return settings_resolve.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
+        return setting_source.sourceLabel(self.source, if (self.on) "--vision" else "--no-vision");
+    }
+};
+
+/// Whether the arch decodes on Sushi Cooler: the launch flag that turns it off > the model's `ds41_cooler` > on.
+pub const CoolerChoice = struct {
+    on: bool,
+    source: Source,
+
+    pub fn resolve(flag_given: bool, setting: ?bool) CoolerChoice {
+        const p = setting_source.resolve(bool, if (flag_given) false else null, setting, true);
+        return .{ .on = p.value, .source = p.source };
+    }
+
+    /// `opt` is the arch's own opt-out (`arch/config.CoolerOptOut`).
+    pub fn sourceName(self: CoolerChoice, comptime opt: anytype) []const u8 {
+        return switch (self.source) {
+            .flag => opt.flag,
+            .model_settings => "model-settings.json " ++ opt.setting,
+            .default => "default",
+        };
     }
 };
 
@@ -138,42 +165,56 @@ pub fn contextLabel(buf: []u8, ctx: u32) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{ctx}) catch "auto";
 }
 
-/// The flag an acceptance mode would have been launched with.
-pub fn acceptanceFlagName(mode: mtp_acceptance.Mode) []const u8 {
-    return switch (mode) {
-        .exact => "default",
-        .typical => "--mtp-typical",
-        .tokenv3 => "--mtp-tokenv3",
-    };
-}
-
-/// The acceptance flag as typed, value included; null when neither was given.
-pub fn acceptanceFlagText(buf: []u8, typical: ?[]const u8, tokenv3: ?[]const u8) ?[]const u8 {
-    const flag = if (typical != null) "--mtp-typical" else if (tokenv3 != null) "--mtp-tokenv3" else return null;
-    return std.fmt.bufPrint(buf, "{s} {s}", .{ flag, typical orelse tokenv3.? }) catch null;
-}
-
 pub const Override = struct {
     ctx_size: ?u32 = null,
     kv_quant: ?kv_quant.KVQuantConfig = null,
     mtp: ?bool = null,
-    mtp_acceptance: ?mtp_acceptance.Mode = null,
-    mtp_greedy_tail: ?bool = null,
+    /// Total RAM budget in tenths of GiB (`--memory-budget-gb`, e.g. 455 = 45.5 GiB).
+    memory_budget_gb: ?u32 = null,
     ssd_budget_gb: ?u32 = null,
+    /// True when the file sets both `memory_budget_gb` and `ssd_budget_gb` on the same model.
+    budget_conflict: bool = false,
     ssd_prefetch: ?u8 = null,
     preserve_thinking: ?bool = null,
-    think_penalty: ?f32 = null,
-    logit_bias_file: ?@import("logit_bias.zig").FilePath = null,
     vision: ?bool = null,
-    /// The omitted-`max_tokens` budget. In a defaults row, 0 = the rest of the window.
+    /// Decode on Sushi Cooler (true, the default) or on MLX (false): one key per arch that has the engine, each read
+    /// only by its own arch (`arch_flags.coolerSettingOf`).
+    ds41_cooler: ?bool = null,
+    qwen_cooler: ?bool = null,
+    /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
     /// The YaRN factor the config is parsed with; null = the config.json's own RoPE.
     yarn_factor: ?u8 = null,
+    /// The cache-favoring pick (`--expert-cache-bias`, DeepSeek-V4.1 and Hy4-Flash), lossy; 0 = exact routing.
+    expert_cache_bias: ?f32 = null,
+    /// The rows a static-bill load's prefill chunk is chosen within (`--prefill-chunk-max` / `--prefill-chunk-min`).
+    prefill_chunk_max: ?u32 = null,
+    prefill_chunk_min: ?u32 = null,
+    /// How many requests of this model run at once; null takes the launch `--max-concurrent`, else `server.max_concurrent`, else 1.
+    max_concurrent: ?u32 = null,
+    /// The most prompt + max_tokens this model's live and retained slots may hold; null/0 = no cap.
+    max_kv_tokens: ?u64 = null,
+    /// Per-model SSD prefix-cache cap in whole GiB (`0` = off, null = inherit `server.prefix_cache_disk_gb` / default).
+    prefix_cache_disk_gb: ?u32 = null,
+    /// Per-model RAM prefix-cache budget in tenths of GiB (`0` = off, null = inherit `server.prefix_cache_mem_gb` / default).
+    prefix_cache_mem_tenths: ?u32 = null,
+    /// Per-model looped-decoder toggle (`true` = enable baked `<model-dir>/loop/`, `false` = force off, `null` = default off).
+    loop: ?bool = null,
+    /// Per-model recurrent pass count (`1..loop_spec.max_depth`).
+    loop_depth: ?u32 = null,
+    /// Per-model LoopCD-Hidden extrapolation weight (`0..loop_spec.max_cd_omega`, stored as f64 to avoid f32->f64 JSON drift).
+    loop_cd_omega: ?f64 = null,
+    /// Per-model LoopCD-Hidden reference pass (`prev` | `first`).
+    loop_cd_ref: ?loop_spec.CdRef = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
-            o.mtp_acceptance == null and o.mtp_greedy_tail == null and o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
-            o.think_penalty == null and o.logit_bias_file == null and o.vision == null and o.max_tokens == null and o.yarn_factor == null;
+            o.memory_budget_gb == null and o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
+            o.vision == null and o.ds41_cooler == null and o.qwen_cooler == null and o.max_tokens == null and o.yarn_factor == null and o.expert_cache_bias == null and
+            o.prefill_chunk_max == null and o.prefill_chunk_min == null and
+            o.max_concurrent == null and o.max_kv_tokens == null and
+            o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null and
+            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null;
     }
 };
 
@@ -229,16 +270,15 @@ fn fromValue(v: std.json.Value) Override {
         .bool => |b| o.mtp = b,
         else => {},
     };
-    if (obj.get("mtp_acceptance")) |a| if (accepts("mtp_acceptance", a)) {
-        o.mtp_acceptance = mtp_acceptance.fromName(a.string);
-    };
-    if (obj.get("mtp_greedy_tail")) |g| switch (g) {
-        .bool => |b| o.mtp_greedy_tail = b,
-        else => {},
+    if (obj.get("memory_budget_gb")) |g| if (parseMemoryBudgetJsonTenths(g)) |tenths| {
+        o.memory_budget_gb = tenths;
     };
     if (obj.get("ssd_budget_gb")) |g| if (accepts("ssd_budget_gb", g)) {
         o.ssd_budget_gb = @intCast(g.integer);
     };
+    if (o.memory_budget_gb != null and o.ssd_budget_gb != null) {
+        o.budget_conflict = true;
+    }
     if (obj.get("ssd_prefetch")) |g| if (accepts("ssd_prefetch", g)) {
         o.ssd_prefetch = @intCast(g.integer);
     };
@@ -250,32 +290,67 @@ fn fromValue(v: std.json.Value) Override {
         .bool => |b| o.vision = b,
         else => {},
     };
+    inline for (.{ "ds41_cooler", "qwen_cooler" }) |key| if (obj.get(key)) |p| switch (p) {
+        .bool => |b| @field(o, key) = b,
+        else => {},
+    };
     if (obj.get("max_tokens")) |g| if (accepts("max_tokens", g)) {
         o.max_tokens = @intCast(g.integer);
+    };
+    inline for (.{ "prefill_chunk_max", "prefill_chunk_min" }) |key| if (obj.get(key)) |g| if (accepts(key, g)) {
+        @field(o, key) = std.fmt.parseInt(u32, chunkChoice(g).?, 10) catch unreachable;
+    };
+    if (obj.get("max_concurrent")) |g| if (accepts("max_concurrent", g)) {
+        o.max_concurrent = @intCast(g.integer);
+    };
+    if (obj.get("max_kv_tokens")) |g| if (accepts("max_kv_tokens", g)) {
+        o.max_kv_tokens = @intCast(g.integer);
+    };
+    if (obj.get("prefix_cache_disk_gb")) |g| if (accepts("prefix_cache_disk_gb", g)) {
+        o.prefix_cache_disk_gb = @intCast(g.integer);
+    };
+    if (obj.get("prefix_cache_mem_gb")) |g| if (parsePrefixCacheMemJsonTenths(g)) |tenths| {
+        o.prefix_cache_mem_tenths = tenths;
     };
     if (obj.get("yarn_factor")) |g| if (accepts("yarn_factor", g)) {
         o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(g).?, 10) catch unreachable;
     };
-    if (obj.get("logit_bias_file")) |path_value| switch (path_value) {
-        .string => |path| o.logit_bias_file = @import("logit_bias.zig").FilePath.from(path),
-        else => {},
-    };
-    if (obj.get("think_penalty")) |t| if (accepts("think_penalty", t)) {
-        o.think_penalty = @floatCast(switch (t) {
+    if (obj.get("expert_cache_bias")) |b| if (accepts("expert_cache_bias", b)) {
+        o.expert_cache_bias = @floatCast(switch (b) {
             .float => |f| f,
             .integer => |i| @as(f64, @floatFromInt(i)),
             else => unreachable,
         });
     };
+    if (obj.get("loop")) |l| switch (l) {
+        .bool => |b| o.loop = b,
+        else => {},
+    };
+    if (obj.get("loop_depth")) |d| if (accepts("loop_depth", d)) {
+        o.loop_depth = @intCast(d.integer);
+    };
+    if (obj.get("loop_cd_omega")) |w| if (accepts("loop_cd_omega", w)) {
+        o.loop_cd_omega = switch (w) {
+            .float => |f| f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => unreachable,
+        };
+    };
+    if (obj.get("loop_cd_ref")) |r| if (accepts("loop_cd_ref", r)) {
+        o.loop_cd_ref = loop_spec.parseCdRef(r.string);
+    };
     return o;
 }
 
 /// What a key takes, as the clause after "expected" in a rejection line.
-fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
+pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
     return (switch (spec.kind) {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
-        .number => std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
+        .number => if (spec.max_decimals) |d|
+            std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit", .{ spec.min, spec.max, d })
+        else
+            std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
         .choice => if (spec.choices.len == 0)
             std.fmt.bufPrint(buf, "an absolute path", .{})
         else blk: {
@@ -314,12 +389,45 @@ pub fn warnRejected(section: []const u8, obj: std.json.ObjectMap, specs: []const
     return n;
 }
 
+/// Per-model keys a release removed. A file written before keeps loading; each one it still holds is named once.
+pub const removed_model_keys = [_]struct { name: []const u8, why: []const u8 }{
+    .{ .name = "mtp_acceptance", .why = "MTP accepts drafts by the exact rule only" },
+    .{ .name = "mtp_greedy_tail", .why = "MTP accepts drafts by the exact rule only" },
+    .{ .name = "prefix_cache_entries", .why = "the hot cache keeps as many finished conversations as the model's max_concurrent; set max_concurrent, and max_kv_tokens to bound its memory" },
+    .{ .name = "think_penalty", .why = "bound a thought with reasoning_effort or reasoning_budget_tokens" },
+    .{ .name = "logit_bias_file", .why = "sushi applies no vocabulary biases" },
+};
+
+/// Why `key` is no longer a setting; null when it never was one or still is.
+pub fn removedWhy(key: []const u8) ?[]const u8 {
+    for (removed_model_keys) |r| if (std.mem.eql(u8, r.name, key)) return r.why;
+    return null;
+}
+
+/// The warning for a removed key a model section still holds; null for any other key.
+pub fn removedLine(buf: []u8, section: []const u8, key: []const u8) ?[]const u8 {
+    const why = removedWhy(key) orelse return null;
+    return std.fmt.bufPrint(buf, "[model-settings] {s}: {s} is removed and ignored: {s}; delete the key", .{ section, key, why }) catch null;
+}
+
+/// One warning per removed key of a model section; returns how many.
+pub fn warnRemoved(section: []const u8, obj: std.json.ObjectMap) usize {
+    var n: usize = 0;
+    var buf: [512]u8 = undefined;
+    for (removed_model_keys) |r| if (obj.get(r.name) != null) {
+        log.warn("{s}\n", .{removedLine(&buf, section, r.name).?});
+        n += 1;
+    };
+    return n;
+}
+
 pub fn parse(alloc: std.mem.Allocator, body: []const u8) !Settings {
     return .{ .parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{}) };
 }
 
 /// Missing file = empty. Unreadable or malformed = empty, logged.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
+    if (path.len == 0) return .{};
     const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| {
         if (err != error.FileNotFound) log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
@@ -340,7 +448,7 @@ pub fn defaultPort(alloc: std.mem.Allocator, io: std.Io) u16 {
 }
 
 pub fn defaultPath(buf: []u8) []const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = io_util.homeDir() orelse return "";
     return std.fmt.bufPrint(buf, "{s}/.sushi/model-settings.json", .{home}) catch "";
 }
 
@@ -350,21 +458,35 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
     var s = load(alloc, io, defaultPath(&buf));
     defer s.deinit();
     const o = s.lookup(model_path);
-    if (modelObject(&s, model_path)) |obj| _ = warnRejected(model_path, obj, &model_keys);
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} think_penalty={d} vision={s} max_tokens={d} yarn_factor={d}\n", .{
+    if (modelObject(&s, model_path)) |obj| {
+        _ = warnRejected(model_path, obj, &model_keys);
+        _ = warnRemoved(model_path, obj);
+    }
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
         if (o.mtp) |m| (if (m) "on" else "off") else "default",
-        if (o.mtp_acceptance) |a| mtp_acceptance.name(a) else "default",
-        if (o.mtp_greedy_tail) |g| (if (g) "on" else "off") else "default",
+        (o.memory_budget_gb orelse 0) / 10,
+        (o.memory_budget_gb orelse 0) % 10,
         o.ssd_budget_gb orelse 0,
         o.ssd_prefetch,
         if (o.preserve_thinking) |p| (if (p) "on" else "off") else "default",
-        o.think_penalty orelse 0,
         if (o.vision) |v| (if (v) "on" else "off") else "default",
+        if (o.ds41_cooler) |v| (if (v) "on" else "off") else "default",
+        if (o.qwen_cooler) |v| (if (v) "on" else "off") else "default",
         o.max_tokens orelse 0,
         o.yarn_factor orelse 0,
+        o.expert_cache_bias orelse 0,
+        o.prefill_chunk_max,
+        o.prefill_chunk_min,
+        o.prefix_cache_disk_gb,
+        if (o.prefix_cache_mem_tenths) |t| t / 10 else null,
+        if (o.prefix_cache_mem_tenths) |t| t % 10 else null,
+        if (o.loop) |l| (if (l) "on" else "off") else "default",
+        o.loop_depth,
+        o.loop_cd_omega,
+        if (o.loop_cd_ref) |r| @tagName(r) else "default",
     });
     return o;
 }
@@ -390,10 +512,78 @@ pub const KeySpec = struct {
     kind: enum { int, bool, number, choice },
     min: f64 = 0,
     max: f64 = 0,
+    max_decimals: ?u8 = null,
     choices: []const []const u8 = &.{},
     /// Maps every spelling the loader reads to its choice name; null = not a value.
     normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
 };
+
+/// Parse a JSON number with at most 1 decimal digit into exact tenths within `[min_tenths, max_tenths]`;
+/// returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parseTenthsJson(v: std.json.Value, min_tenths: u32, max_tenths: u32) ?u32 {
+    const max_whole: i64 = @intCast(max_tenths / 10);
+    switch (v) {
+        .integer => |i| {
+            if (i < 0 or i > max_whole) return null;
+            const tenths: u64 = @intCast(i * 10);
+            if (tenths < min_tenths or tenths > max_tenths) return null;
+            return @intCast(tenths);
+        },
+        .float => |f| {
+            const min_f: f64 = @as(f64, @floatFromInt(min_tenths)) / 10.0 - 0.05;
+            const max_f: f64 = @as(f64, @floatFromInt(max_tenths)) / 10.0 + 0.05;
+            if (!std.math.isFinite(f) or f < min_f or f > max_f) return null;
+            const scaled = f * 10.0;
+            const rounded = @round(scaled);
+            if (@abs(scaled - rounded) > 1e-6) return null;
+            const tenths: i64 = @intFromFloat(rounded);
+            if (tenths < @as(i64, min_tenths) or tenths > @as(i64, max_tenths)) return null;
+            return @intCast(tenths);
+        },
+        .number_string => |s| {
+            if (s.len == 0) return null;
+            const dot = std.mem.indexOfScalar(u8, s, '.');
+            const whole_slice: []const u8 = if (dot) |d| blk: {
+                if (d == 0 or d + 2 != s.len) return null;
+                break :blk s[0..d];
+            } else s;
+            var whole: u64 = 0;
+            for (whole_slice) |c| {
+                if (c < '0' or c > '9') return null;
+                whole = whole * 10 + (c - '0');
+                if (whole > @as(u64, @intCast(max_whole))) return null;
+            }
+            var frac: u64 = 0;
+            if (dot) |d| {
+                const fc = s[d + 1];
+                if (fc < '0' or fc > '9') return null;
+                frac = fc - '0';
+            }
+            const tenths = whole * 10 + frac;
+            if (tenths < min_tenths or tenths > max_tenths) return null;
+            return @intCast(tenths);
+        },
+        else => return null,
+    }
+}
+
+/// Parse a JSON number for `memory_budget_gb` into exact tenths of GiB (`1..5120`, i.e., `0.1..512.0` GiB
+/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
+    return parseTenthsJson(v, 1, 5120);
+}
+
+/// Parse a JSON number for `prefix_cache_mem_gb` into exact tenths of GiB (`0..5120`, i.e., `0` or `0.1..512.0` GiB
+/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parsePrefixCacheMemJsonTenths(v: std.json.Value) ?u32 {
+    return parseTenthsJson(v, 0, 5120);
+}
+
+/// Represent tenths of GiB as a JSON number value (`46` for 460, `45.5` for 455).
+pub fn tenthsJsonValue(tenths: u32) std.json.Value {
+    if (tenths % 10 == 0) return .{ .integer = @intCast(tenths / 10) };
+    return .{ .float = @as(f64, @floatFromInt(tenths)) / 10.0 };
+}
 
 fn kvQuantChoice(v: std.json.Value) ?[]const u8 {
     return (kv_quant.KVQuantConfig.fromJsonValue(v) orelse return null).wireName();
@@ -407,29 +597,63 @@ fn yarnChoice(v: std.json.Value) ?[]const u8 {
     };
 }
 
+/// The five prefill chunk widths a model's two bounds take, as the settings page offers them.
+pub const chunk_choices = [_][]const u8{ "512", "1024", "2048", "4096", "8192" };
+
+fn chunkChoice(v: std.json.Value) ?[]const u8 {
+    var text_buf: [16]u8 = undefined;
+    const text: []const u8 = switch (v) {
+        .integer => |i| if (i > 0) std.fmt.bufPrint(&text_buf, "{d}", .{i}) catch return null else return null,
+        .string => |t| t,
+        else => return null,
+    };
+    for (chunk_choices) |c| if (std.mem.eql(u8, c, text)) return c;
+    return null;
+}
+
+/// The LoopCD-Hidden reference pass choices.
+pub const loop_cd_ref_choices = [_][]const u8{ "prev", "first" };
+
 pub const model_keys = [_]KeySpec{
     .{ .name = "ctx_size", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
     .{ .name = "kv_quant", .kind = .choice, .choices = &.{ "off", "4", "6", "8" }, .normalize = kvQuantChoice },
     .{ .name = "mtp", .kind = .bool },
-    .{ .name = "mtp_acceptance", .kind = .choice, .choices = &.{ "exact", "typical", "tokenv3" } },
-    .{ .name = "mtp_greedy_tail", .kind = .bool },
+    .{ .name = "memory_budget_gb", .kind = .number, .min = 0.1, .max = 512, .max_decimals = 1 },
     .{ .name = "ssd_budget_gb", .kind = .int, .min = 1, .max = 512 },
     .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100 },
     .{ .name = "preserve_thinking", .kind = .bool },
-    .{ .name = "think_penalty", .kind = .number, .min = 0, .max = think_penalty_max },
     .{ .name = "vision", .kind = .bool },
+    .{ .name = "ds41_cooler", .kind = .bool },
+    .{ .name = "qwen_cooler", .kind = .bool },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
     .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "2", "4" }, .normalize = yarnChoice },
+    .{ .name = "expert_cache_bias", .kind = .number, .min = 0, .max = expert_cache_bias_max },
+    .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
+    .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
+    .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
+    .{ .name = "max_kv_tokens", .kind = .int, .min = 0, .max = std.math.maxInt(u32) },
+    .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
+    .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
+    .{ .name = "loop", .kind = .bool },
+    .{ .name = "loop_depth", .kind = .int, .min = 1, .max = loop_spec.max_depth },
+    .{ .name = "loop_cd_omega", .kind = .number, .min = 0, .max = loop_spec.max_cd_omega },
+    .{ .name = "loop_cd_ref", .kind = .choice, .choices = &loop_cd_ref_choices },
 };
 
 /// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
 pub const server_keys = [_]KeySpec{
     .{ .name = "models_dir", .kind = .choice },
     .{ .name = "prefix_cache_disk_gb", .kind = .int, .min = 0, .max = 1 << 20 },
+    .{ .name = "prefix_cache_mem_gb", .kind = .number, .min = 0, .max = 512, .max_decimals = 1 },
     .{ .name = "update_check", .kind = .bool },
     .{ .name = "pack_update_check", .kind = .bool },
     .{ .name = "skip_mem_preflight", .kind = .bool },
     .{ .name = "port", .kind = .int, .min = 1, .max = 65535 },
+    .{ .name = "max_request_mb", .kind = .int, .min = 1, .max = max_request_mb_limit },
+    .{ .name = "wired_margin_gib", .kind = .int, .min = wired_margin_gib_min, .max = wired_margin_gib_max },
+    .{ .name = "continue_after_thought", .kind = .bool },
+    .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
+    .{ .name = "hf_cache", .kind = .bool },
 };
 
 pub const server_section = "server";
@@ -457,21 +681,35 @@ pub const Fit = struct {
     head_streams: bool = true,
     /// The pack's experts are STQ, the only stream with an expert prefetcher.
     stq_experts: bool = true,
-    /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`). It keeps no KV cache
-    /// and runs no MTP tail either: its drafts accept by the exact rule only.
+    /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`). It keeps no KV cache either.
     prefetch: bool = false,
+    /// The arch's router favours the experts its cache holds (`ExpertStreamTraits.cache_bias`).
+    cache_bias: bool = false,
     /// The `kv_quant` spellings the cache stores, when it stores fewer than all of them; empty = every width.
     kv_choices: []const []const u8 = &.{},
     /// The model's context window; 0 = unknown.
     context_cap: u32 = 0,
+    /// The widest prefill chunk the arch's width reaches (`settings_resolve.chunkCeiling`); 0 = unknown.
+    prefill_chunk_ceiling: u32 = 0,
+    /// The `--ctx-size` in force, which outranks the file's `ctx_size`; 0 = not given.
+    ctx_flag: u32 = 0,
     template_preserves_thinking: bool = true,
-    template_thinks: bool = true,
     /// The arch's RoPE reads YaRN (`arch/config.zig` `Facts.reads_yarn`).
     reads_yarn: bool = true,
     /// What the config.json declares by itself: the window a YaRN factor extends from, and the window with no `yarn_factor`.
     /// 0 = unknown, which judges nothing.
     window_native: u32 = 0,
     window_default: u32 = 0,
+    /// The model setting that turns this arch's Sushi Cooler off; null for an arch without the engine.
+    cooler_setting: ?[]const u8 = null,
+    /// The model serves one request at a time: `max_concurrent` is fixed at 1.
+    exclusive_decode: bool = false,
+    /// The rows one batched tick of this model carries, its own bound or the shared batch width.
+    max_concurrent_cap: u32 = sched_policy.MAX_BATCH_GROUP,
+    /// The model's architecture supports looped-decoder execution (`arch_flags.supportsLoop`).
+    supports_loop: bool = false,
+    /// The model has a baked `<model-dir>/loop/` adapter (or an active loop adapter loaded).
+    loop_available: bool = false,
 };
 
 /// The context window the model has once `yarn_factor` (null = unset) is applied; 0 = unknown.
@@ -504,7 +742,14 @@ fn ctxAboveWindow(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit, 
 }
 
 /// The same refusal for a value a load meets, from the file or from `--ctx-size`: the window the loaded config has, no edits.
-pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: settings_resolve.Source) ?[]const u8 {
+pub fn ctxAboveKvTokensLine(buf: []u8, ctx: u32, cap: u64, source: setting_source.Source) ?[]const u8 {
+    if (ctx == 0 or cap == 0 or ctx <= cap) return null;
+    const key = if (source == .flag) "--ctx-size" else "ctx_size";
+    const prefix = if (source == .flag) "" else "[model-settings] ";
+    return std.fmt.bufPrint(buf, "{s}{s} {d} is above this model's max_kv_tokens {d}, the tokens its requests may hold together; lower {s} or raise max_kv_tokens", .{ prefix, key, ctx, cap, key }) catch null;
+}
+
+pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: setting_source.Source) ?[]const u8 {
     if (ctx == 0 or window == 0 or ctx <= window) return null;
     const key = if (source == .flag) "--ctx-size" else "ctx_size";
     const prefix = if (source == .flag) "" else "[model-settings] ";
@@ -518,12 +763,16 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
 pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     const eql = std.mem.eql;
     const special = fit.prefetch;
-    if (eql(u8, key, "ssd_budget_gb")) return if (fit.streams_experts) null else "This model does not stream its experts from SSD.";
+    if (eql(u8, key, "memory_budget_gb") or eql(u8, key, "ssd_budget_gb")) return if (fit.streams_experts) null else "This model does not stream its experts from SSD.";
     if (eql(u8, key, "ssd_prefetch")) {
         if (!special) return "This model has no expert prefetcher.";
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
     }
     if (eql(u8, key, "vision")) return if (fit.has_vision) null else "This checkpoint has no vision tower.";
+    if (eql(u8, key, "ds41_cooler") or eql(u8, key, "qwen_cooler")) {
+        const own = fit.cooler_setting orelse return "This model has no Sushi Cooler engine to turn off.";
+        return if (eql(u8, own, key)) null else "This setting turns Sushi Cooler off for another architecture.";
+    }
     if (eql(u8, key, "kv_quant")) return if (special) "This model keeps no KV cache to quantize." else null;
     if (eql(u8, key, "mtp")) {
         if (!fit.serves_mtp) return "This model serves without a speculative head.";
@@ -531,13 +780,19 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
         if (fit.streaming_required and !fit.head_streams) return "This pack streams its experts, and its MTP head cannot run while they stream.";
         return null;
     }
-    if (eql(u8, key, "mtp_acceptance") or eql(u8, key, "mtp_greedy_tail")) {
-        if (special) return "Drafts are accepted by the exact rule only, with no MTP tail.";
-        return unavailable("mtp", fit);
-    }
     if (eql(u8, key, "preserve_thinking")) return if (fit.template_preserves_thinking) null else "This model's chat template has no preserve-thinking switch.";
     if (eql(u8, key, "yarn_factor")) return if (fit.reads_yarn) null else "This model's RoPE has no YaRN context extension.";
-    if (eql(u8, key, "think_penalty")) return if (fit.template_thinks) null else "This model's chat template has no thinking span to penalise.";
+    if (eql(u8, key, "expert_cache_bias")) {
+        // The pick runs in the arch's router, on the rate-grouped (STQ) layers whose cache map the GPU holds.
+        if (!fit.cache_bias) return "This model's router cannot favour the experts already in memory.";
+        if (!fit.streams_experts) return "This model does not stream its experts from SSD.";
+        if (!fit.stq_experts) return "This pack has no STQ experts, so its router has no cached experts to favour.";
+    }
+    if (eql(u8, key, "loop") or eql(u8, key, "loop_depth") or eql(u8, key, "loop_cd_omega") or eql(u8, key, "loop_cd_ref")) {
+        if (!fit.supports_loop) return "This model does not support looped reasoning.";
+        if (!fit.loop_available) return "This model has no baked loop adapter (<model-dir>/loop/).";
+        return null;
+    }
     return null;
 }
 
@@ -562,34 +817,39 @@ pub const Limit = struct {
     disabled: bool = false,
     /// The largest value the model takes; 0 = no bound.
     max: u32 = 0,
-    /// Takes effect only while `mtp` is not false (unset counts as on).
-    requires_mtp: bool = false,
     /// Takes effect only while none of these keys is set.
     unset: []const []const u8 = &.{},
     why: []const u8 = "",
 
     pub fn isEmpty(self: Limit) bool {
-        return !self.disabled and self.max == 0 and !self.requires_mtp and self.unset.len == 0;
+        return !self.disabled and self.max == 0 and self.unset.len == 0;
     }
 };
 
-const unset_budget = [_][]const u8{"ssd_budget_gb"};
+const unset_budget = [_][]const u8{ "memory_budget_gb", "ssd_budget_gb" };
+const unset_memory_budget = [_][]const u8{"memory_budget_gb"};
 
 /// What the settings page may offer for `key` on this model, besides the choices `choiceAllowed` keeps.
 pub fn limit(key: []const u8, fit: Fit) Limit {
     const eql = std.mem.eql;
     if (unavailable(key, fit)) |why| return .{ .disabled = true, .why = why };
     var l: Limit = .{};
-    const tail = eql(u8, key, "mtp_acceptance") or eql(u8, key, "mtp_greedy_tail");
-    if ((tail or eql(u8, key, "mtp")) and budgetDropsHead(fit)) {
+    if (eql(u8, key, "mtp") and budgetDropsHead(fit)) {
         l.unset = &unset_budget;
-        l.why = "An SSD budget makes this model stream its experts, and its MTP head cannot run while they stream.";
+        l.why = "A memory/SSD streaming budget makes this model stream its experts, and its MTP head cannot run while they stream.";
     }
-    if (tail) {
-        l.requires_mtp = true;
-        if (l.why.len == 0) l.why = "Used only while MTP is on.";
+    if (eql(u8, key, "ssd_budget_gb")) {
+        l.unset = &unset_memory_budget;
+        l.why = "Cannot set both ssd_budget_gb and memory_budget_gb; ssd_budget_gb is deprecated, use memory_budget_gb (--memory-budget-gb) instead.";
     }
     if (eql(u8, key, "ctx_size") or eql(u8, key, "max_tokens")) l.max = fit.context_cap;
+    if (eql(u8, key, "prefill_chunk_min")) l.max = fit.prefill_chunk_ceiling;
+    if (eql(u8, key, "max_concurrent")) {
+        if (fit.exclusive_decode) {
+            l.max = 1;
+            l.why = "This model serves one request at a time.";
+        } else l.max = fit.max_concurrent_cap;
+    }
     return l;
 }
 
@@ -607,11 +867,111 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         const lim = limit(e.key, fit);
         if (lim.disabled) return .{ .key = e.key, .why = lim.why };
         if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = "This model's cache cannot store that width." };
-        if (lim.max > 0 and v == .integer and v.integer > lim.max and !std.mem.eql(u8, e.key, "ctx_size")) return .{ .key = e.key, .why = maxWhy(buf, lim.max) };
-        if (lim.requires_mtp) if (stateOf(existing, edits, "mtp")) |m| if (m == .bool and !m.bool) return .{ .key = e.key, .why = "Used only while MTP is on." };
+        if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
+            return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
+        if (lim.max > 0 and v == .integer and v.integer > lim.max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, lim.max) };
         for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
     }
+    if (bothBudgetsSet(existing, edits)) |r| return r;
+    if (chunkMinAboveMax(existing, edits, buf)) |r| return r;
+    if (chunkMinAboveCeiling(fit, existing, edits, buf)) |r| return r;
+    // The `--ctx-size` in force first: a file `ctx_size` it outranks is not what the next load reads.
+    if (flagAboveKvTokens(fit, existing, edits, buf)) |r| return r;
+    if (flagAboveWindow(fit, existing, edits, buf)) |r| return r;
+    if (ctxAboveKvTokens(existing, edits, buf)) |r| return r;
     return ctxAboveWindow(fit, existing, edits, buf);
+}
+
+/// A save that leaves both `memory_budget_gb` and `ssd_budget_gb` set on the same model.
+fn bothBudgetsSet(existing: ?std.json.ObjectMap, edits: []const Edit) ?Refusal {
+    var touched: ?[]const u8 = null;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, "ssd_budget_gb")) touched = "ssd_budget_gb";
+        if (std.mem.eql(u8, e.key, "memory_budget_gb") and touched == null) touched = "memory_budget_gb";
+    }
+    const key = touched orelse return null;
+    if (stateOf(existing, edits, "memory_budget_gb") != null and stateOf(existing, edits, "ssd_budget_gb") != null) {
+        return .{
+            .key = key,
+            .why = "Cannot set both memory_budget_gb and ssd_budget_gb; clear ssd_budget_gb and use memory_budget_gb (--memory-budget-gb).",
+        };
+    }
+    return null;
+}
+
+/// A save that leaves `ctx_size` above `max_kv_tokens`, named by the key it edits (`ctx_size` when it edits both).
+fn ctxAboveKvTokens(existing: ?std.json.ObjectMap, edits: []const Edit, buf: []u8) ?Refusal {
+    var key: ?[]const u8 = null;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, "ctx_size")) key = "ctx_size";
+        if (std.mem.eql(u8, e.key, "max_kv_tokens") and key == null) key = "max_kv_tokens";
+    }
+    const k = key orelse return null;
+    const ctx = stateOf(existing, edits, "ctx_size") orelse return null;
+    const cap = stateOf(existing, edits, "max_kv_tokens") orelse return null;
+    if (ctx != .integer or cap != .integer or ctx.integer < 1 or cap.integer < 1 or ctx.integer <= cap.integer) return null;
+    const why = std.fmt.bufPrint(buf, "ctx_size {d} is above max_kv_tokens {d}, the tokens this model's requests may hold together; lower ctx_size or raise max_kv_tokens", .{ ctx.integer, cap.integer }) catch "ctx_size is above max_kv_tokens";
+    return .{ .key = k, .why = why };
+}
+
+/// A `yarn_factor` the save leaves below the `--ctx-size` in force: the next load refuses that pair, and a flag cannot be edited.
+fn flagAboveWindow(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit, buf: []u8) ?Refusal {
+    if (fit.ctx_flag == 0) return null;
+    for (edits) |e| if (std.mem.eql(u8, e.key, "yarn_factor")) {
+        const yarn = yarnOf(stateOf(existing, edits, "yarn_factor"));
+        const window = windowUnder(fit, yarn);
+        const shown: ?u8 = if (yarn) |n| @intCast(n) else null; // yarnChoice keeps 2 and 4
+        const line = ctxAboveWindowLine(buf, fit.ctx_flag, window, shown, .flag) orelse return null;
+        return .{ .key = "yarn_factor", .why = line };
+    };
+    return null;
+}
+
+/// A `max_kv_tokens` the save sets below the `--ctx-size` in force: the next load refuses that pair, and a flag cannot be edited.
+fn flagAboveKvTokens(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit, buf: []u8) ?Refusal {
+    if (fit.ctx_flag == 0) return null;
+    for (edits) |e| if (std.mem.eql(u8, e.key, "max_kv_tokens")) {
+        const cap = stateOf(existing, edits, "max_kv_tokens") orelse return null;
+        if (cap != .integer or cap.integer < 1 or fit.ctx_flag <= cap.integer) return null;
+        const line = ctxAboveKvTokensLine(buf, fit.ctx_flag, @intCast(cap.integer), .flag) orelse "--ctx-size is above this model's max_kv_tokens; lower --ctx-size or raise max_kv_tokens";
+        return .{ .key = "max_kv_tokens", .why = line };
+    };
+    return null;
+}
+
+fn isChunkBound(key: []const u8) bool {
+    return std.mem.eql(u8, key, "prefill_chunk_max") or std.mem.eql(u8, key, "prefill_chunk_min");
+}
+
+/// A `prefill_chunk_min` the save leaves above its `prefill_chunk_max`; null when they hold or the save touches neither.
+fn chunkMinAboveMax(existing: ?std.json.ObjectMap, edits: []const Edit, buf: []u8) ?Refusal {
+    var touches = false;
+    for (edits) |e| touches = touches or std.mem.eql(u8, e.key, "prefill_chunk_max") or std.mem.eql(u8, e.key, "prefill_chunk_min");
+    if (!touches) return null;
+    const max = chunkRowsOf(stateOf(existing, edits, "prefill_chunk_max") orelse return null) orelse return null;
+    const min = chunkRowsOf(stateOf(existing, edits, "prefill_chunk_min") orelse return null) orelse return null;
+    if (min <= max) return null;
+    const why = std.fmt.bufPrint(buf, "prefill_chunk_min {d} is above prefill_chunk_max {d}; lower the min or raise the max", .{ min, max }) catch "prefill_chunk_min is above prefill_chunk_max";
+    return .{ .key = "prefill_chunk_min", .why = why };
+}
+
+/// A save touching a chunk bound that leaves `prefill_chunk_min` above the width the arch reaches, which the next load
+/// refuses (`settings_resolve.chunkBounds`); null when the ceiling is unknown or the min fits.
+fn chunkMinAboveCeiling(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit, buf: []u8) ?Refusal {
+    if (fit.prefill_chunk_ceiling == 0) return null;
+    var touches = false;
+    for (edits) |e| touches = touches or isChunkBound(e.key);
+    if (!touches) return null;
+    const min = chunkRowsOf(stateOf(existing, edits, "prefill_chunk_min") orelse return null) orelse return null;
+    if (min <= fit.prefill_chunk_ceiling) return null;
+    const why = std.fmt.bufPrint(buf, "prefill_chunk_min {d} is above the {d} rows this model's prefill width can reach; lower prefill_chunk_min", .{ min, fit.prefill_chunk_ceiling }) catch "prefill_chunk_min is above the rows this model's prefill width can reach";
+    return .{ .key = "prefill_chunk_min", .why = why };
+}
+
+/// A chunk bound's rows, from the integer or choice spelling the file may hold; null for anything else.
+fn chunkRowsOf(v: std.json.Value) ?u32 {
+    const text = chunkChoice(v) orelse return null;
+    return std.fmt.parseInt(u32, text, 10) catch null;
 }
 
 /// A key's value once `edits` land on `existing`; null = unset.
@@ -636,12 +996,18 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             else => return error.InvalidSetting,
         },
         .number => {
+            if (spec.max_decimals == 1) {
+                const min_tenths: u32 = @intFromFloat(@round(spec.min * 10.0));
+                const max_tenths: u32 = @intFromFloat(@round(spec.max * 10.0));
+                if (parseTenthsJson(v, min_tenths, max_tenths) == null) return error.InvalidSetting;
+                return;
+            }
             const x: f64 = switch (v) {
                 .integer => |i| @floatFromInt(i),
                 .float => |f| f,
                 else => return error.InvalidSetting,
             };
-            if (!(x >= spec.min and x <= spec.max)) return error.InvalidSetting;
+            if (!std.math.isFinite(x) or x < spec.min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
             const text: []const u8 = if (spec.normalize) |norm| (norm(v) orelse return error.InvalidSetting) else switch (v) {
@@ -687,11 +1053,14 @@ pub fn writeEdits(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, s
 
 /// `writeEdits` over several sections in one rewrite; the caller holds `lockWrites`.
 pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, sections: []const SectionEdits) !void {
+    if (link_path.len == 0) return error.HomeNotSet;
+    if (!std.fs.path.isAbsolute(link_path)) return error.InvalidSettingsPath;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A rename onto a symlink replaces the link, so the write goes to the file it points at.
     const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, link_path, arena) catch link_path;
+    if (!std.fs.path.isAbsolute(path)) return error.InvalidSettingsPath;
 
     const existing = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -724,7 +1093,7 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
     }
     const out = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 
-    if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+    if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(io, dir);
     const tmp = try std.fmt.allocPrint(arena, "{s}.tmp{d}", .{ path, std.c.getpid() });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = out });
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
@@ -734,6 +1103,8 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
 pub const Server = struct {
     models_dir: ?[]const u8 = null,
     prefix_cache_disk_gb: ?u32 = null,
+    /// Server-wide RAM prefix-cache budget in tenths of GiB (`0` = off, null = default off).
+    prefix_cache_mem_tenths: ?u32 = null,
     /// The automatic sushi release check; null = the file says nothing.
     update_check: ?bool = null,
     /// The automatic pack revision check.
@@ -742,16 +1113,35 @@ pub const Server = struct {
     skip_mem_preflight: ?bool = null,
     /// The port a server binds and the clients target without `--port`.
     port: ?u16 = null,
+    max_request_mb: ?u32 = null,
+    /// GiB kept unplanned under the wired GPU limit (`--wired-margin-gib` outranks it).
+    wired_margin_gib: ?u32 = null,
+    /// Continue once a reply whose turn ends inside its thought; null = the file says nothing (on).
+    continue_after_thought: ?bool = null,
+    /// Requests of one model that run at once, for every model without a `max_concurrent` of its own.
+    max_concurrent: ?u32 = null,
+    /// Also discover models already downloaded into the Hugging Face Hub cache (read-only); null = off.
+    hf_cache: ?bool = null,
 };
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
-pub fn autoCheck(no_update_check: bool, file: ?bool) settings_resolve.Setting(bool) {
-    return settings_resolve.resolve(bool, if (no_update_check) false else null, file, true);
+pub fn autoCheck(no_update_check: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (no_update_check) false else null, file, true);
 }
 
 /// The load-time memory check runs unless `--skip-mem-preflight` or the file turns it off.
-pub fn skipMemPreflight(flag: bool, file: ?bool) settings_resolve.Setting(bool) {
-    return settings_resolve.resolve(bool, if (flag) true else null, file, false);
+pub fn skipMemPreflight(flag: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (flag) true else null, file, false);
+}
+
+/// The Hugging Face Hub cache is only scanned when `--hf-cache` or `server.hf_cache` opts in; off by default.
+pub fn hfCache(flag: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (flag) true else null, file, false);
+}
+
+/// A reply whose turn ends inside its thought is continued unless `--no-continue-after-thought` or the file turns it off.
+pub fn continueAfterThought(no_flag: bool, file: ?bool) setting_source.Setting(bool) {
+    return setting_source.resolve(bool, if (no_flag) false else null, file, true);
 }
 
 /// The file's `"server"` section. `models_dir` borrows from `self`.
@@ -769,8 +1159,12 @@ pub fn server(self: *const Settings) Server {
     if (sec.get("models_dir")) |v| if (v == .string and std.fs.path.isAbsolute(v.string)) {
         out.models_dir = v.string;
     };
-    if (sec.get("prefix_cache_disk_gb")) |v| if (v == .integer and v.integer >= 0 and v.integer <= server_keys[1].max) {
+    const disk_max = comptime findKey(&server_keys, "prefix_cache_disk_gb").?.max;
+    if (sec.get("prefix_cache_disk_gb")) |v| if (v == .integer and v.integer >= 0 and @as(f64, @floatFromInt(v.integer)) <= disk_max) {
         out.prefix_cache_disk_gb = @intCast(v.integer);
+    };
+    if (sec.get("prefix_cache_mem_gb")) |v| if (parsePrefixCacheMemJsonTenths(v)) |tenths| {
+        out.prefix_cache_mem_tenths = tenths;
     };
     if (sec.get("update_check")) |v| if (v == .bool) {
         out.update_check = v.bool;
@@ -782,6 +1176,21 @@ pub fn server(self: *const Settings) Server {
         out.skip_mem_preflight = v.bool;
     };
     if (sec.get("port")) |v| out.port = default_port.fromValue(v);
+    if (sec.get("max_request_mb")) |v| if (v == .integer and v.integer >= 1 and v.integer <= max_request_mb_limit) {
+        out.max_request_mb = @intCast(v.integer);
+    };
+    if (sec.get("wired_margin_gib")) |v| if (v == .integer and v.integer >= wired_margin_gib_min and v.integer <= wired_margin_gib_max) {
+        out.wired_margin_gib = @intCast(v.integer);
+    };
+    if (sec.get("continue_after_thought")) |v| if (v == .bool) {
+        out.continue_after_thought = v.bool;
+    };
+    if (sec.get("max_concurrent")) |v| if (v == .integer and v.integer >= 1 and v.integer <= sched_policy.MAX_BATCH_GROUP) {
+        out.max_concurrent = @intCast(v.integer);
+    };
+    if (sec.get("hf_cache")) |v| if (v == .bool) {
+        out.hf_cache = v.bool;
+    };
     return out;
 }
 
@@ -867,19 +1276,26 @@ pub const LaunchLocks = struct {
     models: [model_keys.len]Lock = @splat(.{}),
     models_dir: Lock = .{},
     prefix_cache_disk_gb: Lock = .{},
+    prefix_cache_mem_gb: Lock = .{},
     update_check: Lock = .{},
     pack_update_check: Lock = .{},
     skip_mem_preflight: Lock = .{},
     port: Lock = .{},
+    wired_margin_gib: Lock = .{},
+    continue_after_thought: Lock = .{},
+    max_concurrent: Lock = .{},
+    hf_cache: Lock = .{},
 
     pub fn model(self: *const LaunchLocks, name: []const u8) ?*const Lock {
         for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
         return null;
     }
 
-    pub fn modelMut(self: *LaunchLocks, name: []const u8) *Lock {
-        for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
-        unreachable;
+    pub fn modelMut(self: *LaunchLocks, comptime name: []const u8) *Lock {
+        const i = comptime for (model_keys, 0..) |k, i| {
+            if (std.mem.eql(u8, k.name, name)) break i;
+        } else @compileError("no model setting named " ++ name);
+        return &self.models[i];
     }
 };
 
@@ -893,15 +1309,11 @@ test "model_settings: the editor accepts exactly the values the loader applies" 
         .{ .key = "ssd_budget_gb", .body = "0" },
         .{ .key = "ssd_prefetch", .body = "101" },
         .{ .key = "ctx_size", .body = "0" },
-        .{ .key = "think_penalty", .body = "21" },
-        .{ .key = "think_penalty", .body = "2.5" },
         .{ .key = "kv_quant", .body = "\"16\"" },
         .{ .key = "kv_quant", .body = "\"0\"" },
         .{ .key = "kv_quant", .body = "16" },
         .{ .key = "kv_quant", .body = "0" },
         .{ .key = "kv_quant", .body = "\"5\"" },
-        .{ .key = "mtp_acceptance", .body = "\"fast\"" },
-        .{ .key = "mtp_acceptance", .body = "\"typical\"" },
         .{ .key = "mtp", .body = "1" },
     };
     for (cases) |c| {
@@ -918,12 +1330,12 @@ test "model_settings: the editor accepts exactly the values the loader applies" 
 test "model_settings: applies: a key shows only for a model the loader would honour it on" {
     const t = std.testing;
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .streams_experts = true, .has_vision = true };
-    for ([_][]const u8{ "kv_quant", "mtp_acceptance", "mtp_greedy_tail" }) |k| try t.expect(!applies(k, dsv));
-    for ([_][]const u8{ "ssd_budget_gb", "ssd_prefetch", "vision", "mtp", "ctx_size", "preserve_thinking", "think_penalty" }) |k| try t.expect(applies(k, dsv));
+    try t.expect(!applies("kv_quant", dsv));
+    for ([_][]const u8{ "ssd_budget_gb", "ssd_prefetch", "vision", "mtp", "ctx_size", "preserve_thinking" }) |k| try t.expect(applies(k, dsv));
 
     const resident: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
     for ([_][]const u8{ "ssd_budget_gb", "ssd_prefetch", "vision" }) |k| try t.expect(!applies(k, resident));
-    for ([_][]const u8{ "kv_quant", "mtp", "mtp_acceptance", "mtp_greedy_tail", "ctx_size" }) |k| try t.expect(applies(k, resident));
+    for ([_][]const u8{ "kv_quant", "mtp", "ctx_size" }) |k| try t.expect(applies(k, resident));
 
     const qwen_streamed: Fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = true };
     try t.expect(applies("ssd_budget_gb", qwen_streamed));
@@ -951,16 +1363,6 @@ test "model_settings: a launch lock keeps a long path whole" {
     try std.testing.expectEqualStrings(&long, l.text());
 }
 
-test "model_settings: the acceptance lock text is the flag as typed, never a placeholder" {
-    var b: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("--mtp-typical 0.3", acceptanceFlagText(&b, "0.3", null).?);
-    try std.testing.expectEqualStrings("--mtp-tokenv3 0.5", acceptanceFlagText(&b, null, "0.5").?);
-    try std.testing.expect(acceptanceFlagText(&b, null, null) == null);
-    var l: Lock = .{};
-    l.pin("{s}", .{acceptanceFlagText(&b, null, "0.5").?});
-    try std.testing.expectEqualStrings("--mtp-tokenv3 0.5", l.text());
-}
-
 test "model_settings: sizeText reads back in the flag's own syntax, sub-GB sizes included" {
     var b: [32]u8 = undefined;
     try std.testing.expectEqualStrings("40GB", sizeText(&b, 40 << 30));
@@ -986,28 +1388,6 @@ test "model_settings: parse + lookup with and without trailing slash" {
     try std.testing.expectEqual(@as(?bool, null), b.mtp);
     try std.testing.expectEqual(@as(u8, 6), s.lookup("/m/c").kv_quant.?.bits);
     try std.testing.expect(s.lookup("/m/d").isEmpty());
-}
-
-test "model_settings: mtp_acceptance names a mode at its default threshold" {
-    var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"mtp_acceptance": "typical"}, "/m/b": {"mtp_acceptance": "tokenv3"}, "/m/c": {"mtp_acceptance": "exact"}, "/m/d": {"mtp_acceptance": "fast"}}
-    );
-    defer s.deinit();
-    try std.testing.expectEqual(@as(f32, 0.2), s.lookup("/m/a").mtp_acceptance.?.typical.delta);
-    try std.testing.expectEqual(@as(f32, 0.95), s.lookup("/m/b").mtp_acceptance.?.tokenv3);
-    try std.testing.expect(s.lookup("/m/c").mtp_acceptance.? == .exact);
-    try std.testing.expect(s.lookup("/m/d").isEmpty());
-}
-
-test "model_settings: the greedy tail (mtp_greedy_tail) is a bool, anything else is unset" {
-    var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"mtp_greedy_tail": true}, "/m/b": {"mtp_greedy_tail": false}, "/m/c": {"mtp_greedy_tail": "on"}}
-    );
-    defer s.deinit();
-    try std.testing.expectEqual(@as(?bool, true), s.lookup("/m/a").mtp_greedy_tail);
-    try std.testing.expectEqual(@as(?bool, false), s.lookup("/m/b").mtp_greedy_tail);
-    try std.testing.expect(!s.lookup("/m/b").isEmpty());
-    try std.testing.expect(s.lookup("/m/c").isEmpty());
 }
 
 test "model_settings: bad values ignored, bad JSON = empty" {
@@ -1067,7 +1447,7 @@ test "an explicit --ctx-size outranks the per-model ctx_size; 0 is auto on both 
     const t = std.testing;
     const flag = contextPick(16384, 4096);
     try t.expectEqual(@as(u32, 16384), flag.value);
-    try t.expectEqualStrings("--ctx-size", settings_resolve.sourceLabel(flag.source, "--ctx-size"));
+    try t.expectEqualStrings("--ctx-size", setting_source.sourceLabel(flag.source, "--ctx-size"));
     const file = contextPick(0, 4096);
     try t.expectEqual(@as(u32, 4096), file.value);
     try t.expectEqual(Source.model_settings, file.source);
@@ -1076,32 +1456,39 @@ test "an explicit --ctx-size outranks the per-model ctx_size; 0 is auto on both 
     try t.expectEqual(Source.default, auto.source);
 }
 
-test "an explicit --mtp-typical / --mtp-tokenv3 outranks the per-model mtp_acceptance" {
-    const t = std.testing;
-    const Mode = mtp_acceptance.Mode;
-    const typical: Mode = .{ .typical = .{ .delta = 0.3 } };
-    const flag = settings_resolve.resolve(Mode, typical, .{ .tokenv3 = 0.95 }, .exact);
-    try t.expectEqual(@as(f32, 0.3), flag.value.typical.delta);
-    try t.expectEqualStrings("--mtp-typical", settings_resolve.sourceLabel(flag.source, acceptanceFlagName(flag.value)));
-    const file = settings_resolve.resolve(Mode, null, .{ .tokenv3 = 0.95 }, .exact);
-    try t.expectEqual(@as(f32, 0.95), file.value.tokenv3);
-    try t.expectEqual(Source.model_settings, file.source);
-    const engine = settings_resolve.resolve(Mode, null, null, .exact);
-    try t.expect(engine.value == .exact);
-    try t.expectEqual(Source.default, engine.source);
-}
-
-test "model_settings: think_penalty is a non-negative number, anything else is unset" {
+test "model_settings: expert_cache_bias is a number from 0 to 2, anything else is ignored by name, never clamped" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"think_penalty": 1.5}, "/m/b": {"think_penalty": 2}, "/m/c": {"think_penalty": -1}, "/m/d": {"think_penalty": "1"}, "/m/e": {"think_penalty": 0}}
+        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}}
     );
     defer s.deinit();
-    try std.testing.expectEqual(@as(?f32, 1.5), s.lookup("/m/a").think_penalty);
-    try std.testing.expectEqual(@as(?f32, 2), s.lookup("/m/b").think_penalty);
-    try std.testing.expect(s.lookup("/m/c").isEmpty());
-    try std.testing.expect(s.lookup("/m/d").isEmpty());
-    try std.testing.expectEqual(@as(?f32, 0), s.lookup("/m/e").think_penalty);
-    try std.testing.expect(!s.lookup("/m/e").isEmpty());
+    try std.testing.expectEqual(@as(?f32, 0.2), s.lookup("/m/a").expert_cache_bias);
+    try std.testing.expectEqual(@as(?f32, 2), s.lookup("/m/b").expert_cache_bias);
+    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/g" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
+    try std.testing.expectEqual(@as(?f32, 0), s.lookup("/m/f").expert_cache_bias);
+    try std.testing.expect(!s.lookup("/m/f").isEmpty());
+    // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected a number from 0 to 2",
+        rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
+    );
+}
+
+test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose STQ experts stream" {
+    const t = std.testing;
+    const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .cache_bias = true, .streams_experts = true, .has_vision = true };
+    try t.expect(applies("expert_cache_bias", .{ .arch = "hy_v4_flash", .cache_bias = true, .streams_experts = true, .has_vision = true }));
+    try t.expect(applies("expert_cache_bias", dsv));
+    var not_stq = dsv;
+    not_stq.stq_experts = false;
+    try t.expectEqualStrings("This pack has no STQ experts, so its router has no cached experts to favour.", unavailable("expert_cache_bias", not_stq).?);
+    var resident = dsv;
+    resident.streams_experts = false;
+    try t.expectEqualStrings("This model does not stream its experts from SSD.", unavailable("expert_cache_bias", resident).?);
+    const qwen: Fit = .{ .arch = "qwen4_exp", .cache_bias = true, .streams_experts = true, .has_vision = true };
+    try t.expect(applies("expert_cache_bias", qwen));
+    const glm: Fit = .{ .arch = "glm5_next", .streams_experts = true, .has_vision = false };
+    try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", glm).?);
 }
 
 test "model_settings: preserve_thinking is a bool, anything else is unset" {
@@ -1113,12 +1500,6 @@ test "model_settings: preserve_thinking is a bool, anything else is unset" {
     try std.testing.expect(!s.lookup("/m/a").isEmpty());
     try std.testing.expectEqual(@as(?bool, true), s.lookup("/m/b").preserve_thinking);
     try std.testing.expect(s.lookup("/m/c").isEmpty());
-}
-
-test "logit bias CPU: file setting is a populated override" {
-    var s = try parse(std.testing.allocator, "{\"/m/a\":{\"logit_bias_file\":\"bias.json\"}}");
-    defer s.deinit();
-    try std.testing.expect(!s.lookup("/m/a").isEmpty());
 }
 
 test "vision: a streamed load leaves the tower off unless --vision or the per-model vision asks; resident keeps it on" {
@@ -1163,20 +1544,19 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "kv_quant", .v = .{ .string = "8" } },
         .{ .k = "kv_quant", .v = .{ .integer = 0 } },
         .{ .k = "mtp", .v = .{ .bool = false } },
-        .{ .k = "mtp_acceptance", .v = .{ .string = "typical" } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 0 } },
-        .{ .k = "think_penalty", .v = .{ .integer = 2 } },
-        .{ .k = "think_penalty", .v = .{ .float = 0.5 } },
+        .{ .k = "expert_cache_bias", .v = .{ .float = 0.2 } },
+        .{ .k = "expert_cache_bias", .v = .{ .integer = 2 } },
     };
     for (ok) |c| try validate(findKey(&model_keys, c.k).?, c.v);
     const bad = [_]struct { k: []const u8, v: std.json.Value }{
         .{ .k = "ctx_size", .v = .{ .integer = 0 } },
         .{ .k = "kv_quant", .v = .{ .string = "5" } },
         .{ .k = "mtp", .v = .{ .string = "on" } },
-        .{ .k = "mtp_acceptance", .v = .{ .string = "fast" } },
         .{ .k = "ssd_budget_gb", .v = .{ .integer = 513 } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 101 } },
-        .{ .k = "think_penalty", .v = .{ .float = 20.5 } },
+        .{ .k = "expert_cache_bias", .v = .{ .float = 2.5 } },
+        .{ .k = "expert_cache_bias", .v = .{ .integer = 8 } },
         .{ .k = "vision", .v = .{ .integer = 1 } },
     };
     for (bad) |c| try t.expectError(error.InvalidSetting, validate(findKey(&model_keys, c.k).?, c.v));
@@ -1206,6 +1586,72 @@ test "model_settings: the update-check keys are booleans, read from the file, an
     try t.expect(autoCheck(false, true).value);
     try t.expect(!autoCheck(true, true).value);
     try t.expectEqual(Source.flag, autoCheck(true, true).source);
+}
+
+test "model_settings: server request limit reads a bounded MiB value" {
+    const t = std.testing;
+    for ([_]struct { value: []const u8, want: ?u32 }{
+        .{ .value = "1", .want = 1 },
+        .{ .value = "1024", .want = 1024 },
+        .{ .value = "0", .want = null },
+        .{ .value = "1025", .want = null },
+        .{ .value = "\"5\"", .want = null },
+    }) |c| {
+        const text = try std.fmt.allocPrint(t.allocator, "{{\"server\":{{\"max_request_mb\":{s}}}}}", .{c.value});
+        defer t.allocator.free(text);
+        var file = try parse(t.allocator, text);
+        defer file.deinit();
+        try t.expectEqual(c.want, server(&file).max_request_mb);
+    }
+}
+
+test "model_settings: server.wired_margin_gib reads an integer from the lowest to the highest margin the launch flag takes" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 0), default_wired_margin_gib);
+    const spec = findKey(&server_keys, "wired_margin_gib").?;
+    try t.expectEqual(@as(f64, wired_margin_gib_min), spec.min);
+    try t.expectEqual(@as(f64, wired_margin_gib_max), spec.max);
+    for ([_]struct { value: []const u8, want: ?u32 }{
+        .{ .value = "1", .want = 1 },
+        .{ .value = "32", .want = 32 },
+        .{ .value = "0", .want = 0 },
+        .{ .value = "-1", .want = null },
+        .{ .value = "33", .want = null },
+        .{ .value = "1.5", .want = null },
+        .{ .value = "\"4\"", .want = null },
+    }) |c| {
+        const text = try std.fmt.allocPrint(t.allocator, "{{\"server\":{{\"wired_margin_gib\":{s}}}}}", .{c.value});
+        defer t.allocator.free(text);
+        var file = try parse(t.allocator, text);
+        defer file.deinit();
+        try t.expectEqual(c.want, server(&file).wired_margin_gib);
+        try t.expectEqual(c.want != null, if (validate(spec, file.parsed.?.value.object.get("server").?.object.get("wired_margin_gib").?)) true else |_| false);
+    }
+}
+
+test "model_settings: server.max_concurrent reads a whole number from 1 to the batch width, the default of every model without its own" {
+    const t = std.testing;
+    for ([_]struct { value: []const u8, want: ?u32 }{
+        .{ .value = "1", .want = 1 },
+        .{ .value = "3", .want = 3 },
+        .{ .value = "0", .want = null },
+        .{ .value = "-1", .want = null },
+        .{ .value = "2.5", .want = null },
+        .{ .value = "\"4\"", .want = null },
+        .{ .value = std.fmt.comptimePrint("{d}", .{sched_policy.MAX_BATCH_GROUP}), .want = sched_policy.MAX_BATCH_GROUP },
+        .{ .value = std.fmt.comptimePrint("{d}", .{sched_policy.MAX_BATCH_GROUP + 1}), .want = null },
+    }) |c| {
+        const text = try std.fmt.allocPrint(t.allocator, "{{\"server\":{{\"max_concurrent\":{s}}}}}", .{c.value});
+        defer t.allocator.free(text);
+        var file = try parse(t.allocator, text);
+        defer file.deinit();
+        try t.expectEqual(c.want, server(&file).max_concurrent);
+        const spec = findKey(&server_keys, "max_concurrent").?;
+        try t.expectEqual(c.want != null, if (validate(spec, file.parsed.?.value.object.get("server").?.object.get("max_concurrent").?)) true else |_| false);
+    }
+    var model_only = try parse(t.allocator, "{\"/m/a\":{\"max_concurrent\":2}}");
+    defer model_only.deinit();
+    try t.expectEqual(@as(?u32, null), server(&model_only).max_concurrent);
 }
 
 test "model_settings: server.skip_mem_preflight is a boolean read from the file, off when absent or mistyped" {
@@ -1285,15 +1731,13 @@ test "model_settings: limits: each arch and pack variant is offered only what th
     try t.expect(choiceAllowed("kv_quant", "8", latent));
     try t.expect(!choiceAllowed("kv_quant", "4", latent));
     try t.expect(choiceAllowed("kv_quant", "4", .{ .arch = "a", .streams_experts = false, .has_vision = false }));
-    for ([_][]const u8{ "mtp", "mtp_acceptance", "mtp_greedy_tail" }) |k| {
-        try t.expect(!applies(k, latent));
-        try t.expect(limit(k, latent).disabled);
-        try t.expect(limit(k, latent).why.len > 0);
-    }
+    try t.expect(!applies("mtp", latent));
+    try t.expect(limit("mtp", latent).disabled);
+    try t.expect(limit("mtp", latent).why.len > 0);
     try t.expectEqual(@as(u32, 4096), limit("ctx_size", latent).max);
 
     const headless: Fit = .{ .arch = "a", .streams_experts = false, .has_vision = false, .mtp_head = false };
-    for ([_][]const u8{ "mtp", "mtp_acceptance", "mtp_greedy_tail" }) |k| try t.expect(!applies(k, headless));
+    try t.expect(!applies("mtp", headless));
 
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .streams_experts = true, .has_vision = true, .streaming_required = true, .stq_experts = false };
     try t.expect(!applies("ssd_prefetch", dsv));
@@ -1301,19 +1745,16 @@ test "model_settings: limits: each arch and pack variant is offered only what th
     try t.expect(applies("ssd_prefetch", .{ .arch = "prefetcher", .prefetch = true, .streams_experts = true, .has_vision = true }));
 
     const dropped: Fit = .{ .arch = "a", .streams_experts = true, .has_vision = false, .head_streams = false };
-    try t.expectEqualStrings("ssd_budget_gb", limit("mtp", dropped).unset[0]);
-    try t.expectEqual(@as(usize, 1), limit("mtp_acceptance", dropped).unset.len);
-    try t.expect(limit("mtp_acceptance", dropped).requires_mtp);
-    try t.expect(!limit("mtp", dropped).requires_mtp);
+    try t.expectEqualStrings("memory_budget_gb", limit("mtp", dropped).unset[0]);
+    try t.expectEqualStrings("ssd_budget_gb", limit("mtp", dropped).unset[1]);
     try t.expect(limit("mtp", .{ .arch = "a", .streams_experts = true, .has_vision = false }).isEmpty());
 
     var forced = dropped;
     forced.streaming_required = true;
-    for ([_][]const u8{ "mtp", "mtp_acceptance", "mtp_greedy_tail" }) |k| try t.expect(!applies(k, forced));
+    try t.expect(!applies("mtp", forced));
 
-    const plain: Fit = .{ .arch = "a", .streams_experts = false, .has_vision = false, .template_preserves_thinking = false, .template_thinks = false };
+    const plain: Fit = .{ .arch = "a", .streams_experts = false, .has_vision = false, .template_preserves_thinking = false };
     try t.expect(!applies("preserve_thinking", plain));
-    try t.expect(!applies("think_penalty", plain));
 }
 
 test "model_settings: refuseEdits: a value or pair the model cannot honour is refused, a removal or a kept file value never" {
@@ -1323,7 +1764,7 @@ test "model_settings: refuseEdits: a value or pair the model cannot honour is re
     try t.expectEqualStrings("kv_quant", refuseEdits(latent, null, &.{.{ .key = "kv_quant", .value = .{ .string = "4" } }}, &buf).?.key);
     try t.expect(refuseEdits(latent, null, &.{.{ .key = "kv_quant", .value = .{ .string = "6" } }}, &buf) == null);
     try t.expectEqualStrings("mtp", refuseEdits(latent, null, &.{.{ .key = "mtp", .value = .{ .bool = true } }}, &buf).?.key);
-    try t.expect(refuseEdits(latent, null, &.{ .{ .key = "mtp", .value = null }, .{ .key = "mtp_acceptance", .value = null } }, &buf) == null);
+    try t.expect(refuseEdits(latent, null, &.{.{ .key = "mtp", .value = null }}, &buf) == null);
     const over = refuseEdits(latent, null, &.{.{ .key = "ctx_size", .value = .{ .integer = 4097 } }}, &buf).?;
     try t.expect(std.mem.indexOf(u8, over.why, "4096") != null);
     try t.expect(refuseEdits(latent, null, &.{.{ .key = "ctx_size", .value = .{ .integer = 4096 } }}, &buf) == null);
@@ -1332,15 +1773,9 @@ test "model_settings: refuseEdits: a value or pair the model cannot honour is re
     var file = try parse(t.allocator, "{\"/m\":{\"mtp\":false,\"ssd_budget_gb\":40}}");
     defer file.deinit();
     const held = modelObject(&file, "/m");
-    const accept = Edit{ .key = "mtp_acceptance", .value = .{ .string = "typical" } };
-    try t.expectEqualStrings("mtp_acceptance", refuseEdits(dropped, held, &.{accept}, &buf).?.key);
-    try t.expectEqualStrings("mtp_acceptance", refuseEdits(dropped, null, &.{ accept, .{ .key = "mtp", .value = .{ .bool = false } } }, &buf).?.key);
     try t.expect(refuseEdits(dropped, held, &.{.{ .key = "ssd_budget_gb", .value = .{ .integer = 50 } }}, &buf) == null);
     try t.expectEqualStrings("mtp", refuseEdits(dropped, held, &.{.{ .key = "mtp", .value = .{ .bool = true } }}, &buf).?.key);
     try t.expect(refuseEdits(dropped, held, &.{ .{ .key = "mtp", .value = .{ .bool = true } }, .{ .key = "ssd_budget_gb", .value = null } }, &buf) == null);
-    const resident: Fit = .{ .arch = "a", .streams_experts = false, .has_vision = false };
-    try t.expect(refuseEdits(resident, held, &.{accept}, &buf) != null);
-    try t.expect(refuseEdits(resident, null, &.{accept}, &buf) == null);
 }
 
 test "model_settings: max_tokens is a positive integer the model's window bounds" {
@@ -1482,4 +1917,394 @@ test "warnRejected counts exactly the keys the loader ignores, in a model sectio
     try t.expectEqual(@as(usize, 1), warnRejected(server_section, s.parsed.?.value.object.get(server_section).?.object, &server_keys));
     try t.expect(s.lookup("/m/a").mtp == null);
     try t.expectEqual(@as(?bool, false), s.lookup("/m/a").vision);
+}
+
+test "a removed key in a model section gets one warning naming it, and the rest of the section still loads" {
+    const t = std.testing;
+    var buf: [512]u8 = undefined;
+    try t.expectEqualStrings(
+        "[model-settings] /m/a: mtp_greedy_tail is removed and ignored: MTP accepts drafts by the exact rule only; delete the key",
+        removedLine(&buf, "/m/a", "mtp_greedy_tail").?,
+    );
+    try t.expect(std.mem.indexOf(u8, removedLine(&buf, "/m/a", "mtp_acceptance").?, "mtp_acceptance is removed and ignored") != null);
+    try t.expect(std.mem.indexOf(u8, removedLine(&buf, "/m/a", "think_penalty").?, "think_penalty is removed and ignored") != null);
+    try t.expect(std.mem.indexOf(u8, removedLine(&buf, "/m/a", "logit_bias_file").?, "logit_bias_file is removed and ignored") != null);
+    try t.expect(findKey(&model_keys, "think_penalty") == null);
+    try t.expect(findKey(&model_keys, "logit_bias_file") == null);
+    try t.expect(removedLine(&buf, "/m/a", "ctx_size") == null);
+    var s = try parse(t.allocator, "{\"/m/a\":{\"mtp_acceptance\":\"exact\",\"mtp_greedy_tail\":true,\"ctx_size\":4096}}");
+    defer s.deinit();
+    try t.expectEqual(@as(usize, 2), warnRemoved("/m/a", modelObject(&s, "/m/a").?));
+    try t.expectEqual(@as(?u32, 4096), s.lookup("/m/a").ctx_size);
+}
+
+test "model_settings: ds41_cooler is a bool, anything else is unset, and the page offers it only where the arch has the engine" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"ds41_cooler": true}, "/m/b": {"ds41_cooler": false}, "/m/c": {"ds41_cooler": "off"}, "/m/d": {"qwen_cooler": false}}
+    );
+    defer s.deinit();
+    try t.expectEqual(@as(?bool, true), s.lookup("/m/a").ds41_cooler);
+    try t.expectEqual(@as(?bool, false), s.lookup("/m/b").ds41_cooler);
+    try t.expectEqual(@as(?bool, null), s.lookup("/m/c").ds41_cooler);
+    try t.expectEqual(@as(?bool, false), s.lookup("/m/d").qwen_cooler);
+    try t.expectEqual(@as(?bool, null), s.lookup("/m/d").ds41_cooler);
+    try t.expect(!(Override{ .ds41_cooler = false }).isEmpty());
+    try t.expect(!(Override{ .qwen_cooler = false }).isEmpty());
+    try t.expect(findKey(&model_keys, "ds41_cooler").?.kind == .bool);
+    try t.expect(findKey(&model_keys, "qwen_cooler").?.kind == .bool);
+    const ds: Fit = .{ .arch = "deepseek_v41", .streams_experts = true, .has_vision = true, .cooler_setting = "ds41_cooler" };
+    const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .cooler_setting = "qwen_cooler" };
+    const glm: Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false };
+    try t.expect(applies("ds41_cooler", ds) and !applies("qwen_cooler", ds));
+    try t.expect(applies("qwen_cooler", qwen) and !applies("ds41_cooler", qwen));
+    try t.expect(!applies("ds41_cooler", glm) and !applies("qwen_cooler", glm));
+    try t.expectEqualStrings("This setting turns Sushi Cooler off for another architecture.", unavailable("ds41_cooler", qwen).?);
+    try t.expectEqualStrings("This model has no Sushi Cooler engine to turn off.", unavailable("qwen_cooler", glm).?);
+    try t.expect(limit("ds41_cooler", ds).isEmpty());
+}
+
+test "model_settings: Sushi Cooler is on unless the flag, else the model's ds41_cooler, turns it off" {
+    const t = std.testing;
+    const dflt = CoolerChoice.resolve(false, null);
+    try t.expect(dflt.on);
+    try t.expectEqual(setting_source.Source.default, dflt.source);
+    try t.expect(CoolerChoice.resolve(false, true).on);
+    const off = CoolerChoice.resolve(false, false);
+    try t.expect(!off.on);
+    try t.expectEqual(setting_source.Source.model_settings, off.source);
+    const flagged = CoolerChoice.resolve(true, true);
+    try t.expect(!flagged.on);
+    try t.expectEqual(setting_source.Source.flag, flagged.source);
+    const opt = .{ .flag = "--ds41-mlx-engine", .setting = "ds41_cooler" };
+    try t.expectEqualStrings("--ds41-mlx-engine", flagged.sourceName(opt));
+    try t.expectEqualStrings("model-settings.json ds41_cooler", off.sourceName(opt));
+}
+
+test "model_settings: prefill_chunk_max and prefill_chunk_min are one of 512, 1024, 2048, 4096 and 8192 rows on every model, and a save never leaves the min above the max" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"prefill_chunk_max": 4096, "prefill_chunk_min": 1024}, "/m/b": {"prefill_chunk_max": 0, "prefill_chunk_min": "512"}, "/m/c": {"prefill_chunk_max": "2048"}}
+    );
+    defer s.deinit();
+    try t.expectEqual(@as(?u32, 4096), s.lookup("/m/a").prefill_chunk_max);
+    try t.expectEqual(@as(?u32, 1024), s.lookup("/m/a").prefill_chunk_min);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/b").prefill_chunk_max);
+    try t.expectEqual(@as(?u32, 512), s.lookup("/m/b").prefill_chunk_min);
+    try t.expectEqual(@as(?u32, 2048), s.lookup("/m/c").prefill_chunk_max);
+    try t.expect((Override{ .prefill_chunk_min = 512 }).isEmpty() == false);
+
+    const any: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
+    const spec = findKey(&model_keys, "prefill_chunk_max").?;
+    try t.expectEqual(@as(usize, 5), spec.choices.len);
+    var buf: [160]u8 = undefined;
+    for ([_][]const u8{ "prefill_chunk_max", "prefill_chunk_min" }) |key| {
+        try t.expect(applies(key, any));
+        try t.expect(limit(key, any).isEmpty());
+        const edit: Edit = .{ .key = key, .value = .{ .integer = 2048 } };
+        try t.expect(refuseEdits(any, null, &.{edit}, &buf) == null);
+        try t.expectEqualStrings("2048", canonicalValue(findKey(&model_keys, key).?, edit.value.?).string);
+        for ([_]i64{ 256, 3000, 4095, 8193, 16384 }) |rows| {
+            const off = refuseEdits(any, null, &.{.{ .key = key, .value = .{ .integer = rows } }}, &buf).?;
+            try t.expectEqualStrings(key, off.key);
+        }
+        for ([_]i64{ 512, 1024, 4096, 8192 }) |rows| try t.expect(refuseEdits(any, null, &.{.{ .key = key, .value = .{ .integer = rows } }}, &buf) == null);
+    }
+    const min_above = refuseEdits(any, null, &.{ .{ .key = "prefill_chunk_max", .value = .{ .integer = 1024 } }, .{ .key = "prefill_chunk_min", .value = .{ .integer = 2048 } } }, &buf).?;
+    try t.expectEqualStrings("prefill_chunk_min", min_above.key);
+    try t.expectEqualStrings("prefill_chunk_min 2048 is above prefill_chunk_max 1024; lower the min or raise the max", min_above.why);
+    // Judged against what the file keeps: lowering the max under a saved min is refused, equal values force the chunk.
+    var existing: std.json.ObjectMap = .empty;
+    defer existing.deinit(t.allocator);
+    try existing.put(t.allocator, "prefill_chunk_min", .{ .integer = 2048 });
+    try t.expect(refuseEdits(any, existing, &.{.{ .key = "prefill_chunk_max", .value = .{ .integer = 1024 } }}, &buf) != null);
+    try t.expect(refuseEdits(any, existing, &.{.{ .key = "prefill_chunk_max", .value = .{ .integer = 2048 } }}, &buf) == null);
+}
+
+test "model_settings: a max_kv_tokens save is judged against the --ctx-size in force, naming the flag" {
+    const t = std.testing;
+    const flagged: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .ctx_flag = 65536 };
+    var buf: [200]u8 = undefined;
+    const low = refuseEdits(flagged, null, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 4096 } }}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("max_kv_tokens", low.key);
+    try t.expectEqualStrings("--ctx-size 65536 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", low.why);
+    try t.expect(refuseEdits(flagged, null, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 65536 } }}, &buf) == null);
+    try t.expect(refuseEdits(flagged, null, &.{.{ .key = "max_kv_tokens", .value = null }}, &buf) == null);
+    // A save that does not set the budget is not judged by it.
+    var existing: std.json.ObjectMap = .empty;
+    defer existing.deinit(t.allocator);
+    try existing.put(t.allocator, "max_kv_tokens", .{ .integer = 4096 });
+    try t.expect(refuseEdits(flagged, existing, &.{.{ .key = "mtp", .value = .{ .bool = true } }}, &buf) == null);
+    const bare: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
+    try t.expect(refuseEdits(bare, null, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 4096 } }}, &buf) == null);
+}
+
+test "model_settings: a save is judged against the --ctx-size in force first, then the file's own ctx_size" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    var existing: std.json.ObjectMap = .empty;
+    defer existing.deinit(t.allocator);
+    try existing.put(t.allocator, "ctx_size", .{ .integer = 65536 });
+    const lower_cap = [_]Edit{.{ .key = "max_kv_tokens", .value = .{ .integer = 4096 } }};
+    // A flag above the new cap is named, never the file's ctx_size the flag outranks.
+    const over: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .ctx_flag = 32768 };
+    const named = refuseEdits(over, existing, &lower_cap, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("max_kv_tokens", named.key);
+    try t.expectEqualStrings("--ctx-size 32768 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", named.why);
+    // A flag under the cap leaves the file pair, which a later start without the flag would load.
+    const under: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .ctx_flag = 2048 };
+    const pair = refuseEdits(under, existing, &lower_cap, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("max_kv_tokens", pair.key);
+    try t.expectEqualStrings("ctx_size 65536 is above max_kv_tokens 4096, the tokens this model's requests may hold together; lower ctx_size or raise max_kv_tokens", pair.why);
+
+    // The window a yarn_factor save leaves is judged against the flag first as well.
+    const yarn: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true, .context_cap = 262144, .window_native = 262144, .window_default = 262144, .ctx_flag = 600000 };
+    const wide = std.json.Value{ .string = "2" };
+    var file: std.json.ObjectMap = .empty;
+    defer file.deinit(t.allocator);
+    try file.put(t.allocator, "ctx_size", .{ .integer = 1_000_000 });
+    try file.put(t.allocator, "yarn_factor", .{ .string = "4" });
+    const drop = refuseEdits(yarn, file, &.{.{ .key = "yarn_factor", .value = wide }}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("yarn_factor", drop.key);
+    try t.expectEqualStrings("--ctx-size 600000 is above the 524288-token window this model has with yarn_factor 2; lower --ctx-size or yarn_factor", drop.why);
+}
+
+test "model_settings: a save never leaves ctx_size above max_kv_tokens, whichever of the two it edits" {
+    const t = std.testing;
+    const any: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false };
+    var buf: [200]u8 = undefined;
+    const both = refuseEdits(any, null, &.{ .{ .key = "ctx_size", .value = .{ .integer = 8192 } }, .{ .key = "max_kv_tokens", .value = .{ .integer = 4096 } } }, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("ctx_size", both.key);
+    try t.expectEqualStrings("ctx_size 8192 is above max_kv_tokens 4096, the tokens this model's requests may hold together; lower ctx_size or raise max_kv_tokens", both.why);
+    var existing: std.json.ObjectMap = .empty;
+    defer existing.deinit(t.allocator);
+    try existing.put(t.allocator, "ctx_size", .{ .integer = 8192 });
+    const lowered = refuseEdits(any, existing, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 4096 } }}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("max_kv_tokens", lowered.key);
+    try t.expect(refuseEdits(any, existing, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 8192 } }}, &buf) == null);
+    try t.expect(refuseEdits(any, existing, &.{.{ .key = "max_kv_tokens", .value = .null }}, &buf) == null);
+}
+
+test "model_settings: hf_cache defaults off, honors file setting, and --hf-cache flag outranks both" {
+    const t = std.testing;
+    try t.expectEqual(false, hfCache(false, null).value);
+    try t.expectEqual(Source.default, hfCache(false, null).source);
+    try t.expectEqual(true, hfCache(false, true).value);
+    try t.expectEqual(Source.model_settings, hfCache(false, true).source);
+    try t.expectEqual(false, hfCache(false, false).value);
+    try t.expectEqual(Source.model_settings, hfCache(false, false).source);
+    try t.expectEqual(true, hfCache(true, false).value);
+    try t.expectEqual(Source.flag, hfCache(true, false).source);
+
+    var s = try parse(t.allocator, "{\"server\":{\"hf_cache\":true}}");
+    defer s.deinit();
+    try t.expectEqual(@as(?bool, true), server(&s).hf_cache);
+}
+
+test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutually exclusive with ssd_budget_gb" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"memory_budget_gb": 45.5}, "/m/b": {"memory_budget_gb": 46}, "/m/c": {"memory_budget_gb": 0.5}, "/m/d": {"memory_budget_gb": 512.0}, "/m/e": {"memory_budget_gb": 45.25}, "/m/f": {"memory_budget_gb": 0}, "/m/g": {"memory_budget_gb": 512.1}, "/m/h": {"memory_budget_gb": "45.5"}, "/m/both": {"memory_budget_gb": 46, "ssd_budget_gb": 41}}
+    );
+    defer s.deinit();
+    try t.expectEqual(@as(?u32, 455), s.lookup("/m/a").memory_budget_gb);
+    try t.expect(!s.lookup("/m/a").budget_conflict);
+    try t.expectEqual(@as(?u32, 460), s.lookup("/m/b").memory_budget_gb);
+    try t.expectEqual(@as(?u32, 5), s.lookup("/m/c").memory_budget_gb);
+    try t.expectEqual(@as(?u32, 5120), s.lookup("/m/d").memory_budget_gb);
+    for ([_][]const u8{ "/m/e", "/m/f", "/m/g", "/m/h" }) |m| try t.expectEqual(@as(?u32, null), s.lookup(m).memory_budget_gb);
+    const both = s.lookup("/m/both");
+    try t.expect(both.budget_conflict);
+    try t.expectEqual(@as(?u32, 460), both.memory_budget_gb);
+    try t.expectEqual(@as(?u32, 41), both.ssd_budget_gb);
+
+    // Mutually exclusive edits via refuseEdits, while atomic migration (set memory_budget_gb + clear ssd_budget_gb) succeeds.
+    const stream_fit: Fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false, .head_streams = false };
+    var buf: [200]u8 = undefined;
+    try t.expect(refuseEdits(stream_fit, null, &.{.{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } }}, &buf) == null);
+    const conflict_both = refuseEdits(stream_fit, null, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } },
+        .{ .key = "ssd_budget_gb", .value = .{ .integer = 40 } },
+    }, &buf) orelse return error.TestExpectedRefusal;
+    try t.expect(std.mem.indexOf(u8, conflict_both.why, "memory_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, conflict_both.why, "ssd_budget_gb") != null);
+
+    var held_ssd: std.json.ObjectMap = .empty;
+    defer held_ssd.deinit(t.allocator);
+    try held_ssd.put(t.allocator, "ssd_budget_gb", .{ .integer = 40 });
+    try t.expect(refuseEdits(stream_fit, held_ssd, &.{.{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } }}, &buf) != null);
+    try t.expect(refuseEdits(stream_fit, held_ssd, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } },
+        .{ .key = "ssd_budget_gb", .value = null },
+    }, &buf) == null);
+
+    // MTP refusal applies to memory_budget_gb just like ssd_budget_gb when head_streams == false.
+    var held_mem: std.json.ObjectMap = .empty;
+    defer held_mem.deinit(t.allocator);
+    try held_mem.put(t.allocator, "memory_budget_gb", .{ .float = 45.5 });
+    try t.expectEqualStrings("mtp", refuseEdits(stream_fit, held_mem, &.{.{ .key = "mtp", .value = .{ .bool = true } }}, &buf).?.key);
+    try t.expect(refuseEdits(stream_fit, held_mem, &.{
+        .{ .key = "mtp", .value = .{ .bool = true } },
+        .{ .key = "memory_budget_gb", .value = null },
+    }, &buf) == null);
+}
+
+test "model_settings: prefix_cache_disk_gb (int) and prefix_cache_mem_gb (tenths) validate and load on server and model scopes" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{
+        \\  "server": {"prefix_cache_disk_gb": 40, "prefix_cache_mem_gb": 4.5},
+        \\  "/m/a": {"prefix_cache_disk_gb": 0, "prefix_cache_mem_gb": 0},
+        \\  "/m/b": {"prefix_cache_disk_gb": 12, "prefix_cache_mem_gb": 16},
+        \\  "/m/c": {"prefix_cache_disk_gb": "auto", "prefix_cache_mem_gb": 0.05},
+        \\  "/m/d": {"prefix_cache_disk_gb": -1, "prefix_cache_mem_gb": 512.1},
+        \\  "/m/e": {"prefix_cache_disk_gb": 1.5, "prefix_cache_mem_gb": 512.0}
+        \\}
+    );
+    defer s.deinit();
+
+    const srv = server(&s);
+    try t.expectEqual(@as(?u32, 40), srv.prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 45), srv.prefix_cache_mem_tenths);
+
+    const a = s.lookup("/m/a");
+    try t.expectEqual(@as(?u32, 0), a.prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 0), a.prefix_cache_mem_tenths);
+    try t.expect(!a.isEmpty());
+
+    const b = s.lookup("/m/b");
+    try t.expectEqual(@as(?u32, 12), b.prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 160), b.prefix_cache_mem_tenths);
+
+    // Invalid spellings rejected cleanly: "auto" and float for disk, 2 decimals / >512 for mem.
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/c").prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/c").prefix_cache_mem_tenths);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/d").prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/d").prefix_cache_mem_tenths);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/e").prefix_cache_disk_gb);
+    try t.expectEqual(@as(?u32, 5120), s.lookup("/m/e").prefix_cache_mem_tenths);
+
+    // Editor validation matches loader rules: 0 allowed for prefix_cache_mem_gb, still rejected for memory_budget_gb.
+    const mem_model = findKey(&model_keys, "prefix_cache_mem_gb").?;
+    const mem_srv = findKey(&server_keys, "prefix_cache_mem_gb").?;
+    const disk_model = findKey(&model_keys, "prefix_cache_disk_gb").?;
+    const mb_spec = findKey(&model_keys, "memory_budget_gb").?;
+    try validate(mem_model, .{ .integer = 0 });
+    try validate(mem_model, .{ .float = 0.0 });
+    try validate(mem_model, .{ .float = 2.5 });
+    try validate(mem_srv, .{ .integer = 0 });
+    try validate(mem_srv, .{ .float = 512.0 });
+    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = -0.1 }));
+    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = 1.25 }));
+    try t.expectError(error.InvalidSetting, validate(mem_model, .{ .float = 512.1 }));
+    try t.expectError(error.InvalidSetting, validate(mb_spec, .{ .integer = 0 }));
+    try validate(disk_model, .{ .integer = 0 });
+    try validate(disk_model, .{ .integer = 100 });
+    try t.expectError(error.InvalidSetting, validate(disk_model, .{ .string = "auto" }));
+    try t.expectError(error.InvalidSetting, validate(disk_model, .{ .integer = -1 }));
+}
+
+test "model_settings: loop keys round-trip, validate bounds, reject invalid values, and clear cleanly" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    try writeEdits(t.allocator, io, path, "/m/looped", &.{
+        .{ .key = "loop", .value = .{ .bool = true } },
+        .{ .key = "loop_depth", .value = .{ .integer = 4 } },
+        .{ .key = "loop_cd_omega", .value = .{ .float = 0.25 } },
+        .{ .key = "loop_cd_ref", .value = .{ .string = "first" } },
+    });
+    {
+        var s = load(t.allocator, io, path);
+        defer s.deinit();
+        const o = s.lookup("/m/looped");
+        try t.expect(!o.isEmpty());
+        try t.expectEqual(@as(?bool, true), o.loop);
+        try t.expectEqual(@as(?u32, 4), o.loop_depth);
+        try t.expectEqual(@as(?f64, 0.25), o.loop_cd_omega);
+        try t.expectEqual(@as(?loop_spec.CdRef, .first), o.loop_cd_ref);
+    }
+
+    // Clearing all loop keys removes the section cleanly.
+    try writeEdits(t.allocator, io, path, "/m/looped", &.{
+        .{ .key = "loop", .value = null },
+        .{ .key = "loop_depth", .value = null },
+        .{ .key = "loop_cd_omega", .value = null },
+        .{ .key = "loop_cd_ref", .value = null },
+    });
+    {
+        var s = load(t.allocator, io, path);
+        defer s.deinit();
+        try t.expect(s.lookup("/m/looped").isEmpty());
+        try t.expectEqual(@as(usize, 0), s.parsed.?.value.object.count());
+    }
+
+    // Validation bounds for loop, loop_depth (1..8), loop_cd_omega (0..4, finite), loop_cd_ref (prev|first).
+    const loop_k = findKey(&model_keys, "loop").?;
+    const depth_k = findKey(&model_keys, "loop_depth").?;
+    const omega_k = findKey(&model_keys, "loop_cd_omega").?;
+    const ref_k = findKey(&model_keys, "loop_cd_ref").?;
+
+    try validate(loop_k, .{ .bool = true });
+    try validate(loop_k, .{ .bool = false });
+    try t.expectError(error.InvalidSetting, validate(loop_k, .{ .string = "true" }));
+
+    try validate(depth_k, .{ .integer = 1 });
+    try validate(depth_k, .{ .integer = 8 });
+    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 0 }));
+    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .integer = 9 }));
+    try t.expectError(error.InvalidSetting, validate(depth_k, .{ .float = 2.5 }));
+
+    try validate(omega_k, .{ .integer = 0 });
+    try validate(omega_k, .{ .float = 0.0 });
+    try validate(omega_k, .{ .float = 4.0 });
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = -0.1 }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = 4.1 }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.nan(f64) }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .float = std.math.inf(f64) }));
+    try t.expectError(error.InvalidSetting, validate(omega_k, .{ .string = "NaN" }));
+
+    try validate(ref_k, .{ .string = "prev" });
+    try validate(ref_k, .{ .string = "first" });
+    try t.expectError(error.InvalidSetting, validate(ref_k, .{ .string = "last" }));
+    try t.expectError(error.InvalidSetting, validate(ref_k, .{ .integer = 0 }));
+
+    // Invalid hand-edited values are ignored on parse without breaking other keys.
+    var bad = try parse(t.allocator,
+        \\{"/m/bad": {"loop": "yes", "loop_depth": 0, "loop_cd_omega": 4.1, "loop_cd_ref": "last"}}
+    );
+    defer bad.deinit();
+    try t.expect(bad.lookup("/m/bad").isEmpty());
+
+    // Fit gating: requires both supports_loop and loop_available.
+    const unsupported: Fit = .{ .arch = "other", .streams_experts = false, .has_vision = false };
+    const no_baked: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = false };
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
+    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
+        try t.expect(!applies(k, unsupported));
+        try t.expect(!applies(k, no_baked));
+        try t.expect(applies(k, ready));
+    }
+}
+
+test "M-09: model_settings load and writeSectionsLocked handle empty or relative paths safely without writing .tmp to CWD" {
+    const t = std.testing;
+    var empty = load(t.allocator, t.io, "");
+    defer empty.deinit();
+    try t.expect(empty.parsed == null);
+
+    const edits = [_]Edit{.{ .key = "max_concurrent", .value = .{ .integer = 2 } }};
+    const sections = [_]SectionEdits{.{ .section = "server", .edits = &edits }};
+    try t.expectError(error.HomeNotSet, writeSectionsLocked(t.allocator, t.io, "", &sections));
+    try t.expectError(error.InvalidSettingsPath, writeSectionsLocked(t.allocator, t.io, "relative-settings.json", &sections));
+
+    var tmp_name_buf: [64]u8 = undefined;
+    const cwd_tmp = try std.fmt.bufPrint(&tmp_name_buf, ".tmp{d}", .{std.c.getpid()});
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
 }

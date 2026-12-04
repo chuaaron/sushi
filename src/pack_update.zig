@@ -3,9 +3,12 @@
 //! the remote revision is higher; an answer that never arrived claims nothing either way.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const hf_pull = @import("hf_pull.zig");
 const update = @import("update.zig");
+const download_progress = @import("download_progress.zig");
+const FolderId = @import("folder_identity.zig").FolderId;
 
 const Allocator = std.mem.Allocator;
 
@@ -70,18 +73,48 @@ fn pullSpec(arena: Allocator, k: Known) ?[]const u8 {
     return std.fmt.allocPrint(arena, "{s}:{s}", .{ k.name, k.tag }) catch null;
 }
 
-fn manifestRepo(arena: Allocator, manifest_json: []const u8) ?[]const u8 {
+const ManifestRepo = union(enum) {
+    absent,
+    invalid,
+    valid: []const u8,
+};
+
+fn manifestRepo(arena: Allocator, manifest_json: []const u8) ManifestRepo {
     const Doc = struct { repo: []const u8 = "" };
-    const doc = std.json.parseFromSliceLeaky(Doc, arena, manifest_json, .{ .ignore_unknown_fields = true }) catch return null;
-    return if (doc.repo.len == 0) null else doc.repo;
+    const doc = std.json.parseFromSliceLeaky(Doc, arena, manifest_json, .{ .ignore_unknown_fields = true }) catch return .absent;
+    if (doc.repo.len == 0) return .absent;
+    if (!download_progress.validRepo(download_progress.default_org, doc.repo)) return .invalid;
+    return .{ .valid = doc.repo };
 }
 
-/// The repo a local pack folder came from: the pull manifest's `repo` when it names one, else the published pack
-/// whose repo basename the folder carries. A folder that is neither has no update check.
+fn validPullTarget(pull: []const u8) bool {
+    if (download_progress.validRepo(download_progress.default_org, pull)) return true;
+    // Otherwise an alias or alias:tag from `known` (e.g. `deepseek-v4.1-flash`, `qwen3.8-flash-next:2.75bpw`).
+    if (pull.len == 0 or pull[0] == '-' or pull[0] == '.' or pull[0] == ':' or pull[pull.len - 1] == ':') return false;
+    if (std.mem.indexOf(u8, pull, "..") != null) return false;
+    var colons: usize = 0;
+    for (pull) |c| {
+        if (c == ':') {
+            colons += 1;
+            if (colons > 1) return false;
+            continue;
+        }
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+    }
+    return true;
+}
+
+/// The repo a local pack folder came from: the pull manifest's `repo` when it names a valid `beamster/<repo>`,
+/// else (when absent) the published pack whose repo basename the folder carries. A manifest with an invalid `repo`
+/// is rejected without fallback.
 pub fn resolveTarget(arena: Allocator, known: []const Known, folder: []const u8, manifest_json: ?[]const u8) ?Target {
-    if (manifest_json) |m| if (manifestRepo(arena, m)) |repo| {
-        for (known) |k| if (std.ascii.eqlIgnoreCase(k.repo, repo)) return .{ .repo = k.repo, .pull = pullSpec(arena, k) orelse return null };
-        return .{ .repo = repo, .pull = repo };
+    if (manifest_json) |m| switch (manifestRepo(arena, m)) {
+        .valid => |repo| {
+            for (known) |k| if (std.ascii.eqlIgnoreCase(k.repo, repo)) return .{ .repo = k.repo, .pull = pullSpec(arena, k) orelse return null };
+            return .{ .repo = repo, .pull = repo };
+        },
+        .invalid => return null,
+        .absent => {},
     };
     for (known) |k| {
         if (std.ascii.eqlIgnoreCase(repoBasename(k.repo), folder)) return .{ .repo = k.repo, .pull = pullSpec(arena, k) orelse return null };
@@ -99,6 +132,8 @@ pub const Status = union(enum) {
 };
 
 pub fn decide(arena: Allocator, local: ?[]const u8, remote: ?[]const u8, target: Target) Allocator.Error!Status {
+    if (!download_progress.validRepo(download_progress.default_org, target.repo)) return .unknown;
+    if (!validPullTarget(target.pull)) return .unknown;
     const l = local orelse return .unknown;
     const r = remote orelse return .unknown;
     const order = compareRevisions(r, l) orelse return .unknown;
@@ -133,7 +168,7 @@ pub const HfEnv = struct {
     token: ?[]const u8 = null,
     token_path: ?[]const u8 = null,
     hf_home: ?[]const u8 = null,
-    home: []const u8,
+    home: ?[]const u8 = null,
 
     pub fn fromProcess() HfEnv {
         const get = struct {
@@ -141,7 +176,7 @@ pub const HfEnv = struct {
                 return if (std.c.getenv(name.ptr)) |v| std.mem.span(v) else null;
             }
         }.f;
-        return .{ .token = get("HF_TOKEN"), .token_path = get("HF_TOKEN_PATH"), .hf_home = get("HF_HOME"), .home = get("HOME") orelse "/tmp" };
+        return .{ .token = get("HF_TOKEN"), .token_path = get("HF_TOKEN_PATH"), .hf_home = get("HF_HOME"), .home = io_util.homeDir() };
     }
 };
 
@@ -152,7 +187,7 @@ pub fn resolveHfToken(allocator: Allocator, io: std.Io, env: HfEnv) !?[]u8 {
         const v = std.mem.trim(u8, t, " \t\r\n");
         if (v.len > 0) return try allocator.dupe(u8, v);
     }
-    const path = try hfTokenPath(allocator, env);
+    const path = (try hfTokenPath(allocator, env)) orelse return null;
     defer allocator.free(path);
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096)) catch return null;
     defer allocator.free(raw);
@@ -160,10 +195,12 @@ pub fn resolveHfToken(allocator: Allocator, io: std.Io, env: HfEnv) !?[]u8 {
     return if (v.len == 0) null else try allocator.dupe(u8, v);
 }
 
-fn hfTokenPath(allocator: Allocator, env: HfEnv) ![]u8 {
-    if (env.token_path) |p| if (p.len > 0) return allocator.dupe(u8, p);
-    if (env.hf_home) |h| if (h.len > 0) return std.fmt.allocPrint(allocator, "{s}/token", .{h});
-    return std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/token", .{env.home});
+fn hfTokenPath(allocator: Allocator, env: HfEnv) !?[]u8 {
+    if (env.token_path) |p| if (p.len > 0) return try allocator.dupe(u8, p);
+    if (env.hf_home) |h| if (h.len > 0) return try std.fmt.allocPrint(allocator, "{s}/token", .{h});
+    const home = env.home orelse return null;
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/token", .{home});
 }
 
 // ── The check ───────────────────────────────────────────────────────────
@@ -173,6 +210,7 @@ const fetch_timeout_s = 5;
 /// The remote `config.json` of `repo`, or null for anything but a 200 inside a few seconds: offline, a 404 and a
 /// private repo without a token all read as "no answer".
 pub fn fetchRemoteConfig(arena: Allocator, io: std.Io, repo: []const u8) ?[]const u8 {
+    if (!download_progress.validRepo(download_progress.default_org, repo)) return null;
     const url = hf_pull.hfUrl(arena, hf_pull.endpoint(), "/{s}/resolve/main/config.json", .{repo}) catch return null;
     const U = union(enum) { got: ?[]const u8, timer: std.Io.Cancelable!void };
     var buf: [2]U = undefined;
@@ -192,27 +230,66 @@ pub fn fetchRemoteConfig(arena: Allocator, io: std.Io, repo: []const u8) ?[]cons
 
 fn getBody(arena: Allocator, io: std.Io, url: []const u8) ?[]const u8 {
     const token = resolveHfToken(arena, io, HfEnv.fromProcess()) catch null;
+    return getBodyWithToken(arena, io, url, token);
+}
+
+fn defaultPortForScheme(scheme: []const u8) ?u16 {
+    if (std.ascii.eqlIgnoreCase(scheme, "https")) return 443;
+    if (std.ascii.eqlIgnoreCase(scheme, "http")) return 80;
+    return null;
+}
+
+fn sameOrigin(a: std.Uri, b: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    const pa = a.port orelse (defaultPortForScheme(a.scheme) orelse return false);
+    const pb = b.port orelse (defaultPortForScheme(b.scheme) orelse return false);
+    if (pa != pb) return false;
+    var ha_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    var hb_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const ha = (a.host orelse return false).toRaw(&ha_buf) catch return false;
+    const hb = (b.host orelse return false).toRaw(&hb_buf) catch return false;
+    return std.ascii.eqlIgnoreCase(ha, hb);
+}
+
+fn getBodyWithToken(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) ?[]const u8 {
+    const origin_uri = std.Uri.parse(url) catch return null;
+    if (defaultPortForScheme(origin_uri.scheme) == null) return null;
     const bearer = if (token) |t| std.fmt.allocPrint(arena, "Bearer {s}", .{t}) catch return null else null;
     var client: std.http.Client = .{ .allocator = arena, .io = io };
     defer client.deinit();
-    var req = client.request(.GET, std.Uri.parse(url) catch return null, .{
-        .keep_alive = false,
-        .headers = .{
-            .user_agent = .{ .override = "sushi" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (bearer) |b| .{ .override = b } else .default,
-        },
-    }) catch return null;
-    defer req.deinit();
-    req.sendBodiless() catch return null;
-    var redirect_buf: [8 * 1024]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch return null;
-    if (response.head.status != .ok) return null;
-    var transfer_buf: [64]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
-    var body = std.ArrayList(u8).empty;
-    reader.appendRemaining(arena, &body, .limited(4 * 1024 * 1024)) catch return null;
-    return body.items;
+    var cur_url: []const u8 = url;
+    var hops: usize = 0;
+    while (true) {
+        const cur_uri = std.Uri.parse(cur_url) catch return null;
+        if (defaultPortForScheme(cur_uri.scheme) == null) return null;
+        const send_auth = bearer != null and sameOrigin(origin_uri, cur_uri);
+        var req = client.request(.GET, cur_uri, .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .user_agent = .{ .override = "sushi" },
+                .accept_encoding = .{ .override = "identity" },
+                .authorization = if (send_auth) .{ .override = bearer.? } else .omit,
+            },
+        }) catch return null;
+        defer req.deinit();
+        req.sendBodiless() catch return null;
+        var head_buf: [8 * 1024]u8 = undefined;
+        var response = req.receiveHead(&head_buf) catch return null;
+        if (response.head.status.class() == .redirect) {
+            if (hops >= 5) return null;
+            const loc = response.head.location orelse return null;
+            cur_url = (@import("repl_tools.zig").resolveUrl(arena, cur_url, loc) catch return null) orelse return null;
+            hops += 1;
+            continue;
+        }
+        if (response.head.status != .ok) return null;
+        var transfer_buf: [64]u8 = undefined;
+        const reader = response.reader(&transfer_buf);
+        var body = std.ArrayList(u8).empty;
+        reader.appendRemaining(arena, &body, .limited(4 * 1024 * 1024)) catch return null;
+        return body.items;
+    }
 }
 
 fn readSmall(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8) ?[]const u8 {
@@ -302,37 +379,78 @@ pub fn checkPack(arena: Allocator, io: std.Io, known: []const Known, pack_path: 
 
 // ── The server's look: after a load, then once a day (the answer is kept across restarts) ──
 
-const slot_cap = 8;
 const slot_meta_cap = 384;
 
 const Slot = struct {
+    id: FolderId = .unset,
     path: [std.fs.max_path_bytes]u8 = undefined,
     path_len: usize = 0,
     meta: [slot_meta_cap]u8 = undefined,
     meta_len: usize = 0,
+    /// A watch thread reads this slot's path: its row may be cleared, its folder may not.
+    watched: bool = false,
 };
+
+/// The folder's filesystem identity, never its spelling; a path that names no folder has none.
+fn folderId(io: std.Io, pack_path: []const u8) ?FolderId {
+    if (pack_path.len == 0 or pack_path.len > std.fs.max_path_bytes) return null;
+    return FolderId.of(io, pack_path) catch null;
+}
 
 var mu: std.c.pthread_mutex_t = .{};
 var enabled = false;
 var auto_on = std.atomic.Value(bool).init(true);
 var server_io: std.Io = undefined;
 var server_known: []const Known = &.{};
-var slots: [slot_cap]Slot = @splat(.{});
+var slots: std.ArrayListUnmanaged(Slot) = .empty;
+
+/// The slot for `id`, else an empty one, adding one when every slot holds another folder: a row is never dropped.
+/// Caller holds `mu`.
+fn slotForLocked(id: *const FolderId) ?usize {
+    var hole: ?usize = null;
+    for (slots.items, 0..) |*s, i| {
+        if (s.path_len == 0) {
+            if (hole == null) hole = i;
+        } else if (s.id.eql(id)) return i;
+    }
+    if (hole) |i| return i;
+    slots.append(std.heap.page_allocator, .{}) catch |err| {
+        log.debug("[pack-update] no slot for {s}: {t}\n", .{ std.fs.path.basename(id.bytes()), err });
+        return null;
+    };
+    return slots.items.len - 1;
+}
+
+var wake_mu: std.Io.Mutex = .init;
+var wake_cond: std.Io.Condition = .init;
+var wake_ready = std.atomic.Value(bool).init(false);
+var wake_io: std.Io = undefined;
+const max_sleep_s: i64 = 60 * 60;
 
 /// Called once at serve start: `on` is false under `--no-update-check`, `auto` is the settings file's choice;
 /// `known` outlives the process.
 pub fn configure(io: std.Io, on: bool, auto: bool, known: []const Known) void {
     _ = std.c.pthread_mutex_lock(&mu);
-    defer _ = std.c.pthread_mutex_unlock(&mu);
     server_io = io;
     server_known = known;
     enabled = on;
+    _ = std.c.pthread_mutex_unlock(&mu);
+    wake_io = io;
+    wake_ready.store(true, .release);
     setAuto(auto);
 }
 
-/// The settings page flips this; each watch thread reads it before a look.
+/// The settings page flips this; each watch thread waits on `wake_cond` so toggles apply immediately.
 pub fn setAuto(on: bool) void {
-    auto_on.store(on, .release);
+    if (wake_ready.load(.acquire)) {
+        const io = wake_io;
+        wake_mu.lockUncancelable(io);
+        auto_on.store(on, .release);
+        wake_cond.broadcast(io);
+        wake_mu.unlock(io);
+    } else {
+        auto_on.store(on, .release);
+    }
 }
 
 pub fn autoOn() bool {
@@ -342,6 +460,14 @@ pub fn autoOn() bool {
 /// Whether a loop wakes into a look; a `next_at` more than a day ahead is a clock set back.
 fn looksNow(on: bool, now: i64, next_at: i64) bool {
     return on and (now >= next_at or next_at - now > day_s);
+}
+
+/// Seconds until the next wake, or null to park while automatic checks are off.
+/// Capped at 1 h so wall-clock jumps and suspend/resume still re-check promptly.
+fn nextWatchSleepSecs(on: bool, now: i64, next_at: i64) ?i64 {
+    if (!on) return null;
+    if (looksNow(true, now, next_at)) return 0;
+    return std.math.clamp(next_at - now, 1, max_sleep_s);
 }
 
 /// False under `--no-update-check`.
@@ -361,32 +487,37 @@ pub fn autoChecksOn() bool {
 pub fn watch(pack_path: []const u8) void {
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
-    if (!enabled or pack_path.len == 0 or pack_path.len > std.fs.max_path_bytes) return;
-    var free: ?usize = null;
-    for (&slots, 0..) |*s, i| {
-        if (s.path_len == 0) {
-            if (free == null) free = i;
-        } else if (std.mem.eql(u8, s.path[0..s.path_len], pack_path)) return;
+    if (!enabled) return;
+    const id = folderId(server_io, pack_path) orelse return;
+    for (slots.items) |*s| if (s.path_len != 0 and s.watched and s.id.eql(&id)) return;
+    const i = slotForLocked(&id) orelse return;
+    var s = &slots.items[i];
+    if (s.path_len == 0) {
+        @memcpy(s.path[0..pack_path.len], pack_path);
+        s.path_len = pack_path.len;
+        s.id = id;
     }
-    const i = free orelse return;
-    @memcpy(slots[i].path[0..pack_path.len], pack_path);
-    slots[i].path_len = pack_path.len;
+    s.watched = true;
     const t = std.Thread.spawn(.{}, watchLoop, .{i}) catch |err| {
-        slots[i].path_len = 0;
+        s.watched = false;
+        if (s.meta_len == 0) {
+            s.path_len = 0;
+            s.id = .unset;
+        }
         log.debug("[pack-update] watch thread: {t}\n", .{err});
         return;
     };
     t.detach();
 }
 
-/// Wakes every minute so a toggle from the settings page takes hold within it.
+/// Sleeps until the next due look (at most 1 h) or parks indefinitely while off; `setAuto` wakes it at once.
 fn watchLoop(i: usize) void {
     var next_at: i64 = 0;
     while (true) {
         _ = std.c.pthread_mutex_lock(&mu);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = path_buf[0..slots[i].path_len];
-        @memcpy(path, slots[i].path[0..path.len]);
+        const path = path_buf[0..slots.items[i].path_len];
+        @memcpy(path, slots.items[i].path[0..path.len]);
         const io = server_io;
         const known = server_known;
         _ = std.c.pthread_mutex_unlock(&mu);
@@ -396,53 +527,72 @@ fn watchLoop(i: usize) void {
             var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena_state.deinit();
             const l = look(arena_state.allocator(), io, known, path);
-            record(path, l.status);
+            record(io, path, l.status);
             if (l.status == .available) log.info("[pack-update] {s}: revision {s} is available (you have {s}): run `{s}`\n", .{ std.fs.path.basename(path), l.status.available.latest, l.status.available.local, l.status.available.command });
             next_at = now + @max(l.wait_s, 60);
         }
-        const ts = std.c.timespec{ .sec = 60, .nsec = 0 };
-        _ = std.c.nanosleep(&ts, null);
+        wake_mu.lockUncancelable(io);
+        const sleep_s = nextWatchSleepSecs(autoOn(), std.Io.Timestamp.now(io, .real).toSeconds(), next_at);
+        if (sleep_s) |s| {
+            if (s > 0) wake_cond.waitTimeout(io, &wake_mu, .{ .duration = .{ .raw = .fromSeconds(s), .clock = .awake } }) catch {};
+        } else {
+            wake_cond.waitUncancelable(io, &wake_mu);
+        }
+        wake_mu.unlock(io);
     }
 }
 
-/// Publishes what a look found for the pack at `pack_path`, for `rowFragment`.
-pub fn record(pack_path: []const u8, st: Status) void {
+/// Publishes what a look found for the pack at `pack_path`, for `rowFragment`. A row with nothing to say
+/// (`.current`, `.unknown`) frees the folder's slot; a watched folder keeps the slot its thread reads.
+pub fn record(io: std.Io, pack_path: []const u8, st: Status) void {
+    const id = folderId(io, pack_path) orelse return;
     var tmp: [slot_meta_cap]u8 = undefined;
     var w = std.Io.Writer.fixed(&tmp);
     const n = if (metaFragment(&w, st)) |_| w.buffered().len else |_| 0;
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
-    var free: ?usize = null;
-    for (&slots, 0..) |*s, i| {
-        if (s.path_len == 0) {
-            if (free == null) free = i;
-        } else if (std.mem.eql(u8, s.path[0..s.path_len], pack_path)) {
-            free = i;
-            break;
+    if (n == 0) {
+        for (slots.items) |*s| {
+            if (s.path_len == 0 or !s.id.eql(&id)) continue;
+            s.meta_len = 0;
+            if (!s.watched) {
+                s.path_len = 0;
+                s.id = .unset;
+            }
         }
+        return;
     }
-    const i = free orelse return;
-    if (slots[i].path_len == 0) {
-        if (pack_path.len > std.fs.max_path_bytes) return;
-        @memcpy(slots[i].path[0..pack_path.len], pack_path);
-        slots[i].path_len = pack_path.len;
+    const i = slotForLocked(&id) orelse return;
+    var s = &slots.items[i];
+    if (s.path_len == 0) {
+        @memcpy(s.path[0..pack_path.len], pack_path);
+        s.path_len = pack_path.len;
+        s.id = id;
     }
-    @memcpy(slots[i].meta[0..n], tmp[0..n]);
-    slots[i].meta_len = n;
+    @memcpy(s.meta[0..n], tmp[0..n]);
+    s.meta_len = n;
 }
 
 /// The `,"pack_update":{...}` fragment for the `/v1/models` row of the pack at `pack_path`; empty when the last
 /// look found no update or none has answered. Caller frees.
-pub fn rowFragment(allocator: Allocator, pack_path: []const u8) Allocator.Error![]u8 {
+pub fn rowFragment(io: std.Io, allocator: Allocator, pack_path: []const u8) Allocator.Error![]u8 {
+    const id = folderId(io, pack_path) orelse return allocator.dupe(u8, "");
     _ = std.c.pthread_mutex_lock(&mu);
     defer _ = std.c.pthread_mutex_unlock(&mu);
-    for (&slots) |*s| {
-        if (s.path_len == pack_path.len and std.mem.eql(u8, s.path[0..s.path_len], pack_path)) return allocator.dupe(u8, s.meta[0..s.meta_len]);
+    for (slots.items) |*s| {
+        if (s.path_len != 0 and s.id.eql(&id)) return allocator.dupe(u8, s.meta[0..s.meta_len]);
     }
     return allocator.dupe(u8, "");
 }
 
 const testing = std.testing;
+
+/// Tests only: the table is process-global, so each test starts and ends with no row.
+fn resetSlotsForTest() void {
+    _ = std.c.pthread_mutex_lock(&mu);
+    defer _ = std.c.pthread_mutex_unlock(&mu);
+    slots.clearRetainingCapacity();
+}
 
 const test_known = [_]Known{
     .{ .name = "alpha", .tag = "2.75bpw", .repo = "beamster/Alpha-Sushi-STQ-2.75bpw", .is_default = true },
@@ -486,6 +636,70 @@ test "target: the manifest's repo wins, else the folder's name picks the publish
     try testing.expect(resolveTarget(a, &test_known, "my-copy", "{\"other\":1}") == null);
     const fallthrough = resolveTarget(a, &test_known, "Alpha-Sushi-4bpw", "not json").?;
     try testing.expectEqualStrings("alpha:4bpw", fallthrough.pull);
+}
+
+test "target and decide: malicious or non-beamster repo strings in manifest or target are rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const bad_repos = [_][]const u8{
+        "beamster/foo; rm -rf /",
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/foo\nrm -rf /",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/a b",
+        "beamster/a/b",
+        "other/Pack",
+        "beamster/",
+        "plain-name",
+    };
+
+    for (bad_repos) |bad| {
+        const manifest = try std.json.Stringify.valueAlloc(a, .{ .repo = bad }, .{});
+        // Rejected both for unknown folders and even when folder basename matches a known pack.
+        try testing.expect(resolveTarget(a, &test_known, "my-copy", manifest) == null);
+        try testing.expect(resolveTarget(a, &test_known, "Alpha-Sushi-4bpw", manifest) == null);
+        // `decide` refuses to format a pull command for an invalid repo.
+        try testing.expect((try decide(a, "1.0", "2.0", .{ .repo = bad, .pull = bad })) == .unknown);
+        try testing.expect((try decide(a, "1.0", "2.0", .{ .repo = bad, .pull = "beta" })) == .unknown);
+    }
+
+    for ([_][]const u8{
+        "beamster/foo; rm -rf /",
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/foo\nrm -rf /",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/a b",
+        "beamster/a/b",
+        "other/Pack",
+        "beamster/",
+        "-flag",
+        "alpha:4bpw;id",
+        "alpha::4bpw",
+        "",
+    }) |bad_pull| {
+        try testing.expect((try decide(a, "1.0", "2.0", .{ .repo = "beamster/Valid-Pack", .pull = bad_pull })) == .unknown);
+    }
+
+    // Valid beamster/<repo> packs and aliases continue to work.
+    const valid = resolveTarget(a, &test_known, "my-copy", "{\"repo\":\"beamster/Valid-Pack_1.0\"}").?;
+    try testing.expectEqualStrings("beamster/Valid-Pack_1.0", valid.repo);
+    try testing.expectEqualStrings("beamster/Valid-Pack_1.0", valid.pull);
+    const up = try decide(a, "1.0", "2.0", valid);
+    try testing.expectEqualStrings("sushi pull beamster/Valid-Pack_1.0", up.available.command);
 }
 
 test "decide: only a higher remote claims an update; a missing side claims nothing" {
@@ -641,4 +855,171 @@ test "toggle: the published switch gates the watch loop's look" {
     try testing.expect(looksNow(autoOn(), 1_000_000, 0));
     try testing.expect(!looksNow(true, 99, 100));
     try testing.expect(looksNow(true, 100, 100 + 2 * day_s));
+}
+
+test "pack update: a ninth folder recorded still reaches its row" {
+    const io = testing.io;
+    var paths: [9][]u8 = undefined;
+    for (&paths, 0..) |*p, i| p.* = try std.fmt.allocPrint(testing.allocator, "/packs/pack-{d}", .{i});
+    defer for (paths) |p| testing.allocator.free(p);
+    defer resetSlotsForTest();
+    const up: Status = .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "org/x" } };
+    // Every folder finished a download (`.current`) and is then published with an update: more than the eight
+    // published packs, so a `.current` that holds a slot hides a ninth folder's row.
+    for (paths) |p| {
+        record(io, p, .current);
+        record(io, p, up);
+    }
+    for (paths, 0..) |p, i| {
+        const row = try rowFragment(io, testing.allocator, p);
+        defer testing.allocator.free(row);
+        if (row.len == 0) {
+            std.debug.print("folder {d}'s available update has no row\n", .{i});
+            return error.SlotDropped;
+        }
+    }
+}
+
+test "pack update: a finished update clears the row of the folder loaded under another spelling" {
+    const io = testing.io;
+    // The loaded entry's path as the registry walked it, and the catalog spelling a finished pull records under.
+    const loaded = "/packs/./beamster/Pack";
+    const recorded = "/packs/beamster/Pack";
+    defer resetSlotsForTest();
+    record(io, loaded, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "beamster/Pack" } });
+    record(io, recorded, .current);
+    // A finished pull leaves the pack at the published revision: its /v1/models row stops naming an update.
+    const row = try rowFragment(io, testing.allocator, loaded);
+    defer testing.allocator.free(row);
+    try testing.expectEqual(@as(usize, 0), row.len);
+}
+
+test "pack update: two spellings of one pack folder are one slot" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Pack-Sushi-3bpw");
+    try tmp.dir.createDirPath(io, "Other-Sushi-3bpw");
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const root = p[0..try tmp.dir.realPath(io, &p)];
+    const given = try std.fmt.allocPrint(testing.allocator, "{s}/Pack-Sushi-3bpw", .{root});
+    defer testing.allocator.free(given);
+    record(io, given, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "org/x" } });
+    defer record(io, given, .current);
+    const slashed = try std.fmt.allocPrint(testing.allocator, "{s}//Pack-Sushi-3bpw/", .{root});
+    defer testing.allocator.free(slashed);
+    const got = try rowFragment(io, testing.allocator, slashed);
+    defer testing.allocator.free(got);
+    try testing.expect(got.len > 0);
+    const elsewhere = try std.fmt.allocPrint(testing.allocator, "{s}/Other-Sushi-3bpw", .{root});
+    defer testing.allocator.free(elsewhere);
+    const none = try rowFragment(io, testing.allocator, elsewhere);
+    defer testing.allocator.free(none);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    // Another case is the same folder only where the volume folds case.
+    if (tmp.dir.access(io, "pack-sushi-3bpw", .{})) |_| {
+        const folded = try std.fmt.allocPrint(testing.allocator, "{s}/pack-sushi-3bpw", .{root});
+        defer testing.allocator.free(folded);
+        const same = try rowFragment(io, testing.allocator, folded);
+        defer testing.allocator.free(same);
+        try testing.expect(same.len > 0);
+    } else |_| {}
+}
+
+test "pack update: nextWatchSleepSecs parks when off, caps at 1 h when waiting, and wakes immediately when due" {
+    try testing.expectEqual(@as(?i64, null), nextWatchSleepSecs(false, 1000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, 2000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, 1000, 1000 + day_s + 1));
+    try testing.expectEqual(@as(?i64, 45), nextWatchSleepSecs(true, 1000, 1045));
+    try testing.expectEqual(@as(?i64, max_sleep_s), nextWatchSleepSecs(true, 1000, 1000 + day_s));
+}
+
+fn bindLoopbackForTest() !struct { fd: c_int, port: u16 } {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(fd);
+    var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: std.c.socklen_t = @sizeOf(@TypeOf(addr));
+    if (std.c.bind(fd, @ptrCast(&addr), len) != 0) return error.BindFailed;
+    if (std.c.listen(fd, 4) != 0) return error.ListenFailed;
+    if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.SocknameFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.port) };
+}
+
+test "pack update: cross-origin redirect strips Authorization while same-origin redirect preserves it" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const origin_srv = try bindLoopbackForTest();
+    defer _ = std.c.close(origin_srv.fd);
+    const target_srv = try bindLoopbackForTest();
+    defer _ = std.c.close(target_srv.fd);
+
+    const Capture = struct {
+        fd: c_int,
+        response: []const u8,
+        req_buf: [2048]u8 = undefined,
+        req_len: usize = 0,
+        fn serveOne(self: *@This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            while (self.req_len < self.req_buf.len) {
+                const n = std.c.read(c, self.req_buf[self.req_len..].ptr, self.req_buf.len - self.req_len);
+                if (n <= 0) break;
+                self.req_len += @intCast(n);
+                if (std.mem.indexOf(u8, self.req_buf[0..self.req_len], "\r\n\r\n") != null) break;
+            }
+            var off: usize = 0;
+            while (off < self.response.len) {
+                const w = std.c.write(c, self.response[off..].ptr, self.response.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+        fn headers(self: *const @This()) []const u8 {
+            return self.req_buf[0..self.req_len];
+        }
+    };
+
+    // 1. Cross-origin redirect (origin_srv -> target_srv, distinct port = distinct origin) MUST strip Authorization.
+    const redirect_resp = try std.fmt.allocPrint(a, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{target_srv.port});
+    defer a.free(redirect_resp);
+    const ok_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"pack_revision\":{\"id\":\"2.0\"}}";
+
+    var cap_origin: Capture = .{ .fd = origin_srv.fd, .response = redirect_resp };
+    var cap_target: Capture = .{ .fd = target_srv.fd, .response = ok_resp };
+    const t1 = try std.Thread.spawn(.{}, Capture.serveOne, .{&cap_origin});
+    const t2 = try std.Thread.spawn(.{}, Capture.serveOne, .{&cap_target});
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const start_url = try std.fmt.allocPrint(arena_state.allocator(), "http://127.0.0.1:{d}/repo/resolve/main/config.json", .{origin_srv.port});
+    const body = getBodyWithToken(arena_state.allocator(), io, start_url, "hf_secret_test_token") orelse return error.TestExpectedBody;
+    t1.join();
+    t2.join();
+
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":\"2.0\"}}", body);
+    try testing.expect(std.mem.indexOf(u8, cap_origin.headers(), "Bearer hf_secret_test_token") != null);
+    try testing.expect(std.mem.indexOf(u8, cap_target.headers(), "hf_secret_test_token") == null);
+    try testing.expect(@import("http_head.zig").value(cap_target.headers(), "authorization") == null);
+
+    // 2. Same-origin relative redirect MUST still carry Authorization.
+    const same_redir = "HTTP/1.1 302 Found\r\nLocation: /final/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var cap_hop1: Capture = .{ .fd = origin_srv.fd, .response = same_redir };
+    var cap_hop2: Capture = .{ .fd = origin_srv.fd, .response = ok_resp };
+    const t3 = try std.Thread.spawn(.{}, struct {
+        fn run(h1: *Capture, h2: *Capture) void {
+            h1.serveOne();
+            h2.serveOne();
+        }
+    }.run, .{ &cap_hop1, &cap_hop2 });
+    const same_body = getBodyWithToken(arena_state.allocator(), io, start_url, "hf_secret_test_token") orelse return error.TestExpectedBody;
+    t3.join();
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":\"2.0\"}}", same_body);
+    try testing.expect(std.mem.indexOf(u8, cap_hop2.headers(), "Bearer hf_secret_test_token") != null);
+}
+
+test "M-09: resolveHfToken returns null when HOME and HF_* are all unset instead of reading /tmp" {
+    const got = try resolveHfToken(testing.allocator, testing.io, .{});
+    try testing.expectEqual(@as(?[]u8, null), got);
 }

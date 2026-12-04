@@ -2,6 +2,8 @@ const trunk_mod = @import("../trunk.zig");
 const KVCache = trunk_mod.KVCache;
 const SSMCheckpoint = trunk_mod.SSMCheckpoint;
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const mlx_ops = @import("../mlx_ops.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
@@ -10,6 +12,8 @@ const disk_placement = @import("../disk_placement.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
 const std = @import("std");
 const prefix_arch = @import("../arch/prefix.zig");
@@ -19,17 +23,17 @@ const pc = @import("../prefix_cache.zig");
 const Dsv41Net = struct {
     m: *dsv41_model.Model,
     ids: []u32,
-    fx: model_mod.Weights,
+    fx: model_weights.Weights,
 
     fn load(self: *Dsv41Net) !void {
-        const dir = try dsv41_model.fixtureDir();
-        self.fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+        const dir = try dsv41_model_test.fixtureDir();
+        self.fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
         errdefer self.fx.deinit();
         var sc = @import("dsv41_scope.zig").Scope.plain(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
-        self.ids = try dsv41_model.tokens(&sc, &self.fx);
+        self.ids = try dsv41_model_test.tokens(&sc, &self.fx);
         errdefer testing.allocator.free(self.ids);
-        self.m = try dsv41_model.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
+        self.m = try dsv41_model_test.tinyModel(dir, .{ .act = .bfloat16, .dspark = true }, mlx.gpuStream());
     }
 
     fn deinit(self: *Dsv41Net) void {
@@ -314,7 +318,7 @@ test "DeepSeek SSD tier: a checkpoint written to disk reads back as the same byt
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         const status = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
         try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, status);
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
@@ -393,7 +397,7 @@ test "DeepSeek SSD tier: restore points a prefill writes through leave RAM as th
             _ = mlx.mlx_get_active_memory(&before);
             try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, at));
             cache.step = at;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, s, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, .chunk);
             try testing.expect(cps.items[0].isReleased());
             _ = mlx.mlx_synchronize(s);
             var after: usize = 0;
@@ -404,7 +408,7 @@ test "DeepSeek SSD tier: restore points a prefill writes through leave RAM as th
             try testing.expect(after <= before + 2 * at + 2 * dsv41_prefix.liveOf(&hc).bytes());
         }
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -502,7 +506,7 @@ test "DeepSeek SSD tier split: every restore point on the grid reads back the by
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -545,7 +549,6 @@ test "DeepSeek SSD tier split: a write-through prefill stages the points on the 
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
     const io = std.testing.io;
-    const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
@@ -576,7 +579,7 @@ test "DeepSeek SSD tier split: a write-through prefill stages the points on the 
         try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, at));
         cache.step = at;
         const before = hc.disk.?.point_bytes_written;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, .chunk);
         hc.disk.?.drainWriter();
         try testing.expect(cps.items[cps.items.len - 1].isReleased());
         // Every point is kept for the next turn's rollback, staged or not.
@@ -600,6 +603,82 @@ test "DeepSeek SSD tier split: a write-through prefill stages the points on the 
     const e = &hc.disk.?.entries.items[0];
     try testing.expectEqualSlices(u32, &.{ 512, 768 }, e.ssm_positions);
     try testing.expectEqual(e.ssm_bytes[0], e.ssm_bytes[1]);
+}
+
+test "DeepSeek SSD tier split: a request with no record stages its prompt's end off the grid and no chunk's point off it (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var first_buf: [800]u32 = undefined;
+    const first = dsv41LongPrompt(&net, &first_buf, null, 0);
+    var hc = try dsv41SplitCache(io, base, "dsv41-split-tip", &net, 128);
+    defer hc.deinit();
+    // A load that joins rows with no seat set: the request keeps no record.
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    var req: dsv41_model.Request = .{};
+    defer req.deinit();
+    const lent = dsv41_model.lend(net.m, &req);
+    defer lent.end();
+    var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache.deinit();
+    var at: usize = 0;
+    const Step = struct { rows: usize, stage: @import("../live_points.zig").Stage, written: bool };
+    // 512 is on the 128-token grid, 700 off it: a chunk that ends there writes nothing, the prompt's end its tip.
+    for ([_]Step{ .{ .rows = 512, .stage = .chunk, .written = true }, .{ .rows = 188, .stage = .chunk, .written = false }, .{ .rows = 0, .stage = .prompt_end, .written = true } }) |step| {
+        if (step.rows > 0) _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[at .. at + step.rows], .last));
+        at += step.rows;
+        var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, at)};
+        defer cps[0].deinit(a);
+        cache.step = at;
+        const before = hc.disk.?.point_bytes_written;
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, &cps, step.stage);
+        hc.disk.?.drainWriter();
+        try testing.expect(cps[0].isReleased());
+        try testing.expectEqual(step.written, hc.disk.?.point_bytes_written != before);
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
+    }
+    try testing.expectEqualSlices(u32, &.{ 512, 700 }, hc.disk.?.entries.items[0].ssm_positions);
+}
+
+test "DeepSeek SSD tier: a write-through whose rows cannot be marked drops its shared points, so the next forward copies no store (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var first_buf: [800]u32 = undefined;
+    const first = dsv41LongPrompt(&net, &first_buf, null, 0);
+
+    var hc = try dsv41SplitCache(io, base, "dsv41-unmarked", &net, 128);
+    defer hc.deinit();
+    dsv41_model.resetState(net.m);
+    var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache.deinit();
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[0..512], .last));
+    var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 512)};
+    defer cps[0].deinit(testing.allocator);
+    cache.step = 512;
+    mlx.fault.arm(1);
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, &cps, .chunk);
+    const fired = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expect(fired);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entries.items.len);
+    try testing.expect(cps[0].isReleased());
 }
 
 test "DeepSeek SSD tier split: an heir that restored from its donor links the donor's row segments, restores a full capture's bytes and outlives the donor (DSV41_TINY)" {
@@ -633,7 +712,7 @@ test "DeepSeek SSD tier split: an heir that restored from its donor links the do
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -654,7 +733,7 @@ test "DeepSeek SSD tier split: an heir that restored from its donor links the do
             var one = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, at)};
             defer one[0].deinit(testing.allocator);
             cache.step = at;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, s, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, .chunk);
         }
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -717,7 +796,7 @@ test "DeepSeek SSD tier split: an heir that restored mid-span and recomputed row
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -737,7 +816,7 @@ test "DeepSeek SSD tier split: an heir that restored mid-span and recomputed row
             var one = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, at)};
             defer one[0].deinit(testing.allocator);
             cache.step = at;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, s, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, .chunk);
         }
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
@@ -797,7 +876,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[0..512], .last));
         try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, 512));
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, cps.items, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, cps.items, .chunk);
         try testing.expect(cps.items[0].isReleased());
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[512..], .last));
         for (gen[0..24]) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
@@ -815,7 +894,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         ram_cps[0] = try dsv41_prefix.capture(testing.allocator, net.m, point);
         try testing.expectEqual(pc.CommitStatus{ .ok = point }, try ram.commitWithState(&ram_cache, &tokens, false, 0, ram_cps, null, null));
 
-        try dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, &tokens, false, .{}, s);
+        try dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, &tokens, false, .{});
         // The writer has the state; the request goes on decoding from where it stood.
         for (gen[24..]) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
 
@@ -823,7 +902,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         var all: [first_len + 40]u32 = undefined;
         @memcpy(all[0..first_len], first);
         @memcpy(all[first_len..], &gen);
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         // The end-of-request commit hands over the prefill's released point and adds none of its own.
         try testing.expectEqual(pc.CommitStatus{ .disk_only = all.len }, try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
         hc.flushPendingDisk(s);
@@ -887,7 +966,7 @@ fn flushTurn(net: *Dsv41Net, hc: *pc.HotPrefixCache, first: []const u32, gen: []
         if (point == flush_prompt_end) want_end.* = try dsv41_prefix.capture(testing.allocator, net.m, point);
         try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, point));
         cache.step = point;
-        dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, first[0..point], false, .{}, cps.items, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, first[0..point], false, .{}, cps.items, .chunk);
     }
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[at..], .last));
     for (gen[0..24]) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
@@ -896,15 +975,15 @@ fn flushTurn(net: *Dsv41Net, hc: *pc.HotPrefixCache, first: []const u32, gen: []
     @memcpy(tokens[flush_first_len..], gen[0..24]);
     cache.step = flush_thought;
     want_thought.* = try dsv41_prefix.capture(testing.allocator, net.m, flush_thought);
-    try dsv41_prefix.writeDecodePointDsv41(hc, &cache, net.m, &tokens, false, .{}, s);
+    try dsv41_prefix.writeDecodePointDsv41(hc, &cache, net.m, &tokens, false, .{});
     for (gen[24..]) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
     var all: [flush_first_len + 40]u32 = undefined;
     @memcpy(all[0..flush_first_len], first);
     @memcpy(all[flush_first_len..], gen);
     cache.step = all.len;
-    try dsv41_prefix.markRows(&cache);
+    try dsv41_prefix.markRows(&cache, mlx.gpuStream());
     _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
-    _ = dsv41_prefix.publishLiveDsv41(hc, net.m, &all, false, .{}, cache.config);
+    _ = try dsv41_prefix.publishLiveDsv41(hc, net.m, &all, false, .{}, cache.config);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
 }
@@ -968,7 +1047,6 @@ test "DeepSeek live flush: a clean shutdown flushes the same points, and a crash
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
     const io = std.testing.io;
-    const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
@@ -1016,7 +1094,7 @@ test "DeepSeek live flush: a clean shutdown flushes the same points, and a crash
         var hc = try dsv41SplitCache(io, base, "dsv41-clean", &net, 128);
         defer hc.deinit();
         try flushTurn(&net, &hc, first, &gen, &want_end, &want_thought);
-        dsv41_prefix.flushLiveDsv41(&hc, net.m, s, "shutdown");
+        dsv41_prefix.flushLiveDsv41(&hc, net.m, "shutdown");
         hc.disk.?.drainWriter();
     }
     defer want_end.deinit(testing.allocator);
@@ -1068,20 +1146,21 @@ test "DeepSeek live flush: a point inside generated tokens a later turn overwrot
     const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, next, false, 0, null, &.{}, 9, false);
     try testing.expectEqual(@as(usize, flush_prompt_end), res.matched);
     try testing.expect(hc.last_restored_live);
+    // Rolling back below unflushed `flush_thought` flushed turn 1's tip to SSD before dropping it from `live.points`.
+    for (dsv41_prefix.liveOf(&hc).points.items) |pt| try testing.expect(pt.pos <= flush_prompt_end);
     // The turn ends having generated over the old rows.
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, next[flush_prompt_end..], .last));
-    _ = dsv41_prefix.publishLiveDsv41(&hc, net.m, next, false, .{}, target.config);
-    dsv41_prefix.flushLiveDsv41(&hc, net.m, s, "shutdown");
+    _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, next, false, .{}, target.config);
+    dsv41_prefix.flushLiveDsv41(&hc, net.m, "shutdown");
     hc.disk.?.drainWriter();
-    for (hc.disk.?.entries.items) |*e| try testing.expect(std.mem.indexOfScalar(u32, e.ssm_positions, flush_thought) == null);
-    var found = false;
-    for (hc.disk.?.entries.items) |*e| found = found or std.mem.indexOfScalar(u32, e.ssm_positions, flush_prompt_end) != null;
-    try testing.expect(found);
+    // Turn 1's `flush_thought` was preserved on SSD before the overwrite, intact bit-for-bit, and never re-written with turn 2's rows.
+    try expectPointOnDisk(&hc, &net, &want_thought);
+    try expectPointOnDisk(&hc, &net, &want_end);
 
     // The state another conversation replaced has nothing to flush.
     const before = hc.disk.?.point_bytes_written;
     dsv41_model.resetState(net.m);
-    dsv41_prefix.flushLiveDsv41(&hc, net.m, s, "shutdown");
+    dsv41_prefix.flushLiveDsv41(&hc, net.m, "shutdown");
     try testing.expectEqual(before, hc.disk.?.point_bytes_written);
 }
 
@@ -1089,7 +1168,6 @@ test "DeepSeek live flush: an image conversation's live points reach SSD under i
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
     const io = std.testing.io;
-    const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
@@ -1115,10 +1193,10 @@ test "DeepSeek live flush: an image conversation's live points reach SSD under i
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, flush_prompt_end)};
         defer cps[0].deinit(testing.allocator);
         cache.step = flush_prompt_end;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..flush_prompt_end], false, image, &cps, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..flush_prompt_end], false, image, &cps, .chunk);
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, ids[flush_prompt_end..], .last));
-        _ = dsv41_prefix.publishLiveDsv41(&hc, net.m, ids, false, image, cache.config);
-        dsv41_prefix.flushLiveDsv41(&hc, net.m, s, "shutdown");
+        _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, ids, false, image, cache.config);
+        dsv41_prefix.flushLiveDsv41(&hc, net.m, "shutdown");
         hc.disk.?.drainWriter();
     }
     defer want.deinit(testing.allocator);
@@ -1165,25 +1243,64 @@ test "DeepSeek live rollback: the state rolled back to each kept point is a full
             at = mark;
             var cp = try dsv41_prefix.capture(a, net.m, mark);
             defer cp.deinit(a);
-            try live.keep(a, net.m, &cp, false);
+            try live.keep(a, net.m, &cp, null);
         }
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[at..45], .last));
-        live.publish(a, net.m, turn[0..45], false, 0, null);
+        try live.publish(a, net.m, turn[0..45], false, 0, null);
 
         // The next prompt repeats the turn through the target and three tokens more, then goes its own way.
         var prompt: [50]u32 = undefined;
         @memcpy(prompt[0 .. target + 3], turn[0 .. target + 3]);
         for (prompt[target + 3 ..]) |*tok| tok.* = 91;
-        const idx = live.pick(net.m, &prompt, false, std.math.maxInt(u32)) orelse return error.TestUnexpectedResult;
+        const idx = try live.pick(net.m, &prompt, false, std.math.maxInt(u32)) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(t, idx);
         try live.rollback(a, net.m, idx, &prompt);
         try testing.expectEqual(t + 1, live.points.items.len);
-        try testing.expect(!live.ready);
+        // Open for the request, the turn up to the point still recorded.
+        try testing.expect(live.open);
+        try testing.expectEqualSlices(u32, turn[0..target], live.tokens);
 
         var got = try dsv41_prefix.capture(a, net.m, target);
         defer got.deinit(a);
         try expectCheckpointBits(&want[t], &got);
     }
+}
+
+test "DeepSeek live rollback: a prompt under the SSD tier's floor keeps its points live, and the same prompt sent again rolls back to them (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var turn_buf: [60]u32 = undefined;
+    const turn = dsv41LongPrompt(&net, &turn_buf, null, 0);
+
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-under-floor");
+    defer hc.deinit();
+    dsv41_model.resetState(net.m);
+    var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache.deinit();
+    var cps: std.ArrayList(SSMCheckpoint) = .empty;
+    defer {
+        for (cps.items) |*cp| cp.deinit(testing.allocator);
+        cps.deinit(testing.allocator);
+    }
+    try net.prefill(turn, &.{ 30, 30 }, 0, &.{0}, &cps);
+    cache.step = turn.len;
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, turn, false, .{}, cps.items, .chunk);
+    // Under the floor nothing reaches the tier: the point stays for the commit.
+    try testing.expect(!cps.items[0].isReleased());
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entries.items.len);
+    _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, turn, false, .{}, cache.config);
+
+    const res = try dsv41Lookup(&hc, &net, turn);
+    try testing.expectEqual(@as(usize, 30), res.matched);
+    try testing.expect(hc.last_restored_live);
 }
 
 test "DeepSeek live rollback: only a state still standing for the same history serves, at a point the prompt shares (DSV41_TINY)" {
@@ -1201,24 +1318,52 @@ test "DeepSeek live rollback: only a state still standing for the same history s
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[0..20], .last));
     var cp = try dsv41_prefix.capture(a, net.m, 20);
     defer cp.deinit(a);
-    try live.keep(a, net.m, &cp, false);
+    try live.keep(a, net.m, &cp, null);
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[20..], .last));
     const max: usize = std.math.maxInt(u32);
 
     // A request is still running over the points: nothing to roll back to.
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, turn, false, max));
-    live.publish(a, net.m, turn, false, 0, null);
-    try testing.expectEqual(@as(?usize, 0), live.pick(net.m, turn[0..30], false, max));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn, false, max));
+    try live.publish(a, net.m, turn, false, 0, null);
+    try testing.expectEqual(@as(?usize, 0), try live.pick(net.m, turn[0..30], false, max));
     // The point is 20 tokens in: a prompt that leaves the turn earlier, or ends at it, or crosses an image, cannot use it.
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, turn[0..19], false, max));
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, turn[0..20], false, max));
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, turn[0..30], false, 19));
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, turn[0..30], true, max));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..19], false, max));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..20], false, max));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], false, 19));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], true, max));
     // Rows past what the prompt's own state would hold are not billed.
-    try testing.expect(dsv41_model.liveRowsFit(net.m, 40));
+    try testing.expect(try dsv41_snapshot.liveRowsFit(net.m, 40));
     // Another state took the model's place.
     dsv41_model.resetState(net.m);
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, turn[0..30], false, max));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, turn[0..30], false, max));
+}
+
+test "DeepSeek live rollback: the same prompt sent again after a reply four times its length rolls back to its point, and the state then holds no rows past the prompt's own bill (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var turn_buf: [150]u32 = undefined;
+    const turn = dsv41LongPrompt(&net, &turn_buf, null, 0);
+    const prompt = turn[0..30];
+    var live: dsv41_prefix.Live = .{};
+    defer live.deinit(a);
+    dsv41_model.resetState(net.m);
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[0..20], .last));
+    var cp = try dsv41_prefix.capture(a, net.m, 20);
+    defer cp.deinit(a);
+    try live.keep(a, net.m, &cp, null);
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[20..30], .last));
+    // The reply: 120 tokens past a 30-token prompt.
+    for (0..12) |k| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[30 + 10 * k ..][0..10], .last));
+    try live.publish(a, net.m, turn, false, 0, null);
+    try testing.expect(!try dsv41_snapshot.liveRowsFit(net.m, prompt.len));
+
+    const idx = try live.pick(net.m, prompt, false, std.math.maxInt(u32)) orelse return error.RegeneratePrefillsCold;
+    try live.rollback(a, net.m, idx, prompt);
+    try testing.expect(try dsv41_snapshot.liveRowsFit(net.m, prompt.len));
 }
 
 test "DeepSeek live rollback: a turn that diverges inside the last turn's generation rolls back to its deepest kept point and continues like an SSD restore (DSV41_TINY)" {
@@ -1264,14 +1409,14 @@ test "DeepSeek live rollback: a turn that diverges inside the last turn's genera
             at = point;
             try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, point));
             cache.step = point;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..point], false, .{}, cps.items, s, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..point], false, .{}, cps.items, .chunk);
         }
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[at..], .last));
         for (gen) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
         cache.step = all.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
-        _ = dsv41_prefix.publishLiveDsv41(&hc, net.m, &all, false, .{}, cache.config);
+        _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, &all, false, .{}, cache.config);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         // The two points' fixed arrays and the history's ids ride beside the model's state.
@@ -1345,12 +1490,12 @@ test "DeepSeek live rollback: another conversation, a replaced state or a point 
             _ = mlx.mlx_array_free(try dsv41_model.extend(n.m, tokens[0..512], .last));
             try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, n.m, 512));
             cache.step = 512;
-            dsv41_prefix.writeThroughDsv41(h, n.m, &cache, tokens[0..512], false, .{}, cps.items, mlx.gpuStream(), "prefill");
+            dsv41_prefix.writeThroughDsv41(h, n.m, &cache, tokens[0..512], false, .{}, cps.items, .chunk);
             _ = mlx.mlx_array_free(try dsv41_model.extend(n.m, tokens[512..], .last));
             cache.step = tokens.len;
-            try dsv41_prefix.markRows(&cache);
+            try dsv41_prefix.markRows(&cache, mlx.gpuStream());
             _ = try h.commitWithState(&cache, tokens, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
-            _ = dsv41_prefix.publishLiveDsv41(h, n.m, tokens, false, .{}, kv_quant.KVQuantConfig.dense);
+            _ = try dsv41_prefix.publishLiveDsv41(h, n.m, tokens, false, .{}, kv_quant.KVQuantConfig.dense);
             h.flushPendingDisk(mlx.gpuStream());
             h.disk.?.drainWriter();
         }
@@ -1389,6 +1534,55 @@ test "DeepSeek live rollback: another conversation, a replaced state or a point 
 
 // A cancelled request publishes its live record when the scheduler culls it, before the next exclusive request is
 // admitted (`cullDecodingWith`); its tokens are never paired with that request's state, whatever happens to it.
+test "DeepSeek live rollback: a follow-up cancelled in its prefill after rolling the record back leaves the last turn's points to its retry and to the next handover (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var first_buf: [flush_first_len]u32 = undefined;
+    var gen: [40]u32 = undefined;
+    const first = flushTurnTokens(&net, &first_buf, &gen);
+    var next: [flush_first_len + 40 + 30]u32 = undefined;
+    @memcpy(next[0..flush_first_len], first);
+    @memcpy(next[flush_first_len..][0..40], &gen);
+    for (next[flush_first_len + 40 ..], 0..) |*t, i| t.* = (net.ids[(i * 5 + 2) % net.ids.len] + 9) % 90;
+    var other: [300]u32 = undefined;
+    for (&other, 0..) |*t, i| t.* = (net.ids[(i * 3 + 1) % net.ids.len] + 11) % 90;
+    for ([_]bool{ false, true }) |handover| {
+        errdefer std.debug.print("DeepSeek live rollback: {s}\n", .{if (handover) "the handover" else "the retry"});
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = buf[0..try tmp.dir.realPath(io, &buf)];
+        var want_end: SSMCheckpoint = undefined;
+        var want_thought: SSMCheckpoint = undefined;
+        var hc = try dsv41SplitCache(io, base, "dsv41-cancelled-rollback", &net, 128);
+        defer hc.deinit();
+        try flushTurn(&net, &hc, first, &gen, &want_end, &want_thought);
+        defer want_end.deinit(testing.allocator);
+        defer want_thought.deinit(testing.allocator);
+        // The follow-up rolls the live state back to the thought point, prefills a chunk and is cancelled: no publish.
+        const res = try dsv41Lookup(&hc, &net, &next);
+        try testing.expectEqual(@as(usize, flush_thought), res.matched);
+        try testing.expect(hc.last_restored_live);
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, next[flush_thought .. flush_thought + 20], .last));
+        if (!handover) {
+            const again = try dsv41Lookup(&hc, &net, &next);
+            try testing.expectEqual(@as(usize, flush_thought), again.matched);
+            try testing.expect(hc.last_restored_live);
+            continue;
+        }
+        _ = try dsv41Lookup(&hc, &net, &other);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+        // The follow-up landed on the thought point, so the prompt-end point under it is superseded and not stored.
+        try testing.expectEqualSlices(u32, &.{ 512, flush_thought }, hc.disk.?.entries.items[0].ssm_positions);
+        try expectPointOnDisk(&hc, &net, &want_thought);
+    }
+}
+
 test "DeepSeek live rollback: a cancelled request's record, published at the cull, never serves a request that continues it from the next one's state (DSV41_TINY)" {
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
@@ -1409,40 +1603,40 @@ test "DeepSeek live rollback: a cancelled request's record, published at the cul
     {
         var cp = try dsv41_prefix.capture(a, net.m, 20);
         defer cp.deinit(a);
-        try live.keep(a, net.m, &cp, false);
+        try live.keep(a, net.m, &cp, null);
     }
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn_a[20..40], .last));
-    live.publish(a, net.m, turn_a[0..40], false, 0, null);
+    try live.publish(a, net.m, turn_a[0..40], false, 0, null);
 
     // B shares 10 tokens, short of every point: its lookup drops the record, it prefills cold to a point at 30 and
     // is cancelled mid-prefill, which publishes nothing.
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, &b_buf, false, std.math.maxInt(u32)));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, &b_buf, false, std.math.maxInt(u32)));
     live.clear(a);
     dsv41_model.resetState(net.m);
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, b_buf[0..30], .last));
     {
         var cp = try dsv41_prefix.capture(a, net.m, 30);
         defer cp.deinit(a);
-        try live.keep(a, net.m, &cp, false);
+        try live.keep(a, net.m, &cp, null);
     }
 
     // C continues A's conversation: B's state is no state for it.
     var c_buf: [50]u32 = undefined;
     @memcpy(c_buf[0..40], turn_a[0..40]);
     for (c_buf[40..]) |*t| t.* = 93;
-    try testing.expectEqual(@as(?usize, null), live.pick(net.m, &c_buf, false, std.math.maxInt(u32)));
+    try testing.expectEqual(@as(?usize, null), try live.pick(net.m, &c_buf, false, std.math.maxInt(u32)));
 }
 
-test "DeepSeek SSD tier: the namespace names the layout, and another layout's entries are never read (DSV41_TINY)" {
+test "DeepSeek SSD tier: the namespace names the layout and another layout's entries are never read; with both tiers the RAM entry serves the active session and, once it is gone, the SSD entry does; under the engine's default KV scheme, which every slot cache carries, a commit restores after a restart (DSV41_TINY)" {
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();
     const io = std.testing.io;
-    const dir = try dsv41_model.fixtureDir();
-    var cfg = try model_mod.parseConfig(io, testing.allocator, dir);
+    const dir = try dsv41_model_test.fixtureDir();
+    var cfg = try model_parse.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
     cfg.stream_mtp_head = true;
     const tag = cfg.cacheLayoutNamespace() orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(dsv41_prefix.namespaceTag(cfg.dsparkOn()), tag);
+    try testing.expectEqualStrings(dsv41_prefix.namespaceTag(cfg.drafterOn()), tag);
     try testing.expect(!std.mem.eql(u8, dsv41_prefix.namespaceTag(true), dsv41_prefix.namespaceTag(false)));
     const a = try disk_placement.modelFingerprintWithLayout(testing.allocator, io, dir, dsv41_prefix.namespaceTag(true));
     defer testing.allocator.free(a);
@@ -1470,7 +1664,7 @@ test "DeepSeek SSD tier: the namespace names the layout, and another layout's en
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -1495,7 +1689,7 @@ test "DeepSeek SSD tier: the namespace names the layout, and another layout's en
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -1520,99 +1714,76 @@ test "DeepSeek SSD tier: the namespace names the layout, and another layout's en
         const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &next_buf, false, 0, null, &.{}, 9, false);
         try testing.expectEqual(arm.want, res.matched);
     }
-}
 
-test "DeepSeek with both tiers: the RAM entry serves the active session and, once it is gone, the SSD entry does (DSV41_TINY)" {
-    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = buf[0..try tmp.dir.realPath(io, &buf)];
-    var net: Dsv41Net = undefined;
-    try net.load();
-    defer net.deinit();
-    var first_buf: [600]u32 = undefined;
-    const first = dsv41LongPrompt(&net, &first_buf, null, 0);
-    var next_buf: [620]u32 = undefined;
-    @memcpy(next_buf[0..600], first);
-    for (next_buf[600..]) |*t| t.* = 91;
-
-    var hc = pc.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer hc.deinit();
-    hc.hybrid = true;
-    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "dsv41-both", 0, 128);
-    hc.disk.?.enableBackgroundWriter();
-    dsv41_model.resetState(net.m);
-    var cps: std.ArrayList(SSMCheckpoint) = .empty;
-    try net.prefill(first, &.{ 256, 256, 88 }, 0, &.{ 0, 1 }, &cps);
-    var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
-    defer cache.deinit();
-    cache.step = first.len;
-    try dsv41_prefix.markRows(&cache);
-    try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
-    hc.flushPendingDisk(s);
-    hc.disk.?.drainWriter();
-    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
-    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
-
-    const ram = try dsv41Lookup(&hc, &net, &next_buf);
-    try testing.expectEqual(@as(usize, 512), ram.matched);
-    try testing.expect(hc.last_restored_disk_id == null);
-    // Dropping the RAM entry leaves the disk copy, which restores the same point.
-    hc.evictAt(0, "test");
-    try testing.expectEqual(@as(u64, 0), hc.residentBytes());
-    const disk = try dsv41Lookup(&hc, &net, &next_buf);
-    try testing.expectEqual(@as(usize, 512), disk.matched);
-    try testing.expect(hc.last_restored_disk_id != null);
-}
-
-test "DeepSeek SSD tier under the engine's default KV scheme, which every slot cache carries: commit, restart, restore (DSV41_TINY)" {
-    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = buf[0..try tmp.dir.realPath(io, &buf)];
-    var net: Dsv41Net = undefined;
-    try net.load();
-    defer net.deinit();
-    var first_buf: [600]u32 = undefined;
-    const first = dsv41LongPrompt(&net, &first_buf, null, 0);
-    var next_buf: [620]u32 = undefined;
-    @memcpy(next_buf[0..600], first);
-    for (next_buf[600..]) |*t| t.* = 91;
-    const kv = kv_quant.KVQuantConfig.engine_default;
-    try testing.expect(kv.scheme != .off);
+    // Both tiers: the RAM entry serves first, the SSD entry once it is gone.
     {
-        var hc = try dsv41SsdOnlyCache(io, base, "dsv41-kv8");
+        var tmp_both = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp_both.cleanup();
+        var buf_both: [512]u8 = undefined;
+        const base_both = buf_both[0..try tmp_both.dir.realPath(io, &buf_both)];
+        var hc = pc.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
         defer hc.deinit();
+        hc.hybrid = true;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base_both, "dsv41-both", 0, 128);
+        hc.disk.?.enableBackgroundWriter();
         dsv41_model.resetState(net.m);
         var cps: std.ArrayList(SSMCheckpoint) = .empty;
         try net.prefill(first, &.{ 256, 256, 88 }, 0, &.{ 0, 1 }, &cps);
-        var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv);
+        var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = first.len;
-        try dsv41_prefix.markRows(&cache);
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try dsv41_prefix.markRows(&cache, mlx.gpuStream());
+        try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+        const ram = try dsv41Lookup(&hc, &net, &next_buf);
+        try testing.expectEqual(@as(usize, 512), ram.matched);
+        try testing.expect(hc.last_restored_disk_id == null);
+        // Dropping the RAM entry leaves the disk copy, which restores the same point.
+        hc.evictAt(0, "test");
+        try testing.expectEqual(@as(u64, 0), hc.residentBytes());
+        const disk = try dsv41Lookup(&hc, &net, &next_buf);
+        try testing.expectEqual(@as(usize, 512), disk.matched);
+        try testing.expect(hc.last_restored_disk_id != null);
     }
-    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-kv8");
-    defer hc.deinit();
-    dsv41_model.resetState(net.m);
-    var target = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv);
-    defer target.deinit();
-    var moe: usize = 0;
-    const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &next_buf, false, 0, null, &.{}, 9, false);
-    try testing.expectEqual(@as(usize, 512), res.matched);
-    try testing.expectEqual(@as(usize, 512), (try dsv41_model.ensureState(net.m)).n);
+
+    // The engine's default KV scheme, which every slot cache carries: commit, restart, restore.
+    {
+        var tmp_kv = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp_kv.cleanup();
+        var buf_kv: [512]u8 = undefined;
+        const base_kv = buf_kv[0..try tmp_kv.dir.realPath(io, &buf_kv)];
+        const kv = kv_quant.KVQuantConfig.engine_default;
+        try testing.expect(kv.scheme != .off);
+        {
+            var hc = try dsv41SsdOnlyCache(io, base_kv, "dsv41-kv8");
+            defer hc.deinit();
+            dsv41_model.resetState(net.m);
+            var cps: std.ArrayList(SSMCheckpoint) = .empty;
+            try net.prefill(first, &.{ 256, 256, 88 }, 0, &.{ 0, 1 }, &cps);
+            var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv);
+            defer cache.deinit();
+            cache.step = first.len;
+            try dsv41_prefix.markRows(&cache, mlx.gpuStream());
+            try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+            hc.flushPendingDisk(s);
+            hc.disk.?.drainWriter();
+            try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+            try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        }
+        var hc = try dsv41SsdOnlyCache(io, base_kv, "dsv41-kv8");
+        defer hc.deinit();
+        dsv41_model.resetState(net.m);
+        var target = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv);
+        defer target.deinit();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &next_buf, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, 512), res.matched);
+        try testing.expectEqual(@as(usize, 512), (try dsv41_model.ensureState(net.m)).n);
+    }
 }
 
 test "DeepSeek SSD tier: an image's restore points never land in, or come from, another same-size image's record (DSV41_TINY)" {
@@ -1649,7 +1820,7 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 512)};
         defer cps[0].deinit(testing.allocator);
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = ka, .start = image_at }, &cps, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = ka, .start = image_at }, &cps, .chunk);
     }
 
     // Image B: a cold prefill (A's record holds other pixels), writing its points through at 512 and 640.
@@ -1661,7 +1832,7 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 512)};
         defer cps[0].deinit(testing.allocator);
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = kb, .start = image_at }, &cps, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = kb, .start = image_at }, &cps, .chunk);
     }
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, ids[512..640], .last));
     var b_640 = try dsv41_prefix.capture(testing.allocator, net.m, 640);
@@ -1670,7 +1841,7 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 640)};
         defer cps[0].deinit(testing.allocator);
         cache.step = 640;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..640], false, .{ .key = kb, .start = image_at }, &cps, s, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..640], false, .{ .key = kb, .start = image_at }, &cps, .chunk);
     }
     hc.disk.?.drainWriter();
 
@@ -1686,4 +1857,875 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         defer got.deinit(testing.allocator);
         try expectCheckpointBits(want, &got);
     }
+}
+
+test "DeepSeek joined rows: a lookup with no state lent refuses before it touches a state or the live record (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = pc.HotPrefixCache.init(a, 4);
+    defer hc.deinit();
+    var turn_buf: [40]u32 = undefined;
+    const turn = dsv41LongPrompt(&net, &turn_buf, null, 0);
+    // A one-row load's finished request: its state parked at the turn's end, its record published.
+    dsv41_model.resetState(net.m);
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[0..20], .last));
+    {
+        var cp = try dsv41_prefix.capture(a, net.m, 20);
+        defer cp.deinit(a);
+        try dsv41_prefix.liveOf(&hc).keep(a, net.m, &cp, null);
+    }
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turn[20..], .last));
+    try dsv41_prefix.liveOf(&hc).publish(a, net.m, turn, false, 0, null);
+
+    // The load joins rows; a restore whose slot lent no request is refused, whether it would restore or reset.
+    net.m.serves_rows = true;
+    for ([_]bool{ true, false }) |skip| {
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var off: usize = 0;
+        try testing.expectError(error.Dsv41StateNotLent, dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, mlx.gpuStream(), turn[0..30], false, 0, null, &.{}, null, skip));
+        try testing.expectEqual(@as(usize, 0), target.step);
+    }
+    net.m.serves_rows = false;
+    // Nothing was touched: the state still stands at the turn's end and the record still serves it.
+    try testing.expect(dsv41_prefix.liveOf(&hc).ready);
+    try testing.expectEqual(turn.len, (try dsv41_model.ensureState(net.m)).n);
+    try testing.expectEqual(@as(?usize, 0), try dsv41_prefix.liveOf(&hc).pick(net.m, turn[0..30], false, std.math.maxInt(u32)));
+}
+
+test "DeepSeek joined rows: each request's points reach the SSD tier and none stays live; its next turn restores there behind the reply, beside another request (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-rows");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+
+    const len = 600;
+    var a_buf: [len]u32 = undefined;
+    const turn_a = dsv41LongPrompt(&net, &a_buf, null, 0);
+    var b_buf: [len]u32 = undefined;
+    for (&b_buf, 0..) |*t, i| t.* = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+    const turn_b: []const u32 = &b_buf;
+    var reply: [12]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    const point = len + reply.len;
+    var tokens_a: [point]u32 = undefined;
+    @memcpy(tokens_a[0..len], turn_a);
+    @memcpy(tokens_a[len..], &reply);
+
+    var ra: dsv41_model.Request = .{};
+    defer ra.deinit();
+    var rb: dsv41_model.Request = .{};
+    defer rb.deinit();
+    var cache_a = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache_a.deinit();
+    var cache_b = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache_b.deinit();
+    var cps_a: std.ArrayList(SSMCheckpoint) = .empty;
+    defer {
+        for (cps_a.items) |*cp| cp.deinit(a);
+        cps_a.deinit(a);
+    }
+    var cps_b: std.ArrayList(SSMCheckpoint) = .empty;
+    defer {
+        for (cps_b.items) |*cp| cp.deinit(a);
+        cps_b.deinit(a);
+    }
+    const reqs = [2]*dsv41_model.Request{ &ra, &rb };
+    const caches = [2]*KVCache{ &cache_a, &cache_b };
+    const cpss = [2]*std.ArrayList(SSMCheckpoint){ &cps_a, &cps_b };
+    const turns = [2][]const u32{ turn_a, turn_b };
+
+    // Both prefill to 512, A first, each writing its point through over its own state; then both finish their prompts.
+    var want_512: [2]SSMCheckpoint = undefined;
+    for (0..2) |i| {
+        const l = dsv41_model.lend(net.m, reqs[i]);
+        defer l.end();
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turns[i][0..512], .last));
+        want_512[i] = try dsv41_prefix.capture(a, net.m, 512);
+        try cpss[i].append(a, try dsv41_prefix.captureShared(a, net.m, 512));
+        caches[i].step = 512;
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, caches[i], turns[i][0..512], false, .{}, cpss[i].items, .chunk);
+        try testing.expect(cpss[i].items[0].isReleased());
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
+    }
+    defer for (&want_512) |*w| w.deinit(a);
+    for (0..2) |i| {
+        const l = dsv41_model.lend(net.m, reqs[i]);
+        defer l.end();
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, turns[i][512..], .last));
+        caches[i].step = len;
+    }
+    // A replies a token at a time, B decoding between its steps; A's state behind the reply goes to the tier.
+    for (reply) |t| {
+        for (0..2) |i| {
+            const l = dsv41_model.lend(net.m, reqs[i]);
+            defer l.end();
+            _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, if (i == 0) &.{t} else &.{(t + 5) % 90}, .last));
+        }
+    }
+    const b_at = (rb.state orelse return error.TestUnexpectedResult).n;
+    var want_point: SSMCheckpoint = undefined;
+    {
+        const l = dsv41_model.lend(net.m, &ra);
+        defer l.end();
+        want_point = try dsv41_prefix.capture(a, net.m, point);
+        cache_a.step = point;
+        try dsv41_prefix.writeDecodePointDsv41(&hc, &cache_a, net.m, &tokens_a, false, .{});
+    }
+    defer want_point.deinit(a);
+    try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
+    try testing.expect(!dsv41_prefix.liveOf(&hc).ready);
+
+    // Each request's end commits its own rows over the points it handed the tier.
+    try dsv41_prefix.markRows(&cache_a, s);
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = point }, try hc.commitWithState(&cache_a, &tokens_a, false, 0, try cps_a.toOwnedSlice(a), null, null));
+    cache_b.step = len;
+    try dsv41_prefix.markRows(&cache_b, s);
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = len }, try hc.commitWithState(&cache_b, turn_b, false, 0, try cps_b.toOwnedSlice(a), null, null));
+    hc.flushPendingDisk(s);
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+
+    // A's next turn repeats the reply and restores right behind it; a prompt that leaves A's turn early, and B's own next
+    // turn, restore at their prefill points. Each restore goes into a new request; B's running state is not touched.
+    var next_buf: [point + 40]u32 = undefined;
+    @memcpy(next_buf[0..point], &tokens_a);
+    for (next_buf[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 1) % 90;
+    var early_buf: [len]u32 = undefined;
+    for (&early_buf, 0..) |*t, i| t.* = if (i < 560) turn_a[i] else (net.ids[i % net.ids.len] + 4) % 90;
+    var b_next_buf: [len + 30]u32 = undefined;
+    for (&b_next_buf, 0..) |*t, i| t.* = if (i < 540) turn_b[i] else (net.ids[i % net.ids.len] + 6) % 90;
+    const cases = [_]struct { prompt: []const u32, at: usize, want: *const SSMCheckpoint }{
+        .{ .prompt = &next_buf, .at = point, .want = &want_point },
+        .{ .prompt = &early_buf, .at = 512, .want = &want_512[0] },
+        .{ .prompt = &b_next_buf, .at = 512, .want = &want_512[1] },
+    };
+    for (cases) |c| {
+        var rc: dsv41_model.Request = .{};
+        defer rc.deinit();
+        const l = dsv41_model.lend(net.m, &rc);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, c.prompt, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(c.at, res.matched);
+        try testing.expect(hc.last_restored_disk_id != null);
+        var got = try dsv41_prefix.capture(a, net.m, c.at);
+        defer got.deinit(a);
+        try expectCheckpointBits(c.want, &got);
+        try testing.expectEqual(b_at, rb.state.?.n);
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
+    }
+}
+
+/// One conversation's turn as a slot runs it: seated before its lookup, prefilled over a written-through point at each
+/// of `cuts`, decoded, published with a point behind the reply. The caller's `reset` parks it. The state behind the reply.
+const SeatTurn = struct {
+    fn run(net: *Dsv41Net, hc: *pc.HotPrefixCache, r: *dsv41_model.Request, prompt: []const u32, cuts: []const usize, reply: []const u32, tokens: []u32) !SSMCheckpoint {
+        const al = testing.allocator;
+        dsv41_prefix.seatRequest(hc, net.m, r, prompt, false, .{}, 0);
+        var cache = try KVCache.initWithConfig(al, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer cache.deinit();
+        const l = dsv41_model.lend(net.m, r);
+        defer l.end();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(hc, &cache, &moe, net.m, mlx.gpuStream(), prompt, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, 0), res.matched);
+        var at: usize = 0;
+        for (cuts) |cut| {
+            _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt[at..cut], .last));
+            var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(al, net.m, cut)};
+            defer cps[0].deinit(al);
+            cache.step = cut;
+            dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, prompt[0..cut], false, .{}, &cps, .chunk);
+            at = cut;
+        }
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt[at..], .last));
+        for (reply) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
+        @memcpy(tokens[0..prompt.len], prompt);
+        @memcpy(tokens[prompt.len..], reply);
+        const want = try dsv41_prefix.capture(al, net.m, tokens.len);
+        try testing.expect(try dsv41_prefix.keepEndPointDsv41(hc, net.m, tokens.len));
+        _ = try dsv41_prefix.publishLiveDsv41(hc, net.m, tokens, false, .{}, cache.config);
+        return want;
+    }
+};
+
+test "DeepSeek seats: a joined request parks its state and record on its seat, its next turn rolls the state back behind the reply with no read beside another conversation, and a third conversation takes the least recently used seat once its points are on SSD (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-seats");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 2);
+
+    const len = 600;
+    var a_buf: [len]u32 = undefined;
+    const turn_a = dsv41LongPrompt(&net, &a_buf, null, 0);
+    var b_buf: [len]u32 = undefined;
+    for (&b_buf, 0..) |*t, i| t.* = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+    var c_buf: [len]u32 = undefined;
+    for (&c_buf, 0..) |*t, i| t.* = (net.ids[(i * 5 + 2) % net.ids.len] + 7) % 90;
+    const turns = [3][]const u32{ turn_a, &b_buf, &c_buf };
+    var reply: [12]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    const point = len + reply.len;
+
+    var reqs: [3]dsv41_model.Request = @splat(.{});
+    defer for (&reqs) |*r| r.deinit();
+    var tokens: [3][point]u32 = undefined;
+    var wants: [2]SSMCheckpoint = undefined;
+    for (0..2) |i| {
+        wants[i] = try SeatTurn.run(&net, &hc, &reqs[i], turns[i], &.{512}, &reply, &tokens[i]);
+        // While it runs it holds a seat of its own; nothing is parked there.
+        try testing.expectEqual(@as(?u8, @intCast(i)), reqs[i].seat);
+        try testing.expect(net.m.seats[i].req.state == null);
+    }
+    defer for (&wants) |*w| w.deinit(a);
+    hc.disk.?.drainWriter();
+    const written = hc.disk.?.point_bytes_written;
+    // Each request's end parks its state on its seat: the request holds none, and the model's parked bytes are the two.
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.seatsBytes(&hc, net.m));
+    for (reqs[0..2]) |*r| r.reset();
+    for (reqs[0..2], net.m.seats) |*r, *seat| {
+        try testing.expect(r.state == null and r.seat == null);
+        try testing.expectEqual(point, seat.req.state.?.n);
+        try testing.expect(seat.holder == null);
+    }
+    const parked = dsv41_prefix.seatsBytes(&hc, net.m);
+    try testing.expect(parked >= 2 * point * @sizeOf(u32));
+
+    // A's next turn repeats its reply: it takes A's seat, though B's was parked last, and the state rolls back behind
+    // the reply where it stands. Nothing is read and nothing is written, and B's seat is not touched.
+    var next_buf: [point + 40]u32 = undefined;
+    @memcpy(next_buf[0..point], &tokens[0]);
+    for (next_buf[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 1) % 90;
+    var rn: dsv41_model.Request = .{};
+    defer rn.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &rn, &next_buf, false, .{}, 0);
+    try testing.expectEqual(@as(?u8, 0), rn.seat);
+    {
+        const l = dsv41_model.lend(net.m, &rn);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &next_buf, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, point), res.matched);
+        try testing.expect(hc.last_restored_live and hc.last_restored_disk_id == null);
+        var got = try dsv41_prefix.capture(a, net.m, point);
+        defer got.deinit(a);
+        try expectCheckpointBits(&wants[0], &got);
+    }
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(written, hc.disk.?.point_bytes_written);
+    try testing.expectEqual(point, net.m.seats[1].req.state.?.n);
+    // The seat it holds is its own: only B's is parked.
+    try testing.expect(dsv41_prefix.seatsBytes(&hc, net.m) < parked);
+    rn.reset();
+
+    // A third conversation finds both seats parked: it takes the least recently used (B's), whose record's points reach
+    // the tier before the state starts over, so B's next turn restores them from SSD.
+    wants[1].deinit(a);
+    wants[1] = try SeatTurn.run(&net, &hc, &reqs[2], turns[2], &.{512}, &reply, &tokens[2]);
+    try testing.expectEqual(@as(?u8, 1), reqs[2].seat);
+    hc.disk.?.drainWriter();
+    try testing.expect(hc.disk.?.point_bytes_written > written);
+    reqs[2].reset();
+    var b_next: [point + 8]u32 = undefined;
+    @memcpy(b_next[0..point], &tokens[1]);
+    for (b_next[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 6) % 90;
+    var rb: dsv41_model.Request = .{};
+    defer rb.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_next, false, .{}, 0);
+    // Neither seat is B's now: the one used longest ago is A's.
+    try testing.expectEqual(@as(?u8, 0), rb.seat);
+    {
+        const l = dsv41_model.lend(net.m, &rb);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &b_next, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, point), res.matched);
+        try testing.expect(!hc.last_restored_live and hc.last_restored_disk_id != null);
+    }
+
+    // With every seat held a request runs with none, as a joined request did before seats: no record, and its state
+    // goes with it.
+    var rx: dsv41_model.Request = .{};
+    defer rx.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &reqs[2], turns[2], false, .{}, 0);
+    try testing.expect(reqs[2].seat != null);
+    dsv41_prefix.seatRequest(&hc, net.m, &rx, turns[0], false, .{}, 0);
+    try testing.expectEqual(@as(?u8, null), rx.seat);
+    {
+        const l = dsv41_model.lend(net.m, &rx);
+        defer l.end();
+        try testing.expect(dsv41_prefix.liveFor(&hc, net.m) == null);
+    }
+
+    // Admission's release: C's seat parks first, so it is the least recently used, and a prompt that continues C
+    // waits. One byte asked: the other seat goes and C's stays. Asked for everything, C's goes too.
+    reqs[2].reset();
+    rb.reset();
+    var c_next: [point + 8]u32 = undefined;
+    @memcpy(c_next[0..point], &tokens[2]);
+    for (c_next[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 4) % 90;
+    const both = dsv41_prefix.seatsBytes(&hc, net.m);
+    const one = dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false, .{});
+    try testing.expect(one > 0 and one < both);
+    try testing.expect(net.m.seats[0].req.state == null and net.m.seats[1].req.state != null);
+    try testing.expectEqual(both - one, dsv41_prefix.seatsBytes(&hc, net.m));
+    try testing.expectEqual(both - one, dsv41_prefix.releaseSeats(&hc, net.m, std.math.maxInt(u64), &c_next, false, .{}));
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.seatsBytes(&hc, net.m));
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false, .{}));
+}
+
+test "DeepSeek seats: a conversation that only shares a prefix with a parked one takes an empty seat and leaves that one its state and record; the parked one's own next turn takes its seat (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-seat-fork");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 2);
+
+    // A's prompt leaves points at 512 and 1024, the deepest one short of its end.
+    const len = 1100;
+    var a_buf: [len]u32 = undefined;
+    for (&a_buf, 0..) |*t, i| t.* = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+    var reply: [12]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    var tokens: [len + reply.len]u32 = undefined;
+    var ra: dsv41_model.Request = .{};
+    defer ra.deinit();
+    var want = try SeatTurn.run(&net, &hc, &ra, &a_buf, &.{ 512, 1024 }, &reply, &tokens);
+    defer want.deinit(a);
+    ra.reset();
+    const rec = &hc.arch.dsv41.recs[0];
+    try testing.expectEqual(@as(?usize, 1024), rec.pointBelow(len));
+
+    // Another conversation under the same first 600 tokens: A's state could serve it to 512, and it is not A's.
+    var b_buf: [len]u32 = undefined;
+    @memcpy(b_buf[0..600], a_buf[0..600]);
+    for (b_buf[600..], 600..) |*t, i| t.* = (net.ids[(i * 5 + 2) % net.ids.len] + 7) % 90;
+    var rb: dsv41_model.Request = .{};
+    defer rb.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_buf, false, .{}, 0);
+    try testing.expectEqual(@as(?u8, 1), rb.seat);
+    try testing.expectEqual(tokens.len, net.m.seats[0].req.state.?.n);
+    try testing.expectEqual(tokens.len, rec.tokens.len);
+
+    // A again, its last message edited past its prompt's last point: its own seat, rolled back there.
+    var edit: [len]u32 = a_buf;
+    for (edit[1060..], 1060..) |*t, i| t.* = (net.ids[i % net.ids.len] + 11) % 90;
+    var re: dsv41_model.Request = .{};
+    defer re.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &re, &edit, false, .{}, 0);
+    try testing.expectEqual(@as(?u8, 0), re.seat);
+}
+
+test "DeepSeek joined rows: a request that restored from a stored entry links that entry's row segments as it writes through, as at one row (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var first_buf: [700]u32 = undefined;
+    const first = dsv41LongPrompt(&net, &first_buf, null, 0);
+    // The next turn repeats 400 tokens and goes its own way: the spans to 384 are the donor's rows.
+    var next_buf: [760]u32 = undefined;
+    for (&next_buf, 0..) |*t, i| t.* = if (i < 400) first[i] else (net.ids[i % net.ids.len] + 1) % 90;
+    const next: []const u32 = &next_buf;
+    var hc = try dsv41SplitCache(io, base, "dsv41-rows-heir", &net, 128);
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+
+    // The donor request prefills with a point at each span and commits.
+    var donor: dsv41_model.Request = .{};
+    defer donor.deinit();
+    {
+        const l = dsv41_model.lend(net.m, &donor);
+        defer l.end();
+        var cps: std.ArrayList(SSMCheckpoint) = .empty;
+        try net.prefill(first, &.{ 128, 128, 128, 128, 188 }, 0, &.{ 0, 1, 2, 3, 4 }, &cps);
+        var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer cache.deinit();
+        cache.step = first.len;
+        try dsv41_prefix.markRows(&cache, s);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a), null, null);
+        hc.flushPendingDisk(s);
+        hc.disk.?.drainWriter();
+    }
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    // The heir, a new request, restores the donor's point at 384 and writes the points behind it through.
+    var heir_req: dsv41_model.Request = .{};
+    defer heir_req.deinit();
+    const l = dsv41_model.lend(net.m, &heir_req);
+    defer l.end();
+    var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer target.deinit();
+    var moe: usize = 0;
+    const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, next, false, 0, null, &.{}, 9, false);
+    try testing.expectEqual(@as(usize, 384), res.matched);
+    try testing.expectEqual(@as(usize, 384), heir_req.rows_base);
+    var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache.deinit();
+    var at: usize = 384;
+    for ([_]usize{ 128, 128 }) |n| {
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, next[at .. at + n], .last));
+        at += n;
+        var one = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, at)};
+        defer one[0].deinit(a);
+        cache.step = at;
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, .chunk);
+    }
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+    const heir = &hc.disk.?.entries.items[1];
+    try testing.expectEqualSlices(u32, &.{ 512, 640 }, heir.ssm_positions);
+    try testing.expectEqual(@as(u32, 3), heir.inherited_grown);
+    try testing.expectEqual(@as(usize, 5), heir.grown.len);
+    try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
+}
+
+test "DeepSeek SSD tier: restoring from SSD reports disk_restore so a follow-up turn adding a second image inherits row segments past the first image (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var tokens_buf: [800]u32 = undefined;
+    const tokens = dsv41LongPrompt(&net, &tokens_buf, null, 0);
+    const k1: u64 = 0x1111_2222_3333_4444;
+    const k2: u64 = 0x5555_6666_7777_8888;
+    const img1_at: u32 = 40;
+    const img2_at: u32 = 540;
+    const chain = [_]pc.MediaSpan{
+        .{ .start = img1_at, .key = k1 },
+        .{ .start = img2_at, .key = k2 },
+    };
+
+    var hc = try dsv41SplitCache(io, base, "dsv41-multi-image-segs", &net, 128);
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+
+    // Turn 1: image 1 at token 40, persisted through 512 (4 segments: 128, 256, 384, 512).
+    var req1: dsv41_model.Request = .{};
+    defer req1.deinit();
+    var donor_id: u64 = 0;
+    {
+        const l = dsv41_model.lend(net.m, &req1);
+        defer l.end();
+        var cps: std.ArrayList(SSMCheckpoint) = .empty;
+        try net.prefill(tokens[0..512], &.{ 128, 128, 128, 128 }, 0, &.{ 0, 1, 2, 3 }, &cps);
+        defer {
+            for (cps.items) |*cp| cp.deinit(a);
+            cps.deinit(a);
+        }
+        var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer cache.deinit();
+        cache.step = 512;
+        hc.commit_media_chain = chain[0..1];
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, tokens[0..512], false, .{ .key = k1, .start = img1_at }, cps.items, .chunk);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        donor_id = hc.disk.?.entries.items[0].id;
+    }
+
+    // Turn 2: same prefix + image 2 at token 540; lookup restores 512, reports disk_restore, and write-through
+    // inherits all 4 row segments past image 1 by hard link instead of rewriting them.
+    var req2: dsv41_model.Request = .{};
+    defer req2.deinit();
+    const l = dsv41_model.lend(net.m, &req2);
+    defer l.end();
+    var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer target.deinit();
+    var moe: usize = 0;
+    const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, tokens, false, k2, img1_at, &chain, 9, false);
+    try testing.expectEqual(@as(usize, 512), res.matched);
+    const dr = res.disk_restore orelse return error.TestExpectedDiskRestore;
+    try testing.expectEqual(donor_id, dr.id);
+    try testing.expectEqual(@as(u32, 512), dr.rows);
+
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, tokens[512..640], .last));
+    var cp640 = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, 640)};
+    defer cp640[0].deinit(a);
+    var cache2 = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache2.deinit();
+    cache2.step = 640;
+    hc.commit_restored = dr;
+    hc.commit_media_chain = &chain;
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache2, tokens[0..640], false, .{ .key = k2, .start = img1_at }, &cp640, .chunk);
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+    const heir = &hc.disk.?.entries.items[1];
+    try testing.expectEqual(@as(u32, 4), heir.inherited_grown);
+    try testing.expectEqual(@as(usize, 5), heir.grown.len);
+}
+
+test "DeepSeek live record: rolling back before a later image and flushing truncates the stored vision key to the images still covered (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var tokens_buf: [700]u32 = undefined;
+    const tokens = dsv41LongPrompt(&net, &tokens_buf, null, 0);
+    const k1: u64 = 0x1111_2222_3333_4444;
+    const k2: u64 = 0x5555_6666_7777_8888;
+    const img1_at: u32 = 40;
+    const img2_at: u32 = 580;
+    const chain = [_]pc.MediaSpan{
+        .{ .start = img1_at, .key = k1 },
+        .{ .start = img2_at, .key = k2 },
+    };
+
+    var hc = try dsv41SplitCache(io, base, "dsv41-live-rollback-media", &net, 128);
+    defer hc.deinit();
+    dsv41_model.resetState(net.m);
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, tokens[0..540], .last));
+    {
+        var cp540 = try dsv41_prefix.captureShared(a, net.m, 540);
+        defer cp540.deinit(a);
+        try dsv41_prefix.liveOf(&hc).keep(a, net.m, &cp540, null);
+    }
+    _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, tokens[540..660], .last));
+    {
+        var cp660 = try dsv41_prefix.captureShared(a, net.m, 660);
+        defer cp660.deinit(a);
+        try dsv41_prefix.liveOf(&hc).keep(a, net.m, &cp660, null);
+    }
+    hc.commit_media_chain = &chain;
+    _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, tokens[0..660], false, .{ .key = k2, .start = img1_at }, kv_quant.KVQuantConfig.dense);
+
+    // Roll back to 540 (before image 2 at 580), then flush without publishing (simulating a failed/cancelled turn).
+    try dsv41_prefix.liveOf(&hc).rollback(a, net.m, 0, tokens[0..600]);
+    try testing.expectEqual(k1, dsv41_prefix.liveOf(&hc).vision_key);
+    dsv41_prefix.flushLiveDsv41(&hc, net.m, "handover");
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(k1, hc.disk.?.entries.items[0].vision_key);
+
+    // A follow-up with image 1 and a DIFFERENT image 2 restores all 540 tokens instead of dropping to image 1 (40).
+    const k2_alt: u64 = 0x9999_AAAA_BBBB_CCCC;
+    const alt_chain = [_]pc.MediaSpan{
+        .{ .start = img1_at, .key = k1 },
+        .{ .start = img2_at, .key = k2_alt },
+    };
+    dsv41_prefix.liveOf(&hc).clear(a);
+    dsv41_model.resetState(net.m);
+    var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer target.deinit();
+    var moe: usize = 0;
+    const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, tokens[0..640], false, k2_alt, img1_at, &alt_chain, null, false);
+    try testing.expectEqual(@as(usize, 540), res.matched);
+}
+
+test "DeepSeek write-through and decode point: one that stops before writing leaves no media chain for the next consumer (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = pc.HotPrefixCache.init(testing.allocator, 4);
+    defer hc.deinit();
+    const chain = [_]pc.MediaSpan{.{ .start = 8, .key = 0x1111_AAAA }};
+    var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache.deinit();
+    // No SSD tier: the write-through has nothing to write to.
+    hc.commit_media_chain = &chain;
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, net.ids[0..16], false, .{}, &.{}, .chunk);
+    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+    // The model stands at no position, so the point cannot be captured.
+    hc.commit_media_chain = &chain;
+    try testing.expectError(error.Dsv41CachePositionMismatch, dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, net.ids[0..16], false, .{}));
+    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+}
+
+test "DeepSeek seats: a short turn restored from a shared SSD system prompt does not let another conversation steal its seat over an empty seat, and rolling back below an unflushed tip flushes it to SSD first (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SplitCache(io, base, "dsv41-seat-shared-sys", &net, 128);
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 2);
+
+    // Shared system prompt S (540 tokens) with SSD checkpoint at 512; Conv B and Conv C diverge at 540.
+    const sys_len: usize = 540;
+    const turn_len: usize = 560;
+    var prompt_b: [turn_len]u32 = undefined;
+    var prompt_c: [turn_len]u32 = undefined;
+    for (0..sys_len) |i| {
+        const tok = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+        prompt_b[i] = tok;
+        prompt_c[i] = tok;
+    }
+    for (sys_len..turn_len) |i| {
+        prompt_b[i] = (net.ids[(i * 5 + 2) % net.ids.len] + 5) % 90;
+        prompt_c[i] = (net.ids[(i * 7 + 3) % net.ids.len] + 11) % 90;
+    }
+    if (prompt_b[sys_len] == prompt_c[sys_len]) prompt_c[sys_len] = (prompt_c[sys_len] + 1) % 90;
+
+    // Seed SSD with checkpoint at 512 over S.
+    {
+        var req_seed: dsv41_model.Request = .{};
+        defer req_seed.deinit();
+        const l = dsv41_model.lend(net.m, &req_seed);
+        defer l.end();
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt_b[0..512], .last));
+        var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, 512)};
+        defer cps[0].deinit(a);
+        var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer cache.deinit();
+        cache.step = 512;
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, prompt_b[0..512], false, .{}, &cps, .chunk);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    }
+
+    // Conversation B takes empty seat 0, restores S at 512 from SSD (live.base == 512), prefills 512..560 with NO
+    // prompt-added checkpoint past 512, generates 12 reply tokens, keeps its unflushed reply tip at 572, and parks.
+    var b_full: [turn_len + 12]u32 = undefined;
+    @memcpy(b_full[0..turn_len], &prompt_b);
+    for (b_full[turn_len..], 0..) |*t, i| t.* = (net.ids[(i * 11 + 4) % net.ids.len] + 13) % 90;
+    var want_tip: SSMCheckpoint = undefined;
+    {
+        var rb: dsv41_model.Request = .{};
+        defer rb.deinit();
+        dsv41_prefix.seatRequest(&hc, net.m, &rb, &prompt_b, false, .{}, 0);
+        try testing.expectEqual(@as(?u8, 0), rb.seat);
+        {
+            const l = dsv41_model.lend(net.m, &rb);
+            defer l.end();
+            var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+            defer target.deinit();
+            var off: usize = 0;
+            const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, s, &prompt_b, false, 0, null, &.{}, 9, false);
+            try testing.expectEqual(@as(usize, 512), res.matched);
+            try testing.expectEqual(@as(usize, 512), hc.arch.dsv41.recs[0].base);
+            _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, b_full[512..], .last));
+            want_tip = try dsv41_prefix.capture(a, net.m, b_full.len);
+            try testing.expect(try dsv41_prefix.keepEndPointDsv41(&hc, net.m, b_full.len));
+            _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, &b_full, false, .{}, target.config);
+        }
+        rb.reset();
+    }
+    defer want_tip.deinit(a);
+    const rec0 = &hc.arch.dsv41.recs[0];
+    try testing.expectEqual(@as(usize, 512), rec0.base);
+    try testing.expectEqual(@as(?usize, null), rec0.pointBelow(turn_len));
+    try testing.expect(rec0.unflushed(&hc.disk.?));
+
+    // Unrelated Conversation C shares S[0..540] (matching 512): must take EMPTY seat 1, NOT steal seat 0.
+    {
+        var rc: dsv41_model.Request = .{};
+        defer rc.deinit();
+        dsv41_prefix.seatRequest(&hc, net.m, &rc, &prompt_c, false, .{}, 0);
+        try testing.expectEqual(@as(?u8, 1), rc.seat);
+        rc.reset();
+    }
+    try testing.expectEqual(b_full.len, net.m.seats[0].req.state.?.n);
+    try testing.expectEqual(b_full.len, rec0.tokens.len);
+
+    // Part B: rolling back seat 0 strictly below its unflushed reply tip (572 -> 512) must flush 572 to SSD first.
+    {
+        var r_fork: dsv41_model.Request = .{};
+        defer r_fork.deinit();
+        dsv41_model.takeSeat(net.m, &r_fork, 0);
+        defer r_fork.reset();
+        const l = dsv41_model.lend(net.m, &r_fork);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var off: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, s, &prompt_c, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, 512), res.matched);
+    }
+    hc.disk.?.drainWriter();
+    var saved_tip = false;
+    for (hc.disk.?.entries.items) |*e| {
+        if (std.mem.indexOfScalar(u32, e.ssm_positions, @intCast(b_full.len)) != null) saved_tip = true;
+    }
+    try testing.expect(saved_tip);
+    try expectPointOnDisk(&hc, &net, &want_tip);
+}
+
+test "DeepSeek seats: a cancelled or failed take before publishLive leaves surviving parked seat.turn unchanged (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-turn-cancel");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 1);
+
+    const len = 600;
+    var a_buf: [len]u32 = undefined;
+    const turn_a = dsv41LongPrompt(&net, &a_buf, null, 0);
+    var reply: [8]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    var tok_a: [len + reply.len]u32 = undefined;
+    var ra: dsv41_model.Request = .{};
+    defer ra.deinit();
+    var want_a = try SeatTurn.run(&net, &hc, &ra, turn_a, &.{512}, &reply, &tok_a);
+    want_a.deinit(a);
+    ra.reset();
+
+    const turn_before = net.m.seats[0].turn;
+    try testing.expectEqual(@as(usize, len), turn_before.asked);
+
+    // Follow-up B takes Seat 0, then cancels before lookup/publishLive.
+    var b_buf: [tok_a.len + 40]u32 = undefined;
+    @memcpy(b_buf[0..tok_a.len], &tok_a);
+    for (b_buf[tok_a.len..], tok_a.len..) |*t, i| t.* = (net.ids[i % net.ids.len] + 5) % 90;
+
+    const scheduler = @import("../scheduler.zig");
+    const sched = @import("../arch/sched.zig");
+    const model_registry = @import("../model_registry.zig");
+    const dsv41_sched = @import("dsv41_sched.zig");
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = null;
+    lm.handle = null;
+    lm.prefix_cache = hc;
+    defer {
+        hc = lm.prefix_cache.?;
+        lm.prefix_cache = null;
+    }
+    var slot = scheduler.Slot.initForTest(io, a, &lm);
+    slot.bindCtxForTest();
+    slot.request = sched.NativeRequest.of(.dsv41, .{});
+    defer if (slot.request) |*sr| sr.deinit();
+    const rb = slot.request.?.as(.dsv41).?;
+
+    dsv41_prefix.seatRequest(&lm.prefix_cache.?, net.m, rb, &b_buf, false, .{}, 0);
+    try testing.expectEqual(@as(?u8, 0), rb.seat);
+    dsv41_sched.parkState(&slot);
+    rb.reset();
+
+    try testing.expectEqual(turn_before, net.m.seats[0].turn);
+    try testing.expectEqual(tok_a.len, net.m.seats[0].req.state.?.n);
+    try testing.expect(lm.prefix_cache.?.arch.dsv41.recs[0].ready);
+}
+
+test "dsv41 snapshotBackoff preserves TP1 default backoff and uses completion_backoff (1) when TP is active" {
+    const dsv41_arch = @import("arch.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    try testing.expectEqual(@as(usize, 1), dsv41_arch.completion_backoff);
+
+    const arch_config = @import("../arch/config.zig");
+    const MockTok = struct {
+        opener: ?u32,
+        pub fn specialTokenId(self: *const @This(), name: []const u8) ?u32 {
+            if (std.mem.eql(u8, name, "<｜Assistant｜>")) return self.opener;
+            return null;
+        }
+        fn lookup(self: *const @This()) arch_config.TokenLookup {
+            return arch_config.TokenLookup.from(@This(), self);
+        }
+    };
+    const tok_none: MockTok = .{ .opener = null };
+    const tok_999: MockTok = .{ .opener = 999 };
+
+    const raw_prompt = [_]u32{ 10, 20, 30, 40, 50, 60 };
+    // TP1 keeps null so caller uses SSM_SNAPSHOT_BACKOFF (30).
+    try testing.expectEqual(@as(?usize, null), dsv41_arch.snapshotBackoff(tok_none.lookup(), &raw_prompt));
+    try testing.expectEqual(@as(?usize, null), dsv41_arch.snapshotBackoff(tok_999.lookup(), &raw_prompt));
+
+    // When TP is active, missing special token or absent opener uses completion_backoff (1).
+    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoffWith(tok_none.lookup(), &raw_prompt, true));
+    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &raw_prompt, true));
+    try testing.expectEqual(
+        @as(usize, 1),
+        prefill_plan.snapshotBackoffOf(true, 4095, false, dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &raw_prompt, true).?),
+    );
+
+    // Chat prompt with opener within decode width -> exact opener backoff (not clamped down to 1).
+    const chat_prompt = [_]u32{ 10, 20, 999, 30, 40, 50 };
+    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoff(tok_999.lookup(), &chat_prompt));
+    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoffWith(tok_999.lookup(), &chat_prompt, true));
 }

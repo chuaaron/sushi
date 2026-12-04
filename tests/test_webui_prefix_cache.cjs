@@ -4,7 +4,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('src/webui/index.html', 'utf8');
+const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
+const source = assembleWebuiHtml();
 const script = source.match(/<script>([\s\S]*?)<\/script>/)[1];
 const start = script.indexOf('function prefixCacheMeter(');
 const slice = script.slice(start, script.indexOf('function loadVersion(', start));
@@ -12,12 +13,12 @@ const slice = script.slice(start, script.indexOf('function loadVersion(', start)
 const nodes = {};
 const node = (id) => (nodes[id] ??= { id, hidden: false, textContent: '', style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } });
 const GiB = 1024 ** 3;
-let reads = 0;
+let reads = 0, lastPath = '';
 let props = {};
 const timers = [];
 const page = vm.createContext({
   $: node,
-  apiJson: async () => { reads += 1; return props; },
+  apiJson: async (path) => { reads += 1; lastPath = path; return props; },
   setTimeout: (fn, ms) => timers.push([fn, ms]),
 });
 vm.runInContext(slice, page);
@@ -47,17 +48,33 @@ assert.equal(page.prefixCacheMeter({ disk_bytes: 2 * GiB, disk_used_bytes: 3 * G
 page.renderPrefixCache({ disk_bytes: 0 });
 assert.equal(node('prefixCacheSection').hidden, true);
 
+// The meter is the chat model's: its read names the model, and with none chosen nothing is read.
+node('modelSelect').value = '';
+page.readPrefixCache();
+assert.equal(reads, 0, 'no chat model, no read');
+assert.equal(node('prefixCacheSection').hidden, true);
+node('modelSelect').value = 'Chat A/1';
 // Each turn reads /props at once and again after the server's flush.
 props = { settings: { prefix_cache: { disk_bytes: 10 * GiB, disk_used_bytes: 2 * GiB, disk_entries: 2 } } };
 page.refreshPrefixCache();
 assert.equal(reads, 1);
+assert.equal(lastPath, '/props?model=Chat%20A%2F1', 'the chat model\'s own /props');
 assert.equal(timers.length, 1);
 assert.ok(timers[0][1] >= 1000);
 timers[0][0]();
 assert.equal(reads, 2);
 // apiJson resolves on a microtask; the render lands after it.
-Promise.resolve().then(() => Promise.resolve()).then(() => {
+Promise.resolve().then(() => Promise.resolve()).then(async () => {
   assert.equal(node('prefixCacheUsage').textContent, '2.00 / 10.0 GiB');
+  // An older read that answers after a newer one is dropped: the meter shows the latest answer.
+  const held = [];
+  page.apiJson = () => new Promise((resolve) => held.push(resolve));
+  const older = page.readPrefixCache(), newer = page.readPrefixCache();
+  held[1]({ settings: {} });
+  await newer;
+  held[0]({ settings: { prefix_cache: { disk_bytes: 10 * GiB, disk_used_bytes: 9 * GiB, disk_entries: 9 } } });
+  await older;
+  assert.equal(node('prefixCacheSection').hidden, true, 'a late older answer does not bring the meter back');
   console.log('Web UI prefix-cache meter: passed');
 });
 

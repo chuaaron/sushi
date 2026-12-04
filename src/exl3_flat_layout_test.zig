@@ -3,8 +3,11 @@
 //! accounting exercise the same index/file paths as a downloaded pack.
 
 const std = @import("std");
+const test_note = @import("test_note.zig");
 const expert_quant = @import("expert_quant.zig");
+const expert_plan = @import("expert_plan.zig");
 const model = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const model_discovery = @import("model_discovery.zig");
 
 const TensorSpec = struct {
@@ -235,6 +238,8 @@ fn createFixture(
 }
 
 test "flat EXL3 semantic shards remain a complete discovery candidate" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -288,21 +293,21 @@ test "flat EXL3 resident split drops co-located routed banks and isolates MTP" {
     const model_path = try createFixture(io, allocator, &tmp);
     defer allocator.free(model_path);
 
-    const split = try model.streamingResidentSplit(io, allocator, model_path, &.{ .expert_layout = .exl3_k4 });
+    const split = try model_weights.streamingResidentSplit(io, allocator, model_path, &.{ .expert_layout = .exl3_k4 });
     // embed (64) + lm_head (1024) + two trunk tensors (2048); the nine routed EXL3
     // tensors and model.visual are not trunk bytes. A kept head bills its own routed tensor.
     try std.testing.expectEqual(@as(u64, 3136), split.trunk);
     try std.testing.expectEqual(@as(u64, 1408), split.mtp);
     try std.testing.expectEqual(@as(u64, 4), split.vision);
     for ([_]bool{ false, true }) |vision| {
-        var weights = try model.loadWeightsStreaming(io, allocator, model_path, .exl3_k4, vision, false);
+        var weights = try model_weights.loadWeightsStreaming(io, allocator, model_path, .exl3_k4, vision, false);
         defer weights.deinit();
         try std.testing.expectEqual(vision, weights.get("model.visual.fake") != null);
     }
     // The split bills a kept head's routed bank, so the loader must keep exactly it.
     const head_experts = "language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.trellis";
     for ([_]bool{ false, true }) |keep| {
-        var weights = try model.loadWeightsStreaming(io, allocator, model_path, .exl3_k4, false, keep);
+        var weights = try model_weights.loadWeightsStreaming(io, allocator, model_path, .exl3_k4, false, keep);
         defer weights.deinit();
         try std.testing.expectEqual(keep, weights.get(head_experts) != null);
     }
@@ -316,18 +321,74 @@ test "Sushi quant memory bills resident routed banks and enabled vision and MTP 
     const path = try createFixture(io, a, &tmp);
     defer a.free(path);
     // Text trunk (3136) plus all three resident expert projections (1152).
-    const text = try model.residentWeightBytes(io, a, path, false, false);
+    const text = try model_weights.residentWeightBytes(io, a, path, false, false, false);
     try std.testing.expectEqual(@as(u64, 4288), text.trunk);
     try std.testing.expectEqual(@as(u64, 0), text.mtp);
-    const all = try model.residentWeightBytes(io, a, path, true, true);
+    const all = try model_weights.residentWeightBytes(io, a, path, true, true, false);
     try std.testing.expectEqual(text.trunk + 4, all.trunk);
     try std.testing.expectEqual(@as(u64, 1408), all.mtp);
     // A duplicate of an indexed tensor in another indexed shard must not double its bill.
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
     defer dir.close(io);
     try writeSafetensors(io, a, dir, "model-vision.safetensors", &.{ VISION_SPEC, TRUNK_SPEC });
-    const duplicate = try model.residentWeightBytes(io, a, path, true, true);
+    const duplicate = try model_weights.residentWeightBytes(io, a, path, true, true, false);
     try std.testing.expectEqual(all, duplicate);
+}
+
+const TOWER_MATRIX_SHAPE = [_]u64{ 256, 256 };
+const TOWER_MATRIX_SPEC = TensorSpec{
+    .key = "model.visual.merger.linear_fc1.weight",
+    .dtype = "BF16",
+    .shape = TOWER_MATRIX_SHAPE[0..],
+    .bytes = 256 * 256 * 2,
+};
+
+test "Sushi quant memory bills a tower on the engine as the engine holds it: requantized codes by pool size class, the rest page-rounded" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try createFixture(io, a, &tmp);
+    defer a.free(path);
+    var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+    defer dir.close(io);
+    try writeSafetensors(io, a, dir, "model-vision.safetensors", &.{ VISION_SPEC, TOWER_MATRIX_SPEC });
+    const vision_common = @import("vision_common.zig");
+    // Through the registry, as the bill reads it: a build without an arch that requantizes a tower has no such bill.
+    const group = model_weights.towerQuantGroupAtLoad(TOWER_MATRIX_SPEC.key, true, TOWER_MATRIX_SHAPE[0..]) orelse return error.SkipZigTest;
+    const text = try model_weights.residentWeightBytes(io, a, path, false, false, false);
+    const on_mlx = try model_weights.residentWeightBytes(io, a, path, true, false, false);
+    try std.testing.expectEqual(text.trunk + 4 + vision_common.quantizedBytes(256, 256, group), on_mlx.trunk);
+    const text_engine = try model_weights.residentWeightBytes(io, a, path, false, false, true);
+    const on_engine = try model_weights.residentWeightBytes(io, a, path, true, false, true);
+    try std.testing.expectEqual(text_engine.trunk + @import("expert_io.zig").pageRoundUp(4) + vision_common.quantizedHeldBytes(256, 256, group, true), on_engine.trunk);
+}
+
+const TRUNK_ODD_SHAPE = [_]u64{3};
+const TRUNK_ODD_SPEC = TensorSpec{
+    .key = "language_model.model.layers.0.post_attention_layernorm.extra",
+    .dtype = "BF16",
+    .shape = TRUNK_ODD_SHAPE[0..],
+    .bytes = 6,
+};
+
+test "Sushi quant memory bills a trunk tensor on the engine as the page-rounded region it is read into" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try createFixture(io, a, &tmp);
+    defer a.free(path);
+    var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+    defer dir.close(io);
+    try writeSafetensors(io, a, dir, "model-vision.safetensors", &.{VISION_SPEC});
+    const mlx_before = try model_weights.residentWeightBytes(io, a, path, false, false, false);
+    const engine_before = try model_weights.residentWeightBytes(io, a, path, false, false, true);
+    try writeSafetensors(io, a, dir, "model-vision.safetensors", &.{ VISION_SPEC, TRUNK_ODD_SPEC });
+    const mlx_after = try model_weights.residentWeightBytes(io, a, path, false, false, false);
+    const engine_after = try model_weights.residentWeightBytes(io, a, path, false, false, true);
+    try std.testing.expectEqual(mlx_before.trunk + 6, mlx_after.trunk);
+    try std.testing.expectEqual(engine_before.trunk + @import("expert_io.zig").pageRoundUp(6), engine_after.trunk);
 }
 
 const BankGroup = struct { experts: u64, n: u64, group: ?u32 };
@@ -370,7 +431,7 @@ test "Sushi quant memory bills a rate-grouped layer's per-expert table" {
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     var stored: u64 = 0;
     for (specs.items) |spec| stored += spec.bytes;
-    const bill = try model.residentWeightBytes(io, a, path, false, false);
+    const bill = try model_weights.residentWeightBytes(io, a, path, false, false, false);
     try std.testing.expectEqual(stored + 6 * @import("sushi_exl3").rate_groups.META_WORDS * 4, bill.trunk);
 }
 
@@ -378,21 +439,22 @@ test "flat EXL3 routed-key filtering is independent of shard filename" {
     var key_buf: [256]u8 = undefined;
     for (EXL3_SPECS) |spec| {
         try std.testing.expect(
-            model.streamingWeightKey(.exl3_k4, &key_buf, spec.key) == null,
+            model_weights.streamingWeightKey(.exl3_k4, &key_buf, spec.key) == null,
         );
     }
     try std.testing.expectEqualStrings(
         EMBED_SPEC.key,
-        model.streamingWeightKey(.exl3_k4, &key_buf, EMBED_SPEC.key).?,
+        model_weights.streamingWeightKey(.exl3_k4, &key_buf, EMBED_SPEC.key).?,
     );
     try std.testing.expectEqualStrings(
         "language_model.mtp.fc_hidden.weight",
-        model.streamingWeightKey(.exl3_k4, &key_buf, "language_model.mtp.fc_hidden.weight").?,
+        model_weights.streamingWeightKey(.exl3_k4, &key_buf, "language_model.mtp.fc_hidden.weight").?,
     );
 }
 
 test "EXL3 streaming CPU config engages only with a budget and refuses MTP" {
-    const stream = @import("expert_stream.zig");
+
+    try test_note.needArchs(&.{"qwen4"});
     const cfg = model.ModelConfig{
         .model_type = "qwen4_exp",
         .num_hidden_layers = 48,
@@ -405,21 +467,22 @@ test "EXL3 streaming CPU config engages only with a budget and refuses MTP" {
     };
     try std.testing.expect(cfg.supportsExpertStreaming());
     try std.testing.expect(!cfg.expertStreamingRequired());
-    try std.testing.expect(!stream.expertStreamingEngaged(cfg.supportsExpertStreaming(), cfg.expertStreamingRequired(), 0));
-    try std.testing.expect(stream.expertStreamingEngaged(cfg.supportsExpertStreaming(), cfg.expertStreamingRequired(), 20 << 30));
-    try std.testing.expect(stream.mtpRefusal(true, true, false) != null);
-    try std.testing.expectEqual(stream.MtpUnderStreaming.keep, stream.mtpUnderStreaming(true, false, false, true));
+    try std.testing.expect(!expert_plan.expertStreamingEngaged(cfg.supportsExpertStreaming(), cfg.expertStreamingRequired(), 0));
+    try std.testing.expect(expert_plan.expertStreamingEngaged(cfg.supportsExpertStreaming(), cfg.expertStreamingRequired(), 20 << 30));
+    try std.testing.expect(expert_plan.mtpRefusal(true, true, false) != null);
+    try std.testing.expectEqual(expert_plan.MtpUnderStreaming.keep, expert_plan.mtpUnderStreaming(true, false, false, true));
 }
 
 test "EXL3 streaming CPU store spans all nine tensors with exact source bytes" {
-    const stream = @import("expert_stream.zig");
+    const expert_stream_store = @import("expert_stream/store.zig");
+    const expert_io = @import("expert_io.zig");
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const path = try createFixture(io, a, &tmp);
     defer a.free(path);
-    var store = try stream.ExpertStore.openLayout(a, path, .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16 }, .exl3_k4);
+    var store = try expert_stream_store.ExpertStore.openLayout(a, path, .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16 }, .exl3_k4);
     defer store.deinit();
     try std.testing.expectEqual(@as(usize, 9), store.componentCount());
     try std.testing.expectEqual(@as(u64, 576), store.perExpertBytes());
@@ -432,7 +495,7 @@ test "EXL3 streaming CPU store spans all nine tensors with exact source bytes" {
             const span = store.spanAt(0, @intCast(expert), ci);
             const bytes = try a.alloc(u8, @intCast(span.len));
             defer a.free(bytes);
-            try stream.readExact(store.fdAt(span.file), bytes, span.offset);
+            try expert_io.readExact(store.fdAt(span.file), bytes, span.offset);
             for (bytes, 0..) |byte, j| try std.testing.expectEqual(@as(u8, @intCast((offset + expert * bytes.len + j + 17) % 251)), byte);
         }
         offset += spec.bytes;
@@ -440,28 +503,28 @@ test "EXL3 streaming CPU store spans all nine tensors with exact source bytes" {
 }
 
 test "EXL3 streaming CPU admits a table bank only at a rate its codebook table has a row for" {
-    const stream = @import("expert_stream.zig");
+    const expert_stream_store = @import("expert_stream/store.zig");
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const path = try createFixture(io, a, &tmp);
     defer a.free(path);
-    const geometry: stream.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_rates = @as(u128, 1) << 16 };
-    try std.testing.expectError(error.Exl3CodebookTableRateMissing, stream.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_rates = @as(u128, 1) << 16 };
+    try std.testing.expectError(error.Exl3CodebookTableRateMissing, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     var named = geometry;
     named.exl3_rates.? |= @as(u128, 1) << 32;
-    var store = try stream.ExpertStore.openLayout(a, path, named, .exl3_k4);
+    var store = try expert_stream_store.ExpertStore.openLayout(a, path, named, .exl3_k4);
     store.deinit();
 }
 
 test "EXL3 streaming CPU Sushi geometry ledger at 20 GiB bills every bank" {
-    const stream = @import("expert_stream.zig");
+    const expert_prefetch = @import("expert_stream/prefetch.zig");
     for ([_]u32{ 32, 42, 48, 64 }) |n| {
-        const per = try stream.exl3ExpertBytes(.{ .layers = 48, .experts = 512, .hidden = 2560, .intermediate = 640, .exl3_n = n });
+        const per = try expert_plan.exl3ExpertBytes(.{ .layers = 48, .experts = 512, .hidden = 2560, .intermediate = 640, .exl3_n = n });
         try std.testing.expectEqual(@as(u64, 38400) * n + 19200, per);
-        const ledger = try stream.budgetLedger(20 << 30, 6 << 30, 0, 0, 48, 512, 10, per, stream.BOUNCE_BYTES, .{});
-        const fixed = (6 << 30) + 512 * per + 10 * per + stream.BOUNCE_BYTES;
+        const ledger = try expert_plan.budgetLedger(20 << 30, 6 << 30, 0, 0, 48, 512, 10, per, expert_plan.BOUNCE_BYTES, .{});
+        const fixed = (6 << 30) + 512 * per + 10 * per + expert_plan.BOUNCE_BYTES;
         try std.testing.expectEqual(@min(512, ((20 << 30) - fixed) / (48 * per)), ledger.slots_per_layer);
         try std.testing.expect(fixed + ledger.cache_bytes <= 20 << 30);
         try std.testing.expect(fixed + ledger.cache_bytes + 48 * per > 20 << 30);
@@ -469,22 +532,22 @@ test "EXL3 streaming CPU Sushi geometry ledger at 20 GiB bills every bank" {
         for ([_]u64{ 2560 * 640 / 256 * n * 2, 2560 * 2, 640 * 2 }) |component| {
             slab_pages += 3 * (48 * std.mem.alignForward(u64, component * ledger.slots_per_layer, 16384) + std.mem.alignForward(u64, component * 512, 16384));
         }
-        const spans = @sizeOf(stream.SourceSpan) * 48 * 512 * 9;
+        const spans = @sizeOf(expert_quant.SourceSpan) * 48 * 512 * 9;
         const cache_metadata = 48 * (512 * @sizeOf(i32) + @as(u64, ledger.slots_per_layer) * (@sizeOf(u16) + @sizeOf(u64) + @sizeOf(bool)));
-        const actual_bounce = stream.FILL_WORKERS * 64 * 1024 * 1024;
+        const actual_bounce = expert_prefetch.FILL_WORKERS * 64 * 1024 * 1024;
         try std.testing.expect((6 << 30) + slab_pages + spans + cache_metadata + actual_bounce + ledger.selected_bytes <= 20 << 30);
     }
 }
 
 test "EXL3 streaming CPU refuses invalid trellis geometry, and grouped banks outside Flash-Next" {
-    const stream = @import("expert_stream.zig");
+    const expert_stream_store = @import("expert_stream/store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
     const path = path_buf[0..path_len];
-    const geometry: stream.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_n = 32 };
+    const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_n = 32 };
     const grouped = "language_model.model.layers.0.mlp.switch_mlp.gate_proj.g0.trellis";
     try writeIndex(std.testing.io, a, tmp.dir, &.{.{ .key = grouped, .file = "experts.safetensors" }});
     try std.testing.expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "mimo_v2", path, 1, 0));
@@ -492,7 +555,7 @@ test "EXL3 streaming CPU refuses invalid trellis geometry, and grouped banks out
     for (EXL3_SPECS, 0..) |spec, ci| entries[ci] = .{ .key = spec.key, .file = "experts.safetensors" };
     try writeIndex(std.testing.io, a, tmp.dir, &entries);
     try writeSafetensors(std.testing.io, a, tmp.dir, "experts.safetensors", &EXL3_SPECS);
-    try std.testing.expectError(error.Exl3TrellisGeometry, stream.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try std.testing.expectError(error.Exl3TrellisGeometry, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
 }
 
 const GroupSpec = struct { experts: u32, n: [3]u32 };
@@ -562,7 +625,10 @@ fn writeGroupedPack(dir: std.Io.Dir, a: std.mem.Allocator, hidden: u32, inter: u
 }
 
 test "EXL3 streaming CPU reads a rate-grouped layer as per-expert spans and bills its average expert" {
-    const stream = @import("expert_stream.zig");
+
+    try test_note.needArchs(&.{"qwen4"});
+    const expert_stream_store = @import("expert_stream/store.zig");
+    const expert_io = @import("expert_io.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -575,8 +641,8 @@ test "EXL3 streaming CPU reads a rate-grouped layer as per-expert spans and bill
     const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
     try std.testing.expectEqual(expert_quant.Layout.exl3_k4, try expert_quant.streamingLayoutOfDir(a, std.testing.io, "qwen4_exp", path, 1, 0));
     try std.testing.expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "glm5_next", path, 1, 0));
-    const geometry: stream.Geometry = .{ .layers = 1, .experts = 6, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
-    var store = try stream.ExpertStore.openLayout(a, path, geometry, .exl3_k4);
+    const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 6, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
+    var store = try expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4);
     defer store.deinit();
 
     const layer_groups = store.quantized.?.groupsOf(0) orelse return error.TestExpectedGroups;
@@ -596,7 +662,7 @@ test "EXL3 streaming CPU reads a rate-grouped layer as per-expert spans and bill
             try std.testing.expectEqual(@as(u64, per * 2), span.len);
             const bytes = try a.alloc(u8, @intCast(span.len));
             defer a.free(bytes);
-            try stream.readExact(store.fdAt(span.file), bytes, span.offset);
+            try expert_io.readExact(store.fdAt(span.file), bytes, span.offset);
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(words[local * per ..][0..per]), bytes);
         }
     }
@@ -676,8 +742,8 @@ test "EXL3 streaming GPU slab matches resident decode prefill hits misses and un
             try tmp.dir.writeFile(io, .{ .sub_path = "experts.safetensors", .data = file });
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
             const len = try tmp.dir.realPath(io, &path_buf);
-            const geom: stream.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = intermediate, .exl3_n = n };
-            const per = try stream.exl3ExpertBytes(geom);
+            const geom: expert_plan.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = intermediate, .exl3_n = n };
+            const per = try expert_plan.exl3ExpertBytes(geom);
             var engine = try stream.Engine.initWithOptions(a, path_buf[0..len], geom, 3 * per, s, .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
             defer engine.deinit();
             try engine.warmCache();
@@ -785,8 +851,8 @@ test "EXL3 streaming GPU rate-grouped layer matches the resident ragged bank acr
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const geom: stream.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
-    const per = try stream.expertBytesFor(a, path, geom, .exl3_k4);
+    const geom: expert_plan.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
+    const per = try expert_plan.expertBytesFor(a, path, geom, .exl3_k4);
     for ([_]u64{ 3, 6 }) |layer_slots| {
         var engine = try stream.Engine.initWithOptions(a, path, geom, layer_slots * per, s, .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
         defer engine.deinit();
@@ -880,8 +946,8 @@ test "EXL3 streaming GPU a staged wide route hands each rate group over before t
     defer pack.deinit();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const geom: stream.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
-    const per = try stream.expertBytesFor(a, path, geom, .exl3_k4);
+    const geom: expert_plan.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
+    const per = try expert_plan.expertBytesFor(a, path, geom, .exl3_k4);
     for ([_]u64{ 3, 6 }) |layer_slots| {
         var engine = try stream.Engine.initWithOptions(a, path, geom, layer_slots * per, s, .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
         defer engine.deinit();
@@ -919,7 +985,7 @@ test "EXL3 streaming CPU refusals survive the registry and HTTP boundary" {
 }
 
 test "EXL3 streaming CPU rejects malformed banks and per-layer gate up rate mismatches" {
-    const stream = @import("expert_stream.zig");
+    const expert_stream_store = @import("expert_stream/store.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -927,7 +993,7 @@ test "EXL3 streaming CPU rejects malformed banks and per-layer gate up rate mism
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(io, &path_buf);
     const path = path_buf[0..len];
-    const geometry: stream.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16 };
+    const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16 };
     var entries: [18]IndexSpec = undefined;
     var specs: [18]TensorSpec = undefined;
     var keys: [9][192]u8 = undefined;
@@ -941,23 +1007,23 @@ test "EXL3 streaming CPU rejects malformed banks and per-layer gate up rate mism
     try writeIndex(io, a, tmp.dir, entries[0..9]);
     specs[1].dtype = "BF16";
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs[0..9]);
-    try std.testing.expectError(error.Exl3TrellisGeometry, stream.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try std.testing.expectError(error.Exl3TrellisGeometry, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     specs[1] = EXL3_SPECS[1];
     const narrow = [_]u64{ 2, 1, 1, 32 };
     specs[3].shape = &narrow;
     specs[3].bytes = 128;
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs[0..9]);
-    try std.testing.expectError(error.Exl3GateUpRateMismatch, stream.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try std.testing.expectError(error.Exl3GateUpRateMismatch, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     specs[3] = EXL3_SPECS[3];
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs[0..8]);
-    try std.testing.expectError(error.MissingExpertTensor, stream.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
+    try std.testing.expectError(error.MissingExpertTensor, expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4));
     try writeIndex(io, a, tmp.dir, &entries);
     var two = geometry;
     two.layers = 2;
     specs[9].shape = &narrow;
     specs[9].bytes = 128;
     try writeSafetensors(io, a, tmp.dir, "experts.safetensors", &specs);
-    try std.testing.expectError(error.Exl3GateUpRateMismatch, stream.ExpertStore.openLayout(a, path, two, .exl3_k4));
+    try std.testing.expectError(error.Exl3GateUpRateMismatch, expert_stream_store.ExpertStore.openLayout(a, path, two, .exl3_k4));
 }
 
 test "EXL3 streaming GPU mixed grouped and uniform layers stay within the workspaces the ledger bills" {
@@ -977,10 +1043,10 @@ test "EXL3 streaming GPU mixed grouped and uniform layers stay within the worksp
     try writeIndex(io, a, tmp.dir, entries.items);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const geom: stream.Geometry = .{ .layers = 2, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 };
-    const bill = try stream.expertBillFor(a, path, geom, .exl3_k4);
+    const geom: expert_plan.Geometry = .{ .layers = 2, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 };
+    const bill = try expert_plan.expertBillFor(a, path, geom, .exl3_k4);
     try std.testing.expectEqual(@as(u8, 2), bill.shape.union_sets);
-    const ledger = try stream.budgetLedger(1 << 30, 0, 0, 0, 2, 6, 2, bill.expert_bytes, stream.BOUNCE_BYTES, bill.shape);
+    const ledger = try expert_plan.budgetLedger(1 << 30, 0, 0, 0, 2, 6, 2, bill.expert_bytes, expert_plan.BOUNCE_BYTES, bill.shape);
     var engine = try stream.Engine.initWithOptions(a, path, geom, 2 * 3 * bill.expert_bytes, mlx.gpuStream(), .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
     defer engine.deinit();
     var held: u64 = 0;
@@ -988,6 +1054,49 @@ test "EXL3 streaming GPU mixed grouped and uniform layers stay within the worksp
     for (engine.grouped_union) |op| held += @as(u64, op.stride) * op.count;
     try std.testing.expect(held <= ledger.workspace_bytes);
     try std.testing.expectEqual(ledger.workspace_bytes, engine.plan.workspace_bytes);
+}
+
+test "EXL3 streaming GPU the cache penalty reads each layer's map, grouped or uniform, and is null while the bias is off or a pick tolerance swaps on the host" {
+    const stream = @import("expert_stream.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const mlx = @import("mlx.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var specs: std.ArrayList(TensorSpec) = .empty;
+    var entries: std.ArrayList(IndexSpec) = .empty;
+    try appendBankSpecs(arena.allocator(), &specs, &entries, 0, &.{ .{ .experts = 2, .n = 32, .group = 0 }, .{ .experts = 4, .n = 48, .group = 1 } }, 128, 256);
+    try appendBankSpecs(arena.allocator(), &specs, &entries, 1, &.{.{ .experts = 6, .n = 48, .group = null }}, 128, 256);
+    try writeSafetensors(io, a, tmp.dir, "experts.safetensors", specs.items);
+    try writeIndex(io, a, tmp.dir, entries.items);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const geom: expert_plan.Geometry = .{ .layers = 2, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 };
+    const bill = try expert_plan.expertBillFor(a, path, geom, .exl3_k4);
+    const bias: f32 = 2.5;
+    var engine = try stream.Engine.initWithOptions(a, path, geom, 2 * 3 * bill.expert_bytes, mlx.gpuStream(), .{ .layout = .exl3_k4, .bounce_size = 1 << 20, .cache_bias = bias });
+    defer engine.deinit();
+    try engine.warmCache();
+    for ([_]u16{ 0, 1 }) |layer| {
+        const pen = (try engine.cachePenalty(layer)) orelse return error.TestUnexpectedResult;
+        try mlx.check(mlx.mlx_array_eval(pen));
+        const got = mlx.mlx_array_data_float32(pen).?[0..6];
+        var cached: usize = 0;
+        for (engine.layers[layer].spec_host, got) |slot, v| {
+            try std.testing.expectEqual(if (slot >= 0) @as(f32, 0) else -bias, v);
+            cached += @intFromBool(slot >= 0);
+        }
+        try std.testing.expect(cached > 0 and cached < 6);
+    }
+    const saved = expert_plan.pick_tolerance;
+    defer expert_plan.pick_tolerance = saved;
+    expert_plan.pick_tolerance = 0.3;
+    try std.testing.expect((try engine.cachePenalty(1)) == null);
+    expert_plan.pick_tolerance = 0;
+    engine.cache_bias = 0;
+    try std.testing.expect((try engine.cachePenalty(1)) == null);
 }
 
 test "EXL3 streaming GPU a cache profile moves slots to the layer that reuses its experts, within the uniform bytes" {
@@ -1007,14 +1116,14 @@ test "EXL3 streaming GPU a cache profile moves slots to the layer that reuses it
     try writeIndex(io, a, tmp.dir, entries.items);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const geom: stream.Geometry = .{ .layers = 2, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 };
-    const bill = try stream.expertBillFor(a, path, geom, .exl3_k4);
+    const geom: expert_plan.Geometry = .{ .layers = 2, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 };
+    const bill = try expert_plan.expertBillFor(a, path, geom, .exl3_k4);
     const uniform_bytes = 2 * 4 * bill.expert_bytes;
 
     var slots: [2][2]u32 = undefined;
     for (0..2) |arm| {
         // Layer 1 keeps hitting deep in its stack; layer 0 only on its hottest expert.
-        if (arm == 1) try tmp.dir.writeFile(io, .{ .sub_path = stream.cache_profile_file, .data = "{\"version\":1,\"experts\":6,\"tokens\":100,\"source\":\"test\",\"layers\":[[90,0,0,0,0,0,10],[20,20,20,20,20,20,10]]}" });
+        if (arm == 1) try tmp.dir.writeFile(io, .{ .sub_path = expert_plan.cache_profile_file, .data = "{\"version\":1,\"experts\":6,\"tokens\":100,\"source\":\"test\",\"layers\":[[90,0,0,0,0,0,10],[20,20,20,20,20,20,10]]}" });
         var engine = try stream.Engine.initWithOptions(a, path, geom, uniform_bytes, mlx.gpuStream(), .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
         defer engine.deinit();
         var held: u64 = 0;
@@ -1045,14 +1154,13 @@ test "Sushi quant memory bills a trellis trunk as stored and flags a trellis hea
     try writeIndex(io, a, tmp.dir, &entries);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const bill = try model.residentWeightBytes(io, a, path, false, false);
+    const bill = try model_weights.residentWeightBytes(io, a, path, false, false, false);
     // The trellis, both scale vectors and the head are billed as stored, beside the affine k_proj.
     try std.testing.expectEqual(@as(u64, 256 + 64 + 64 + 256 + 1024), bill.trunk);
     try std.testing.expect(bill.stq_head);
 }
 
 test "EXL3 streaming CPU bills a grouped store's floor, one expert of every rate group, and one workspace set per layer kind" {
-    const stream = @import("expert_stream.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1066,7 +1174,7 @@ test "EXL3 streaming CPU bills a grouped store's floor, one expert of every rate
     try writeIndex(io, a, tmp.dir, entries.items);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const bill = try stream.expertBillFor(a, path, .{ .layers = 1, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 }, .exl3_k4);
+    const bill = try expert_plan.expertBillFor(a, path, .{ .layers = 1, .experts = 6, .hidden = 128, .intermediate = 256, .exl3_n = 64 }, .exl3_k4);
     // Per group: three trellises of 128 tiles at the group's n, and three pairs of scale rows.
     try std.testing.expectEqual(@as(u64, 3 * 128 * 2 * (32 + 48) + 2 * 3 * (128 + 256) * 2), bill.shape.layer_floor_bytes);
     try std.testing.expectEqual(@as(u8, 1), bill.shape.union_sets);

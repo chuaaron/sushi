@@ -19,6 +19,8 @@ pub fn healthFor(phase: Phase) Health {
 pub const Gate = struct {
     phase: std.atomic.Value(Phase) = .init(.ready),
     opened: std.Io.Event = .is_set,
+    /// Requests parked in `waitOpen`.
+    waiting: std.atomic.Value(u32) = .init(0),
 
     /// Before the listener accepts: nothing waits on the gate yet.
     pub fn begin(self: *Gate) void {
@@ -38,6 +40,8 @@ pub const Gate = struct {
     }
 
     pub fn waitOpen(self: *Gate, io: std.Io) void {
+        _ = self.waiting.fetchAdd(1, .acq_rel);
+        defer _ = self.waiting.fetchSub(1, .acq_rel);
         self.opened.waitUncancelable(io);
     }
 
@@ -89,14 +93,15 @@ test "boot gate: a request waiting for the boot runs only once it opens" {
     var g: Gate = .{};
     g.begin();
     var w: Waiter = .{ .gate = &g };
-    const t = try std.Thread.spawn(.{}, Waiter.run, .{&w});
-    var slept: u32 = 0;
-    while (slept < 50) : (slept += 1) {
+    {
+        const t = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+        defer {
+            g.open(testing.io);
+            t.join();
+        }
+        var arrived: @import("test_wait.zig").Bounded = .{ .what = "the waiter to reach the gate" };
+        while (g.waiting.load(.acquire) == 0) try arrived.tick();
         try testing.expect(!w.done.load(.acquire));
-        const ts = std.c.timespec{ .sec = 0, .nsec = 1_000_000 };
-        _ = std.c.nanosleep(&ts, null);
     }
-    g.open(testing.io);
-    t.join();
     try testing.expect(w.done.load(.acquire));
 }

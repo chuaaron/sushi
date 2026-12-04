@@ -2,7 +2,7 @@
 const std = @import("std");
 const mimo_config = @import("mimo_config.zig");
 const model_mod = @import("../model.zig");
-const bills = @import("../bills.zig");
+const bills_mlx = @import("../bills_mlx.zig");
 const fp8_block = @import("../fp8_block.zig");
 const mimo_mtp = @import("mimo_mtp.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -39,8 +39,26 @@ pub fn decodeRows(config: *const model_mod.ModelConfig) ?u64 {
 
 /// The bf16 copy `fp8_block.project` dequantizes a source FP8 linear into when a forward is wider than its GEMV:
 /// the widest linear's, and one more for the copy MLX's buffer cache still holds when the next linear dequantizes.
+/// On NAX with Wave-3 producer fusion (`SwiGLU -> int8`, `RMSNorm/Add+RMSNorm -> int8`), dense FFN and QKV replace
+/// their live BF16 intermediates (~1.03 B/elem vs 2.0 + 1.03 B/elem), leaving only unfused `o_proj` holding INT8
+/// scratch beside a live BF16 activation.
 pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     if (!mimo_config.usesSourceTrunk(config) or fwd <= @as(u64, @intCast(fp8_block.gemv_max_rows))) return 0;
+    const fp8_int8_nax = @import("../fp8_int8_nax.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    const fwd_usize = std.math.cast(usize, fwd) orelse std.math.maxInt(usize);
+    if (!fp8_block.reference_route and
+        fp8_int8_nax.takesBlock(fwd_usize) and
+        fp8_int8_nax.takesBlock(fwd_usize +| prefill_plan.TAIL_MERGE_MAX))
+    {
+        var widest_unfused: u64 = config.hidden_size;
+        for (0..config.num_hidden_layers) |i| {
+            const l: u32 = @intCast(i);
+            const o_in: u64 = @as(u64, config.layerNumHeads(l)) *| config.layerVHeadDim(l);
+            widest_unfused = @max(widest_unfused, o_in);
+        }
+        return fp8_int8_nax.scratchBytesBlock(fwd, widest_unfused);
+    }
     var widest: u64 = config.intermediate_size;
     for (0..config.num_hidden_layers) |i| {
         const l: u32 = @intCast(i);
@@ -58,5 +76,5 @@ pub fn loadWarmup(config: *const model_mod.ModelConfig, mtp_on: bool) ?u64 {
 }
 
 test "the bill's dense-rebuild key count is the MiMo decode arms' floor" {
-    try std.testing.expectEqual(bills.DECODE_REBUILD_KEYS_MAX, mimo_forward.mimoGlobalDecodeRebuildMaxKeys());
+    try std.testing.expectEqual(bills_mlx.DECODE_REBUILD_KEYS_MAX, mimo_forward.mimoGlobalDecodeRebuildMaxKeys());
 }

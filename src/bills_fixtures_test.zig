@@ -1,10 +1,15 @@
-//! Fixtures the bill tests share: the served shapes as configs, and the pin fixture over all four archs.
+//! Fixtures and helpers the bill tests share: the served shapes as configs, tier/pin guards, and the pin fixture over all four archs.
 const std = @import("std");
 const arch_config = @import("arch/config.zig");
+const arch_registry = @import("arch/registry.zig");
 const model_mod = @import("model.zig");
-const nax_gate = @import("nax_gate.zig");
-const PinCfg = model_mod.ModelConfig;
-const bills = @import("bills.zig");
+const model_parse = @import("model_parse.zig");
+pub const PinCfg = model_mod.ModelConfig;
+const bills_policy = @import("bills_policy.zig");
+const bills_mlx = @import("bills_mlx.zig");
+const bills_ledger = @import("bills_ledger.zig");
+const launch_state = @import("server_state.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
 const testing = std.testing;
 
 /// A stand-in for the deployed long-context pack: a GDN+MoE trunk with a QSA
@@ -156,10 +161,10 @@ pub fn mimoV2FlashBillConfig() model_mod.ModelConfig {
 }
 
 pub fn glmAssistantFixture() !model_mod.ModelConfig {
-    var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
-    cfg.dflash_loaded = true;
-    cfg.dflash_window_bytes = 5 * 8 * 128 * 4 * 2304;
-    cfg.dflash_capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
+    var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
+    cfg.dflash.loaded = true;
+    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
+    cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
     return cfg;
 }
 
@@ -168,19 +173,18 @@ pub const PinFx = struct {
     mimo: PinCfg,
     glm: PinCfg,
     dsv: PinCfg,
-    saved_nax: ?bool,
+    no_nax: @import("sushi_exl3").device.Scope,
 
     // The NAX probe reads the device: the pins price the SIMD arm on every machine.
     pub fn init() !PinFx {
-        const saved_nax = nax_gate.vqmm_nax_probe_override;
-        nax_gate.vqmm_nax_probe_override = false;
-        errdefer nax_gate.vqmm_nax_probe_override = saved_nax;
+        const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+        errdefer no_nax.end();
         const a = std.testing.allocator;
-        var qwen = try model_mod.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));
         errdefer qwen.deinit(a);
-        var mimo = try model_mod.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
+        var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
         errdefer mimo.deinit(a);
-        var glm = try model_mod.parseConfigFromJson(a, @embedFile("fixtures/glm5_config.json"));
+        var glm = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/glm5_config.json"));
         errdefer glm.deinit(a);
         var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
         dsv.dsv41 = try arch_config.releaseOwn("dsv41");
@@ -191,11 +195,11 @@ pub const PinFx = struct {
             c.pinned_context = 262_144;
             c.pinned_prefill_chunk = 2048;
         }
-        return .{ .qwen = qwen, .mimo = mimo, .glm = glm, .dsv = dsv, .saved_nax = saved_nax };
+        return .{ .qwen = qwen, .mimo = mimo, .glm = glm, .dsv = dsv, .no_nax = no_nax };
     }
 
     pub fn deinit(self: *PinFx) void {
-        nax_gate.vqmm_nax_probe_override = self.saved_nax;
+        self.no_nax.end();
         const a = std.testing.allocator;
         self.qwen.deinit(a);
         self.mimo.deinit(a);
@@ -214,11 +218,11 @@ pub const LoadBillFixtures = struct {
 
     pub fn init() !LoadBillFixtures {
         const a = std.testing.allocator;
-        var qwen = try model_mod.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));
         errdefer qwen.deinit(a);
-        var mimo = try model_mod.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
+        var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
         errdefer mimo.deinit(a);
-        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_mod.parseConfigFromJson(a, @embedFile("fixtures/glm5_config.json")) };
+        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/glm5_config.json")) };
     }
 
     pub fn deinit(self: *LoadBillFixtures) void {
@@ -228,20 +232,129 @@ pub const LoadBillFixtures = struct {
     }
 };
 
+/// Pins the cache tiers a bill test is about. The defaults (no RAM tier, an SSD tier) bill differently:
+/// SSD-first stages the writer's flush and a ringed arch bills its restore's coexistence.
+pub const TierGuard = struct {
+    disk_flag: ?@import("prefix_policy.zig").DiskCacheAsk,
+    mem_flag: ?@import("prefix_policy.zig").RamCacheAsk,
+
+    pub fn pin(ram: bool, disk: u64) TierGuard {
+        const saved: TierGuard = .{
+            .disk_flag = launch_state.prefix_cache_disk_flag,
+            .mem_flag = launch_state.prefix_cache_mem_flag,
+        };
+        launch_state.prefix_cache_mem_flag = if (ram)
+            .{ .enabled = true, .bytes = launch_state.PREFIX_CACHE_MEM_DEFAULT, .source = .flag }
+        else
+            .{ .enabled = false, .bytes = 0, .source = .flag };
+        launch_state.prefix_cache_disk_flag = if (disk > 0)
+            .{ .mode = .cap, .bytes = disk, .source = .flag }
+        else
+            .{ .mode = .off, .bytes = 0, .source = .flag };
+        return saved;
+    }
+
+    pub fn restore(self: TierGuard) void {
+        launch_state.prefix_cache_disk_flag = self.disk_flag;
+        launch_state.prefix_cache_mem_flag = self.mem_flag;
+    }
+};
+
+/// The generic admission bill for `qwen4ExpOomConfig`, minus the live-memory read a unit test cannot make.
+pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: bills_mlx.PrefillRequestTerms) u64 {
+    return bills_mlx.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_policy.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_mlx.prefillStreamBytesPerToken(cfg), bills_mlx.prefillDequantWeightBytes(cfg), terms) +
+        bills_policy.qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
+}
+
+/// The widest width the adaptive chooser may take for a prompt on this config.
+pub fn adaptCapFor(cfg: *const model_mod.ModelConfig, seq: u64) u32 {
+    return bills_ledger.widthForRung(cfg, seq, bills_policy.PREFILL_CHUNK_LADDER[0]);
+}
+
+/// The live 768k scenario's checkout inputs, as the SSD-first lookup's up-front take reads them.
+pub const CheckoutCase = struct {
+    ssd_first: bool = true,
+    move_enabled: bool = true,
+    pending_disk: bool = false,
+    entry_tokens: usize = 786_695,
+    shared: usize = 786_695,
+    has_slot: bool = true,
+
+    /// The WarmPrefix the scheduler builds, with `will_donate` from restore-move's own predicate.
+    pub fn warm(self: CheckoutCase, matched: u64, capacity: u64) bills_policy.WarmPrefix {
+        return .{
+            .matched_tokens = matched,
+            .capacity_tokens = capacity,
+            .will_donate = prefix_cache_mod.HotPrefixCache.upFrontTakeEligible(
+                self.ssd_first,
+                self.has_slot,
+                self.move_enabled,
+                self.pending_disk,
+                self.entry_tokens,
+                self.shared,
+            ),
+        };
+    }
+};
+
+/// A test that parses an arch's config needs that arch in the build (`-Darchs`); without it the test skips.
+pub fn archBuilt(comptime name: []const u8) bool {
+    return @hasField(arch_registry.Tag, name);
+}
+
+pub const PinGot = struct {
+    buf: [2048]u64 = undefined,
+    n: usize = 0,
+
+    pub fn add(self: *PinGot, v: anytype) void {
+        self.buf[self.n] = switch (@typeInfo(@TypeOf(v))) {
+            .bool => @intFromBool(v),
+            .@"enum" => @backingInt(v),
+            .optional => if (v) |x| @as(u64, @intCast(x)) else 0,
+            else => @intCast(v),
+        };
+        self.n += 1;
+    }
+
+    pub fn slice(self: *const PinGot) []const u64 {
+        return self.buf[0..self.n];
+    }
+};
+
+pub fn pinEq(comptime name: []const u8, want: []const u64, got: []const u64) !void {
+    std.testing.expectEqualSlices(u64, want, got) catch |err| {
+        std.debug.print("pin {s} moved\n", .{name});
+        return err;
+    };
+}
+
+pub const pin_bits = [_]u64{ 8, 16 };
+
+pub const pin_gib: u64 = 1 << 30;
+
+pub fn pinWarms() [4]bills_policy.WarmPrefix {
+    return .{
+        .{},
+        .{ .mtp_on = true },
+        .{ .matched_tokens = 50_000, .capacity_tokens = 60_000, .will_donate = true },
+        .{ .checkpoints = 4, .released = true, .thought = true, .mtp_on = true },
+    };
+}
+
 const pin_archs = [_][]const u8{ "qwen4", "mimo2", "glm5", "dsv41" };
 
 /// A pin lists one run of values per served pack, in `pin_archs` order, equal runs unless `lens` says otherwise. The runs
 /// of an arch `-Darchs` leaves out are not checked; a build with none of them skips.
-fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: [4]*const PinCfg, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: [4]*const PinCfg, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     try testing.expect(lens != null or want.len % pin_archs.len == 0);
     var start: usize = 0;
     var checked: usize = 0;
     inline for (pin_archs, 0..) |arch, i| {
         const n = if (lens) |l| l[i] else want.len / pin_archs.len;
-        if (bills.archBuilt(arch)) {
-            var got = bills.PinGot{};
+        if (archBuilt(arch)) {
+            var got = PinGot{};
             run(cfgs[i], &got);
-            try bills.pinEq(name, want[start..][0..n], got.slice());
+            try pinEq(name, want[start..][0..n], got.slice());
             checked += 1;
         }
         start += n;
@@ -250,21 +363,20 @@ fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: 
     if (checked == 0) return error.SkipZigTest;
 }
 
-pub fn pinConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+pub fn pinConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try PinFx.init();
     defer fx.deinit();
     try pinRows(name, want, null, fx.all(), run);
 }
 
 /// `pinConfigs` for a bill whose run adds a different number of values per pack.
-pub fn pinConfigsRagged(comptime name: []const u8, want: []const u64, lens: [4]usize, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+pub fn pinConfigsRagged(comptime name: []const u8, want: []const u64, lens: [4]usize, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try PinFx.init();
     defer fx.deinit();
     try pinRows(name, want, lens, fx.all(), run);
 }
 
-
-pub fn pinLoadConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *bills.PinGot) void) !void {
+pub fn pinLoadConfigs(comptime name: []const u8, want: []const u64, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try LoadBillFixtures.init();
     defer fx.deinit();
     var dsv = PinCfg{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };

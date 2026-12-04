@@ -1,0 +1,934 @@
+//! EXL3 / STQ precompiled custom kernels catalog (`sushi.metallib`).
+//!
+//! Top-level runtime name resolver & build-time unit emitter aggregating the 7 EXL3 metallib units
+//! across `metallib_exl3_common.zig`, `metallib_exl3_dense.zig`, `metallib_exl3_moe.zig`, and
+//! `metallib_exl3_rg.zig`.
+const std = @import("std");
+const custom = @import("metallib_custom.zig");
+const common = @import("metallib_exl3_common.zig");
+const dense = @import("metallib_exl3_dense.zig");
+const moe = @import("metallib_exl3_moe.zig");
+const rg = @import("metallib_exl3_rg.zig");
+const exl3_mod = @import("sushi_exl3");
+const format = exl3_mod.format;
+const tables = exl3_mod.codebook_tables;
+const Dtype = custom.Dtype;
+const KernelSpec = custom.KernelSpec;
+const RuntimeInput = custom.RuntimeInput;
+const RuntimeTarg = custom.RuntimeTarg;
+const Resolved = custom.Resolved;
+
+const CodecMeta = struct {
+    cb: format.Codebook = .mul1,
+    win: format.Window = .w16,
+    digest: ?[]const u8 = null,
+    fold_out: bool = true,
+};
+
+fn parseWindowBits(s: []const u8) ?format.Window {
+    if (s.len == 0) return null;
+    const v = std.fmt.parseInt(u8, s, 10) catch return null;
+    return switch (v) {
+        8 => .w8,
+        9 => .w9,
+        10 => .w10,
+        11 => .w11,
+        12 => .w12,
+        13 => .w13,
+        14 => .w14,
+        15 => .w15,
+        16 => .w16,
+        else => null,
+    };
+}
+
+fn parseCbName(s: []const u8) ?format.Codebook {
+    if (std.mem.eql(u8, s, "mul1")) return .mul1;
+    if (std.mem.eql(u8, s, "mcg")) return .mcg;
+    if (std.mem.eql(u8, s, "alpha")) return .alpha;
+    if (std.mem.eql(u8, s, "spec1")) return .spec1;
+    if (std.mem.eql(u8, s, "std1")) return .std1;
+    if (std.mem.eql(u8, s, "pair1")) return .pair1;
+    return null;
+}
+
+fn isHex8(s: []const u8) bool {
+    if (s.len != 8) return false;
+    for (s) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+fn cbKindInt(cb: format.Codebook) i32 {
+    return switch (cb) {
+        .mul1 => 0,
+        .mcg => 1,
+        .alpha, .spec1, .std1 => 2,
+        .pair1 => 0,
+    };
+}
+
+const HashMaskPair = struct { mult: u32, mask: u32 };
+
+fn lookupSingleHashMask(meta: CodecMeta, n: u32) ?HashMaskPair {
+    switch (meta.cb) {
+        .mul1, .mcg => return .{ .mult = 0, .mask = 0 },
+        .pair1 => return if (format.pair1Pair(.{ .n = n }) != null) .{ .mult = 0, .mask = 0 } else null,
+        .alpha => {
+            const hm = format.Codebook.alpha.hashMask().?;
+            return .{ .mult = hm.mult, .mask = hm.mask };
+        },
+        .spec1, .std1 => {
+            const dig = meta.digest orelse return null;
+            for (&tables.tables) |*tbl| {
+                if (tbl.codebook == meta.cb and std.mem.eql(u8, tbl.digest, dig)) {
+                    const row = tbl.row(.{ .n = n }) orelse return null;
+                    return .{ .mult = row[0], .mask = row[1] };
+                }
+            }
+            return null;
+        },
+    }
+}
+
+fn lookupMixedTableId(meta: CodecMeta) ?i32 {
+    switch (meta.cb) {
+        .mul1, .mcg, .pair1, .alpha => return 0,
+        .spec1 => {
+            const dig = meta.digest orelse return null;
+            if (std.mem.eql(u8, dig, "37f72431")) return 1; // spec1-w15
+            if (std.mem.eql(u8, dig, "a8acacfc")) return 2; // spec1-w16
+            return null;
+        },
+        .std1 => {
+            const dig = meta.digest orelse return null;
+            if (std.mem.eql(u8, dig, "c5dba171")) return 3; // std1
+            return null;
+        },
+    }
+}
+
+fn appendFcInt(out: *Resolved, slot: u32, val: i32) bool {
+    if (out.n_ints >= custom.max_fc_ints) return false;
+    out.ints[out.n_ints] = .{ .index = slot, .value = val };
+    out.n_ints += 1;
+    return true;
+}
+
+fn appendFcU32(out: *Resolved, slot: u32, val: u32) bool {
+    return appendFcInt(out, slot, @bitCast(val));
+}
+
+fn appendFcBool(out: *Resolved, slot: u32, val: bool) bool {
+    if (out.n_flags >= custom.max_fc_bools) return false;
+    out.flags[out.n_flags] = .{ .index = slot, .value = val };
+    out.n_flags += 1;
+    return true;
+}
+
+fn appendSecondaryCodec(out: *Resolved, b_meta: CodecMeta, b_n: u32) bool {
+    if (b_meta.cb == .pair1) {
+        const pair = format.pair1Pair(.{ .n = b_n }) orelse return false;
+        if (!appendFcBool(out, common.fc_b_is_pair1, true)) return false;
+        if (!appendFcU32(out, common.fc_b_pair1_rot, pair.rot)) return false;
+        if (!appendFcU32(out, common.fc_b_win_mask, b_meta.win.mask())) return false;
+        if (!appendFcU32(out, common.fc_b_pair1_mult, pair.mult)) return false;
+        if (!appendFcU32(out, common.fc_b_pair1_mask0, pair.mask0)) return false;
+        if (!appendFcU32(out, common.fc_b_pair1_mask1, pair.mask1)) return false;
+        if (!appendFcBool(out, common.fc_b_fold_out, b_meta.fold_out)) return false;
+        return true;
+    }
+    const hm = lookupSingleHashMask(b_meta, b_n) orelse return false;
+    if (!appendFcBool(out, common.fc_b_is_pair1, false)) return false;
+    if (!appendFcInt(out, common.fc_b_cb_kind, cbKindInt(b_meta.cb))) return false;
+    if (!appendFcU32(out, common.fc_b_win_mask, b_meta.win.mask())) return false;
+    if (!appendFcU32(out, common.fc_b_hash_mult, hm.mult)) return false;
+    if (!appendFcU32(out, common.fc_b_hash_mask, hm.mask)) return false;
+    if (!appendFcU32(out, common.fc_b_pair1_mask1, 0)) return false; // ODR-used inside `if (FC_B15)`
+    if (!appendFcBool(out, common.fc_b_fold_out, b_meta.fold_out)) return false;
+    return true;
+}
+
+fn sortAndFinalize(out: *Resolved) bool {
+    std.mem.sortUnstable(custom.Flag, out.flags[0..out.n_flags], {}, struct {
+        fn lt(_: void, a: custom.Flag, b: custom.Flag) bool {
+            return a.index < b.index;
+        }
+    }.lt);
+    std.mem.sortUnstable(custom.IntConstant, out.ints[0..out.n_ints], {}, struct {
+        fn lt(_: void, a: custom.IntConstant, b: custom.IntConstant) bool {
+            return a.index < b.index;
+        }
+    }.lt);
+    // Guard against duplicate FC slot indices across kernel params, Part A, and Part B.
+    if (out.n_flags > 1) {
+        for (1..out.n_flags) |i| {
+            if (out.flags[i].index == out.flags[i - 1].index) return false;
+        }
+    }
+    if (out.n_ints > 1) {
+        for (1..out.n_ints) |i| {
+            if (out.ints[i].index == out.ints[i - 1].index) return false;
+        }
+    }
+    out.finalizeHash() catch return false;
+    return true;
+}
+
+/// Strips `[cbSuffix][_unfolded][winSuffix][_t<8hex>]` from a single-rate kernel name.
+fn parseSingleRateName(name: []const u8) struct { base: []const u8, meta: CodecMeta } {
+    var rest = name;
+    var meta: CodecMeta = .{};
+
+    // 1. Optional `_t<8hex>`
+    if (rest.len > 10 and std.mem.eql(u8, rest[rest.len - 10 .. rest.len - 8], "_t") and isHex8(rest[rest.len - 8 ..])) {
+        meta.digest = rest[rest.len - 8 ..];
+        rest = rest[0 .. rest.len - 10];
+    }
+    // 2. Optional `_w<8..15>`
+    if (std.mem.lastIndexOf(u8, rest, "_w")) |idx| {
+        if (parseWindowBits(rest[idx + 2 ..])) |w| {
+            if (w != .w16) {
+                meta.win = w;
+                rest = rest[0..idx];
+            }
+        }
+    }
+    // 3. Optional `_unfolded`
+    if (std.mem.endsWith(u8, rest, "_unfolded")) {
+        meta.fold_out = false;
+        rest = rest[0 .. rest.len - "_unfolded".len];
+    }
+    // 4. Optional `_mcg` / `_alpha` / `_spec1` / `_std1` / `_pair1`
+    const suffixes = [_]struct { s: []const u8, cb: format.Codebook }{
+        .{ .s = "_mcg", .cb = .mcg },
+        .{ .s = "_alpha", .cb = .alpha },
+        .{ .s = "_spec1", .cb = .spec1 },
+        .{ .s = "_std1", .cb = .std1 },
+        .{ .s = "_pair1", .cb = .pair1 },
+    };
+    for (suffixes) |sf| {
+        if (std.mem.endsWith(u8, rest, sf.s)) {
+            meta.cb = sf.cb;
+            rest = rest[0 .. rest.len - sf.s.len];
+            break;
+        }
+    }
+    return .{ .base = rest, .meta = meta };
+}
+
+/// Parses `<cb>_w<win>[_t<8hex>]` prefix from a `_`-delimited token slice; returns consumed byte length.
+fn parseCbWinPrefix(s: []const u8, out_meta: *CodecMeta) ?usize {
+    const sep1 = std.mem.indexOfScalar(u8, s, '_') orelse return null;
+    const cb = parseCbName(s[0..sep1]) orelse return null;
+    if (sep1 + 2 >= s.len or s[sep1 + 1] != 'w') return null;
+    var end = sep1 + 2;
+    while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+    const win = parseWindowBits(s[sep1 + 2 .. end]) orelse return null;
+    out_meta.* = .{ .cb = cb, .win = win, .fold_out = true };
+    if (end + 10 <= s.len and std.mem.eql(u8, s[end .. end + 2], "_t") and isHex8(s[end + 2 .. end + 10])) {
+        out_meta.digest = s[end + 2 .. end + 10];
+        end += 10;
+    }
+    return end;
+}
+
+const ClassRateMasks = struct { g: u32, u: u32 };
+
+fn rateBit(slice: []const i32, n: u32) ?u32 {
+    for (slice, 0..) |r, i| if (r == @as(i32, @intCast(n))) return @as(u32, 1) << @intCast(i);
+    return null;
+}
+
+/// Verifies every `_<g>x<u>` class token in `s` uses rates covered by both the mixed-rate switch and `meta`'s
+/// codebook table, returning bitmasks of active gate/down (`g`) and up (`u`) rate indices for PSO DCE.
+fn parseClassRateMasks(s: []const u8, meta: CodecMeta) ?ClassRateMasks {
+    const rates: []const i32 = if (meta.cb == .pair1) &common.pair1_rates else &common.served_scalar_rates;
+    var it = std.mem.splitScalar(u8, s, '_');
+    var saw_any = false;
+    var masks: ClassRateMasks = .{ .g = 0, .u = 0 };
+    while (it.next()) |tok| {
+        if (tok.len == 0) continue;
+        const x_pos = std.mem.indexOfScalar(u8, tok, 'x') orelse return null;
+        const g = std.fmt.parseInt(u32, tok[0..x_pos], 10) catch return null;
+        const u = std.fmt.parseInt(u32, tok[x_pos + 1 ..], 10) catch return null;
+        if (lookupSingleHashMask(meta, g) == null) return null;
+        masks.g |= rateBit(rates, g) orelse return null;
+        if (u != 0) {
+            if (lookupSingleHashMask(meta, u) == null) return null;
+            masks.u |= rateBit(rates, u) orelse return null;
+        }
+        saw_any = true;
+    }
+    return if (saw_any) masks else null;
+}
+
+fn resolveMixedRg(
+    name: []const u8,
+    inputs: []const RuntimeInput,
+    out_dtypes: []const Dtype,
+    targs: []const RuntimeTarg,
+    out: *Resolved,
+) bool {
+    // Format: sushi_exl3_rg_<kind>_<cb>_w<win>[_g<g>][_t<d>]_<classes>[_clamp<L>][_tm]
+    var rest = name["sushi_exl3_rg_".len..];
+    const kind_prefixes = [_]struct { p: []const u8, k: []const u8 }{
+        .{ .p = "pair_prepared_", .k = "pair_prepared" },
+        .{ .p = "down_prepared_", .k = "down_prepared" },
+        .{ .p = "pair_", .k = "pair" },
+        .{ .p = "down_", .k = "down" },
+    };
+    const kind = for (kind_prefixes) |kp| {
+        if (std.mem.startsWith(u8, rest, kp.p)) {
+            rest = rest[kp.p.len..];
+            break kp.k;
+        }
+    } else return false;
+
+    // Parse cb_w<win>
+    const sep1 = std.mem.indexOfScalar(u8, rest, '_') orelse return false;
+    const cb = parseCbName(rest[0..sep1]) orelse return false;
+    if (sep1 + 2 >= rest.len or rest[sep1 + 1] != 'w') return false;
+    var pos = sep1 + 2;
+    while (pos < rest.len and std.ascii.isDigit(rest[pos])) pos += 1;
+    const win = parseWindowBits(rest[sep1 + 2 .. pos]) orelse return false;
+    rest = rest[pos..];
+
+    var group: u32 = 0;
+    if (std.mem.startsWith(u8, rest, "_g")) {
+        var gend: usize = 2;
+        while (gend < rest.len and std.ascii.isDigit(rest[gend])) gend += 1;
+        group = std.fmt.parseInt(u32, rest[2..gend], 10) catch return false;
+        rest = rest[gend..];
+    }
+
+    var meta: CodecMeta = .{ .cb = cb, .win = win, .fold_out = true };
+    if (rest.len >= 10 and std.mem.eql(u8, rest[0..2], "_t") and isHex8(rest[2..10])) {
+        meta.digest = rest[2..10];
+        rest = rest[10..];
+    }
+
+    var tile_major = false;
+    if (std.mem.endsWith(u8, rest, "_tm")) {
+        tile_major = true;
+        rest = rest[0 .. rest.len - 3];
+    }
+    var clamp_limit: i32 = 0;
+    if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| {
+        if (!std.mem.eql(u8, kind, "down")) return false;
+        const mag = std.fmt.parseInt(i32, rest[cidx + 7 ..], 10) catch return false;
+        if (mag <= 0 or mag > 128) return false;
+        clamp_limit = common.post_silu_clamp_bias + mag;
+        rest = rest[0..cidx];
+    } else if (std.mem.lastIndexOf(u8, rest, "_clamp")) |cidx| {
+        if (!std.mem.eql(u8, kind, "down")) return false;
+        clamp_limit = std.fmt.parseInt(i32, rest[cidx + 6 ..], 10) catch return false;
+        if (clamp_limit < 0) return false;
+        rest = rest[0..cidx];
+    }
+    const rate_masks = parseClassRateMasks(rest, meta) orelse return false;
+
+    const table_id = lookupMixedTableId(meta) orelse return false;
+    var spec_name_buf: [128]u8 = undefined;
+    const spec_name = if (group > 0)
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}_{s}", .{ kind, group, if (cb == .pair1) "pair1" else "scalar" }) catch return false
+    else
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_{s}", .{ kind, if (cb == .pair1) "pair1" else "scalar" }) catch return false;
+
+    if (!custom.resolveSpecs(&rg.rg_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+    if (cb != .pair1) {
+        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(cb))) return false;
+        if (!appendFcInt(out, common.fc_table_id, table_id)) return false;
+    }
+    if (!appendFcU32(out, common.fc_win_mask, win.mask())) return false;
+    if (!appendFcBool(out, common.fc_fold_out, true)) return false;
+    if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
+    if (!appendFcU32(out, common.fc_rate_mask_g, rate_masks.g)) return false;
+    const is_down_kind = std.mem.eql(u8, kind, "down") or std.mem.eql(u8, kind, "down_prepared");
+    if (!is_down_kind) {
+        if (!appendFcU32(out, common.fc_rate_mask_u, rate_masks.u)) return false;
+    }
+    if (std.mem.eql(u8, kind, "down")) {
+        if (!appendFcInt(out, common.fc_clamp_limit, clamp_limit)) return false;
+    }
+    return sortAndFinalize(out);
+}
+
+fn resolveFusedFz(
+    name: []const u8,
+    inputs: []const RuntimeInput,
+    out_dtypes: []const Dtype,
+    targs: []const RuntimeTarg,
+    out: *Resolved,
+) bool {
+    // Format: sushi_exl3_fz_<stage>_<cb>_w<win>[_t<d>]_s<scb>_w<sw>_n<sn>[_t<sd>][_<classes>_g<g>][_clamp<L>][_one|_shared_rows][_tm]
+    var rest = name["sushi_exl3_fz_".len..];
+    if (std.mem.startsWith(u8, rest, "prep_")) {
+        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
+        return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
+    }
+    if (std.mem.startsWith(u8, rest, "mid_")) {
+        const limit: i32 = if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| blk: {
+            var lim_end = cidx + 7;
+            while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
+            const mag = std.fmt.parseInt(i32, rest[cidx + 7 .. lim_end], 10) catch return false;
+            if (mag <= 0 or mag > 128) return false;
+            break :blk common.post_silu_clamp_bias + mag;
+        } else blk: {
+            const cidx = std.mem.lastIndexOf(u8, rest, "_clamp") orelse return false;
+            var lim_end = cidx + 6;
+            while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
+            const val = std.fmt.parseInt(i32, rest[cidx + 6 .. lim_end], 10) catch return false;
+            if (val < 0) return false;
+            break :blk val;
+        };
+        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid";
+        if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+        if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
+        return sortAndFinalize(out);
+    }
+    const is_down = if (std.mem.startsWith(u8, rest, "pair_")) blk: {
+        rest = rest["pair_".len..];
+        break :blk false;
+    } else if (std.mem.startsWith(u8, rest, "down_")) blk: {
+        rest = rest["down_".len..];
+        break :blk true;
+    } else return false;
+
+    var a_meta: CodecMeta = .{};
+    const a_len = parseCbWinPrefix(rest, &a_meta) orelse return false;
+    rest = rest[a_len..];
+    if (!std.mem.startsWith(u8, rest, "_s")) return false;
+    rest = rest[2..];
+
+    var b_meta: CodecMeta = .{};
+    // Parse <scb>_w<sw>_n<sn>[_t<sd>]
+    const bu1 = std.mem.indexOfScalar(u8, rest, '_') orelse return false;
+    b_meta.cb = parseCbName(rest[0..bu1]) orelse return false;
+    if (bu1 + 2 >= rest.len or rest[bu1 + 1] != 'w') return false;
+    var bp = bu1 + 2;
+    while (bp < rest.len and std.ascii.isDigit(rest[bp])) bp += 1;
+    b_meta.win = parseWindowBits(rest[bu1 + 2 .. bp]) orelse return false;
+    if (bp + 2 >= rest.len or !std.mem.eql(u8, rest[bp .. bp + 2], "_n")) return false;
+    bp += 2;
+    const n_start = bp;
+    while (bp < rest.len and std.ascii.isDigit(rest[bp])) bp += 1;
+    const sn = std.fmt.parseInt(u32, rest[n_start..bp], 10) catch return false;
+    if (bp + 10 <= rest.len and std.mem.eql(u8, rest[bp .. bp + 2], "_t") and isHex8(rest[bp + 2 .. bp + 10])) {
+        b_meta.digest = rest[bp + 2 .. bp + 10];
+        bp += 10;
+    }
+    rest = rest[bp..];
+
+    var tile_major = false;
+    if (std.mem.endsWith(u8, rest, "_tm")) {
+        tile_major = true;
+        rest = rest[0 .. rest.len - 3];
+    }
+    var b_mode: []const u8 = "lane";
+    if (std.mem.endsWith(u8, rest, "_shared_rows")) {
+        b_mode = "shared_rows";
+        rest = rest[0 .. rest.len - "_shared_rows".len];
+    } else if (std.mem.endsWith(u8, rest, "_one")) {
+        b_mode = "one";
+        rest = rest[0 .. rest.len - "_one".len];
+    } else if (std.mem.endsWith(u8, rest, "_snax")) {
+        b_mode = "snax";
+        rest = rest[0 .. rest.len - "_snax".len];
+    }
+    const gidx = std.mem.lastIndexOf(u8, rest, "_g") orelse return false;
+    const group = std.fmt.parseInt(u32, rest[gidx + 2 ..], 10) catch return false;
+    const classes_s = rest[0..gidx];
+    const rate_masks = parseClassRateMasks(classes_s, a_meta) orelse return false;
+    if (!common.admittedSingleRate(b_meta.cb, sn)) return false;
+    if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(sn))) return false;
+
+    const a_tid = lookupMixedTableId(a_meta) orelse return false;
+    const is_snax = std.mem.eql(u8, b_mode, "snax");
+    var simd_b_mode: i32 = 0;
+    if (is_snax) {
+        // Validate `srcFzSnaxStage` fixed geometry (`ROW_CAP=16`, `UNR<=2`, `KPH=1`, `TGRP=4`, `FOLD=0`, `S_GROUPS=1`,
+        // and `KT = S_IDIM / S_NSPLIT / 16` divisible by `S_UNR` so the unrolled k-loop stays in bounds).
+        const s_rows = common.findIntTarg(targs, "S_ROWS") orelse return false;
+        const s_unr = common.findIntTarg(targs, "S_UNR") orelse return false;
+        const s_idim = common.findIntTarg(targs, "S_IDIM") orelse return false;
+        const s_nsplit = common.findIntTarg(targs, "S_NSPLIT") orelse return false;
+        if (s_rows < 1 or s_rows > 16 or (s_unr != 1 and s_unr != 2)) return false;
+        if (s_idim <= 0 or s_nsplit <= 0 or @rem(s_idim, s_nsplit * 16 * s_unr) != 0) return false;
+        if (common.findIntTarg(targs, "S_TGRP") != 4 or common.findIntTarg(targs, "S_KPH") != 1 or common.findIntTarg(targs, "S_FOLD") != 0) return false;
+        if (common.findIntTarg(targs, "S_GROUPS") != 1) return false;
+    } else if (std.mem.eql(u8, b_mode, "lane")) {
+        simd_b_mode = 0;
+    } else if (std.mem.eql(u8, b_mode, "one")) {
+        simd_b_mode = 1;
+    } else if (std.mem.eql(u8, b_mode, "shared_rows")) {
+        const sr = common.findIntTarg(targs, "S_SHARED_ROWS") orelse return false;
+        if (sr == 2) {
+            simd_b_mode = 2;
+        } else if (sr == 3) {
+            simd_b_mode = 3;
+        } else return false;
+    } else return false;
+
+    var spec_buf: [128]u8 = undefined;
+    const spec_name = if (is_snax) (if (group > 0)
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}_snax_{s}", .{
+            if (is_down) "down" else "pair",
+            group,
+            if (a_meta.cb == .pair1) "ap1" else "asc",
+        }) catch return false
+    else
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_snax_{s}", .{
+            if (is_down) "down" else "pair",
+            if (a_meta.cb == .pair1) "ap1" else "asc",
+        }) catch return false) else (if (group > 0)
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}_{s}", .{
+            if (is_down) "down" else "pair",
+            group,
+            if (a_meta.cb == .pair1) "ap1" else "asc",
+        }) catch return false
+    else
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_{s}", .{
+            if (is_down) "down" else "pair",
+            if (a_meta.cb == .pair1) "ap1" else "asc",
+        }) catch return false);
+
+    if (!custom.resolveSpecs(if (is_snax) &rg.fz_nax_specs else &rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+    if (a_meta.cb != .pair1) {
+        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
+        if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
+    }
+    if (!appendFcU32(out, common.fc_win_mask, a_meta.win.mask())) return false;
+    if (!appendFcBool(out, common.fc_fold_out, true)) return false;
+    if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
+    if (!appendFcU32(out, common.fc_rate_mask_g, rate_masks.g)) return false;
+    if (!is_down) {
+        if (!appendFcU32(out, common.fc_rate_mask_u, rate_masks.u)) return false;
+    }
+    if (!is_snax) {
+        if (!appendFcInt(out, common.fc_b_mode, simd_b_mode)) return false;
+    }
+    if (!appendSecondaryCodec(out, b_meta, sn)) return false;
+    return sortAndFinalize(out);
+}
+
+fn resolveFoldGatedOrRg(
+    name: []const u8,
+    mixed: bool,
+    inputs: []const RuntimeInput,
+    out_dtypes: []const Dtype,
+    targs: []const RuntimeTarg,
+    out: *Resolved,
+) bool {
+    const prefix = if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_";
+    var rest = name[prefix.len..];
+    const kind: common.RgKind = if (mixed and std.mem.startsWith(u8, rest, "pair_prepared_")) blk: {
+        rest = rest["pair_prepared_".len..];
+        break :blk .pair_prepared;
+    } else if (mixed and std.mem.startsWith(u8, rest, "down_prepared_")) blk: {
+        rest = rest["down_prepared_".len..];
+        break :blk .down_prepared;
+    } else if (mixed and std.mem.startsWith(u8, rest, "pair_split_")) blk: {
+        rest = rest["pair_split_".len..];
+        break :blk .pair_split;
+    } else if (std.mem.startsWith(u8, rest, "pair_")) blk: {
+        rest = rest["pair_".len..];
+        break :blk .pair;
+    } else if (std.mem.startsWith(u8, rest, "down_")) blk: {
+        rest = rest["down_".len..];
+        break :blk .down;
+    } else return false;
+    const is_down = (kind == .down or kind == .down_prepared);
+
+    var a_meta: CodecMeta = .{};
+    const a_len = parseCbWinPrefix(rest, &a_meta) orelse return false;
+    rest = rest[a_len..];
+
+    // Optional `_tr_<scb>_w<sw>_n<ngu>_<ndn>[_t<sd>]` at the end
+    var has_tr = false;
+    var b_meta: CodecMeta = .{};
+    var b_n: u32 = 0;
+    if (std.mem.indexOf(u8, rest, "_tr_")) |tr_idx| {
+        has_tr = true;
+        var tr_s = rest[tr_idx + 4 ..];
+        rest = rest[0..tr_idx];
+        const bu1 = std.mem.indexOfScalar(u8, tr_s, '_') orelse return false;
+        b_meta.cb = parseCbName(tr_s[0..bu1]) orelse return false;
+        if (bu1 + 2 >= tr_s.len or tr_s[bu1 + 1] != 'w') return false;
+        var bp = bu1 + 2;
+        while (bp < tr_s.len and std.ascii.isDigit(tr_s[bp])) bp += 1;
+        b_meta.win = parseWindowBits(tr_s[bu1 + 2 .. bp]) orelse return false;
+        if (bp + 2 >= tr_s.len or !std.mem.eql(u8, tr_s[bp .. bp + 2], "_n")) return false;
+        bp += 2;
+        const g0 = bp;
+        while (bp < tr_s.len and std.ascii.isDigit(tr_s[bp])) bp += 1;
+        const n_gu = std.fmt.parseInt(u32, tr_s[g0..bp], 10) catch return false;
+        if (bp >= tr_s.len or tr_s[bp] != '_') return false;
+        bp += 1;
+        const d0 = bp;
+        while (bp < tr_s.len and std.ascii.isDigit(tr_s[bp])) bp += 1;
+        const n_dn = std.fmt.parseInt(u32, tr_s[d0..bp], 10) catch return false;
+        b_n = if (is_down) n_dn else n_gu;
+        if (bp + 10 <= tr_s.len and std.mem.eql(u8, tr_s[bp .. bp + 2], "_t") and isHex8(tr_s[bp + 2 .. bp + 10])) {
+            b_meta.digest = tr_s[bp + 2 .. bp + 10];
+            bp += 10;
+        }
+        if (bp != tr_s.len) return false;
+    }
+
+    var tile_major = false;
+    if (mixed and std.mem.endsWith(u8, rest, "_tm")) {
+        tile_major = true;
+        rest = rest[0 .. rest.len - 3];
+    }
+    var with_logit = false;
+    if (std.mem.endsWith(u8, rest, "_logit")) {
+        with_logit = true;
+        rest = rest[0 .. rest.len - "_logit".len];
+    }
+    var clamp_limit: i32 = 0;
+    if (mixed) {
+        if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| {
+            if (kind != .down) return false;
+            const mag = std.fmt.parseInt(i32, rest[cidx + 7 ..], 10) catch return false;
+            if (mag <= 0 or mag > 128) return false;
+            clamp_limit = common.post_silu_clamp_bias + mag;
+            rest = rest[0..cidx];
+        } else if (std.mem.lastIndexOf(u8, rest, "_clamp")) |cidx| {
+            if (kind != .down) return false;
+            clamp_limit = std.fmt.parseInt(i32, rest[cidx + 6 ..], 10) catch return false;
+            if (clamp_limit < 0) return false;
+            rest = rest[0..cidx];
+        }
+    }
+    var rate_masks: ClassRateMasks = .{ .g = 0, .u = 0 };
+    if (mixed) {
+        rate_masks = parseClassRateMasks(rest, a_meta) orelse return false;
+    } else if (rest.len != 0) {
+        return false;
+    }
+
+    // Validate uniform Part A NHW across all admitted rates (57 scalar / 21 PAIR1)
+    var a_hm_single: HashMaskPair = .{ .mult = 0, .mask = 0 };
+    var a_nhw: u32 = 0;
+    var a_tid: i32 = 0;
+    if (mixed) {
+        a_tid = lookupMixedTableId(a_meta) orelse return false;
+    } else {
+        const nhw_i = common.findIntTarg(targs, "NHW") orelse return false;
+        if (nhw_i <= 0) return false;
+        a_nhw = @intCast(nhw_i);
+        if (!common.admittedSingleRate(a_meta.cb, a_nhw)) return false;
+        a_hm_single = lookupSingleHashMask(a_meta, a_nhw) orelse return false;
+    }
+
+    var spec_buf: [128]u8 = undefined;
+    if (has_tr) {
+        // Verify shared_trellis fixed NAX geometry (`S_TGRP=4, S_KPH=1, S_UNR=2, S_GROUPS=1, S_FOLD=0, 1<=S_ROWS<=16, PREP_F=4096h`) and admitted rate.
+        const s_rows = common.findIntTarg(targs, "S_ROWS") orelse return false;
+        if (s_rows < 1 or s_rows > 16) return false;
+        if (common.findIntTarg(targs, "S_TGRP") != 4 or common.findIntTarg(targs, "S_KPH") != 1 or common.findIntTarg(targs, "S_UNR") != 2) return false;
+        if (common.findIntTarg(targs, "S_GROUPS") != 1 or common.findIntTarg(targs, "S_FOLD") != 0) return false;
+        const s_idim = common.findIntTarg(targs, "S_IDIM") orelse return false;
+        const s_nsplit = common.findIntTarg(targs, "S_NSPLIT") orelse return false;
+        if (s_idim <= 0 or s_nsplit <= 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
+        const s_chunk = common.findIntTarg(targs, "S_CHUNK") orelse return false;
+        if (s_chunk <= 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
+        if (!common.admittedSingleRate(b_meta.cb, b_n)) return false;
+        if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(b_n))) return false;
+        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_tr_{s}", .{
+            prefix,
+            @tagName(kind),
+            if (with_logit) "_logit" else "",
+            if (a_meta.cb == .pair1) "ap1" else "asc",
+        }) catch return false;
+        if (!custom.resolveSpecs(&rg.fz_nax_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+        if (!appendSecondaryCodec(out, b_meta, b_n)) return false;
+    } else {
+        const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_{s}", .{
+            prefix,
+            @tagName(kind),
+            if (with_logit) "_logit" else "",
+            if (a_meta.cb == .pair1) "ap1" else "asc",
+        }) catch return false;
+        if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
+    }
+
+    if (a_meta.cb == .pair1) {
+        if (!mixed) {
+            const a_pair = format.pair1Pair(.{ .n = a_nhw }) orelse return false;
+            if (!appendFcU32(out, common.fc_pair1_rot, a_pair.rot)) return false;
+            if (!appendFcU32(out, common.fc_pair1_mult, a_pair.mult)) return false;
+            if (!appendFcU32(out, common.fc_pair1_mask0, a_pair.mask0)) return false;
+            if (!appendFcU32(out, common.fc_pair1_mask1, a_pair.mask1)) return false;
+        }
+    } else {
+        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(a_meta.cb))) return false;
+        if (mixed) {
+            if (!appendFcInt(out, common.fc_table_id, a_tid)) return false;
+        } else {
+            if (!appendFcU32(out, common.fc_hash_mult, a_hm_single.mult)) return false;
+            if (!appendFcU32(out, common.fc_hash_mask, a_hm_single.mask)) return false;
+        }
+    }
+    if (!appendFcU32(out, common.fc_win_mask, a_meta.win.mask())) return false;
+    if (!appendFcBool(out, common.fc_fold_out, true)) return false;
+    if (mixed) {
+        if (!appendFcBool(out, common.fc_tile_major, tile_major)) return false;
+        if (!appendFcU32(out, common.fc_rate_mask_g, rate_masks.g)) return false;
+        if (!is_down) {
+            if (!appendFcU32(out, common.fc_rate_mask_u, rate_masks.u)) return false;
+        }
+        if (kind == .down) {
+            if (!appendFcInt(out, common.fc_clamp_limit, clamp_limit)) return false;
+        }
+    }
+    return sortAndFinalize(out);
+}
+
+fn resolveSingleRate(
+    name: []const u8,
+    inputs: []const RuntimeInput,
+    out_dtypes: []const Dtype,
+    targs: []const RuntimeTarg,
+    out: *Resolved,
+) bool {
+    const parsed = parseSingleRateName(name);
+    const nhw_i = common.findIntTarg(targs, "NHW") orelse return false;
+    if (nhw_i < format.Rate.min_n or nhw_i > format.Rate.max_n or (nhw_i & 1) != 0) return false;
+    const nhw: u32 = @intCast(nhw_i);
+    const hm = lookupSingleHashMask(parsed.meta, nhw) orelse return false;
+
+    var spec_buf: [128]u8 = undefined;
+    const spec_name = std.fmt.bufPrint(&spec_buf, "{s}_{s}", .{ parsed.base, if (parsed.meta.cb == .pair1) "pair1" else "scalar" }) catch return false;
+
+    // For `project_rows` SIMD/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
+    var aug_targs: [64]RuntimeTarg = undefined;
+    var active_targs: []const RuntimeTarg = targs;
+    const is_rows_nax = std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_nax");
+    const is_rows_simd = !is_rows_nax and std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows") and !std.mem.startsWith(u8, parsed.base, "sushi_exl3_rows_finish");
+    if (is_rows_simd or is_rows_nax) {
+        if (targs.len + 1 > aug_targs.len) return false;
+        @memcpy(aug_targs[0..targs.len], targs);
+        const rows = common.findIntTarg(targs, "ROWS") orelse return false;
+        const chunk = common.findIntTarg(targs, "CHUNK") orelse return false;
+        if (chunk <= 0 or @as(i64, rows) * @as(i64, chunk) > common.tg_caps.rows_prep_halves) return false;
+        if (std.mem.indexOf(u8, parsed.base, "_pend") != null) {
+            if (common.findIntTarg(targs, "GROUPS") != 1) return false;
+        }
+        if (std.mem.indexOf(u8, parsed.base, "_counted_pair") != null) {
+            if (common.findIntTarg(targs, "GROUPS") != 2) return false;
+        }
+        if (std.mem.indexOf(u8, parsed.base, "_counted_rms") != null) {
+            const odim = common.findIntTarg(targs, "ODIM") orelse return false;
+            if (odim <= 0 or odim > common.tg_caps.rms_fin or @rem(odim, 128) != 0) return false;
+        }
+        const cap: i32 = if (is_rows_nax) blk: {
+            if (std.mem.indexOf(u8, parsed.base, "_counted") != null) {
+                if (rows < 1 or rows > 8) return false;
+                if (rows == 1 and std.mem.indexOf(u8, parsed.base, "_rms") != null) break :blk 1;
+                break :blk if (rows <= 4) 4 else 8;
+            }
+            const kph = common.findIntTarg(targs, "KPH") orelse return false;
+            if (common.findIntTarg(targs, "TGRP") == 8) {
+                const odim = common.findIntTarg(targs, "ODIM") orelse return false;
+                const nsplit = common.findIntTarg(targs, "NSPLIT") orelse return false;
+                const idim = common.findIntTarg(targs, "IDIM") orelse return false;
+                if (idim <= 0 or nsplit <= 1 or @rem(@as(i64, idim), @as(i64, nsplit) * 128) != 0 or
+                    @rem(chunk, 128) != 0) return false;
+                if (rows != 1 or kph != 1 or chunk > exl3_mod.project_rows.NAX_WIDE_CHUNK or
+                    odim <= 0 or @rem(odim, 256) != 0 or common.findIntTarg(targs, "FOLD") != 0 or
+                    common.findIntTarg(targs, "GROUPS") != 1 or common.findIntTarg(targs, "SB1") != odim)
+                    return false;
+                break :blk 1;
+            }
+            if (rows < 1 or rows > 16) return false;
+            if (kph == 4 and rows <= 8) break :blk 8;
+            break :blk 16;
+        } else blk: {
+            const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
+            if (rows < 1 or rows > 8) return false;
+            if (tgrp == 1) {
+                if (rows != 1) return false;
+                break :blk 1;
+            }
+            break :blk if (rows <= 4) 4 else 8;
+        };
+        aug_targs[targs.len] = .{ .name = "ROW_CAP", .value = .{ .int = cap } };
+        active_targs = aug_targs[0 .. targs.len + 1];
+    }
+
+    const matched = if (is_rows_nax)
+        custom.resolveSpecs(&dense.rows_nax_specs, spec_name, inputs, out_dtypes, active_targs, out)
+    else if (is_rows_simd)
+        custom.resolveSpecs(&dense.rows_simd_specs, spec_name, inputs, out_dtypes, active_targs, out)
+    else
+        custom.resolveSpecs(&dense.gemm_nax_specs, spec_name, inputs, out_dtypes, active_targs, out) or
+            custom.resolveSpecs(&moe.single_simd_specs, spec_name, inputs, out_dtypes, active_targs, out);
+
+    if (!matched) return false;
+
+    if (parsed.meta.cb == .pair1) {
+        const pair = format.pair1Pair(.{ .n = nhw }) orelse return false;
+        if (!appendFcU32(out, common.fc_pair1_rot, pair.rot)) return false;
+        if (!appendFcU32(out, common.fc_pair1_mult, pair.mult)) return false;
+        if (!appendFcU32(out, common.fc_pair1_mask0, pair.mask0)) return false;
+        if (!appendFcU32(out, common.fc_pair1_mask1, pair.mask1)) return false;
+    } else {
+        if (!appendFcInt(out, common.fc_cb_kind, cbKindInt(parsed.meta.cb))) return false;
+        if (!appendFcU32(out, common.fc_hash_mult, hm.mult)) return false;
+        if (!appendFcU32(out, common.fc_hash_mask, hm.mask)) return false;
+    }
+    if (!appendFcU32(out, common.fc_win_mask, parsed.meta.win.mask())) return false;
+    if (!appendFcBool(out, common.fc_fold_out, parsed.meta.fold_out)) return false;
+    return sortAndFinalize(out);
+}
+
+pub fn resolve(
+    name: []const u8,
+    inputs: []const RuntimeInput,
+    out_dtypes: []const Dtype,
+    targs: []const RuntimeTarg,
+    out: *Resolved,
+) bool {
+    // 1. Static non-codebook EXL3 kernels (utility + rows_finish*)
+    if (std.mem.eql(u8, name, "sushi_exl3_rg_mid")) {
+        if (!custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return false;
+        if (!appendFcInt(out, common.fc_clamp_limit, 0)) return false;
+        return sortAndFinalize(out);
+    }
+    if (custom.resolveSpecs(&moe.static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
+    if (custom.resolveSpecs(&dense.rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
+
+    // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`, `sushi_exl3_rg_mid_pclamp<L>`)
+    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_clamp")) {
+        const limit = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
+        if (limit < 0) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
+        return sortAndFinalize(out);
+    }
+    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_pclamp")) {
+        const mag = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_pclamp".len..], 10) catch return false;
+        if (mag <= 0 or mag > 128) return false;
+        if (!custom.resolveSpecs(&moe.static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
+        if (!appendFcInt(out, common.fc_clamp_limit, common.post_silu_clamp_bias + mag)) return false;
+        return sortAndFinalize(out);
+    }
+
+    // 3. Mixed-rate standalone (`sushi_exl3_rg_{pair|down|pair_prepared|down_prepared}_...`)
+    if (std.mem.startsWith(u8, name, "sushi_exl3_rg_")) {
+        return resolveMixedRg(name, inputs, out_dtypes, targs, out);
+    }
+
+    // 4. DSv41 fused (`sushi_exl3_fz_{prep|pair|mid|down}_...`)
+    if (std.mem.startsWith(u8, name, "sushi_exl3_fz_")) {
+        return resolveFusedFz(name, inputs, out_dtypes, targs, out);
+    }
+
+    // 5. Qwen4 folded (`sushi_rg_fold_*`, `sushi_gated_fold_*`)
+    if (std.mem.startsWith(u8, name, "sushi_rg_fold_")) {
+        return resolveFoldGatedOrRg(name, true, inputs, out_dtypes, targs, out);
+    }
+    if (std.mem.startsWith(u8, name, "sushi_gated_fold_")) {
+        return resolveFoldGatedOrRg(name, false, inputs, out_dtypes, targs, out);
+    }
+
+    // 6. Single-rate codebook kernels (`sushi_exl3_*`, `sushi_lane_*`, `sushi_down_*`, `sushi_prefill_grid_transpose*`)
+    if (std.mem.startsWith(u8, name, "sushi_exl3_") or
+        std.mem.startsWith(u8, name, "sushi_lane_") or
+        std.mem.startsWith(u8, name, "sushi_down_") or
+        std.mem.startsWith(u8, name, "sushi_prefill_grid_transpose"))
+    {
+        return resolveSingleRate(name, inputs, out_dtypes, targs, out);
+    }
+
+    return false;
+}
+
+pub fn visitFunctions(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
+    try custom.visitSpecs(&moe.static_simd_specs, ctx, onName);
+    try custom.visitSpecs(&moe.single_simd_specs, ctx, onName);
+    try custom.visitSpecs(&dense.rows_finish_specs, ctx, onName);
+    try custom.visitSpecs(&dense.rows_simd_specs, ctx, onName);
+    try custom.visitSpecs(&rg.rg_simd_specs, ctx, onName);
+    try custom.visitSpecs(&rg.fz_simd_specs, ctx, onName);
+    try custom.visitSpecs(&dense.gemm_nax_specs, ctx, onName);
+    try custom.visitSpecs(&dense.rows_nax_specs, ctx, onName);
+    try custom.visitSpecs(&rg.fz_nax_specs, ctx, onName);
+}
+
+pub fn gemmNaxSpecs() []const KernelSpec {
+    return &dense.gemm_nax_specs;
+}
+
+pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []const u8) !bool {
+    const sh = custom.parseShardUnit(unit_name);
+    if (std.mem.eql(u8, sh.base, "exl3_simd")) {
+        try custom.emitSpecListsSharded(out, a, false, &.{ &moe.static_simd_specs, &moe.single_simd_specs }, .by_inst, sh.idx, sh.count);
+        return true;
+    }
+    if (std.mem.eql(u8, sh.base, "exl3_rows_simd")) {
+        try custom.emitSpecListsSharded(out, a, false, &.{ &dense.rows_finish_specs, &dense.rows_simd_specs }, .by_inst, sh.idx, sh.count);
+        return true;
+    }
+    if (std.mem.eql(u8, sh.base, "exl3_rg_simd")) {
+        try custom.emitSpecListsSharded(out, a, false, &.{&rg.rg_simd_specs}, .by_inst, sh.idx, sh.count);
+        return true;
+    }
+    if (std.mem.eql(u8, sh.base, "exl3_fz_simd")) {
+        try custom.emitSpecListsSharded(out, a, false, &.{&rg.fz_simd_specs}, .by_inst, sh.idx, sh.count);
+        return true;
+    }
+    if (std.mem.eql(u8, sh.base, "exl3_gemm_nax")) {
+        try custom.emitSpecListsSharded(out, a, true, &.{&dense.gemm_nax_specs}, .by_spec, sh.idx, sh.count);
+        return true;
+    }
+    if (std.mem.eql(u8, sh.base, "exl3_rows_nax")) {
+        try custom.emitSpecListsSharded(out, a, true, &.{&dense.rows_nax_specs}, .by_inst, sh.idx, sh.count);
+        return true;
+    }
+    if (std.mem.eql(u8, sh.base, "exl3_fz_nax")) {
+        try custom.emitSpecListsSharded(out, a, true, &.{&rg.fz_nax_specs}, .by_inst, sh.idx, sh.count);
+        return true;
+    }
+    return false;
+}
+
+test "exl3 one-row NAX: doubled output tiles resolve a different split kernel" {
+    const testing = std.testing;
+    const inputs = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+    };
+    var args = [_]RuntimeTarg{
+        .{ .name = "TGRP", .value = .{ .int = 4 } },
+        .{ .name = "CHUNK", .value = .{ .int = 256 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "KPH", .value = .{ .int = 1 } },
+        .{ .name = "UNR", .value = .{ .int = 2 } },
+        .{ .name = "NHW", .value = .{ .int = 80 } },
+        .{ .name = "IDIM", .value = .{ .int = 1280 } },
+        .{ .name = "ODIM", .value = .{ .int = 8192 } },
+        .{ .name = "ROWS", .value = .{ .int = 1 } },
+        .{ .name = "GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 5 } },
+        .{ .name = "FOLD", .value = .{ .int = 0 } },
+        .{ .name = "R32", .value = .{ .int = 1 } },
+        .{ .name = "SW", .value = .{ .int = 1 } },
+        .{ .name = "SB1", .value = .{ .int = 8192 } },
+        .{ .name = "SB2", .value = .{ .int = 8192 } },
+        .{ .name = "SB3", .value = .{ .int = 8192 } },
+    };
+    const name = "sushi_exl3_rows_nax_alpha";
+    const out = &.{.float32};
+    var normal: Resolved = .{};
+    var wide: Resolved = .{};
+    try testing.expect(resolve(name, &inputs, out, &args, &normal));
+    args[0].value.int = 8;
+    try testing.expect(resolve(name, &inputs, out, &args, &wide));
+    try testing.expect(!std.mem.eql(u8, normal.fnName(), wide.fnName()));
+    args[1].value.int = 640;
+    try testing.expect(!resolve(name, &inputs, out, &args, &wide));
+}

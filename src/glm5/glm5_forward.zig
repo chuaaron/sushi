@@ -3,7 +3,10 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const base = @import("glm5_model.zig");
+const affine_int8_nax = @import("../affine_int8_nax.zig");
+const fp8_int8_nax = @import("../fp8_int8_nax.zig");
 const primitive = @import("glm5_next.zig");
 const exl3 = @import("sushi_exl3");
 const sampler = @import("../sampler.zig");
@@ -66,12 +69,12 @@ test "GLM router correction changes selection but not normalized weights" {
     try std.testing.expectApproxEqAbs(@as(f32, 2.5), sum, 1e-5);
 }
 
-fn tensor(weights: *const model.Weights, prefix: []const u8, suffix: []const u8) !Arr {
+fn tensor(weights: *const model_weights.Weights, prefix: []const u8, suffix: []const u8) !Arr {
     var buf: [256]u8 = undefined;
     return weights.get(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, suffix })) orelse error.MissingGlmWeight;
 }
 
-fn linear(weights: *const model.Weights, prefix: []const u8, suffix: []const u8, input: u32) !Linear {
+fn linear(weights: *const model_weights.Weights, prefix: []const u8, suffix: []const u8, input: u32) !Linear {
     var buf: [256]u8 = undefined;
     return Linear.load(weights, try std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, suffix }), input);
 }
@@ -104,7 +107,7 @@ pub const Mla = struct {
     value_proj: ?Linear,
     prepared: Ops,
 
-    pub fn load(weights: *const model.Weights, prefix: []const u8, cfg: *const model.ModelConfig, s: mlx.mlx_stream) !Mla {
+    pub fn load(weights: *const model_weights.Weights, prefix: []const u8, cfg: *const model.ModelConfig, s: mlx.mlx_stream) !Mla {
         var prep = Ops{ .s = s };
         errdefer prep.deinit();
         const kvb = try linear(weights, prefix, "kv_b_proj", cfg.mla_kv_lora_rank);
@@ -212,8 +215,29 @@ pub const Mla = struct {
         const h: c_int = @intCast(cfg.num_attention_heads);
         const kd: c_int = @intCast(cfg.mla_qk_nope_head_dim);
         const latent: c_int = @intCast(cfg.mla_kv_lora_rank);
-        const qr = try ops.rms(try self.qa.apply(ops, x), self.qa_norm, cfg.rms_norm_eps);
-        const q = try ops.reshape(try self.qb.apply(ops, qr), &.{ t, h, 1, kd });
+        var x_projs: [4]Arr = undefined;
+        try Linear.applyShared(ops, x, &.{ self.qa, self.kva, self.ik, self.iw }, &x_projs);
+        var qr_projs: [2]Arr = undefined;
+        const qr_sh = mlx.getShape(x_projs[0]);
+        const qr_fused = if (qr_sh.len >= 2 and t > 0) blk: {
+            const qr_kind = Linear.sharedPreQuantKind(ops.s, &.{ self.qb, self.iq }, @intCast(t), qr_sh[qr_sh.len - 1], mlx.mlx_array_dtype(x_projs[0]));
+            break :blk switch (qr_kind) {
+                .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(ops.s, x_projs[0], self.qa_norm, cfg.rms_norm_eps, 128, false)) |qa| inner: {
+                    defer qa.deinit();
+                    break :inner try Linear.applySharedPreQuant(ops, .{ .affine = qa }, qr_sh, &.{ self.qb, self.iq }, &qr_projs);
+                } else false,
+                .fp8_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(ops.s, x_projs[0], self.qa_norm, cfg.rms_norm_eps, false, 128)) |qa| inner: {
+                    defer qa.deinit();
+                    break :inner try Linear.applySharedPreQuant(ops, .{ .fp8 = qa }, qr_sh, &.{ self.qb, self.iq }, &qr_projs);
+                } else false,
+                .none => false,
+            };
+        } else false;
+        if (!qr_fused) {
+            const qr = try ops.rms(x_projs[0], self.qa_norm, cfg.rms_norm_eps);
+            try Linear.applyShared(ops, qr, &.{ self.qb, self.iq }, &qr_projs);
+        }
+        const q = try ops.reshape(qr_projs[0], &.{ t, h, 1, kd });
         const dense = densePrefillEligible(dense_prefill, t, state.processed, cfg, mlx.mlx_array_dtype(q));
         const absorbed: Arr = if (dense) .{ .ctx = null } else if (try @import("glm5_mla_prefill_batch.zig").run(ops, .{ .x = q, .w = self.wk, .scales = self.sk, .biases = self.bk, .bits = self.kv_bits }, .query)) |batched|
             batched
@@ -221,10 +245,10 @@ pub const Mla = struct {
             try ops.qmmBits(q, self.wk, self.sk, self.bk, false, self.kv_bits)
         else
             try ops.binary(.mm, q, self.wk);
-        const kv = try ops.rms(try self.kva.apply(ops, x), self.kv_norm, cfg.rms_norm_eps);
-        const iq = try ops.reshape(try self.iq.apply(ops, qr), &.{ t, @intCast(cfg.indexer_n_heads), @intCast(cfg.indexer_head_dim) });
-        const ik = try ops.layerNorm(try self.ik.apply(ops, x), self.ik_norm, self.ik_bias, 1e-6);
-        const iw = try ops.cast(try ops.binary(.mul, try self.iw.apply(ops, x), try ops.scalar(1 / @sqrt(@as(f32, @floatFromInt(cfg.indexer_n_heads * cfg.indexer_head_dim))), .float32)), mlx.mlx_array_dtype(iq));
+        const kv = try ops.rms(x_projs[1], self.kv_norm, cfg.rms_norm_eps);
+        const iq = try ops.reshape(qr_projs[1], &.{ t, @intCast(cfg.indexer_n_heads), @intCast(cfg.indexer_head_dim) });
+        const ik = try ops.layerNorm(x_projs[2], self.ik_norm, self.ik_bias, 1e-6);
+        const iw = try ops.cast(try ops.binary(.mul, x_projs[3], try ops.scalar(1 / @sqrt(@as(f32, @floatFromInt(cfg.indexer_n_heads * cfg.indexer_head_dim))), .float32)), mlx.mlx_array_dtype(iq));
         const gates = try ops.binary(.mm, x, try ops.transpose(self.compress, &.{ 1, 0 }));
         const offset = try state.append(try ops.reshape(kv, &.{ t, latent }), try ops.reshape(ik, &.{ t, @intCast(cfg.indexer_head_dim) }), try ops.reshape(gates, &.{ t, @intCast(cfg.indexer_head_dim) }), self.ape, ops.s);
         if (dense) return self.densePrefill(ops, q, cfg, state);
@@ -247,7 +271,7 @@ const Moe = struct {
     streamed: ?*Stream = null,
     layer_index: u16 = 0,
     shared: ?base.DenseMlp,
-    fn load(weights: *const model.Weights, prefix: []const u8, cfg: *const model.ModelConfig, streamed: ?*Stream, layer_index: u16) !Moe {
+    fn load(weights: *const model_weights.Weights, prefix: []const u8, cfg: *const model.ModelConfig, streamed: ?*Stream, layer_index: u16) !Moe {
         var projs: [3]exl3.Proj = @splat(.{ .trellis = .{ .ctx = null }, .suh = .{ .ctx = null }, .svh = .{ .ctx = null } });
         if (streamed == null) for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |p, i| {
             var buf: [256]u8 = undefined;
@@ -309,7 +333,7 @@ const Layer = struct {
         }
     }
 };
-const LayerState = struct {
+pub const LayerState = struct {
     recurrent: @import("../trunk.zig").SSMCacheEntry,
     attention: @import("glm5_attention.zig").State,
     fn init() LayerState {
@@ -364,7 +388,7 @@ pub const FfnPrefixReplay = struct {
     correction: Arr,
     shared: ?base.DenseMlp,
 
-    pub fn load(cfg: model.ModelConfig, weights: *const model.Weights, index: usize, stream: mlx.mlx_stream) !FfnPrefixReplay {
+    pub fn load(cfg: model.ModelConfig, weights: *const model_weights.Weights, index: usize, stream: mlx.mlx_stream) !FfnPrefixReplay {
         if (!arch_config.isOf(cfg, "glm5") or index >= cfg.num_hidden_layers) return error.InvalidGlmLayer;
         const dense = index < cfg.first_k_dense_replace;
         var buf: [256]u8 = undefined;
@@ -540,12 +564,12 @@ pub const Model = struct {
     /// Owned; its engine is the caller's.
     expert_stream: ?*Stream = null,
 
-    pub fn load(allocator: std.mem.Allocator, cfg: model.ModelConfig, weights: *const model.Weights, s: mlx.mlx_stream) !Model {
+    pub fn load(allocator: std.mem.Allocator, cfg: model.ModelConfig, weights: *const model_weights.Weights, s: mlx.mlx_stream) !Model {
         return loadStreamed(allocator, cfg, weights, s, null);
     }
 
     /// With a stream the routed banks come from its engine and `weights` holds only the trunk.
-    pub fn loadStreamed(allocator: std.mem.Allocator, cfg: model.ModelConfig, weights: *const model.Weights, s: mlx.mlx_stream, stream_value: ?Stream) !Model {
+    pub fn loadStreamed(allocator: std.mem.Allocator, cfg: model.ModelConfig, weights: *const model_weights.Weights, s: mlx.mlx_stream, stream_value: ?Stream) !Model {
         if (!arch_config.isOf(cfg, "glm5")) return error.InvalidGlmConfig;
         const streamed: ?*Stream = if (stream_value) |value| blk: {
             const g = value.engine.geometry;
@@ -594,6 +618,40 @@ pub const Model = struct {
         for (self.layers) |*layer| layer.deinit();
         self.allocator.free(self.layers);
         if (self.expert_stream) |owned| self.allocator.destroy(owned);
+    }
+
+    fn recordAffineWarmSpec(cfg: *model.ModelConfig, lin: Linear) void {
+        if ((lin.kind != .affine and lin.kind != .affine_a6) or lin.bits <= 0 or lin.output <= 0) return;
+        if (lin.scales.ctx == null or lin.biases.ctx == null) return;
+        const dt = mlx.mlx_array_dtype(lin.scales);
+        if (dt != .bfloat16 and dt != .float16) return;
+        cfg.affine_prefill.recordDenseSpec(dt == .float16, @intCast(lin.bits), 128, @mod(lin.output, 64) == 0);
+    }
+
+    /// Stamps active affine g128 INT8 NAX specs on `cfg.affine_prefill` so `warmupTrunk()`
+    /// pre-compiles MLX Metal JIT pipelines before the first wide prefill.
+    pub fn stampAffinePrefillProfile(self: *const Model, cfg: *model.ModelConfig) void {
+        recordAffineWarmSpec(cfg, self.head);
+        for (self.layers) |*layer| {
+            switch (layer.attn) {
+                .mla => |*mla| {
+                    for ([_]Linear{ mla.qa, mla.qb, mla.kva, mla.out, mla.iq, mla.ik, mla.iw }) |l| recordAffineWarmSpec(cfg, l);
+                },
+                .kda => |*kda| {
+                    for ([_]Linear{ kda.q, kda.k, kda.v, kda.fa, kda.fb, kda.ga, kda.gb, kda.beta, kda.out }) |l| recordAffineWarmSpec(cfg, l);
+                },
+            }
+            switch (layer.ffn) {
+                .dense => |*mlp| {
+                    for ([_]Linear{ mlp.gate, mlp.up, mlp.down }) |l| recordAffineWarmSpec(cfg, l);
+                },
+                .moe => |*moe| {
+                    if (moe.shared) |*mlp| {
+                        for ([_]Linear{ mlp.gate, mlp.up, mlp.down }) |l| recordAffineWarmSpec(cfg, l);
+                    }
+                },
+            }
+        }
     }
 
     pub fn routeLayer(self: *const Model, index: usize, ops: *Ops, x: Arr) !Routed {
@@ -669,6 +727,10 @@ pub const Model = struct {
         const staged_decode = self.expert_stream == null and ish[1] == 1 and request.decode_async;
         const staged_prefill = self.expert_stream == null and ish[1] > 1 and request.prefill_async;
         if (request.boundaries != null and (staged_decode or staged_prefill)) return error.GlmBoundaryCaptureNeedsSyncLayers;
+        // A decode step grows each MLA layer's cache before its graph is built, a buffer at a time (`State.growAhead`).
+        if (ish[1] == 1) for (self.layers, request.layers) |*layer, *state| {
+            if (layer.attn == .mla) try state.attention.growAhead(1, self.s);
+        };
         var h = try self.embedStreams(ids, embedded);
         defer _ = mlx.mlx_array_free(h);
         if (request.boundaries) |sink| try sink.append(sink.ctx, 0, h);
@@ -806,6 +868,38 @@ pub const Model = struct {
     }
 
     fn layerBody(self: *const Model, ops: *Ops, layer: *const Layer, state: *LayerState, h: Arr, dense_prefill: bool) !Arr {
+        if (layer.ffn == .dense and base.linear_tap == null) {
+            const dense = layer.ffn.dense;
+            const cfg = &self.cfg;
+            const pre = try layer.hc_attn.collapse(ops, h, cfg);
+            defer pre.deinit();
+            const x = try ops.rms(pre.mixed, layer.norm_attn, cfg.rms_norm_eps);
+            const a = switch (layer.attn) {
+                .kda => |kda| try kda.apply(ops, x, cfg, &state.recurrent),
+                .mla => |*mla| try mla.applyMode(ops, x, cfg, &state.attention, dense_prefill),
+            };
+            const joined = try ops.own(try primitive.hcExpand(h, a, pre.post, pre.comb, self.s));
+            const ff = try layer.hc_ffn.collapse(ops, joined, cfg);
+            defer ff.deinit();
+            const fsh = mlx.getShape(ff.mixed);
+            const frows: usize = if (fsh.len >= 2 and fsh[0] > 0 and fsh[1] > 0) @intCast(@as(i64, fsh[0]) * @as(i64, fsh[1])) else 0;
+            const fkind = if (fsh.len >= 2 and frows > 0)
+                Linear.sharedPreQuantKind(ops.s, &.{ dense.gate, dense.up }, frows, fsh[fsh.len - 1], mlx.mlx_array_dtype(ff.mixed))
+            else
+                .none;
+            const y = switch (fkind) {
+                .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(ops.s, ff.mixed, layer.norm_ffn, cfg.rms_norm_eps, 128, false)) |qa| blk: {
+                    defer qa.deinit();
+                    break :blk try dense.applyPreQuant(ops, .{ .affine = qa }, fsh, cfg.swiglu_limit);
+                } else try dense.apply(ops, try ops.rms(ff.mixed, layer.norm_ffn, cfg.rms_norm_eps), cfg.swiglu_limit),
+                .fp8_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(ops.s, ff.mixed, layer.norm_ffn, cfg.rms_norm_eps, false, 128)) |qa| blk: {
+                    defer qa.deinit();
+                    break :blk try dense.applyPreQuant(ops, .{ .fp8 = qa }, fsh, cfg.swiglu_limit);
+                } else try dense.apply(ops, try ops.rms(ff.mixed, layer.norm_ffn, cfg.rms_norm_eps), cfg.swiglu_limit),
+                .none => try dense.apply(ops, try ops.rms(ff.mixed, layer.norm_ffn, cfg.rms_norm_eps), cfg.swiglu_limit),
+            };
+            return ops.own(try primitive.hcExpand(joined, y, ff.post, ff.comb, self.s));
+        }
         var prefix = try self.prepareFfn(ops, layer, state, h, dense_prefill);
         defer prefix.deinit();
         return self.finishFfn(ops, layer, &prefix);
@@ -853,12 +947,29 @@ pub const Model = struct {
         var ops = Ops{ .s = self.s };
         defer ops.deinit();
         const chosen = if (last_only) try ops.slice(h, 1, t - 1, t) else h;
-        const normalized = try ops.rms(try ops.reduce(chosen, 2, true, false), self.norm, self.cfg.rms_norm_eps);
+        const mean = try ops.reduce(chosen, 2, true, false);
+        if (!last_only and t > 0) {
+            const msh = mlx.getShape(mean);
+            if (msh.len >= 2) {
+                switch (self.head.preQuantKind(ops.s, @intCast(t), msh[msh.len - 1], mlx.mlx_array_dtype(mean), false)) {
+                    .affine_g128 => if (try affine_int8_nax.quantizeRmsNormRows(ops.s, mean, self.norm, self.cfg.rms_norm_eps, 128, false)) |qa| {
+                        defer qa.deinit();
+                        if (try self.head.applyPreQuant(&ops, .{ .affine = qa }, msh)) |y| return ops.result(y);
+                    },
+                    .fp8_g128 => if (try fp8_int8_nax.quantizeRmsNormRowsGs(ops.s, mean, self.norm, self.cfg.rms_norm_eps, false, 128)) |qa| {
+                        defer qa.deinit();
+                        if (try self.head.applyPreQuant(&ops, .{ .fp8 = qa }, msh)) |y| return ops.result(y);
+                    },
+                    .none => {},
+                }
+            }
+        }
+        const normalized = try ops.rms(mean, self.norm, self.cfg.rms_norm_eps);
         return ops.result(try self.head.apply(&ops, normalized));
     }
 };
 
-fn fixtureTensor(weights: *model.Weights, prefix: []const u8, suffix: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype, ones: bool) !void {
+fn fixtureTensor(weights: *model_weights.Weights, prefix: []const u8, suffix: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype, ones: bool) !void {
     const key = try std.fmt.allocPrint(std.testing.allocator, "{s}.{s}", .{ prefix, suffix });
     errdefer std.testing.allocator.free(key);
     var arr = mlx.mlx_array_new();
@@ -867,19 +978,24 @@ fn fixtureTensor(weights: *model.Weights, prefix: []const u8, suffix: []const u8
     try weights.map.put(key, arr);
 }
 
-fn fixtureMlp(weights: *model.Weights, prefix: []const u8) !void {
+fn fixtureMlp(weights: *model_weights.Weights, prefix: []const u8) !void {
     for ([_][]const u8{ "gate_proj.weight", "up_proj.weight", "down_proj.weight" }) |leaf|
         try fixtureTensor(weights, prefix, leaf, &.{ 128, 128 }, .bfloat16, false);
 }
 
-pub fn completeFixture(weights: *model.Weights) !model.ModelConfig {
+pub fn completeFixture(weights: *model_weights.Weights) !model.ModelConfig {
+    return completeFixtureLayers(weights, 4);
+}
+
+/// `completeFixture` with `layers` layers: the first three dense KDA, then MoE, MLA on every fourth.
+pub fn completeFixtureLayers(weights: *model_weights.Weights, layers: u32) !model.ModelConfig {
     const a = std.testing.allocator;
     const cfg = model.ModelConfig{
         .model_type = "glm5_next",
         .weight_prefix = "model.language_model",
         .hidden_size = 128,
         .vocab_size = 4,
-        .num_hidden_layers = 4,
+        .num_hidden_layers = layers,
         .first_k_dense_replace = 3,
         .intermediate_size = 128,
         .moe_intermediate_size = 128,
@@ -919,7 +1035,7 @@ pub fn completeFixture(weights: *model.Weights) !model.ModelConfig {
     }
     try fixtureTensor(weights, cfg.weight_prefix, "norm.weight", &.{128}, .bfloat16, true);
 
-    for (0..4) |i| {
+    for (0..layers) |i| {
         var buf: [128]u8 = undefined;
         const p = try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}", .{i});
         for ([_][]const u8{ "hc_attn_fn", "hc_ffn_fn" }) |k| try fixtureTensor(weights, p, k, &.{ 24, 512 }, .float32, false);
@@ -928,7 +1044,7 @@ pub fn completeFixture(weights: *model.Weights) !model.ModelConfig {
         for ([_][]const u8{ "input_layernorm.weight", "post_attention_layernorm.weight" }) |k| try fixtureTensor(weights, p, k, &.{128}, .bfloat16, true);
         var sb: [160]u8 = undefined;
         const ap = try std.fmt.bufPrint(&sb, "{s}.self_attn", .{p});
-        if (i < 3) {
+        if ((i + 1) % 4 != 0) {
             for ([_][]const u8{ "q_proj.weight", "k_proj.weight", "v_proj.weight", "f_a_proj.weight", "f_b_proj.weight", "g_a_proj.weight", "g_b_proj.weight", "o_proj.weight" }) |k| try fixtureTensor(weights, ap, k, &.{ 128, 128 }, .bfloat16, false);
             try fixtureTensor(weights, ap, "b_proj.weight", &.{ 1, 128 }, .bfloat16, false);
             for ([_][]const u8{ "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight" }) |k| try fixtureTensor(weights, ap, k, &.{ 128, 1, 4 }, .bfloat16, false);
@@ -965,7 +1081,7 @@ pub const ROUTED_BANK_PREFIX = "model.language_model.layers.3.mlp.switch_mlp";
 
 /// `completeFixture` routing top-2 of `experts` with seeded K2.25 banks, router and
 /// vocabulary rows, so tokens take different experts and every bank bit matters.
-pub fn routedFixture(weights: *model.Weights, experts: u32) !model.ModelConfig {
+pub fn routedFixture(weights: *model_weights.Weights, experts: u32) !model.ModelConfig {
     var cfg = try completeFixture(weights);
     cfg.num_experts = experts;
     cfg.num_experts_per_tok = 2;
@@ -1002,7 +1118,7 @@ pub fn routedFixture(weights: *model.Weights, experts: u32) !model.ModelConfig {
     return cfg;
 }
 
-fn replaceFixtureTensor(weights: *model.Weights, key: []const u8, value: Arr) !void {
+fn replaceFixtureTensor(weights: *model_weights.Weights, key: []const u8, value: Arr) !void {
     errdefer _ = mlx.mlx_array_free(value);
     if (weights.map.fetchRemove(key)) |old| {
         _ = mlx.mlx_array_free(old.value);
@@ -1016,7 +1132,7 @@ fn replaceFixtureTensor(weights: *model.Weights, key: []const u8, value: Arr) !v
 test "GLM complete forward advances and resets request state" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try completeFixture(&weights);
     var mdl = try Model.load(a, cfg, &weights, mlx.gpuStream());
@@ -1043,11 +1159,11 @@ test "GLM complete forward advances and resets request state" {
     for (mlx.mlx_array_data_float32(fp).?[0..4]) |v| try std.testing.expectApproxEqAbs(@as(f32, 128), v, 0.01);
 }
 
-fn mlaOrientationFixture(weights: *model.Weights) !model.ModelConfig {
+fn mlaOrientationFixture(weights: *model_weights.Weights) !model.ModelConfig {
     return mlaOrientationFixtureBits(weights, 8);
 }
 
-fn mlaOrientationFixtureBits(weights: *model.Weights, bits: c_int) !model.ModelConfig {
+fn mlaOrientationFixtureBits(weights: *model_weights.Weights, bits: c_int) !model.ModelConfig {
     const cfg = model.ModelConfig{ .hidden_size = 128, .mla_q_lora_rank = 128, .mla_kv_lora_rank = 128, .mla_qk_nope_head_dim = 128, .mla_v_head_dim = 128, .num_attention_heads = 2, .indexer_n_heads = 2, .indexer_head_dim = 128 };
     for ([_][]const u8{ "q_a_proj.weight", "kv_a_proj_with_mqa.weight", "indexer.wk.weight" }) |name| try fixtureTensor(weights, "mla", name, &.{ 128, 128 }, .bfloat16, false);
     for ([_][]const u8{ "q_b_proj.weight", "indexer.wq_b.weight" }) |name| try fixtureTensor(weights, "mla", name, &.{ 256, 128 }, .bfloat16, false);
@@ -1087,7 +1203,7 @@ fn mlaOrientationFixtureBits(weights: *model.Weights, bits: c_int) !model.ModelC
 }
 
 test "GLM MLA loader refuses invalid projection and norm geometry" {
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     const cfg = try mlaOrientationFixture(&weights);
     const Case = struct { name: []const u8, shape: []const c_int };
@@ -1111,7 +1227,7 @@ test "GLM MLA loader refuses invalid projection and norm geometry" {
 test "GLM MLA stored affine kv rows preserve both projection orientations" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     const cfg = try mlaOrientationFixture(&weights);
     var layer = try Mla.load(&weights, "mla", &cfg, s);
@@ -1140,7 +1256,7 @@ test "GLM MLA binds the kv bank bits once and projects with them in the bytes of
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     for ([_]c_int{ 8, 6 }) |bits| {
-        var weights = model.Weights.init(std.testing.allocator);
+        var weights = model_weights.Weights.init(std.testing.allocator);
         defer weights.deinit();
         const cfg = try mlaOrientationFixtureBits(&weights, bits);
         var layer = try Mla.load(&weights, "mla", &cfg, s);
@@ -1163,9 +1279,14 @@ test "GLM MLA binds the kv bank bits once and projects with them in the bytes of
     }
 }
 
-pub fn nonzeroDecodeFixture(weights: *model.Weights) !model.ModelConfig {
-    var cfg = try completeFixture(weights);
-    cfg.max_position_embeddings = 512;
+pub fn nonzeroDecodeFixture(weights: *model_weights.Weights) !model.ModelConfig {
+    return nonzeroDecodeFixtureLayers(weights, 4, 512);
+}
+
+/// `nonzeroDecodeFixture` with `layers` layers and room for `positions` rows.
+pub fn nonzeroDecodeFixtureLayers(weights: *model_weights.Weights, layers: u32, positions: u32) !model.ModelConfig {
+    var cfg = try completeFixtureLayers(weights, layers);
+    cfg.max_position_embeddings = positions;
     var iter = weights.map.iterator();
     var seed: usize = 0;
     while (iter.next()) |entry| {
@@ -1215,7 +1336,7 @@ test "GLM async decode preserves nonzero logits and every cache state" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try nonzeroDecodeFixture(&weights);
     var net = try Model.load(a, cfg, &weights, s);
@@ -1257,7 +1378,7 @@ test "GLM async decode settles graphs" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try nonzeroDecodeFixture(&weights);
     var net = try Model.load(a, cfg, &weights, s);
@@ -1283,7 +1404,7 @@ test "GLM two-layer prefill schedule preserves every nonzero cache bit" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try nonzeroDecodeFixture(&weights);
     var net = try Model.load(a, cfg, &weights, s);
@@ -1315,7 +1436,7 @@ test "GLM post-layer capture and shared draft projections retain their contracts
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const stream = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try completeFixture(&weights);
     var net = try Model.load(a, cfg, &weights, stream);
@@ -1394,7 +1515,7 @@ test "GLM HC prefill policy preserves nonzero small model logits and every cache
     try mlx.requireGpu();
     const hc_prefill = @import("glm5_hc_prefill.zig");
     defer base.reference_numerics = false;
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     const cfg = try nonzeroDecodeFixture(&weights);
     var net = try Model.load(std.testing.allocator, cfg, &weights, mlx.gpuStream());
@@ -1424,7 +1545,7 @@ test "GLM HC prefill policy preserves nonzero small model logits and every cache
 test "GLM DFlash asynchronous schedules preserve nonzero tapes captures and committed state" {
     try mlx.requireGpu();
     const verifier = @import("glm5_dflash_model.zig");
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     const cfg = try nonzeroDecodeFixture(&weights);
     var net = try Model.load(std.testing.allocator, cfg, &weights, mlx.gpuStream());
@@ -1509,7 +1630,7 @@ test "GLM bounded prefill schedules preserve cache bits and reject invalid inter
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try nonzeroDecodeFixture(&weights);
     var net = try Model.load(a, cfg, &weights, s);
@@ -1556,7 +1677,7 @@ test "GLM bounded prefill schedules preserve cache bits and reject invalid inter
 test "GLM MLA A6 stored affine kv rows preserve both projection orientations" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     const cfg = try mlaOrientationFixtureBits(&weights, 6);
     var layer = try Mla.load(&weights, "mla", &cfg, s);
@@ -1584,7 +1705,7 @@ test "GLM MLA A6 stored affine kv rows preserve both projection orientations" {
 test "GLM stream GPU native forward binds BF16 experts and releases request admission" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     var cfg = try completeFixture(&weights);
     cfg.num_experts = 4;
@@ -1641,7 +1762,7 @@ test "GLM kv8 and kv6 dense prefill expands the stored latent exactly as BF16 ov
     const s = mlx.gpuStream();
     const latent_store = @import("glm5_latent.zig");
     const attention = @import("glm5_attention.zig");
-    var weights = model.Weights.init(std.testing.allocator);
+    var weights = model_weights.Weights.init(std.testing.allocator);
     defer weights.deinit();
     const cfg = try mlaOrientationFixture(&weights);
     var layer = try Mla.load(&weights, "mla", &cfg, s);
@@ -1685,7 +1806,7 @@ test "GLM request picks its latent storage before the first token and keeps the 
 test "GLM frozen FFN prefix recomposes native layers and releases independent-window state" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try routedFixture(&weights, 4);
     var mdl = try Model.load(a, cfg, &weights, mlx.gpuStream());

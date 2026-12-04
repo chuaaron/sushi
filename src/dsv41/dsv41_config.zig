@@ -3,37 +3,25 @@
 const std = @import("std");
 const log = @import("../log.zig");
 const sushi_exl3 = @import("sushi_exl3");
+const pool_class = @import("../tensor/pool_class.zig");
+const engram = @import("../engram.zig");
+const bills_policy = @import("../bills_policy.zig");
 
 pub const max_layers = 64;
-pub const max_engram = 4;
-pub const max_ngram = 8;
-pub const max_heads = 16;
+pub const max_engram = engram.max_modules;
+pub const max_ngram = engram.max_ngram;
+pub const max_heads = engram.max_heads;
 pub const max_targets = 8;
 pub const max_block = 16;
 /// Rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows and
 /// still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
 
-pub const Engram = struct {
-    n: u32 = 0,
-    layers: [max_engram]u32 = @splat(0),
-    rows: [max_engram]u64 = @splat(0),
-    max_ngram: u32 = 0,
-    vocab_size: u64 = 0,
-    heads: u32 = 0,
-    head_dim: u32 = 0,
-    pad_id: u32 = 0,
-    compressed_vocab: u32 = 0,
+/// The widest decode pass that queues its routed chains before their picks are read (`dsv41_model.specOn`). The queue
+/// saves a wait a layer and loses a layer's work when a pick is outside the cache map; each row brings `top_k` picks.
+pub const route_spec_rows: u32 = 8;
 
-    pub fn cols(self: Engram) u32 {
-        return (self.max_ngram - 1) * self.heads;
-    }
-
-    pub fn layerAt(self: Engram, layer: usize) ?usize {
-        for (self.layers[0..self.n], 0..) |l, i| if (l == layer) return i;
-        return null;
-    }
-};
+pub const Engram = engram.Geometry;
 
 /// The DSpark drafter the checkpoint ships in its `mtp.*` stages: a block `[t, noise...]` drafted in one pass over
 /// `n_mtp` sliding-window stages that read the main stream of the target layers.
@@ -72,6 +60,28 @@ pub const Vision = struct {
     }
 };
 
+/// A wide forward's hyper-connection expand (the fused kernel, or `hcExpandOps`'s chain), Engram gate (the kernel, or
+/// `engramGateOps`'s chain) and attention heads (every span's epilogue writing one grouped buffer, or a buffer a span
+/// joined after): the chains hold planes the kernels do not.
+pub const WideArms = struct {
+    expand_fused: bool,
+    engram_fused: bool,
+    grouped_heads: bool,
+    /// Extra core window rings held per request when `--loop` runs at depth > 1 (`(depth - 1) * core_len`), 0 when off.
+    loop_extra_layers: u32 = 0,
+    /// Resident device bytes held by attached `--loop` entry and LoRA weights, 0 when off.
+    loop_resident_bytes: u64 = 0,
+
+    /// The served kernels' arms: a matrix-unit GPU with its fused kernels on.
+    pub const kernels: WideArms = .{ .expand_fused = true, .engram_fused = true, .grouped_heads = true };
+
+    /// A load's arms: `fused`, its kernels on; `expand_probed`, `hcExpandFused` reproduces this GPU's chain.
+    pub fn of(fused: bool, expand_probed: bool) WideArms {
+        return .{ .expand_fused = fused and expand_probed, .engram_fused = fused, .grouped_heads = fused };
+    }
+};
+
+/// Who asked for decode on MLX instead of the engine of our own.
 pub const Config = struct {
     /// DeepSeek's recommended serving for V4.1-Flash: a 1M window and a generation budget of at least 256K.
     pub fn serveDefaults(comptime D: type) D {
@@ -134,10 +144,42 @@ pub const Config = struct {
     /// FP4 experts and FP8 trunk.
     expert_dec: ?sushi_exl3.format.Decode = null,
     trunk_dec: ?sushi_exl3.format.Decode = null,
+    /// The most rate groups one layer's routed experts span in an STQ pack (`ModelConfig.expert_rate_groups`, set
+    /// once the pack's layout is read); 1 for an ungrouped pack.
+    rate_groups: u8 = 1,
+    /// Whether a routed chain can read a spill pool beside each rate group's cache pool (`Ragged.initSplit`): a streamed
+    /// plan's route does when an expert misses the cache; a resident plan's cache holds every expert, so its route makes
+    /// none. The shape sum bills the pools the route makes. True until the plan says resident (`adoptPlan`, and the load's
+    /// own plan, `dsv41_serving.initDsv41`).
+    spill_pools: bool = true,
+    /// The wide forward's arms the shape sum bills (`dsv41_wide_bytes`): what the parse predicts for this GPU until
+    /// the load records its own (`dsv41_model.setFused`). Null only for a config no parse made.
+    wide_arms: ?WideArms = null,
+
+    pub fn loopExtraLayers(self: *const Config) u32 {
+        return if (self.wide_arms) |wa| wa.loop_extra_layers else 0;
+    }
+
+    pub fn loopResidentBytes(self: *const Config) u64 {
+        return if (self.wide_arms) |wa| wa.loop_resident_bytes else 0;
+    }
+
+    pub fn setLoopStats(self: *Config, extra_layers: u32, resident_bytes: u64) void {
+        var wa = self.wide_arms orelse WideArms.kernels;
+        wa.loop_extra_layers = extra_layers;
+        wa.loop_resident_bytes = resident_bytes;
+        self.wide_arms = wa;
+    }
 
     pub fn isDsparkTarget(self: *const Config, l: usize) bool {
         for (self.dspark.targets[0..self.dspark.n_targets]) |t| if (t == l) return true;
         return false;
+    }
+
+    /// The pack's layout gives a row one arm at every width: trellis experts and trunk (`Model.widthExact` checks the
+    /// loaded linears). The release's FP8 trunk and FP4 experts take a product plan by row count.
+    pub fn widthExactLayout(self: *const Config) bool {
+        return self.expert_dec != null and self.trunk_dec != null;
     }
 
     pub fn isKvSource(self: *const Config, l: usize) bool {
@@ -182,7 +224,7 @@ pub const Config = struct {
 
     /// Bytes ONE token adds to a request's state: the compressed KV rows of each KV source (FP4 with an E4M3 scale per
     /// 16) and the index keys of each owner (MXFP4), at their `ratio`-to-1 compression, stored as the round trips
-    /// left them. Growth slack and the copy a growth makes are transient (`forwardCap`).
+    /// left them. A request's stores are made at its last row (`stateReservedBytes`), so they never grow.
     pub fn stateBytesPerToken(self: *const Config) u64 {
         var raw: u64 = 0;
         for (0..self.layers) |l| {
@@ -191,19 +233,6 @@ pub const Config = struct {
             if (self.isOwner(l)) raw += indexRowBytes(self.index_head_dim) / r;
         }
         return raw;
-    }
-
-    /// The largest one layer's state per token: a growth holds its old rows beside the new buffer.
-    fn worstLayerBytesPerToken(self: *const Config) u64 {
-        var worst: u64 = 0;
-        for (0..self.layers) |l| {
-            const r: u64 = @max(self.ratios[l], 1);
-            var b: u64 = 0;
-            if (self.isKvSource(l)) b += compRowBytes(self.head_dim) / r;
-            if (self.isOwner(l)) b += indexRowBytes(self.index_head_dim) / r;
-            worst = @max(worst, b);
-        }
-        return worst;
     }
 
     /// What a request holds whatever its length: every layer's window ring and open pooling group, and with DSpark
@@ -219,50 +248,203 @@ pub const Config = struct {
         return base + (@as(u64, self.n_mtp) * self.window + @as(u64, self.layers) * ring_slack) * self.head_dim * act_bytes;
     }
 
-    /// The most one forward of `rows` ending at position `seq` may allocate through MLX beyond what is live when it
-    /// starts: its transients and the state rows it appends. The transient cap installs it (`dsv41_borrow`) and
-    /// admission bills it. A prefill-width forward costs `cap_row_bytes_per_dim` a row and a channel; a decode or
-    /// verify block scores every key (`narrow_rows` rows, `score_copies` copies) and its rows fit in the slack. Both
-    /// carry the rows' growth: its slack plus one layer's old rows beside the new buffer during the copy.
+    /// The most one forward of `rows` ending at position `seq` may allocate beyond what is live when it starts: its
+    /// transients and the state rows it appends. The transient cap installs it (`dsv41_borrow`) and admission bills it.
+    /// A prefill-width forward holds the tensors `dsv41_wide_bytes` counts from its shapes, the state rows among them; a
+    /// decode or verify block scores every key (`narrow_rows` rows, `score_copies` copies) beside `forward_held_bytes`.
+    /// Both carry the bill's one margin; the row stores are made at the request's last row, so neither grows one.
     pub fn forwardCap(self: *const Config, rows: u64, seq: u64) u64 {
         const ctx = @max(seq, 1);
-        const by_rows = if (rows > verify_rows) rows *| self.dim *| cap_row_bytes_per_dim else narrow_rows * ctx * 4 * score_copies;
-        const growth = ctx * (self.stateBytesPerToken() / rows_grow_div + self.worstLayerBytesPerToken());
-        return (by_rows +| growth) *| 5 / 4 +| cap_slack_bytes;
+        if (rows > verify_rows) return wide_bytes.bytes(self, rows, ctx) +| bills_policy.BILL_MARGIN_BYTES;
+        return narrow_rows * ctx * 4 * score_copies +| cap_fixed_bytes;
     }
 
-    /// `forwardCap` of a prefill chunk of `chunk` rows ending at `seq`: the last chunk of a prompt absorbs a tail of
-    /// up to `tail_merge_rows`, so the widest forward is `chunk + tail_merge_rows` rows.
+    /// `forwardCap` of a load on MLX's stream: MLX's graph holds what its evaluation order keeps, which no shape sum
+    /// of ours counts, so a prefill-width forward there keeps the per-row rate measured on it.
+    pub fn mlxForwardCap(self: *const Config, rows: u64, seq: u64) u64 {
+        if (rows <= verify_rows) return self.forwardCap(rows, seq) +| self.rowsGridBytes();
+        return rows *| self.dim *| mlx_row_bytes_per_dim +| self.rowsGridBytes() +| cap_fixed_bytes;
+    }
+
+    /// The most MLX's page grid adds to the row stores (`Rows.pagedCap`): under one grid step of each packed buffer.
+    pub fn rowsGridBytes(self: *const Config) u64 {
+        const pages = @import("../mlx_pages.zig");
+        var sum: u64 = 0;
+        for (0..self.layers) |l| {
+            if (self.isKvSource(l)) sum +|= pages.gridStepBytes(&.{ self.head_dim / 2, self.head_dim / 16 });
+            if (self.isOwner(l)) sum +|= pages.gridStepBytes(&.{ self.index_head_dim / 2, self.index_head_dim / 32 });
+        }
+        return sum;
+    }
+
+    /// `forwardCap` on the side a load runs on: the engine of our own (`engine`) or MLX.
+    pub fn forwardCapOn(self: *const Config, engine: bool, rows: u64, seq: u64) u64 {
+        return if (engine) self.forwardCap(rows, seq) else self.mlxForwardCap(rows, seq);
+    }
+
+    /// The rows layer `l`'s row stores hold for a request that ends at token `end`, which they are made at up front
+    /// (`dsv41_model.bindRequest`): the rows of `end` and of a verify block written past it.
+    pub fn storeRows(self: *const Config, l: usize, end: u64) u64 {
+        return (end +| verify_rows) / @max(self.ratios[l], 1);
+    }
+
+    /// What a request that ends at token `end` holds in its row stores, made at those rows up front: each store's codes
+    /// and scales a pool buffer of their own on the engine, the rows' exact bytes on MLX (whose page grid `rowsGridBytes`
+    /// adds to the caps).
+    pub fn stateReservedBytes(self: *const Config, engine: bool, end: u64) u64 {
+        var bytes: u64 = 0;
+        for (0..self.layers) |l| {
+            if (!self.isKvSource(l)) continue;
+            const rows = self.storeRows(l, end);
+            bytes += storeBytes(engine, rows, self.head_dim, 16);
+            if (self.isOwner(l)) bytes += storeBytes(engine, rows, self.index_head_dim, 32);
+        }
+        return bytes;
+    }
+
+    /// What the row stores of a state at token `n` keep once their request has ended (`dsv41_model.Request.reset`): the
+    /// rows they hold and a sixteenth over (`reservedRows`), each buffer at its pool size class.
+    pub fn keptStoreBytes(self: *const Config, n: u64) u64 {
+        var bytes: u64 = 0;
+        for (0..self.layers) |l| {
+            if (!self.isKvSource(l)) continue;
+            const rows = n / @max(self.ratios[l], 1);
+            bytes += if (rows == 0) 0 else packedStoreBytes(reservedRows(rows), self.head_dim, 16);
+            if (self.isOwner(l) and rows > 0) bytes += packedStoreBytes(reservedRows(rows), self.index_head_dim, 32);
+        }
+        return bytes;
+    }
+
+    /// What a forward of `rows` rows from position `kv_len` makes of the row stores, which hold `caps` rows a layer: each
+    /// store its rows overflow is regrown by `grownRows` (to the request's `end` when one is bound), its codes and its
+    /// scales a buffer each at their pool size class. Returns those buffers' bytes; `caps` becomes what the stores hold after.
+    pub fn growRowStores(self: *const Config, caps: *[max_layers]u32, kv_len: u64, rows: u64, end: ?u64) u64 {
+        var bytes: u64 = 0;
+        for (0..self.layers) |l| {
+            if (!self.isKvSource(l)) continue;
+            const r: u64 = @max(self.ratios[l], 1);
+            const used = kv_len / r;
+            const n = (kv_len +| rows) / r - used;
+            if (used + n <= caps[l]) continue;
+            const grown = grownRows(caps[l], used, n, if (end) |e| self.storeRows(l, e) else 0);
+            caps[l] = @intCast(grown);
+            bytes += packedStoreBytes(grown, self.head_dim, 16);
+            if (self.isOwner(l)) bytes += packedStoreBytes(grown, self.index_head_dim, 32);
+        }
+        return bytes;
+    }
+
+    /// `forwardCap` of a joined decode forward, a row per request at `seqs`: each request's scores are its own,
+    /// `cap_fixed_bytes` the forward's.
+    pub fn joinedCap(self: *const Config, seqs: []const u64) u64 {
+        return self.joinedCapOn(true, seqs);
+    }
+
+    /// `joinedCap` on the side a load runs on (`forwardCapOn`): on MLX each request's row stores take the grid's step.
+    pub fn joinedCapOn(self: *const Config, engine: bool, seqs: []const u64) u64 {
+        var sum: u64 = 0;
+        for (seqs) |seq| sum +|= self.forwardCapOn(engine, 1, seq) - cap_fixed_bytes;
+        return sum +| cap_fixed_bytes;
+    }
+
+    /// `joinedCapOn` for a joined multi-row verify/decode forward where request `i` advances by `rows[i]` tokens to `seqs[i]`.
+    pub fn joinedGroupsCap(self: *const Config, rows: []const u64, seqs: []const u64) u64 {
+        return self.joinedGroupsCapOn(true, rows, seqs);
+    }
+
+    pub fn joinedGroupsCapOn(self: *const Config, engine: bool, rows: []const u64, seqs: []const u64) u64 {
+        var sum: u64 = 0;
+        var total_rows: u64 = 0;
+        var max_seq: u64 = 0;
+        for (rows, seqs) |r, seq| {
+            sum +|= self.forwardCapOn(engine, r, seq) - cap_fixed_bytes;
+            total_rows +|= r;
+            max_seq = @max(max_seq, seq);
+        }
+        const per_req = sum +| cap_fixed_bytes;
+        // 17..32 joined rows (`> narrow_rows = 16`, past `DECODE_ROWS_MAX`) route MoE through `moePrefill*`;
+        // ensure transient cap covers wide-MoE + row-32 scratch (note `verify_rows == 17`, so `forwardCap` alone
+        // would skip wide sizing at `total_rows == 17`).
+        if (total_rows > narrow_rows) {
+            const wide_cap = if (engine)
+                wide_bytes.bytes(self, total_rows, @max(max_seq, 1)) +| bills_policy.BILL_MARGIN_BYTES
+            else
+                self.mlxForwardCap(@max(total_rows, verify_rows + 1), max_seq);
+            return @max(per_req, wide_cap);
+        }
+        return per_req;
+    }
+
+    /// `forwardCap` of the widest forward a prefill of `seq` tokens runs at `chunk`-row chunks with the flat tail merge
+    /// (`prefill_plan.widestForward`): a served request's is `bills.requestForwardRows`.
     pub fn chunkCap(self: *const Config, chunk: u64, seq: u64) u64 {
-        return self.forwardCap(@min(chunk +| tail_merge_rows, @max(seq, 1)), seq);
+        const prefill_plan = @import("../prefill_plan.zig");
+        const widest = prefill_plan.widestForward(@intCast(seq -| 1), @intCast(@max(chunk, 1)), false);
+        return self.forwardCapOn(true, @max(@min(chunk, @max(seq, 1)), widest), seq);
     }
 };
 
-const act_bytes: u64 = 2;
+pub const act_bytes: u64 = 2;
 
 /// A compressed KV row: FP4 codes and one E4M3 scale per 16.
 fn compRowBytes(width: u64) u64 {
     return width / 2 + width / 16;
 }
 
+/// A packed store of `rows` rows of `width` values: its codes and its scales, each a pool buffer.
+fn packedStoreBytes(rows: u64, width: u64, group: u64) u64 {
+    return pool_class.poolBytes(@intCast(rows * (width / 2))) + pool_class.poolBytes(@intCast(rows * (width / group)));
+}
+
+/// `packedStoreBytes` on the engine, else the rows' bytes as they are.
+fn storeBytes(engine: bool, rows: u64, width: u64, group: u64) u64 {
+    return if (engine) packedStoreBytes(rows, width, group) else rows * (width / 2 + width / group);
+}
+
 /// An index key: FP4 codes and one E8M0 scale per 32.
 fn indexRowBytes(width: u64) u64 {
     return width / 2 + width / 32;
 }
-/// The prefill chunk a load runs at when its bill fits (an explicit `--prefill-chunk` outranks it): with CED the bulk of a
-/// chunk is the encoder's 20 layers, whose experts a wider chunk reads once for more rows.
-pub const prefill_width: u32 = 2048;
+/// The prefill chunk a request starts at on the GPU named `chip` (`chip.chipBrand()`), stepping down where its bill does
+/// not fit (a named `--prefill-chunk-max` replaces it): with CED the bulk of a chunk is the encoder's 20 layers, whose
+/// experts a wider chunk reads once for more rows. One width for every chip until a chip measures another.
+pub fn prefillWidthFor(chip: []const u8) u32 {
+    _ = chip;
+    return 8192;
+}
+
+/// The widest prefill chunk beside a decoding request (`arch_config.Facts.interleave_chunk`). A chunk costs a fixed
+/// part (every routed expert is read, whatever the rows) plus its rows, so a narrower one loses prefill throughput for
+/// a pause that stays long (dsv41-arch.md, "Interleave width").
+pub const interleave_chunk: u32 = 2048;
+
+/// The widest chunk the load's own kernel warm runs (`dsv41_serving.warmAll`); the served warm (`cooler_warm`) runs a
+/// request's widest rung.
+pub const warm_width: u32 = 2048;
+/// Static-bill chunk bounds for DeepSeek-V4.1 (`arch_config.Facts`).
+pub const widest_chunk: u32 = 8192;
+pub const default_chunk: u32 = 2048;
+
+/// Rows the router scores in one dense product on a prefill chunk (`dsv41_model.gateLogitsWide`): a divisor of every
+/// ladder rung from 2048 up, so those chunks pad nothing. A narrower forward pads one f32 tile a layer at a time (42 MB
+/// at the release width), inside the cap's margin: the measured chunk peaks the cap is fitted to are taken with it.
+pub const gate_tile_rows: u64 = 2048;
 
 /// The MLX buffer pool in decode, which holds under 1 GB; the ledger bills it.
 pub const dsv41_pool_bytes: u64 = 1 << 30;
-/// Added to every cap: twice the 0.12 GiB of small tensors and tables a decode forward was measured to hold.
-const cap_slack_bytes: u64 = 256 << 20;
+/// The small tensors and tables a forward holds whatever its rows: the 0.12 GiB a decode forward was measured to hold.
+pub const forward_held_bytes: u64 = 123 << 20;
+/// What a decode or verify forward's cap carries beyond its scores and its context.
+pub const cap_fixed_bytes: u64 = forward_held_bytes + bills_policy.BILL_MARGIN_BYTES;
 const score_copies: u64 = 3;
-/// `prefill_plan.TAIL_MERGE_MAX - 1`: the longest tail the last chunk of a prompt absorbs.
-pub const tail_merge_rows: u64 = 511;
-/// Peak bytes a prefill forward row holds per hidden channel: measured on the 5120-wide release as 2.3 MiB a row from
-/// 256 to 2048 rows (2.8 MiB for one 363-row chunk, its state rows included), rounded up.
-const cap_row_bytes_per_dim: u64 = 480;
+/// Rows of a wide chunk one attention span takes: a span's scores and gathered rows are freed before the next.
+pub const attn_span: u64 = 256;
+/// Layers a prefill pass keeps in flight (`Model.pipe_depth`): their output streams stay in use until it waits on them.
+pub const prefill_pipe_depth: usize = 2;
+/// Peak bytes a prefill forward row on MLX's stream holds per hidden channel: measured on the 5120-wide release as 2.3
+/// MiB a row from 256 to 2048 rows (2.8 MiB for one 363-row chunk, its state rows included), rounded up.
+const mlx_row_bytes_per_dim: u64 = 480;
+const wide_bytes = @import("dsv41_wide_bytes.zig");
 /// Keys one pass of a wide span's streamed index top-k scores, as `dsv41_model` runs them.
 pub const index_stream_tile: u64 = 32768;
 /// Rows up to which the indexer scores a block with the scalar kernel, whole rows at a time.
@@ -271,6 +453,20 @@ pub const narrow_rows: u64 = 16;
 pub const verify_rows: u64 = 17;
 /// A row store grows by its length over this: slack is that fraction of the state, and each growth copies the store.
 pub const rows_grow_div: u64 = 16;
+
+/// The rows a row store of `cap` rows that holds `used` has once it appends `n` (`dsv41_model.Rows.append`): as it is
+/// while they fit, else the rows its request ends at (`goal`, the larger when the rows asked pass it) or, for a store no
+/// request has bound (`goal` 0), the rows it needs or its capacity a sixteenth over, the larger, and at least 64.
+pub fn grownRows(cap: u64, used: u64, n: u64, goal: u64) u64 {
+    if (used + n <= cap) return cap;
+    if (goal > 0) return @max(used + n, goal);
+    return @max(used + n, @max(64, cap + cap / rows_grow_div));
+}
+
+/// The rows `dsv41_model.Rows.reserve` makes a store holding `used` rows: the slack its next append would have taken.
+pub fn reservedRows(used: u64) u64 {
+    return @max(64, used + @max(1, used / rows_grow_div));
+}
 
 fn refuse(comptime fmt: []const u8, args: anytype) error{UnsupportedDsv41Config} {
     log.err("deepseek_v41: " ++ fmt ++ "\n", args);
@@ -332,7 +528,7 @@ fn parseDspark(text: std.json.ObjectMap, c: Config) !Dspark {
         d.targets[i] = @intCast(v.integer);
     }
     d.n_targets = @intCast(targets.len);
-    if (c.n_mtp == 0 or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
+    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
         return refuse("DSpark geometry (block {d}, {d} stages, rank {d}, experts {d}, top-k {d})", .{ d.block, c.n_mtp, d.rank, d.experts, d.top_k });
     return d;
 }
@@ -351,15 +547,22 @@ fn parseVision(obj: std.json.ObjectMap) !Vision {
         .max_wh_ratio = if (field(obj, "max_wh_ratio") != null) try uint(u32, obj, "max_wh_ratio") else 0,
     };
     // The 2-D rotary splits a head into row and column halves of rotate-half pairs.
-    if (v.layers == 0 or v.heads == 0 or v.hidden % v.heads != 0 or v.headDim() % 4 != 0 or v.inter == 0 or v.patch == 0 or
-        v.downsample == 0 or v.max_tokens < 4)
+    const vision_dims_ok =
+        (std.math.mul(u32, 3, std.math.mul(u32, v.patch, v.patch) catch 0) catch 0) != 0 and
+        (std.math.mul(u32, v.hidden, std.math.mul(u32, v.downsample, v.downsample) catch 0) catch 0) != 0 and
+        (std.math.mul(u32, 3, v.hidden) catch 0) != 0 and
+        (std.math.mul(u32, 2, v.inter) catch 0) != 0;
+    if (v.layers == 0 or v.hidden == 0 or v.heads == 0 or v.hidden % v.heads != 0 or v.headDim() % 4 != 0 or v.inter == 0 or v.patch == 0 or
+        v.downsample == 0 or v.max_tokens < 4 or !std.math.isFinite(v.rope_theta) or !(v.rope_theta > 0) or !vision_dims_ok)
         return refuse("vision geometry ({d} layers, hidden {d}, {d} heads, patch {d}, downsample {d})", .{ v.layers, v.hidden, v.heads, v.patch, v.downsample });
     return v;
 }
 
 /// The DeepSeek part of the parse, onto the shared `ModelConfig` (taken as `anytype`: this file stays free of `model.zig`).
 pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
-    const c = try parse(cfg_obj, root);
+    var c = try parse(cfg_obj, root);
+    // What a planner bills before the load probes its arms: the fused expand serves on the matrix-unit (NAX) GPUs.
+    c.wide_arms = .of(true, sushi_exl3.kernels.gemmNaxOn());
     config.model_type = "deepseek_v41";
     config.weight_prefix = "";
     config.text_prompt_bos = config.bos_token_id;
@@ -382,6 +585,7 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
         config.qv_merge = v.downsample;
         config.qv_temporal_patch = 1;
     }
+    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try sushi_exl3.parseQuantBlock(b)).rate;
     config.dsv41 = c;
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
 }
@@ -425,10 +629,16 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
-    if (c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
+    if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
+        c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
         c.rope_dim == 0 or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
         c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
-        c.eps <= 0 or c.dim % 32 != 0 or c.head_dim % 32 != 0 or c.q_lora % 32 != 0)
+        !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !std.math.isFinite(c.route_scale) or
+        !std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0) or
+        !std.math.isFinite(c.compress_rope_theta) or !(c.compress_rope_theta > 0) or
+        !std.math.isFinite(c.yarn_factor) or !(c.yarn_factor > 0) or
+        !std.math.isFinite(c.beta_fast) or !std.math.isFinite(c.beta_slow) or
+        c.dim % 32 != 0 or c.head_dim % 32 != 0 or c.q_lora % 32 != 0)
         return refuse("geometry (layers {d}, dim {d}, heads {d}, head_dim {d}, rope {d}, experts {d}, top-k {d})", .{ c.layers, c.dim, c.heads, c.head_dim, c.rope_dim, c.experts, c.top_k });
 
     const ratios = try intList(text, "compress_ratios");
@@ -456,7 +666,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         const kv = c.isKvSource(l);
         const ix = c.isIndexSource(l);
         if ((kv or ix) and !compressed) return refuse("layer {d} is a source but has no compression ratio", .{l});
-        if (kv and c.ratios[l] > 1 and c.index_head_dim % 32 != 0) return refuse("index_head_dim {d} is not a multiple of 32", .{c.index_head_dim});
+        if (c.isOwner(l) and c.index_head_dim % 32 != 0) return refuse("index_head_dim {d} is not a multiple of 32", .{c.index_head_dim});
         if (!compressed) continue;
         if (c.kv_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no KV source below it", .{l});
         if (c.index_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no index source below it", .{l});
@@ -478,7 +688,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.hc_mult = try uint(u32, text, "hc_mult");
     c.hc_iters = try uint(u32, text, "hc_sinkhorn_iters");
     c.hc_eps = @floatCast(try num(text, "hc_eps"));
-    if (c.hc_mult != 4 or c.hc_iters == 0 or c.hc_iters > 100 or c.hc_eps <= 0) return refuse("hyper-connection geometry (mult {d}, {d} iterations)", .{ c.hc_mult, c.hc_iters });
+    if (c.hc_mult != 4 or c.hc_iters == 0 or c.hc_iters > 100 or !std.math.isFinite(c.hc_eps) or !(c.hc_eps > 0)) return refuse("hyper-connection geometry (mult {d}, {d} iterations)", .{ c.hc_mult, c.hc_iters });
 
     if (field(text, "engram_layer_ids")) |ids| {
         if (ids != .array) return refuse("engram_layer_ids is not a list", .{});
@@ -489,6 +699,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         for (ids.array.items, rows, 0..) |l, r, i| {
             if (l != .integer or l.integer < 0 or l.integer >= c.layers or r != .integer or r.integer <= 0) return refuse("engram layer {d}", .{i});
             e.layers[i] = @intCast(l.integer);
+            // DeepSeek's engram.py draws a module's multipliers from its layer index, with no seed.
+            e.hash_ids[i] = @intCast(l.integer);
             e.rows[i] = @intCast(r.integer);
         }
         if (e.n > 0) {
@@ -506,13 +718,15 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     }
 
     if (field(text, "num_nextn_predict_layers")) |v| if (v == .integer and v.integer > 0) {
-        c.n_mtp = @intCast(v.integer);
+        const n_mtp = std.math.cast(u32, v.integer) orelse return refuse("num_nextn_predict_layers {d} is out of range", .{v.integer});
+        if (n_mtp > max_targets) return refuse("num_nextn_predict_layers {d} exceeds max {d}", .{ n_mtp, max_targets });
+        c.n_mtp = n_mtp;
     };
     if (field(text, "dspark_block_size")) |v| {
         if (v == .integer and v.integer > 0) c.dspark = try parseDspark(text, c);
     }
     if (field(root, "image_token_id")) |v| if (v == .integer and v.integer > 0) {
-        c.image_token_id = @intCast(v.integer);
+        c.image_token_id = std.math.cast(u32, v.integer) orelse return refuse("image_token_id {d} is out of range", .{v.integer});
     };
     if (field(root, "vision_config")) |v| if (v == .object and c.image_token_id != 0) {
         c.vision = try parseVision(v.object);
@@ -564,7 +778,7 @@ fn gibs(x: f64) u64 {
     return @intFromFloat(x * @as(f64, @floatFromInt(gib)));
 }
 
-test "dsv41 forward cap: covers a quarter over what every measured peak added to the state it started from" {
+test "dsv41 forward cap: on MLX, covers what every measured peak added to the state it started from, with no multiplier" {
     const c = try parseText(release_config);
     // Peaks of MLX's own bytes (imported weights left out, state rows in), STQ pack, budget 108, binary 26a28040. The
     // cap is over the level a forward starts at, which holds the state of `ctx` tokens at least.
@@ -583,27 +797,158 @@ test "dsv41 forward cap: covers a quarter over what every measured peak added to
     };
     for (peaks) |m| {
         const added = gibs(m.peak) -| m.ctx * c.stateBytesPerToken();
-        try testing.expect(c.forwardCap(m.rows, m.ctx) >= added * 5 / 4);
+        try testing.expect(c.mlxForwardCap(m.rows, m.ctx) >= added);
     }
 }
 
-test "dsv41 forward cap: grows with the rows and the context, a chunk's tail merge is priced, and 1M fits" {
+test "dsv41 forward cap: a wide forward's row term is the shape sum of its widest layer's tensors, for the tiny fixture's geometry and the release's" {
+    var tiny = try parseText(stq_tiny_config);
+    tiny.rate_groups = 3;
+    const rel_stq = try releaseStqForTest();
+    const rel = try parseText(release_config);
+    const exl3_kernels = @import("sushi_exl3").kernels;
+    const was_i8 = exl3_kernels.int8_prefill_force;
+    defer exl3_kernels.int8_prefill_force = was_i8;
+    const was_moe = exl3_kernels.int8_moe_force;
+    defer exl3_kernels.int8_moe_force = was_moe;
+    const Case = struct { c: *const Config, rows: u64, shapes: u64, i8_shapes: u64 };
+    // At `parseText`'s arms, the served kernels'. The tiny: layer 2 (Engram, KV source and index owner) at its routed chain over six pools; its trace at three
+    // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
+    // pack's combined chain) or the FP4 experts' sorted gather.
+    const cases = [_]Case{
+        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_890_752 },
+        .{ .c = &tiny, .rows = 2048, .shapes = 58_998_784, .i8_shapes = 55_951_360 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 234_749_952, .i8_shapes = 222_560_256 },
+        .{ .c = &rel_stq, .rows = 363, .shapes = 410_353_664, .i8_shapes = 388_005_888 },
+        .{ .c = &rel_stq, .rows = 2048, .shapes = 2_199_404_544, .i8_shapes = 2_077_507_584 },
+        .{ .c = &rel_stq, .rows = 4096, .shapes = 4_397_432_832, .i8_shapes = 4_153_638_912 },
+        .{ .c = &rel_stq, .rows = 8192, .shapes = 8_787_296_256, .i8_shapes = 8_299_708_416 },
+        .{ .c = &rel, .rows = 2048, .shapes = 1_257_570_304, .i8_shapes = 1_257_570_304 },
+    };
+    const exl3_dev = @import("sushi_exl3").device;
+    for (cases) |k| {
+        {
+            const nax = exl3_dev.forceMatrix(true);
+            defer nax.end();
+            exl3_kernels.int8_prefill_force = true;
+            exl3_kernels.int8_moe_force = true;
+            const got_i8 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
+            errdefer std.debug.print("{d} rows i8: shape sum {d}\n", .{ k.rows, got_i8 });
+            try testing.expectEqual(k.i8_shapes, got_i8);
+        }
+        {
+            const no_nax = exl3_dev.forceMatrix(false);
+            defer no_nax.end();
+            exl3_kernels.int8_prefill_force = true;
+            exl3_kernels.int8_moe_force = true;
+            const got_nonax = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
+            errdefer std.debug.print("{d} rows non-nax: shape sum {d}\n", .{ k.rows, got_nonax });
+            try testing.expectEqual(k.shapes, got_nonax);
+        }
+        exl3_kernels.int8_prefill_force = false;
+        exl3_kernels.int8_moe_force = false;
+        const got_f16 = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
+        errdefer std.debug.print("{d} rows f16: shape sum {d}\n", .{ k.rows, got_f16 });
+        try testing.expectEqual(k.shapes, got_f16);
+    }
+}
+
+test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wide forward bills the cache pools alone, never past the streamed worst case" {
+    var tiny = try parseText(stq_tiny_config);
+    tiny.rate_groups = 3;
+    var rel_stq = try releaseStqForTest();
+    const exl3_kernels = @import("sushi_exl3").kernels;
+    const was_i8 = exl3_kernels.int8_prefill_force;
+    defer exl3_kernels.int8_prefill_force = was_i8;
+    const was_moe = exl3_kernels.int8_moe_force;
+    defer exl3_kernels.int8_moe_force = was_moe;
+    const Case = struct { c: *Config, rows: u64, shapes: u64, i8_shapes: u64, attn_wins_streamed: bool = false };
+    const cases = [_]Case{
+        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_890_752, .attn_wins_streamed = true },
+        .{ .c = &tiny, .rows = 2048, .shapes = 48_119_808, .i8_shapes = 48_119_808 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216, .i8_shapes = 182_681_600 },
+        .{ .c = &rel_stq, .rows = 363, .shapes = 249_626_624, .i8_shapes = 245_055_488 },
+        .{ .c = &rel_stq, .rows = 2048, .shapes = 1_325_875_200, .i8_shapes = 1_307_017_216 },
+        .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448, .i8_shapes = 2_612_740_096 },
+        .{ .c = &rel_stq, .rows = 8192, .shapes = 5_293_359_104, .i8_shapes = 5_217_878_016 },
+    };
+    const exl3_dev = @import("sushi_exl3").device;
+    for ([_]bool{ true, false }) |i8_on| {
+        const nax = exl3_dev.forceMatrix(i8_on);
+        defer nax.end();
+        exl3_kernels.int8_prefill_force = i8_on;
+        exl3_kernels.int8_moe_force = i8_on;
+        for (cases) |k| {
+            k.c.spill_pools = true;
+            const streamed = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
+            k.c.spill_pools = false;
+            const got = k.c.forwardCap(k.rows, k.rows) - bills_policy.BILL_MARGIN_BYTES;
+            const want = if (i8_on) k.i8_shapes else k.shapes;
+            errdefer std.debug.print("{d} rows (i8={}): resident shape sum {d}, streamed {d}\n", .{ k.rows, i8_on, got, streamed });
+            try testing.expectEqual(want, got);
+            try testing.expectEqual(wide_bytes.bytesAt(k.c, k.rows, k.rows, k.c.rate_groups), got);
+            if (k.attn_wins_streamed) try testing.expectEqual(streamed, got) else try testing.expect(got < streamed);
+        }
+    }
+}
+
+test "dsv41 forward cap: each config bills its own wide arms, whichever was priced or loaded before it" {
+    const rows: u64 = 8192;
+    var chain = try parseText(stq_tiny_config);
+    chain.rate_groups = 3;
+    chain.wide_arms = .of(false, true);
+    var fused = chain;
+    fused.wide_arms = .of(true, true);
+    const chain_cap = chain.forwardCap(rows, rows);
+    const fused_cap = fused.forwardCap(rows, rows);
+    errdefer std.debug.print("chain arms {d}, kernel arms {d}\n", .{ chain_cap, fused_cap });
+    // The chains' planes: four f32 `[L,hc,D]` and an f32 `[L,D]` per expand, eight f32 `[L,hc,D]` in the Engram write.
+    try testing.expect(chain_cap > fused_cap);
+    try testing.expectEqual(chain_cap, chain.forwardCap(rows, rows));
+    try testing.expectEqual(fused_cap, fused.forwardCap(rows, rows));
+}
+
+test "dsv41 prefill width: a request starts at 8192 rows on every chip, the router's tile a whole number of times" {
+    for ([_][]const u8{ "Apple M5 Ultra", "Apple M5 Max", "Apple M1 Max", "" }) |chip| {
+        try testing.expectEqual(@as(u32, 8192), prefillWidthFor(chip));
+        try testing.expectEqual(@as(u64, 0), prefillWidthFor(chip) % gate_tile_rows);
+    }
+}
+
+test "dsv41 forward cap: a joined decode forward bills each request's one-row cap, the fixed bytes once" {
     const c = try parseText(release_config);
+    for ([_]u64{ 1, 4096, 1 << 20 }) |seq| try testing.expectEqual(c.forwardCap(1, seq), c.joinedCap(&.{seq}));
+    try testing.expectEqual(c.forwardCap(1, 4096) + c.forwardCap(1, 90_000) - cap_fixed_bytes, c.joinedCap(&.{ 4096, 90_000 }));
+    try testing.expectEqual(3 * c.forwardCap(1, 9_000) - 2 * cap_fixed_bytes, c.joinedCap(&.{ 9_000, 9_000, 9_000 }));
+    // Past narrow_rows (16), joinedGroupsCapOn triggers wide-MoE transient sizing starting at total_rows == 17.
+    const rows17 = [_]u64{ 4, 4, 3, 3, 3 };
+    const seqs17 = [_]u64{ 4096, 4096, 4096, 4096, 4096 };
+    try testing.expect(c.joinedGroupsCap(&rows17, &seqs17) >= wide_bytes.bytes(&c, 17, 4096) +| bills_policy.BILL_MARGIN_BYTES);
+    try testing.expect(c.joinedGroupsCapOn(false, &rows17, &seqs17) >= c.mlxForwardCap(verify_rows + 1, 4096));
+    const rows32 = [_]u64{ 4, 4, 4, 4, 4, 4, 4, 4 };
+    const seqs32 = [_]u64{ 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096 };
+    try testing.expect(c.joinedGroupsCap(&rows32, &seqs32) >= wide_bytes.bytes(&c, 32, 4096) +| bills_policy.BILL_MARGIN_BYTES);
+}
+
+test "dsv41 forward cap: grows with the rows, a decode block's with the context, a chunk's tail merge is priced, and 1M fits" {
+    const c = try releaseStqForTest();
     const m: u64 = 1 << 20;
     try testing.expect(c.forwardCap(2048, 9_000) > c.forwardCap(1024, 9_000));
-    try testing.expect(c.forwardCap(2048, m) > c.forwardCap(2048, 9_000));
     try testing.expect(c.forwardCap(verify_rows, m) > c.forwardCap(1, 9_000));
-    try testing.expect(c.forwardCap(verify_rows, m) * 4 < c.forwardCap(2048, m));
-    try testing.expectEqual(c.forwardCap(2048 + tail_merge_rows, m), c.chunkCap(2048, m));
+    try testing.expect(c.forwardCap(verify_rows, m) * 3 < c.forwardCap(2048, m));
+    // A prompt's widest forward is a chunk with the longest tail it absorbs; one 300 rows past a chunk runs them whole.
+    try testing.expectEqual(c.forwardCap(2048 + 511, m), c.chunkCap(2048, m));
+    try testing.expectEqual(c.forwardCap(2348, 2349), c.chunkCap(2048, 2349));
     // A prompt shorter than the chunk cannot run more rows than it has.
     try testing.expectEqual(c.forwardCap(100, 100), c.chunkCap(2048, 100));
-    // The measured growth beyond the state rows (1094 B a token less 890) is a fraction of the cap's per-token slope.
-    const measured: u64 = (gibs(0.336) - gibs(0.116)) / (225_000 - 9_000) - c.stateBytesPerToken();
+    // A request's row stores are made whole at its last row, so a cap's slope in the context is the decode block's scores
+    // alone, and a prefill-width cap has none.
     const slope = (c.forwardCap(1, m) - c.forwardCap(1, 9_000)) / (m - 9_000);
-    try testing.expect(slope >= measured * 5 / 4);
-    // The extrapolation to 1M context: a decode forward under 1.1 GB, a tail-merged 2048-row chunk under 8.8 GB.
-    try testing.expect(c.forwardCap(verify_rows, m) < 1_100_000_000);
-    try testing.expect(c.chunkCap(2048, m) < 8_800_000_000);
+    try testing.expectEqual(narrow_rows * 4 * score_copies, slope);
+    try testing.expectEqual(c.forwardCap(2048, 9_000), c.forwardCap(2048, m));
+    // The extrapolation to 1M context: a decode forward under 1.05 GB, a tail-merged 2048-row chunk under 7.2 GB.
+    try testing.expect(c.forwardCap(verify_rows, m) < 1_050_000_000);
+    try testing.expect(c.chunkCap(2048, m) < 7_200_000_000);
 }
 
 /// The V4.1-Flash release's `config.json`.
@@ -636,12 +981,55 @@ pub const release_config =
     \\  "max_image_tokens": 1024, "min_pixels": 295936, "max_wh_ratio": null}}
 ;
 
+/// The release as its STQ pack serves it (`DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw`): trellis experts and trunk, and
+/// five rate groups at its widest layer.
+pub fn releaseStqForTest() !Config {
+    var c = try parseText(release_config);
+    const quant =
+        \\{"expert_quant": {"format": "stq", "k": 2.5, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"},
+        \\ "trunk_quant": {"format": "stq", "k": 6, "codebook": "spec1", "window": 15, "codebook_table": "spec1-w15", "codebook_digest": "37f72431"}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, quant, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.TestUnexpectedResult;
+    const blocks = parsed.value.object;
+    c.expert_dec = try stqDecode(blocks.get("expert_quant").?);
+    c.trunk_dec = try stqDecode(blocks.get("trunk_quant").?);
+    c.rate_groups = 5;
+    return c;
+}
+
+/// `DSV41_STQ_TINY`'s config: the release's layout of layers at a tiny width, three rate groups a layer.
+const stq_tiny_config =
+    \\{"model_type": "deepseek_v41", "image_token_id": 129264,
+    \\ "text_config": {"vocab_size": 256, "hidden_size": 256, "moe_intermediate_size": 128, "num_hidden_layers": 8,
+    \\  "num_attention_heads": 2, "num_key_value_heads": 1, "hidden_act": "silu", "head_dim": 128, "qk_rope_head_dim": 16,
+    \\  "q_lora_rank": 128, "o_lora_rank": 128, "o_groups": 2, "swiglu_limit": 1.0, "rms_norm_eps": 1e-20,
+    \\  "max_position_embeddings": 128, "rope_theta": 10000.0,
+    \\  "rope_scaling": {"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 64},
+    \\  "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 3, "scoring_func": "sqrtsoftplus",
+    \\  "topk_method": "noaux_tc", "norm_topk_prob": true, "routed_scaling_factor": 1.5, "sliding_window": 8,
+    \\  "compress_ratios": [0, 0, 2, 2, 2, 1, 1, 1, 0, 0, 0], "compress_rope_theta": 40000.0, "kv_source_layer_ids": [2, 5],
+    \\  "index_source_layer_ids": [2, 5, 7], "index_n_heads": 8, "index_head_dim": 128, "index_topk": 4,
+    \\  "candidate_source_layer_id": 5, "candidate_topk_blocks": 3, "candidate_block_size": 2, "hc_mult": 4,
+    \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": [1, 2], "engram_max_ngram_size": 4,
+    \\  "engram_vocab_size": 50, "engram_n_heads": 2, "engram_head_dim": 64, "engram_pad_token_id": 2,
+    \\  "engram_compressed_vocab_size": 256, "engram_num_embeddings": [384, 552], "num_nextn_predict_layers": 3,
+    \\  "dspark_block_size": 4, "dspark_noise_token_id": 255, "dspark_target_layer_ids": [5, 6, 7], "dspark_markov_rank": 32,
+    \\  "dspark_n_routed_experts": 4, "dspark_num_experts_per_tok": 2},
+    \\ "expert_quant": {"format": "stq", "k": 4.0, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"},
+    \\ "trunk_quant": {"format": "stq", "k": 6.0, "codebook": "spec1", "window": 15, "codebook_table": "spec1-w15", "codebook_digest": "37f72431"}}
+;
+
 /// Test fixtures elsewhere (the server's bills) parse the release config through it.
 pub fn parseText(json: []const u8) !Config {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    return parse(root.get("text_config").?.object, root);
+    var c = try parse(root.get("text_config").?.object, root);
+    // A fixture prices the served kernels' arms on every box; a test of another arm sets its own.
+    c.wide_arms = .kernels;
+    return c;
 }
 
 test "dsv41 config: the V4.1-Flash release parses to its geometry" {
@@ -779,4 +1167,39 @@ test "dsv41 bills: DSpark's stage windows and the backbone's verify slack are bi
     const rings: u64 = 3 * 128 * 512 * 2;
     const slack: u64 = 40 * ring_slack * 512 * 2;
     try testing.expectEqual(c.stateFixedBytes(false) + rings + slack, c.stateFixedBytes(true));
+}
+
+test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp, and unaligned ratio-1 index owners" {
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 0" },
+        .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 0" },
+        .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 0" },
+        .{ .from = "\"moe_intermediate_size\": 2304", .to = "\"moe_intermediate_size\": 0" },
+        .{ .from = "\"max_position_embeddings\": 1048576", .to = "\"max_position_embeddings\": 0" },
+        .{ .from = "\"rope_theta\": 10000,", .to = "\"rope_theta\": 0," },
+        .{ .from = "\"num_nextn_predict_layers\": 3", .to = "\"num_nextn_predict_layers\": 9" },
+        .{ .from = "\"num_nextn_predict_layers\": 3", .to = "\"num_nextn_predict_layers\": 5000000000" },
+        .{ .from = "\"image_token_id\": 129264", .to = "\"image_token_id\": 5000000000" },
+        .{ .from = "\"hidden_size\": 1024", .to = "\"hidden_size\": 0" },
+        .{ .from = "\"index_head_dim\": 128", .to = "\"index_head_dim\": 48" },
+    };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
+        defer testing.allocator.free(json);
+        try testing.expect(!std.mem.eql(u8, json, release_config));
+        try testing.expectError(error.UnsupportedDsv41Config, parseText(json));
+    }
+    // Ratio-1-only owner must also reject non-32-aligned index_head_dim.
+    const r1_owner = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        release_config,
+        "\"compress_ratios\": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]",
+        "\"compress_ratios\": [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]",
+    );
+    defer testing.allocator.free(r1_owner);
+    try testing.expect(!std.mem.eql(u8, r1_owner, release_config));
+    const bad_r1 = try std.mem.replaceOwned(u8, testing.allocator, r1_owner, "\"index_head_dim\": 128", "\"index_head_dim\": 48");
+    defer testing.allocator.free(bad_r1);
+    try testing.expectError(error.UnsupportedDsv41Config, parseText(bad_r1));
 }

@@ -3,22 +3,24 @@ const std = @import("std");
 const glm5_mod = @import("glm5_forward.zig");
 const glm5_state = @import("glm5_state.zig");
 const glm5_flags = @import("glm5_flags.zig");
+const expert_plan = @import("../expert_plan.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const expert_exl3 = sushi_exl3.format;
 const mlx = @import("../mlx.zig");
+const safetensors = @import("../safetensors.zig");
 const kv_quant = @import("../kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const arch_registry = @import("../arch/registry.zig");
 const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const testing = std.testing;
 const CaptureLayers = trunk_mod.CaptureLayers;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const KVCache = trunk_mod.KVCache;
 const Trunk = trunk_mod.Trunk;
-const initModuleShell = trunk_mod.initModuleShell;
 
 pub fn initGlm5(allocator: std.mem.Allocator, config: ModelConfig, weights: *const Weights, s: mlx.mlx_stream) !Trunk {
     const engine = if (config.expert_streaming) try Trunk.newExpertEngine(allocator, &config, s) else null;
@@ -32,7 +34,8 @@ pub fn initGlm5(allocator: std.mem.Allocator, config: ModelConfig, weights: *con
     errdefer mdl.deinit();
     var request = try glm5_mod.Request.initServing(allocator, config.num_hidden_layers);
     errdefer request.deinit();
-    var shell = try initModuleShell(allocator, config, s);
+    var shell = try Trunk.initHost(allocator, config, s);
+    mdl.stampAffinePrefillProfile(&shell.config);
     shell.arch_state.glm5 = .{ .model = mdl, .request = request };
     shell.expert_stream = engine;
     return shell;
@@ -63,11 +66,7 @@ pub fn forwardGlm5WithImpl(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m
         _ = mlx.mlx_array_free(h);
     };
     if (ctx.vision_embeddings) |media| {
-        const h = try mdl.rawEmbedding(ids);
-        embedded = self.spliceVisionEmbeddings(h, ids, media, self.config.image_token_id, self.config.video_token_id, ctx.vision_splice_offset) catch |err| {
-            _ = mlx.mlx_array_free(h);
-            return err;
-        };
+        embedded = try self.spliceVisionEmbeddings(try mdl.rawEmbedding(ids), ids, media, self.config.image_token_id, self.config.video_token_id, ctx.vision_splice_offset);
     }
     if (self.expert_stream) |engine| engine.beginForward();
     const logits = try mdl.forwardLastWithEmbedding(request, ids, true, embedded);
@@ -91,27 +90,25 @@ fn expectSameBits(expected: mlx.mlx_array, actual: mlx.mlx_array) ![]const u8 {
 /// The fixture's routed bank as a one-shard EXL3 pack index the expert store opens.
 fn writeGlmExl3Bank(dir: std.Io.Dir, path: []const u8, weights: *const Weights) !void {
     const a = testing.allocator;
-    const map = mlx.mlx_map_string_to_array_new();
-    defer _ = mlx.mlx_map_string_to_array_free(map);
+    var map = safetensors.Loaded.init(a);
+    defer map.deinit();
     var index: std.ArrayList(u8) = .empty;
     defer index.deinit(a);
     try index.appendSlice(a, "{\"weight_map\":{");
     for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, pi| {
         for ([_][]const u8{ "trellis", "suh", "svh" }, 0..) |part, ci| {
-            const key = try std.fmt.allocPrintSentinel(a, "{s}.{s}.{s}", .{ glm5_mod.ROUTED_BANK_PREFIX, proj, part }, 0);
+            const key = try std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ glm5_mod.ROUTED_BANK_PREFIX, proj, part });
             defer a.free(key);
-            try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, weights.get(key) orelse return error.MissingFixtureTensor));
+            try map.putRetained(key, weights.get(key) orelse return error.MissingFixtureTensor);
             const entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"experts.safetensors\"", .{ if (pi + ci == 0) "" else ",", key });
             defer a.free(entry);
             try index.appendSlice(a, entry);
         }
     }
     try index.appendSlice(a, "}}");
-    const meta = mlx.mlx_map_string_to_string_new();
-    defer _ = mlx.mlx_map_string_to_string_free(meta);
-    const file = try std.fmt.allocPrintSentinel(a, "{s}/experts.safetensors", .{path}, 0);
+    const file = try std.fmt.allocPrint(a, "{s}/experts.safetensors", .{path});
     defer a.free(file);
-    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    _ = try map.writeFile(testing.io, file, mlx.gpuStream());
     try dir.writeFile(testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
 }
 
@@ -136,7 +133,7 @@ fn glmStreamedExl3MatchesResident(dec: expert_exl3.Decode) !void {
     streamed_cfg.expert_streaming = true;
     streamed_cfg.expert_layout = .exl3_k4;
     streamed_cfg.expert_source_dir = path;
-    streamed_cfg.expert_cache_bytes = 2 * try expert_stream_mod.expertBytesFor(a, path, cfg.expertGeometry(), .exl3_k4);
+    streamed_cfg.expert_cache_bytes = 2 * try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .exl3_k4);
     var resident = try Trunk.init(testing.io, a, cfg, &weights);
     defer resident.deinit();
     var streamed = try Trunk.init(testing.io, a, streamed_cfg, &trunk);
@@ -371,7 +368,7 @@ test "GLM serving stores the latent its slot cache names and refuses kv4 by name
         }
         const stored = glm5_state.ownRequestOf(&xfm).?;
         try testing.expectEqual(bits, stored.latent_bits);
-        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(stored.layers[3].attention.latent));
+        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(stored.layers[3].attention.latent.array));
     }
     const served = glm5_state.ownRequestOf(&xfm).?;
     const ids = mlx.mlx_array_new_data(&[_]u32{0}, &[_]c_int{ 1, 1 }, 2, .uint32);
@@ -384,7 +381,7 @@ test "GLM serving stores the latent its slot cache names and refuses kv4 by name
     const plain = try xfm.forward(ids);
     defer _ = mlx.mlx_array_free(plain);
     try testing.expectEqual(@as(u8, 0), served.latent_bits);
-    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(served.layers[3].attention.latent));
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(served.layers[3].attention.latent.array));
 }
 
 test "GLM serving streams EXL3 experts through eviction and the union, bit-identical to resident at BF16 and kv8 latents" {
@@ -411,7 +408,7 @@ test "GLM serving streams BF16 source experts through the engine the native capt
     streamed_cfg.expert_streaming = true;
     streamed_cfg.expert_layout = .bf16_individual;
     streamed_cfg.expert_source_dir = path;
-    streamed_cfg.expert_cache_bytes = 2 * try expert_stream_mod.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual);
+    streamed_cfg.expert_cache_bytes = 2 * try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .bf16_individual);
     var streamed = try Trunk.init(testing.io, a, streamed_cfg, &trunk);
     defer streamed.deinit();
     var engine = try expert_stream_mod.Engine.initWithOptions(a, path, cfg.expertGeometry(), streamed_cfg.expert_cache_bytes, streamed.s, .{ .layout = .bf16_individual });
@@ -445,7 +442,7 @@ test "GLM serving streams FP8 source experts through eviction and the union, the
     try @import("glm_stream_fixture.zig").writeStorage(a, tmp.dir, .none, 128, 128, .fp8);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    const per_expert = try expert_stream_mod.expertBytesFor(a, path, cfg.expertGeometry(), .fp8_individual);
+    const per_expert = try expert_plan.expertBytesFor(a, path, cfg.expertGeometry(), .fp8_individual);
     var streamed: [2]Trunk = undefined;
     for (&streamed, [_]u64{ 2, 4 }) |*xfm, slots| {
         var c = cfg;

@@ -76,21 +76,27 @@ pub fn standinOnes(shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     if (standin_ones) |a| {
         if (std.mem.eql(c_int, mlx.getShape(a), shape)) {
             var r = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(r);
             try mlx.check(mlx.mlx_array_set(&r, a));
             return r;
         }
         _ = mlx.mlx_array_free(a);
     }
     var a = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_ones(&a, shape.ptr, @intCast(shape.len), .bfloat16, s));
-    try mlx.check(mlx.mlx_array_eval(a));
+    {
+        errdefer _ = mlx.mlx_array_free(a);
+        try mlx.check(mlx.mlx_ones(&a, shape.ptr, @intCast(shape.len), .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(a));
+    }
     standin_ones = a;
     var r = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(r);
     try mlx.check(mlx.mlx_array_set(&r, a));
     return r;
 }
 pub fn standinRef(x: mlx.mlx_array) !mlx.mlx_array {
     var r = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(r);
     try mlx.check(mlx.mlx_array_set(&r, x));
     return r;
 }

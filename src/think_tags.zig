@@ -1,14 +1,26 @@
 const std = @import("std");
-const testing = std.testing;
-const chat = @import("chat.zig");
-const tool_calls_mod = @import("tool_calls.zig");
-const BARE_INVOKE = tool_calls_mod.BARE_INVOKE;
-const ChatConfig = chat.ChatConfig;
-const FUNCTION_CALLS_TAG = tool_calls_mod.FUNCTION_CALLS_TAG;
-const Message = chat.Message;
-const ToolCall = chat.ToolCall;
-const miniCpm5AttrValue = tool_calls_mod.miniCpm5AttrValue;
-const renderChatTemplate = chat.renderChatTemplate;
+const builtin = @import("builtin");
+const tokenizer_mod = @import("text/tokenizer.zig");
+const Tokenizer = tokenizer_mod.Tokenizer;
+const reply_tags = @import("reply_tags.zig");
+const tool_syntax = @import("tool_syntax.zig");
+const tool_reading = @import("tool_reading.zig");
+const Reading = reply_tags.Reading;
+const TagAt = reply_tags.TagAt;
+const Tags = reply_tags.Tags;
+const ThinkOpen = tool_reading.ThinkOpen;
+const nextThinkOpenIn = tool_reading.nextThinkOpenIn;
+const nextThinkOpen = tool_reading.nextThinkOpen;
+const thinkOpenTagLenAt = reply_tags.thinkOpenTagLenAt;
+const thinkCloseTagLenAt = reply_tags.thinkCloseTagLenAt;
+const thinkOpenLenAt = reply_tags.thinkOpenLenAt;
+const leadLenAt = reply_tags.leadLenAt;
+const leadLenBefore = reply_tags.leadLenBefore;
+const bareLen = reply_tags.bareLen;
+const withoutLead = reply_tags.withoutLead;
+const ReplyDecoder = reply_tags.ReplyDecoder;
+const BARE_INVOKE = tool_syntax.BARE_INVOKE;
+const FUNCTION_CALLS_TAG = tool_syntax.FUNCTION_CALLS_TAG;
 
 /// The FIRST unclosed think/thought opener: the earliest `<|channel>thought`
 /// or `<think>` in `text` with no matching close tag anywhere after it.
@@ -22,15 +34,15 @@ const renderChatTemplate = chat.renderChatTemplate;
 /// remainder is a genuine dangling re-open (`…<channel|>\n<|channel>thought\n`,
 /// 2026-06-19 live) — excluding it leaked the bare opener into content.
 const TrailingThinkOpen = struct { pos: usize, after: usize };
-fn lastUnclosedThinkOpen(text: []const u8) ?TrailingThinkOpen {
+fn lastUnclosedThinkOpen(reading: Reading, text: []const u8) ?TrailingThinkOpen {
+    var tags: Tags = .{ .reading = reading };
+    return lastUnclosedThinkOpenIn(&tags, text);
+}
+
+fn lastUnclosedThinkOpenIn(tags: *Tags, text: []const u8) ?TrailingThinkOpen {
     var from: usize = 0;
-    while (nextThinkOpen(text, from)) |o| {
-        const close = if (o.is_think_style)
-            indexOfThinkCloseTag(text, o.after)
-        else if (std.mem.indexOfPos(u8, text, o.after, "<channel|>")) |p|
-            TagAt{ .pos = p, .len = "<channel|>".len }
-        else
-            null;
+    while (nextThinkOpenIn(tags, text, from)) |o| {
+        const close = tool_reading.firstOutsideCalls(text, o.after, true, tags, if (o.is_think_style) .think_close else .channel_close);
         if (close) |c| {
             // This block IS closed — keep scanning past its close.
             from = c.pos + c.len;
@@ -41,57 +53,71 @@ fn lastUnclosedThinkOpen(text: []const u8) ?TrailingThinkOpen {
     return null;
 }
 
-// ── Think tag matching ──
-
-pub const TagAt = struct { pos: usize, len: usize };
-
-/// Length of the complete tag `base>` at the START of `text` (base "<think" matches "<think>").
-pub fn tagLenAt(text: []const u8, comptime base: []const u8) ?usize {
-    if (text.len <= base.len or !std.mem.startsWith(u8, text, base) or text[base.len] != '>') return null;
-    return base.len + 1;
-}
-
 /// True when `text` could still GROW into `full` with more streamed bytes
 /// (strict prefix: "<th", "<think").
 fn isPartialTag(text: []const u8, comptime full: []const u8) bool {
     return text.len > 0 and text.len < full.len and std.mem.startsWith(u8, full, text);
 }
 
-pub fn thinkOpenTagLenAt(text: []const u8) ?usize {
-    return tagLenAt(text, "<think");
+/// The first `<think>` at or after `from` outside every call's value, and outside an inline code span in the text
+/// reading: the one scan every surface and `normalizeEmbeddedThinkBlocks` use.
+fn indexOfThinkOpenTag(reading: Reading, text: []const u8, from: usize) ?TagAt {
+    return tool_reading.outsideCalls(reading, false, text, from, .think_open);
 }
 
-pub fn thinkCloseTagLenAt(text: []const u8) ?usize {
-    return tagLenAt(text, "</think");
+/// The first `</think>` at or after `from` outside every call's value, and outside an inline code span in the text reading.
+pub fn indexOfThinkCloseTag(reading: Reading, text: []const u8, from: usize) ?TagAt {
+    return tool_reading.outsideCalls(reading, false, text, from, .think_close);
 }
 
-fn indexOfThinkOpenTag(text: []const u8, from: usize) ?TagAt {
-    var i = from;
-    while (std.mem.indexOfPos(u8, text, i, "<think")) |p| {
-        if (thinkOpenTagLenAt(text[p..])) |l| {
-            if (openCodeSpanStart(text[0..p]) == null) return .{ .pos = p, .len = l };
-        }
-        i = p + "<think".len;
-    }
-    return null;
+fn indexOfThinkCloseTagIn(tags: *Tags, text: []const u8, from: usize) ?TagAt {
+    return tool_reading.firstOutsideCalls(text, from, true, tags, .think_close);
 }
 
-pub fn indexOfThinkCloseTag(text: []const u8, from: usize) ?TagAt {
-    var i = from;
-    while (std.mem.indexOfPos(u8, text, i, "</think")) |p| {
-        if (thinkCloseTagLenAt(text[p..])) |l| {
-            if (!thinkCloseIsToolCallPayload(text, p) and openCodeSpanStart(text[0..p]) == null) return .{ .pos = p, .len = l };
-        }
-        i = p + "</think".len;
-    }
-    return null;
+/// Where a thought's close stands in the text a stream holds.
+pub const ThoughtClose = struct { pos: usize, len: usize, is_channel: bool };
+
+/// Which family opened the current thought (`.any` when opened by the prompt template without a literal opener).
+pub const ThoughtStyle = enum { any, think, channel };
+
+/// The first close of a thought in `buf` (either family) that no call holds as payload. A stream's text may still grow, so
+/// unless `complete` a think close after a backtick that no closing run pairs yet is no close yet: the same text read as
+/// the whole reply says where the thought ends.
+pub fn thoughtClose(reading: Reading, buf: []const u8, complete: bool) ?ThoughtClose {
+    return thoughtCloseStyled(reading, buf, complete, .any);
 }
 
-/// Start of the inline code span still open at the end of `text`, or null. A model writing about its own
-/// format quotes the tag in backticks (`` `<think>plan</think>` ``): inside a span a close tag is text,
-/// not the end of the thought. Judged from the bytes before the tag alone, so a stream's verdict on a
-/// tag never changes as more arrive. A span ends with its line; three backticks are a fence, not a span.
-fn openCodeSpanStart(text: []const u8) ?usize {
+/// Like `thoughtClose`, constrained to the opener family `style` so `<channel|>` inside a `<think>` block (or
+/// `</think>` inside a `<|channel>thought` block) never prematurely closes the thought.
+pub fn thoughtCloseStyled(reading: Reading, buf: []const u8, complete: bool, style: ThoughtStyle) ?ThoughtClose {
+    const close = thoughtCloseIn(reading, buf, complete, style) orelse return null;
+    // In `.text`, a call before the close may take it as payload once more bytes arrive (a tag dialect ends a value by
+    // what follows its close), so only the reply's end settles a close after a call opener. Where think tags are tokens,
+    // `firstOutsideCalls` ensures openers inside a thought never swallow its close, so the thought closes live.
+    if (!complete and reading == .text) if (leakedToolMarkupStart(reading, buf)) |opener| if (opener < close.pos) return null;
+    return close;
+}
+
+fn thoughtCloseIn(reading: Reading, buf: []const u8, complete: bool, style: ThoughtStyle) ?ThoughtClose {
+    // `buf` is a thought's text: the stream's thought arm holds nothing else.
+    var tags: Tags = .{ .reading = reading, .complete = complete, .opened = true };
+    const think = if (style != .channel) tool_reading.firstOutsideCalls(buf, 0, true, &tags, .think_close) else null;
+    const unresolved = tags.unresolved;
+    const channel = if (style != .think)
+        (if (tool_reading.firstOutsideCalls(buf, 0, true, &tags, .channel_close)) |c| c.pos else null)
+    else
+        null;
+    if (unresolved) |u| if (channel == null or u < channel.?) return null;
+    const t = think orelse return if (channel) |c| .{ .pos = c, .len = "<channel|>".len, .is_channel = true } else null;
+    if (channel) |c| if (c < t.pos) return .{ .pos = c, .len = "<channel|>".len, .is_channel = true };
+    return .{ .pos = t.pos, .len = t.len, .is_channel = false };
+}
+
+/// Start of the backtick run that opens a code span still unpaired at the end of `text`, or null. A model writing
+/// about its own format quotes the tag in backticks (`` `<think>plan</think>` ``): inside a span a close tag is text,
+/// not the end of the thought. A span ends with its line and needs its closing run on it: a tag after this run is
+/// decided only by the bytes that follow (`Tags.complete`). Three backticks are a fence, not a span.
+pub fn openCodeSpanStart(text: []const u8) ?usize {
     const line = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |nl| nl + 1 else 0;
     var span = CodeSpan{ .at = line };
     span.feed(text[line..]);
@@ -137,7 +163,7 @@ pub const CodeSpan = struct {
 pub const ContentStep = union(enum) {
     /// A control marker no stream shows.
     marker,
-    /// Whitespace leading a content part: never shown, so its logprobs entries retire.
+    /// Whitespace leading a content part: never shown.
     drop,
     /// Whitespace at the content's tail: withheld until text follows or the reply ends.
     hold,
@@ -148,9 +174,10 @@ pub const ContentStep = union(enum) {
 /// A stream's content arm, token by token, delivering the content the non-stream reply holds
 /// (`normalizeEmbeddedThinkBlocks` + `splitThinkBlock`): a think tag outside a code span is structure, a
 /// thought re-opened after content goes back to the thought arm, and the content parts around thoughts are
-/// trimmed of "\n " and joined by one "\n". A token's leading whitespace ships with its text, as
-/// `streamContentLead` does; its trailing whitespace waits for the next text or the end of the reply.
+/// trimmed of "\n " and joined by one "\n": a part's leading whitespace never ships, even inside its first token,
+/// and a token's trailing whitespace waits for the next text or the end of the reply.
 pub const ContentStream = struct {
+    reading: Reading,
     span: CodeSpan = .{},
     /// A visible content byte was sent.
     started: bool = false,
@@ -158,16 +185,266 @@ pub const ContentStream = struct {
     lead: bool = true,
     held: std.ArrayList(u8) = .empty,
     out: std.ArrayList(u8) = .empty,
+    /// Where the reply's tool markup is cut (`MarkupCut`), and the bytes it has not let go yet.
+    mark: MarkupCut = .{},
+    unsent: std.ArrayList(u8) = .empty,
+    /// Tokens `arrive` took that `ready` has not acted on: from a think tag a backtick that nothing has paired yet may quote,
+    /// to the byte that decides it. `head` is where the first one starts.
+    queue: std.ArrayList(u8) = .empty,
+    queued: std.ArrayList(Queued) = .empty,
+    head: usize = 0,
+    head_token: usize = 0,
+    /// A stream that takes thoughts apart before this arm (a tools stream) never opens one here: its think tag is a marker.
+    opens_thoughts: bool = true,
+    /// How far `ready` has read past the first token for the byte that decides it, and the backticks in a run it stands in.
+    look_at: usize = 0,
+    look_run: usize = 0,
+    look_for: ?usize = null,
+    /// Trailing partial prefix of an orphan closer (`</think>` / `<channel|>`) held in `.text` reading
+    /// until the next chunk either completes the closer (so it drops cleanly) or diverges (flushing as text).
+    partial: [16]u8 = undefined,
+    partial_len: u8 = 0,
+
+    const Queued = struct { len: usize };
 
     pub fn deinit(self: *ContentStream, allocator: std.mem.Allocator) void {
         self.held.deinit(allocator);
         self.out.deinit(allocator);
+        self.unsent.deinit(allocator);
+        self.queue.deinit(allocator);
+        self.queued.deinit(allocator);
     }
 
-    /// The opener a thought starts with when `tt` opens one here, or null: inside a code span a tag is text.
-    pub fn thoughtOpener(self: *const ContentStream, channel_armed: bool, tt: []const u8) ?[]const u8 {
-        if (self.span.openStart() != null) return null;
-        return modelThinkOpener(channel_armed, tt);
+    /// A token `ready` acts on, in arrival order.
+    pub const Ready = union(enum) {
+        /// A thought opens here: `takeWaiting` is every later token still queued, which the thought holds.
+        opens: []const u8,
+        step: struct { step: ContentStep, text: []const u8 },
+    };
+
+    /// Earliest embedded structural marker inside `s` for `reading`, or null when none appears.
+    fn nextEmbeddedMarker(reading: Reading, s: []const u8) ?struct { start: usize, len: usize, is_channel_open: bool } {
+        var best_start: usize = s.len;
+        var best_len: usize = 0;
+        var best_ch = false;
+        const open = reading.open();
+        if (std.mem.indexOf(u8, s, open)) |p| {
+            best_start = p;
+            best_len = open.len;
+        }
+        const close = reading.close();
+        if (std.mem.indexOf(u8, s, close)) |p| {
+            if (p < best_start) {
+                best_start = p;
+                best_len = close.len;
+                best_ch = false;
+            }
+        }
+        if (reading.readsChannel()) {
+            var ch_from: usize = 0;
+            while (std.mem.indexOfPos(u8, s, ch_from, "<|channel>")) |p| : (ch_from = p + "<|channel>".len) {
+                const after = p + "<|channel>".len;
+                const opens_thought = std.mem.startsWith(u8, s[after..], "thought") and
+                    (after + "thought".len == s.len or !std.ascii.isAlphanumeric(s[after + "thought".len]));
+                // Only split bare `<|channel>` when it either precedes `thought` or ends the chunk
+                // (so a stop-gate-coalesced `"\n<|channel>"` arms the next `"thought"` token without
+                // stripping inline mentions such as ``A `<|channel>` B``).
+                if (opens_thought or after == s.len) {
+                    if (p < best_start) {
+                        best_start = p;
+                        best_len = "<|channel>".len;
+                        best_ch = true;
+                    }
+                    break;
+                }
+            }
+            if (std.mem.indexOf(u8, s, "<channel|>")) |p| {
+                if (p < best_start) {
+                    best_start = p;
+                    best_len = "<channel|>".len;
+                    best_ch = false;
+                }
+            }
+        }
+        if (best_len == 0) return null;
+        return .{ .start = best_start, .len = best_len, .is_channel_open = best_ch };
+    }
+
+    fn partialCloserTailLen(s: []const u8) usize {
+        const closers = [_][]const u8{ BARE_THINK_CLOSER, "<channel|>" };
+        var best: usize = 0;
+        for (closers) |tag| {
+            var l = @min(s.len, tag.len - 1);
+            while (l > best) : (l -= 1) {
+                if (std.mem.endsWith(u8, s, tag[0..l])) {
+                    best = l;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    fn queuePiece(self: *ContentStream, allocator: std.mem.Allocator, piece: []const u8) !void {
+        try self.queue.appendSlice(allocator, piece);
+        try self.queued.append(allocator, .{ .len = piece.len });
+    }
+
+    /// Move any held trailing partial closer prefix into the queue (called at reply end or when a thought opens).
+    pub fn flushPartial(self: *ContentStream, allocator: std.mem.Allocator) !void {
+        if (self.partial_len == 0) return;
+        const plen = self.partial_len;
+        var pbuf: [16]u8 = undefined;
+        @memcpy(pbuf[0..plen], self.partial[0..plen]);
+        self.partial_len = 0;
+        try self.queuePiece(allocator, pbuf[0..plen]);
+    }
+
+    /// The content arm takes a token of the generation. Whether it opens a thought, closes one or is text
+    /// can depend on bytes to come (`ready`), so a token is acted on only through `ready`.
+    /// Splits coalesced chunks (e.g. `stop_sequences.Gate` holding `"\n"` and releasing `"\n" ++ reading.open()`)
+    /// at embedded structural marker boundaries so think/channel detection never depends on chunk boundaries,
+    /// and in `.text` reading holds partial `</think>` / `<channel|>` tails so split orphan closers never leak.
+    pub fn arrive(self: *ContentStream, allocator: std.mem.Allocator, tt: []const u8) !void {
+        if (self.head_token == self.queued.items.len) {
+            self.queue.clearRetainingCapacity();
+            self.queued.clearRetainingCapacity();
+            self.head = 0;
+            self.head_token = 0;
+            self.look_for = null;
+        }
+        var stack_buf: [256]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| allocator.free(b);
+        const input: []const u8 = if (self.partial_len > 0) blk: {
+            const plen: usize = self.partial_len;
+            const total = plen + tt.len;
+            if (total <= stack_buf.len) {
+                @memcpy(stack_buf[0..plen], self.partial[0..plen]);
+                @memcpy(stack_buf[plen..total], tt);
+                self.partial_len = 0;
+                break :blk stack_buf[0..total];
+            } else {
+                const buf = try allocator.alloc(u8, total);
+                heap_buf = buf;
+                @memcpy(buf[0..plen], self.partial[0..plen]);
+                @memcpy(buf[plen..total], tt);
+                self.partial_len = 0;
+                break :blk buf;
+            }
+        } else tt;
+
+        if (input.len == 0 or std.mem.eql(u8, std.mem.trimEnd(u8, input, "\n"), self.reading.open())) {
+            try self.queuePiece(allocator, input);
+            return;
+        }
+        var rem = input;
+        while (rem.len > 0) {
+            const m = nextEmbeddedMarker(self.reading, rem) orelse {
+                if (self.reading == .text) {
+                    const hold = partialCloserTailLen(rem);
+                    if (hold > 0) {
+                        if (rem.len > hold) try self.queuePiece(allocator, rem[0 .. rem.len - hold]);
+                        @memcpy(self.partial[0..hold], rem[rem.len - hold ..]);
+                        self.partial_len = @intCast(hold);
+                        return;
+                    }
+                }
+                try self.queuePiece(allocator, rem);
+                return;
+            };
+            if (m.start > 0) try self.queuePiece(allocator, rem[0..m.start]);
+            try self.queuePiece(allocator, rem[m.start .. m.start + m.len]);
+            var next_pos = m.start + m.len;
+            if (m.is_channel_open and std.mem.startsWith(u8, rem[next_pos..], "thought")) {
+                const after_thought = next_pos + "thought".len;
+                if (after_thought == rem.len or !std.ascii.isAlphanumeric(rem[after_thought])) {
+                    try self.queuePiece(allocator, "thought");
+                    next_pos = after_thought;
+                }
+            }
+            rem = rem[next_pos..];
+        }
+    }
+
+    /// The next queued token acted on, or null when none is left or the first waits: a think tag after a backtick that no
+    /// closing run has paired is read by the bytes that follow it on its line, so it waits for the closing run or the
+    /// line's end, and every token after it waits too. `over`: no bytes follow the reply, so the tag is read as it stands.
+    pub fn ready(self: *ContentStream, allocator: std.mem.Allocator, channel_armed: bool, over: bool) !?Ready {
+        if (self.head_token == self.queued.items.len) {
+            self.queue.clearRetainingCapacity();
+            self.queued.clearRetainingCapacity();
+            self.head = 0;
+            self.head_token = 0;
+            return null;
+        }
+        const tok = self.queued.items[self.head_token];
+        const text = self.queue.items[self.head..][0..tok.len];
+        if (self.opens_thoughts and channel_armed and self.reading.readsChannel() and
+            text.len > "thought".len and std.mem.startsWith(u8, text, "thought") and
+            !std.ascii.isAlphanumeric(text["thought".len]))
+        {
+            self.head += "thought".len;
+            self.queued.items[self.head_token].len -= "thought".len;
+            self.look_for = null;
+            return .{ .opens = "<|channel>thought" };
+        }
+        const quoted = self.quotedTag(text, channel_armed, over) orelse return null;
+        self.head += tok.len;
+        self.head_token += 1;
+        self.look_for = null;
+        if (self.opens_thoughts and !quoted) if (modelThinkOpener(self.reading, channel_armed, text)) |opener| return .{ .opens = opener };
+        return .{ .step = .{ .step = try self.deliverAs(allocator, text, quoted), .text = text } };
+    }
+
+    /// Whether the first queued token is a think tag that reads as text; null while the bytes that decide it have not arrived.
+    fn quotedTag(self: *ContentStream, text: []const u8, channel_armed: bool, over: bool) ?bool {
+        // A special token is structure wherever it stands.
+        if (self.reading != .text) return false;
+        const opener = modelThinkOpener(self.reading, channel_armed, text);
+        const open_tag = opener != null and std.mem.eql(u8, opener.?, BARE_THINK_OPENER);
+        const odd = self.span.openStart() != null;
+        // Only `<think>` and `</think>` in `.text` reading are backtick-quotable (`reply_tags.Tags.find`);
+        // Gemma's `<|channel>thought` is never suppressed by a stray backtick.
+        if (!open_tag and !std.mem.eql(u8, text, BARE_THINK_CLOSER)) return false;
+        if (!odd) return false;
+        if (self.look_for != self.head) {
+            self.look_for = self.head;
+            self.look_at = self.head + text.len;
+            self.look_run = 0;
+        }
+        while (self.look_at < self.queue.items.len) {
+            const b = self.queue.items[self.look_at];
+            self.look_at += 1;
+            if (b == '`') {
+                self.look_run += 1;
+                continue;
+            }
+            const run = self.look_run;
+            self.look_run = 0;
+            if (run > 0 and run < 3) return true;
+            if (b == '\n') return false;
+        }
+        // The reply's end settles a run of backticks it ends on.
+        return if (over) self.look_run > 0 and self.look_run < 3 else null;
+    }
+
+    /// Whether a token or partial closer waits in the queue.
+    pub fn waiting(self: *const ContentStream) bool {
+        return self.head_token < self.queued.items.len or self.partial_len > 0;
+    }
+
+    pub const Waiting = struct { bytes: []const u8, tokens: usize };
+
+    /// The tokens still queued behind a thought that opened: the thought holds them, and how many they are.
+    /// `bytes` stays valid until the next `arrive` or `ready`: advancing the heads instead of `clearRetainingCapacity`
+    /// keeps the slice inside `queue.items` rather than poisoning it under ReleaseSafe.
+    pub fn takeWaiting(self: *ContentStream) Waiting {
+        const rest: Waiting = .{ .bytes = self.queue.items[self.head..], .tokens = self.queued.items.len - self.head_token };
+        self.head = self.queue.items.len;
+        self.head_token = self.queued.items.len;
+        self.look_for = null;
+        return rest;
     }
 
     /// A thought opens: the part so far ends, and its withheld whitespace is cut as the split trims the part.
@@ -175,37 +452,97 @@ pub const ContentStream = struct {
         self.held.clearRetainingCapacity();
         self.lead = true;
         self.span = .{};
+        self.partial_len = 0;
     }
 
-    /// One token (or the content a thought's close token carried). `.send` is valid until the next call.
+    /// The content a thought's close token carried: text, never a tag token. `.send` is valid until the next call.
     pub fn deliver(self: *ContentStream, allocator: std.mem.Allocator, tt: []const u8) !ContentStep {
-        const think_tag = std.mem.eql(u8, tt, BARE_THINK_OPENER) or std.mem.eql(u8, tt, BARE_THINK_CLOSER);
-        if (isChannelMarkerToken(tt) and !(think_tag and self.span.openStart() != null)) return .marker;
+        if (self.partial_len > 0) {
+            const plen: usize = self.partial_len;
+            var pbuf: [16]u8 = undefined;
+            @memcpy(pbuf[0..plen], self.partial[0..plen]);
+            self.partial_len = 0;
+            const joined = try std.mem.concat(allocator, u8, &.{ pbuf[0..plen], tt });
+            defer allocator.free(joined);
+            var body: []const u8 = joined;
+            const quoted = self.reading == .text and self.span.openStart() != null;
+            if (self.reading == .text and !quoted) {
+                if (std.mem.startsWith(u8, body, BARE_THINK_CLOSER)) {
+                    body = body[BARE_THINK_CLOSER.len..];
+                } else if (std.mem.startsWith(u8, body, "<channel|>")) {
+                    body = body["<channel|>".len..];
+                }
+                if (body.len == 0) return .marker;
+            }
+            return self.deliverAs(allocator, body, quoted);
+        }
+        return self.deliverAs(allocator, tt, self.reading == .text and self.span.openStart() != null);
+    }
+
+    /// `tt` is a token the reply spells (`quoted`: a think tag among them is text).
+    fn deliverAs(self: *ContentStream, allocator: std.mem.Allocator, tt: []const u8, quoted: bool) !ContentStep {
+        const think_tag = std.mem.eql(u8, tt, self.reading.open()) or std.mem.eql(u8, tt, self.reading.close());
+        if (isChannelMarkerToken(self.reading, tt) and !(think_tag and quoted)) return .marker;
         self.span.feed(tt);
         if (std.mem.trimStart(u8, tt, "\n ").len == 0) {
             if (self.lead) return .drop;
             try self.held.appendSlice(allocator, tt);
             return .hold;
         }
-        const text = tt[0..std.mem.trimEnd(u8, tt, "\n ").len];
+        const body = if (self.lead) std.mem.trimStart(u8, tt, "\n ") else tt;
+        const text = body[0..std.mem.trimEnd(u8, body, "\n ").len];
         self.out.clearRetainingCapacity();
-        if (self.lead and self.started) try self.out.append(allocator, '\n');
+        const join = self.lead and self.started;
+        if (join) try self.out.appendSlice(allocator, content_join);
         self.lead = false;
         self.started = true;
         try self.out.appendSlice(allocator, self.held.items);
         self.held.clearRetainingCapacity();
         try self.out.appendSlice(allocator, text);
-        try self.held.appendSlice(allocator, tt[text.len..]);
-        return .{ .send = self.out.items };
+        try self.held.appendSlice(allocator, body[text.len..]);
+        if (!self.mark.on) return .{ .send = self.out.items };
+        try self.unsent.appendSlice(allocator, self.out.items);
+        const n = self.mark.sendable(self.reading, self.unsent.items);
+        self.out.clearRetainingCapacity();
+        try self.out.appendSlice(allocator, self.unsent.items[0..n]);
+        self.unsent.replaceRangeAssumeCapacity(0, if (self.mark.cut) self.unsent.items.len else n, &.{});
+        return if (n == 0) .hold else .{ .send = self.out.items };
     }
 
     /// The reply ended outside a thought: the withheld whitespace ships, unless the non-stream reply trims
     /// the content's tail (`trim_tail`: a thought closed, or tool markup follows the content).
     /// Valid until the next `deliver`: the length drops without `clearRetainingCapacity`, which poisons the bytes.
-    pub fn finish(self: *ContentStream, trim_tail: bool) []const u8 {
-        const tail = if (trim_tail) "" else self.held.items;
-        self.held.items.len = 0;
-        return tail;
+    pub fn finish(self: *ContentStream, allocator: std.mem.Allocator, trim_tail: bool) ![]const u8 {
+        if (self.partial_len > 0) {
+            const plen: usize = self.partial_len;
+            var pbuf: [16]u8 = undefined;
+            @memcpy(pbuf[0..plen], self.partial[0..plen]);
+            self.partial_len = 0;
+            const step = try self.deliverAs(allocator, pbuf[0..plen], false);
+            if (!self.mark.on) {
+                if (step != .send) self.out.clearRetainingCapacity();
+                if (!trim_tail) try self.out.appendSlice(allocator, self.held.items);
+                self.held.items.len = 0;
+                return self.out.items;
+            }
+            if (step != .send) self.out.clearRetainingCapacity();
+            try self.out.appendSlice(allocator, self.unsent.items[0..self.mark.final(self.reading, self.unsent.items)]);
+            if (!trim_tail and !self.mark.cut) try self.out.appendSlice(allocator, self.held.items);
+            self.unsent.clearRetainingCapacity();
+            self.held.clearRetainingCapacity();
+            return self.out.items;
+        }
+        if (!self.mark.on) {
+            const tail = if (trim_tail) "" else self.held.items;
+            self.held.items.len = 0;
+            return tail;
+        }
+        self.out.clearRetainingCapacity();
+        try self.out.appendSlice(allocator, self.unsent.items[0..self.mark.final(self.reading, self.unsent.items)]);
+        if (!trim_tail and !self.mark.cut) try self.out.appendSlice(allocator, self.held.items);
+        self.unsent.clearRetainingCapacity();
+        self.held.clearRetainingCapacity();
+        return self.out.items;
     }
 };
 
@@ -244,62 +581,6 @@ fn spanSettledLen(text: []const u8) usize {
     return openCodeSpanStart(text[0..n]) orelse n;
 }
 
-/// Whether a `</think>` at `pos` is an ARGUMENT VALUE rather than a block close.
-///
-/// The think split runs before tool parse, and this is the shared close-tag
-/// scan every surface uses — so a model writing about its own prompt format
-/// (`<arg_value>…closes a thought with </think>…</arg_value>`) had the split cut
-/// straight through the call, losing it entirely and leaking the fragments.
-/// Agent traffic writes files about prompts.
-///
-/// Payload ⟺ the nearest tool opener before `pos` is still OPEN there (no
-/// `</tool_call` between it and `pos`) AND the block does close afterwards.
-/// Both halves are load-bearing:
-///   • without the first, a call the model emitted and CLOSED inside its
-///     thought would make the real `</think>` after it look like payload;
-///   • without the second, an unclosed opener inside a thought (the leaked-
-///     markup case, which `trimLeakedToolMarkup` handles downstream) would
-///     swallow the answer that follows the close.
-fn thinkCloseIsToolCallPayload(text: []const u8, pos: usize) bool {
-    // `streamThinkGate2` calls the close scan once per TOKEN on a growing
-    // buffer, so the common case — text with no tool markup at all — must cost
-    // one substring scan, not a walk per opener spelling. Both spellings share
-    // this needle.
-    if (std.mem.indexOf(u8, text[0..pos], "tool_call") == null) return false;
-    // Nearest `<tool_call`-family opener before `pos`. Only this family is
-    // considered: it is the one whose bodies carry free-form argument text.
-    var open: ?usize = null;
-    for ([_][]const u8{ "<tool_call", "<|tool_call" }) |m| {
-        var i: usize = 0;
-        while (std.mem.indexOfPos(u8, text, i, m)) |p| {
-            if (p >= pos) break;
-            if (open == null or p > open.?) open = p;
-            i = p + 1;
-        }
-    }
-    const o = open orelse return false;
-    var from = o;
-    while (std.mem.indexOfPos(u8, text, from, "</tool_call")) |c| {
-        if (c >= pos) return true;
-        // A close spelled inside the argument is not the call's own end.
-        if (valueStillOpen(text, o, c, "<arg_value", "</arg_value>") or
-            valueStillOpen(text, o, c, "<parameter", "</parameter>"))
-        {
-            from = c + "</tool_call".len;
-            continue;
-        }
-        return false; // that call already closed — a real block close
-    }
-    return false; // never closes — treat as leaked markup, not payload
-}
-
-fn valueStillOpen(text: []const u8, from: usize, at: usize, open_tag: []const u8, close_tag: []const u8) bool {
-    const rel = std.mem.lastIndexOf(u8, text[from..at], open_tag) orelse return false;
-    const open_at = from + rel;
-    if (std.mem.indexOfPos(u8, text, open_at + open_tag.len, close_tag)) |end| return end > at;
-    return true;
-}
-
 /// Length of the trailing bytes of `buf` that could still GROW into a think
 /// close tag with more streamed bytes — either family: `</think>` or
 /// Gemma's `<channel|>`. Streaming
@@ -307,7 +588,9 @@ fn valueStillOpen(text: []const u8, from: usize, at: usize, open_tag: []const u8
 /// splits it across the flush boundary, so the retained remainder never
 /// matches and the stream stays "inside thinking" forever (tag bytes leak
 /// into reasoning_content). 0 = safe to flush everything.
-pub fn partialThinkCloseSuffixLen(buf: []const u8) usize {
+pub fn partialThinkCloseSuffixLen(reading: Reading, buf: []const u8) usize {
+    // Token readings emit `</think>` as a single special token and never close on `<channel|>`.
+    if (reading != .text) return 0;
     // Any real close tag is well under 32 bytes; a longer '<'-run is prose.
     const window_start = if (buf.len > 32) buf.len - 32 else 0;
     var i = buf.len;
@@ -321,75 +604,22 @@ pub fn partialThinkCloseSuffixLen(buf: []const u8) usize {
     return 0;
 }
 
-test "thinkOpenerPossible: a thought no opener can start is delivered without waiting for more bytes" {
-    try std.testing.expect(!thinkOpenerPossible("The"));
-    try std.testing.expect(!thinkOpenerPossible("Okay"));
-    try std.testing.expect(!thinkOpenerPossible("\nWe"));
-    try std.testing.expect(thinkOpenerPossible(""));
-    try std.testing.expect(thinkOpenerPossible(" \n"));
-    try std.testing.expect(thinkOpenerPossible("<"));
-    try std.testing.expect(thinkOpenerPossible("<thi"));
-    try std.testing.expect(thinkOpenerPossible("\n<|chan"));
-    try std.testing.expect(!thinkOpenerPossible("too"));
-}
-
-test "partialThinkCloseSuffixLen holds back growing close tags, ignores prose" {
-    try testing.expectEqual(@as(usize, 0), partialThinkCloseSuffixLen("plain reasoning text"));
-    try testing.expectEqual(@as(usize, 7), partialThinkCloseSuffixLen("thinking…</think"));
-    try testing.expectEqual(@as(usize, 5), partialThinkCloseSuffixLen("thinking…<chan"));
-    // A COMPLETE tag is not a partial — the scan-side indexOf owns it.
-    try testing.expectEqual(@as(usize, 0), partialThinkCloseSuffixLen("done</think>"));
-    // A '<' too far back is prose, not a growing tag.
-    try testing.expectEqual(@as(usize, 0), partialThinkCloseSuffixLen("a < b and then lots of ordinary words follow here"));
-}
-
-/// Tag length when `text` ENDS with a complete think-close tag.
-fn endsWithThinkCloseTag(text: []const u8) ?usize {
+/// Tag length (its lead included) when `text` ENDS with a complete think-close tag.
+fn endsWithThinkCloseTag(reading: Reading, text: []const u8) ?usize {
     if (text.len == 0 or text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
     const l = thinkCloseTagLenAt(text[lt..]) orelse return null;
-    return if (lt + l == text.len) l else null;
+    if (lt + l != text.len) return null;
+    const lead = reading.lead();
+    return if (std.mem.endsWith(u8, text[0..lt], lead)) lead.len + l else null;
 }
 
-/// Tag length when `text` ENDS with a complete think-open tag.
+/// Tag length when a rendered PROMPT's `text` ENDS with a complete think-open tag.
 fn endsWithThinkOpenTag(text: []const u8) ?usize {
     if (text.len == 0 or text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
     const l = thinkOpenTagLenAt(text[lt..]) orelse return null;
     return if (lt + l == text.len) l else null;
-}
-
-/// Tool-call WRAPPER openers that must never survive into text a client
-/// renders. Every entry is the opening marker of a call block, so whatever
-/// follows it is call payload, not prose — parseToolCalls has already run by
-/// the time these matter, so a marker still present means the block did not
-/// parse (a mangled opener, a bare marker with no call behind it, or a call
-/// the model emitted inside its think block, which the parser deliberately
-/// skips). The whole tail is cut rather than excised: a wrapper we could not
-/// parse has no reliable end, and shipping half of it is the same leak.
-pub const tool_markup_openers = [_][]const u8{
-    "<｜DSML｜", // DeepSeek-V4 native (covers tool_calls/invoke/parameter)
-    "</｜DSML｜", // lone closers the model emits after prose with no opener
-    "<|tool_call", // Gemma 4
-    "<tool_call", // Hermes XML + the plural variants
-};
-
-/// Earliest index of Claude-style `<function_calls>` / `<invoke …>` markup, or null. Like MiniCPM5's,
-/// the opener alone is prose ("wrap it in <invoke name=…>"): a `<parameter ` or `</invoke>` must be there too.
-fn bareInvokeMarkupCut(text: []const u8) ?usize {
-    if (std.mem.indexOf(u8, text, "<parameter ") == null and
-        std.mem.indexOf(u8, text, BARE_INVOKE.invoke_close) == null) return null;
-    var cut = std.mem.indexOf(u8, text, FUNCTION_CALLS_TAG);
-    var scan: usize = 0;
-    while (std.mem.indexOfPos(u8, text, scan, BARE_INVOKE.invoke)) |p| {
-        const after = p + BARE_INVOKE.invoke.len;
-        if (after >= text.len or std.ascii.isWhitespace(text[after])) {
-            if (cut == null or p < cut.?) cut = p;
-            break;
-        }
-        scan = after;
-    }
-    return cut;
 }
 
 /// True while `buf` holds, or ends in a growing prefix of, a `<function_calls>` / `<invoke …` opener.
@@ -412,58 +642,96 @@ fn invokeTailHolds(buf: []const u8) bool {
     return false;
 }
 
-/// Earliest index of MiniCPM5 attribute-form tool markup, or null.
-/// Discriminated exactly as the streaming gate does it — `<function` followed
-/// by WHITESPACE, with a `name=` inside the opener region — so `<functional`,
-/// `<function-like>` and `<function>` prose are never cut. A malformed opener
-/// (dropped quote) still matches, which is the point: `parseToolCalls` has
-/// already run by the time this matters, so markup still present is markup that
-/// did NOT parse, and shipping it renders raw XML to the user.
-fn miniCpm5MarkupCut(text: []const u8) ?usize {
-    // The opener ALONE is not evidence of leaked markup. Prose names functions
-    // ("Document the syntax as <function name=\"shell\"> before …") and cutting
-    // there deletes the rest of the answer — the exact contradiction that let a
-    // green parser test and a green scrubber test disagree about one string.
-    // Require the same structural evidence the parser requires: a `<param`
-    // element or a `</function>` close somewhere in the text.
-    if (std.mem.indexOf(u8, text, "<param") == null and
-        std.mem.indexOf(u8, text, "</function>") == null) return null;
-    var scan: usize = 0;
-    while (std.mem.indexOfPos(u8, text, scan, "<function")) |p| {
-        const after = p + "<function".len;
-        if (after >= text.len) return p; // truncated mid-opener
-        if (!std.ascii.isWhitespace(text[after])) {
-            scan = after;
-            continue;
-        }
-        const gt_rel = std.mem.indexOfScalar(u8, text[after..], '>');
-        const region_end = if (gt_rel) |g| after + g else text.len;
-        if (std.mem.indexOf(u8, text[after..region_end], "name=") != null) return p;
-        scan = region_end;
-    }
-    return null;
+/// Where the first unparsed tool-call marker of `text` starts; null with none. Parsing has run by the time this
+/// matters, so markup still present did not parse: it is cut rather than shipped as text, by the same family table the
+/// reading uses (`tool_reading.markupStart`: a dialect whose opener alone is prose counts where it reads as a call).
+pub fn leakedToolMarkupStart(reading: Reading, text: []const u8) ?usize {
+    return tool_reading.markupStart(reading, text);
 }
+
+/// Whether `unsent`, the text a stream has not sent, may still turn into markup `trimLeakedToolMarkup` cuts: it ends
+/// in the start of an opener, or holds an opener whose cut only later bytes decide.
+fn markupPending(unsent: []const u8) bool {
+    if (functionOpenerHoldsForTools(unsent) or invokeOpenerHoldsForTools(unsent)) return true;
+    var i = unsent.len -| 32;
+    while (i < unsent.len) : (i += 1) {
+        if (unsent[i] == '<' and tool_reading.openerMayGrow(unsent[i..])) return true;
+    }
+    return false;
+}
+
+/// Where a stream stops sending so the reply ends where the whole reply's cut ends it (`splitThinkBlock`): text that may
+/// open tool markup waits, text before an opener goes, and once one opened in the content nothing more does. A thought
+/// that holds an opener keeps its text from there and reads its close once, at the reply's end (`thoughtClose`): what
+/// the opener starts is decided by the thought's end. Off by default: a request with tools parses the markup instead.
+pub const MarkupCut = struct {
+    on: bool = false,
+    cut: bool = false,
+
+    /// How many leading bytes of `unsent`, content the stream has not sent, may be sent now.
+    pub fn sendable(self: *MarkupCut, reading: Reading, unsent: []const u8) usize {
+        if (!self.on) return unsent.len;
+        if (self.cut) return 0;
+        switch (tool_reading.markupScanStreaming(reading, unsent)) {
+            .cut => |at| {
+                self.cut = true;
+                return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
+            },
+            .wait => |at| return openCodeSpanStart(unsent[0..at]) orelse 0,
+            .none => {
+                if (markupPending(unsent)) return 0;
+                // Keep any open inline code span's opening backtick (or growing backtick run) in `unsent` so a
+                // subsequent opener token still sees its opening backtick.
+                return spanSettledLen(unsent);
+            },
+        }
+    }
+
+    /// `sendable` for the text of a thought still open: the text before an opener goes and the rest waits for the
+    /// thought's end, which decides whether the opener is markup (`closedThought`, `final`).
+    pub fn thoughtSendable(self: *const MarkupCut, reading: Reading, unsent: []const u8) usize {
+        if (!self.on) return unsent.len;
+        // A code span the opener stands in waits with it: its backtick says the opener is quoted.
+        switch (tool_reading.markupScanStreaming(reading, unsent)) {
+            .cut => |at| return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len,
+            .wait => |at| return openCodeSpanStart(unsent[0..at]) orelse 0,
+            .none => return if (markupPending(unsent)) 0 else spanSettledLen(unsent),
+        }
+    }
+
+    /// The close of the thought `buf` holds, not before the reply's end once a call opener cut it.
+    pub fn thoughtClose(self: *const MarkupCut, reading: Reading, buf: []const u8, over: bool, style: ThoughtStyle) ?ThoughtClose {
+        if (self.cut and !over) return null;
+        return thoughtCloseStyled(reading, buf, over, style);
+    }
+
+    /// How many leading bytes of `unsent` go when no more text follows: content, or a thought the reply ended inside.
+    pub fn final(self: *MarkupCut, reading: Reading, unsent: []const u8) usize {
+        if (!self.on) return unsent.len;
+        if (self.cut) return 0;
+        const at = leakedToolMarkupStart(reading, unsent) orelse return unsent.len;
+        self.cut = true;
+        return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
+    }
+
+    /// How many leading bytes of `unsent`, the rest of a thought that closed, go (`trimThoughtMarkup`).
+    pub fn closedThought(self: *const MarkupCut, reading: Reading, unsent: []const u8) usize {
+        return if (self.on) trimThoughtMarkup(reading, unsent).len else unsent.len;
+    }
+};
 
 /// Cut visible text at the first unparsed tool-call marker. Returns a prefix
 /// slice (no alloc); text with no marker is returned untouched.
-pub fn trimLeakedToolMarkup(text: []const u8) []const u8 {
-    var cut: usize = text.len;
-    for (tool_markup_openers) |m| {
-        if (std.mem.indexOf(u8, text, m)) |p| {
-            if (p < cut) cut = p;
-        }
-    }
-    // MiniCPM5 attribute form. Same reasoning, different discriminator: the
-    // dialect is `<function` + whitespace + a `name=` attribute, so prose words
-    // beginning `<function…` are left alone.
-    if (miniCpm5MarkupCut(text)) |p| {
-        if (p < cut) cut = p;
-    }
-    if (bareInvokeMarkupCut(text)) |p| {
-        if (p < cut) cut = p;
-    }
-    if (cut == text.len) return text;
+pub fn trimLeakedToolMarkup(reading: Reading, text: []const u8) []const u8 {
+    const cut = leakedToolMarkupStart(reading, text) orelse return text;
     return std.mem.trimEnd(u8, text[0..cut], "\n\r\t ");
+}
+
+/// The text of a thought that closed, cut where its call markup starts (`tool_reading.closedThoughtMarkupStart`): a
+/// prefix slice.
+pub fn trimThoughtMarkup(reading: Reading, thought: []const u8) []const u8 {
+    const cut = tool_reading.closedThoughtMarkupStart(reading, thought) orelse return thought;
+    return std.mem.trimEnd(u8, thought[0..cut], "\n\r\t ");
 }
 
 /// The text the model said before the tool markup, byte for byte as the stream flushes it.
@@ -476,27 +744,20 @@ pub fn visibleToolPreamble(content: []const u8) []const u8 {
 // thinking-off is enforced on the PROMPT side (`noThinkTailSuffix`), so every
 // delivery site takes `splitThinkBlock(text, true, …)` and ships both halves.
 
-/// Trim trailing think/channel/tool CLOSE markers (and surrounding whitespace)
+/// Trim trailing think/channel CLOSE markers (and surrounding whitespace)
 /// from visible content. A close marker is never valid at the tail of content —
-/// but a degenerate model can spam them (live: a Gemma variant emitted 16 bare
+/// but a degenerate model can spam them (live: a model emitted 16 bare
 /// `<channel|>` after its answer; the leading strip cuts the FIRST close, the
-/// trailing-OPEN strip ignores closes, so they leaked). The Gemma tool CLOSE
-/// `<tool_call|>` is here too: a degenerate 1-token bare close with no
-/// `<|tool_call>` opener leaked as the entire content (live 2026-07-16 soak,
-/// gemma-4-26B). parseToolCalls runs BEFORE this strip and extracts any real
-/// call, so any residual `<tool_call|>` reaching here is orphan by construction.
-/// Loops so a run of closers is fully removed; a think closer inside an open code
-/// span is text and stays. Returns a prefix slice (no alloc).
-pub fn trimTrailingThinkClosers(content: []const u8) []const u8 {
+/// trailing-OPEN strip ignores closes, so they leaked).
+/// Loops so a run of closers is fully removed: a closer at the tail has no closing backtick after it, so it is never
+/// inside a code span. Returns a prefix slice (no alloc).
+pub fn trimTrailingThinkClosers(reading: Reading, content: []const u8) []const u8 {
     var s = content;
     while (true) {
         const t = std.mem.trimEnd(u8, s, "\n \t\r");
-        if (std.mem.endsWith(u8, t, "<channel|>")) {
+        if (reading.readsChannel() and std.mem.endsWith(u8, t, "<channel|>")) {
             s = t[0 .. t.len - "<channel|>".len];
-        } else if (std.mem.endsWith(u8, t, "<tool_call|>")) {
-            s = t[0 .. t.len - "<tool_call|>".len];
-        } else if (endsWithThinkCloseTag(t)) |l| {
-            if (openCodeSpanStart(t[0 .. t.len - l]) != null) return t;
+        } else if (endsWithThinkCloseTag(reading, t)) |l| {
             s = t[0 .. t.len - l];
         } else {
             return t;
@@ -507,8 +768,8 @@ pub fn trimTrailingThinkClosers(content: []const u8) []const u8 {
 /// Truncate a trailing unclosed thought opener (and its dangling thought)
 /// out of visible content. Used by the split arms after the leading block has
 /// been handled.
-fn stripTrailingThinkOpen(content: []const u8) []const u8 {
-    if (lastUnclosedThinkOpen(content)) |o| {
+fn stripTrailingThinkOpen(reading: Reading, content: []const u8) []const u8 {
+    if (lastUnclosedThinkOpen(reading, content)) |o| {
         return std.mem.trimEnd(u8, content[0..o.pos], "\n ");
     }
     return content;
@@ -517,6 +778,19 @@ fn stripTrailingThinkOpen(content: []const u8) []const u8 {
 pub const ThinkSplit = struct {
     reasoning_content: ?[]const u8,
     content: []const u8,
+    /// The thought the reasoning is closed in the text; false when the text ends inside it.
+    closed: bool = false,
+    /// Multi-thought normalization already cut each thought part individually; skip re-cutting across the join.
+    reasoning_trimmed: bool = false,
+
+    /// The reasoning without its call markup, or null when none is left. A thought that closed holds a call only where
+    /// one parses whole (`trimThoughtMarkup`); one the text ends inside is cut at its first opener.
+    pub fn reasoningWithoutMarkup(self: ThinkSplit, reading: Reading) ?[]const u8 {
+        const r = self.reasoning_content orelse return null;
+        if (self.reasoning_trimmed) return if (r.len > 0) r else null;
+        const t = if (self.closed) trimThoughtMarkup(reading, r) else trimLeakedToolMarkup(reading, r);
+        return if (t.len > 0) t else null;
+    }
 };
 
 /// True when a rendered generation prompt ends inside a think block the
@@ -524,9 +798,9 @@ pub const ThinkSplit = struct {
 /// Gemma 4's TWO tokens, the `<|channel>` marker (dropped from visible deltas) then the
 /// word `thought`. `channel_armed` = the previous delta was that marker and nothing visible
 /// has been emitted. Returns the opener to seed `think_buf` with.
-pub fn modelThinkOpener(channel_armed: bool, token_text: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, token_text, "\n"), "<think>")) return "<think>";
-    if (channel_armed and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
+pub fn modelThinkOpener(reading: Reading, channel_armed: bool, token_text: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, token_text, "\n"), reading.open())) return reading.open();
+    if (channel_armed and reading.readsChannel() and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
     return null;
 }
 
@@ -534,13 +808,43 @@ pub fn modelThinkOpener(channel_armed: bool, token_text: []const u8) ?[]const u8
 /// delta. Every entry is a single special token in its family's vocab, so
 /// exact-match filtering at the delta level is complete — a marker can't be
 /// split across deltas. Shared by every streaming surface's flush path.
-pub fn isChannelMarkerToken(tt: []const u8) bool {
-    return std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>") or
-        std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>");
+pub fn isChannelMarkerToken(reading: Reading, tt: []const u8) bool {
+    if (reading.readsChannel() and (std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>"))) return true;
+    return std.mem.eql(u8, tt, reading.open()) or std.mem.eql(u8, tt, reading.close());
 }
 
 pub const BARE_THINK_OPENER = "<think>";
 pub const BARE_THINK_CLOSER = "</think>";
+
+/// A token an encoder writes DIRECTLY after a turn's think opener, and whether the block is still open behind it.
+/// DeepSeek-V4.1's turn tail is `<｜Assistant｜><think>` plus one of these: its `latest_reminder` turn stands inside
+/// the thought, so every token after the reminder's text is the model's reasoning (`opens = true`), while its
+/// quick-instruction `action` turn is answered with no reasoning at all — the opener is written and the label follows
+/// (`opens = false`, the encoder's own `prev_has_task` rule drops the thought of such a turn).
+/// A tokenizer that has neither (every pack but that one) reads the opener's own trailing whitespace rule.
+pub const opener_followers = [_]struct { text: []const u8, opens: bool }{
+    .{ .text = "<｜latest_reminder｜>", .opens = true },
+    .{ .text = "<｜action｜>", .opens = false },
+};
+
+/// A token that ends the turn a think opener belongs to. The encoder writes one when the conversation moves on, so a
+/// prompt holding one AFTER its last opener holds no open block: the model writes a new turn's first token now, not
+/// the reasoning of the turn the opener belongs to. DeepSeek-V4.1's reminder turn carries a quick instruction as its
+/// own tail (`<｜latest_reminder｜>r<｜query｜>`: the answer is the instruction's output, written with no reasoning), so
+/// a task token cuts the block the reminder sits inside. The turn headers cut the same way: a trailer turn that a
+/// truncated block left open is still closed by the next `<｜User｜>`/`<｜Assistant｜>`/`<｜System｜>` the template writes.
+pub const turn_boundaries = [_][]const u8{
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜System｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜action｜>",
+    "<｜query｜>",
+    "<｜authority｜>",
+    "<｜domain｜>",
+    "<｜title｜>",
+    "<｜read_url｜>",
+};
 
 /// template opened (Qwen 3.5/3.6 style: `…assistant\n<think>\n`). Callers
 /// decode the last few prompt tokens and pass the tail here. A thinking-off
@@ -578,6 +882,13 @@ pub fn noThinkTailSuffix(rendered: []const u8, enable_thinking: bool) ?[]const u
     return if (tail.len > 0) tail else null;
 }
 
+/// Where the think opener a render ends with (trailing whitespace ignored) starts and ends, or null.
+pub fn tailThinkOpener(rendered: []const u8) ?struct { start: usize, end: usize } {
+    const trimmed = std.mem.trimEnd(u8, rendered, "\n\r\t ");
+    const l = endsWithThinkOpenTag(trimmed) orelse return null;
+    return .{ .start = trimmed.len - l, .end = trimmed.len };
+}
+
 /// What must be appended to a rendered prompt so generation resumes in the
 /// assistant's VISIBLE CONTENT channel rather than inside a reasoning block.
 ///
@@ -588,41 +899,9 @@ pub fn noThinkTailSuffix(rendered: []const u8, enable_thinking: bool) ?[]const u
 /// their answer as reasoning. Written twice, the thinking-off and continuation
 /// cases would drift apart.
 pub fn contentChannelTail(rendered: []const u8) []const u8 {
-    const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64 ..], "\n\r\t ");
+    const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64..], "\n\r\t ");
     if (promptTailOpensThink(tail)) return "</think>";
     return "";
-}
-
-/// Whether this conversation SHAPE is a continuation: it ends with an
-/// assistant message carrying prose. The one predicate every surface asks, so
-/// "what counts as continuable" cannot differ between the endpoint that
-/// implies it and the endpoint that takes a flag — and so the answer matches
-/// what `continuationPrefill` will actually do with it.
-pub fn continuationRequested(messages: []const Message) bool {
-    return continuationPrefill(messages, true) != null;
-}
-
-/// The partial assistant reply a continuation request is asking to extend, or
-/// null when this is an ordinary turn.
-///
-/// The flag describes the SHAPE of the request, so a client that sets it on a
-/// conversation not ending in an assistant message gets an ordinary turn —
-/// never the user's own words committed into the assistant's mouth.
-///
-/// The prefill is trimmed of trailing whitespace: a tokenizer merges a trailing
-/// space into the word that follows, so a prompt ending in one tokenizes
-/// differently than the same text does mid-reply. (Anthropic's API rejects such
-/// a prefill outright; trimming keeps the request serviceable, and only the
-/// PROMPT is trimmed — the stored reply keeps its whitespace.)
-pub fn continuationPrefill(messages: []const Message, continue_final: bool) ?[]const u8 {
-    if (!continue_final or messages.len == 0) return null;
-    const last = messages[messages.len - 1];
-    if (!std.mem.eql(u8, last.role, "assistant")) return null;
-    // A reply that ended in a tool call has no prose to resume — splicing a
-    // continuation onto it would re-run the parse chain over half a call.
-    if (last.tool_calls != null) return null;
-    const trimmed = std.mem.trimEnd(u8, last.content, " \t\r\n");
-    return if (trimmed.len > 0) trimmed else null;
 }
 
 /// Split model output into reasoning_content and content.
@@ -630,49 +909,107 @@ pub fn continuationPrefill(messages: []const Message, continue_final: bool) ?[]c
 /// `opened_by_template`: the generation prompt ended with a template-injected
 /// think opener (see `promptTailOpensThink`), so output with no literal opener
 /// and no close tag is still reasoning — generation started inside the block.
-pub fn splitThinkBlock(text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
-    const split = splitThinkBlockKeepingMarkup(text, thinking, opened_by_template);
-    const reasoning: ?[]const u8 = if (split.reasoning_content) |r| blk: {
-        const t = trimLeakedToolMarkup(r);
-        break :blk if (t.len > 0) t else null;
-    } else null;
-    return .{ .reasoning_content = reasoning, .content = trimLeakedToolMarkup(split.content) };
+pub fn splitThinkBlock(reading: Reading, text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
+    const split = splitThinkBlockKeepingMarkup(reading, text, thinking, opened_by_template);
+    return .{ .reasoning_content = split.reasoningWithoutMarkup(reading), .content = trimLeakedToolMarkup(reading, split.content), .closed = split.closed };
 }
 
 /// The split WITHOUT the leaked-markup cut — for the one caller that feeds the
 /// content back to `parseToolCalls` (the /v1/messages non-streaming path).
 /// Every arm below returns raw slices; the cut is applied ONCE in the wrapper
 /// above so a new arm cannot forget it.
-pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
-    // Gemma 4 style: <|channel>thought\n...<channel|>\n<|channel>\ncontent
-    if (std.mem.indexOf(u8, text, "<channel|>")) |end| {
-        const think_tag = "<|channel>thought\n";
-        const reasoning_start: usize = if (std.mem.startsWith(u8, text, think_tag)) think_tag.len else if (std.mem.startsWith(u8, text, "<|channel>thought")) "<|channel>thought".len else 0;
-        const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
-        var content = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-        // Strip the content channel tag: <|channel>\n or <|channel>. A
-        // re-opened THOUGHT channel (`<|channel>thought…`) is NOT a content
-        // opener — stripping its `<|channel>` prefix here left a bare "thought"
-        // in visible content (2026-06-19 live); leave it for stripTrailingThinkOpen.
-        if (std.mem.startsWith(u8, content, "<|channel>\n")) {
-            content = content[11..];
-        } else if (std.mem.startsWith(u8, content, "<|channel>") and !std.mem.startsWith(u8, content, "<|channel>thought")) {
-            content = content[10..];
+fn thinkCloseLenAt(reading: Reading, text: []const u8) ?usize {
+    const lead = reading.lead();
+    if (!std.mem.startsWith(u8, text, lead)) return null;
+    const l = thinkCloseTagLenAt(text[lead.len..]) orelse return null;
+    return lead.len + l;
+}
+
+fn trimLeadingOrphanCloserTags(reading: Reading, text: []const u8) []const u8 {
+    var s = std.mem.trimStart(u8, text, "\n ");
+    while (true) {
+        if (reading.readsChannel() and std.mem.startsWith(u8, s, "<channel|>")) {
+            s = std.mem.trimStart(u8, s["<channel|>".len..], "\n ");
+        } else if (thinkCloseLenAt(reading, s)) |l| {
+            s = std.mem.trimStart(u8, s[l..], "\n ");
+        } else {
+            return s;
         }
-        content = std.mem.trimStart(u8, content, "\n ");
-        return .{
-            .reasoning_content = if (reasoning.len > 0) reasoning else null,
-            .content = trimTrailingThinkClosers(stripTrailingThinkOpen(content)),
-        };
+    }
+}
+
+fn trimTrailingThinkClosersIfPresent(reading: Reading, content: []const u8) []const u8 {
+    const t = std.mem.trimEnd(u8, content, "\n \t\r");
+    if ((reading.readsChannel() and std.mem.endsWith(u8, t, "<channel|>")) or endsWithThinkCloseTag(reading, t) != null) {
+        return trimTrailingThinkClosers(reading, content);
+    }
+    return content;
+}
+
+pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking: bool, opened_by_template: bool) ThinkSplit {
+    var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    const open_len = thinkOpenLenAt(reading, text);
+    const has_chan_open = reading.readsChannel() and std.mem.startsWith(u8, text, "<|channel>thought");
+    const chan_close = if (has_chan_open or (opened_by_template and open_len == null))
+        tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)
+    else
+        null;
+    const think_close = if (!has_chan_open and (open_len != null or opened_by_template))
+        indexOfThinkCloseTagIn(&tags, text, 0)
+    else
+        null;
+
+    // Gemma 4 style: <|channel>thought\n...<channel|>\n<|channel>\ncontent.
+    // Only enter when explicitly opened by `<|channel>thought`, or when template-opened without a literal
+    // `<think>` opener AND no earlier `</think>` closer precedes `<channel|>`.
+    if (chan_close) |close| {
+        const earlier_think = if (think_close) |tc| tc.pos < close.pos else false;
+        if (!earlier_think) {
+            const end = close.pos;
+            const think_tag = "<|channel>thought\n";
+            var reasoning_start: usize = if (std.mem.startsWith(u8, text, think_tag)) think_tag.len else if (has_chan_open) "<|channel>thought".len else 0;
+            var trimmed = false;
+            const chan_lead = leadLenAt(text, reasoning_start);
+            if (has_chan_open and chan_lead > 0 and std.mem.startsWith(u8, text[reasoning_start + chan_lead ..], "\n")) {
+                reasoning_start += chan_lead;
+                trimmed = true;
+            }
+            const reasoning = std.mem.trim(u8, text[reasoning_start..end], "\n ");
+            var content = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+            // Strip the content channel tag: <|channel>\n or <|channel>. A
+            // re-opened THOUGHT channel (`<|channel>thought…`) is NOT a content
+            // opener — stripping its `<|channel>` prefix here left a bare "thought"
+            // in visible content (2026-06-19 live); leave it for stripTrailingThinkOpen.
+            if (std.mem.startsWith(u8, content, "<|channel>\n")) {
+                content = content[11..];
+            } else if (std.mem.startsWith(u8, content, "<|channel>") and !std.mem.startsWith(u8, content, "<|channel>thought")) {
+                content = content[10..];
+            }
+            content = std.mem.trimStart(u8, content, "\n ");
+            return .{
+                .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                .content = trimTrailingThinkClosers(reading, stripTrailingThinkOpen(reading, content)),
+                .closed = true,
+                .reasoning_trimmed = trimmed,
+            };
+        }
     }
     // Standard style: <think>...</think>
-    if (indexOfThinkCloseTag(text, 0)) |close| {
-        const reasoning_start: usize = thinkOpenTagLenAt(text) orelse 0;
+    if (think_close) |close| {
+        var reasoning_start: usize = open_len orelse 0;
+        var trimmed = false;
+        const open_lead = leadLenAt(text, reasoning_start);
+        if (open_len != null and open_lead > 0 and std.mem.startsWith(u8, text[reasoning_start + open_lead ..], "\n")) {
+            reasoning_start += open_lead;
+            trimmed = true;
+        }
         const reasoning = std.mem.trim(u8, text[reasoning_start..close.pos], "\n ");
         const content = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
         return .{
             .reasoning_content = if (reasoning.len > 0) reasoning else null,
-            .content = trimTrailingThinkClosers(stripTrailingThinkOpen(content)),
+            .content = trimTrailingThinkClosers(reading, stripTrailingThinkOpen(reading, content)),
+            .closed = true,
+            .reasoning_trimmed = trimmed,
         };
     }
     if (thinking) {
@@ -685,16 +1022,17 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         //     an unclosed tail is truncated reasoning, never content.
         //   • No literal opener + no template opener → the model answered
         //     directly (Gemma style); keep the answer visible as content.
-        if (openThoughtBody(text, opened_by_template)) |reasoning| {
+        if (openThoughtBody(reading, text, opened_by_template)) |reasoning| {
             return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
         }
         // Prose answer that ENDS by opening a new, unclosed thought block
         // (Gemma 12B tail behavior): the text before the opener is the
         // answer; the dangling thought is reasoning. The raw opener tag must
         // never leak into visible content.
-        if (lastUnclosedThinkOpen(text)) |o| {
-            const content = std.mem.trimEnd(u8, std.mem.trimStart(u8, text[0..o.pos], "\n "), "\n ");
-            const reasoning = std.mem.trim(u8, text[o.after..], "\n ");
+        if (lastUnclosedThinkOpenIn(&tags, text)) |o| {
+            const pre = trimLeadingOrphanCloserTags(reading, text[0..o.pos]);
+            const content = trimTrailingThinkClosersIfPresent(reading, std.mem.trimEnd(u8, pre, "\n "));
+            const reasoning = std.mem.trimStart(u8, text[o.after..], "\n ");
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
                 .content = content,
@@ -702,46 +1040,46 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         }
         // No thought block, but the model may have emitted (or been truncated
         // right after) a dangling Gemma 4 *content* channel opener `<|channel>`
-        // / `<|channel>\n`. Strip it so a cut-off reply never leaks the raw
-        // control tag into visible content; whatever follows is the answer.
-        var content = std.mem.trimStart(u8, text, "\n ");
-        if (std.mem.startsWith(u8, content, "<|channel>\n")) {
-            content = content[11..];
-        } else if (std.mem.startsWith(u8, content, "<|channel>")) {
-            content = content[10..];
+        // / `<|channel>\n` or orphan close tags. Strip them so a cut-off reply
+        // never leaks raw control tags into visible content; whatever follows
+        // is the answer.
+        var content = trimLeadingOrphanCloserTags(reading, text);
+        if (reading.readsChannel()) {
+            if (std.mem.startsWith(u8, content, "<|channel>\n")) {
+                content = content[11..];
+            } else if (std.mem.startsWith(u8, content, "<|channel>")) {
+                content = content[10..];
+            }
+            content = trimLeadingOrphanCloserTags(reading, content);
         }
-        return .{ .reasoning_content = null, .content = std.mem.trimStart(u8, content, "\n ") };
+        return .{ .reasoning_content = null, .content = trimTrailingThinkClosersIfPresent(reading, content) };
     }
-    return .{ .reasoning_content = null, .content = text };
+    const trimmed_lead = std.mem.trimStart(u8, text, "\n ");
+    const has_lead_closer = (reading.readsChannel() and std.mem.startsWith(u8, trimmed_lead, "<channel|>")) or
+        thinkCloseLenAt(reading, trimmed_lead) != null;
+    const content = if (has_lead_closer) trimLeadingOrphanCloserTags(reading, trimmed_lead) else text;
+    return .{ .reasoning_content = null, .content = trimTrailingThinkClosersIfPresent(reading, content) };
+}
+
+fn startsWithThinkOpen(reading: Reading, text: []const u8) bool {
+    return thinkOpenLenAt(reading, text) != null or
+        (reading.readsChannel() and std.mem.startsWith(u8, text, "<|channel>thought"));
 }
 
 /// The reasoning of a thought that has no close yet and starts `text` (its literal opener, or the
 /// template's), or null when `text` does not start one.
-fn openThoughtBody(text: []const u8, opened_by_template: bool) ?[]const u8 {
-    if (thinkOpenTagLenAt(text) != null or std.mem.startsWith(u8, text, "<|channel>thought")) {
-        const start: usize = if (thinkOpenTagLenAt(text)) |l| l else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
+fn openThoughtBody(reading: Reading, text: []const u8, opened_by_template: bool) ?[]const u8 {
+    if (startsWithThinkOpen(reading, text)) {
+        const start: usize = if (thinkOpenLenAt(reading, text)) |l| l else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
         return std.mem.trimStart(u8, text[start..], "\n ");
     }
     return if (opened_by_template) std.mem.trimStart(u8, text, "\n ") else null;
 }
 
-const ThinkOpen = struct { pos: usize, after: usize, is_think_style: bool };
-
-/// Earliest think/thought opener at or after `from` (either tag family).
-fn nextThinkOpen(text: []const u8, from: usize) ?ThinkOpen {
-    const chan = std.mem.indexOfPos(u8, text, from, "<|channel>thought");
-    const think = indexOfThinkOpenTag(text, from);
-    if (chan == null and think == null) return null;
-    if (think == null or (chan != null and chan.? < think.?.pos)) {
-        return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .is_think_style = false };
-    }
-    return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .is_think_style = true };
-}
-
-/// Earliest close tag at or after `from` (either tag family).
-fn nextThinkClose(text: []const u8, from: usize) ?ThinkOpen {
-    const chan = std.mem.indexOfPos(u8, text, from, "<channel|>");
-    const think = indexOfThinkCloseTag(text, from);
+/// Earliest close tag at or after `from` (either tag family), over the searches `tags` keeps for this text.
+fn nextThinkCloseIn(tags: *Tags, text: []const u8, from: usize) ?ThinkOpen {
+    const chan = if (tool_reading.firstOutsideCalls(text, from, true, tags, .channel_close)) |c| c.pos else null;
+    const think = indexOfThinkCloseTagIn(tags, text, from);
     if (chan == null and think == null) return null;
     if (think == null or (chan != null and chan.? < think.?.pos)) {
         return .{ .pos = chan.?, .after = chan.? + "<channel|>".len, .is_think_style = false };
@@ -751,9 +1089,10 @@ fn nextThinkClose(text: []const u8, from: usize) ?ThinkOpen {
 
 /// Skip an optional Gemma 4 CONTENT channel opener (`<|channel>` not followed
 /// by `thought`) plus surrounding newlines, right after a thought close.
-fn skipContentChannelTag(text: []const u8, start: usize) usize {
+fn skipContentChannelTag(reading: Reading, text: []const u8, start: usize) usize {
     var pos = start;
     while (pos < text.len and (text[pos] == '\n' or text[pos] == ' ')) pos += 1;
+    if (!reading.readsChannel()) return pos;
     const tag = "<|channel>";
     if (pos + tag.len <= text.len and std.mem.eql(u8, text[pos .. pos + tag.len], tag)) {
         const rest = text[pos + tag.len ..];
@@ -765,24 +1104,422 @@ fn skipContentChannelTag(text: []const u8, start: usize) usize {
     return pos;
 }
 
-/// `part` with every think/thought closer cut out, as a stream drops its marker token (`ContentStream.deliver`);
-/// a think closer inside a code span is text on both. A part that held one is copied into `owned`, which the
-/// caller frees.
-fn contentWithoutClosers(allocator: std.mem.Allocator, owned: *std.ArrayList([]u8), part: []const u8) ![]const u8 {
-    if (nextThinkClose(part, 0) == null) return part;
+/// Whether the last think/channel close tag outside calls in `text` ends the text
+/// (only `"\n "` or an optional content channel opener follows it).
+/// Byte length of the visible prose prefix in `text` BEFORE the first think/channel
+/// block starts. Returns `0` when `opened_by_template` is true or when `text` begins
+/// with a think/channel opener.
+pub fn firstThoughtPrefixLen(reading: Reading, text: []const u8, opened_by_template: bool) usize {
+    if (opened_by_template) return 0;
+    var tags: Tags = .{ .reading = reading };
+    return if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
+}
+
+/// Byte index immediately after the last closed think/channel thought (and any
+/// following `skipContentChannelTag` whitespace/content-channel tag) in `text`,
+/// or `null` when `text` contains no closed thought.
+pub fn lastClosedThoughtEnd(reading: Reading, text: []const u8, opened_by_template: bool) ?usize {
+    var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    var pos: usize = 0;
+    var last_end: ?usize = null;
+    const starts_with_open = startsWithThinkOpen(reading, text);
+
+    if (opened_by_template and !starts_with_open) {
+        if (nextThinkCloseIn(&tags, text, 0)) |lc| {
+            pos = skipContentChannelTag(reading, text, lc.after);
+            last_end = pos;
+        }
+    }
+
+    while (nextThinkOpenIn(&tags, text, pos)) |o| {
+        const close = tool_reading.firstOutsideCalls(text, o.after, true, &tags, if (o.is_think_style) .think_close else .channel_close) orelse break;
+        pos = skipContentChannelTag(reading, text, close.pos + close.len);
+        last_end = pos;
+    }
+
+    return last_end;
+}
+
+/// Strip any orphan think/channel close tags in `text[0..open_pos]` before the first
+/// think/channel opener (or `text.len` if none). Returns `null` when no close tag precedes
+/// the first opener.
+pub fn stripLeadingOrphanClosers(reading: Reading, allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+    var tags: Tags = .{ .reading = reading };
+    const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
+    const first_close = nextThinkCloseIn(&tags, text, 0) orelse return null;
+    if (first_close.pos >= open_pos) return null;
+
+    var spans = std.ArrayList(Span).empty;
+    defer spans.deinit(allocator);
+    _ = try spansWithoutClosers(reading, allocator, &spans, text, 0, open_pos);
+
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    var pos: usize = 0;
-    while (nextThinkClose(part, pos)) |c| {
-        try out.appendSlice(allocator, part[pos..c.pos]);
-        pos = c.after;
+    for (spans.items) |s| {
+        if (s.from < s.to) try out.appendSlice(allocator, text[s.from..s.to]);
     }
-    try out.appendSlice(allocator, part[pos..]);
-    const kept = try out.toOwnedSlice(allocator);
-    errdefer allocator.free(kept);
-    try owned.append(allocator, kept);
-    return kept;
+    try out.appendSlice(allocator, text[open_pos..]);
+    return try out.toOwnedSlice(allocator);
 }
+
+pub const SpanContext = struct {
+    owned: ?[]u8 = null,
+    text: []const u8,
+    pad_len: usize = 0,
+
+    pub fn deinit(self: *const SpanContext, allocator: std.mem.Allocator) void {
+        if (self.owned) |o| allocator.free(o);
+    }
+};
+
+fn openCodeSpanPad(reading: Reading, full_buf: []const u8, delivered: usize, out_pad: *[6]u8) []const u8 {
+    _ = reading;
+    if (delivered == 0) return "";
+    const line_start = if (std.mem.lastIndexOfScalar(u8, full_buf[0..delivered], '\n')) |nl| nl + 1 else 0;
+    const prefix = full_buf[line_start..delivered];
+    if (prefix.len == 0) return "";
+    var span = CodeSpan{};
+    span.feed(prefix);
+    const fence_cont = span.run >= 3 and delivered < full_buf.len and full_buf[delivered] == '`';
+    if (span.open == null and !fence_cont and (span.run == 0 or span.run >= 3)) return "";
+    var n: usize = 0;
+    if (span.open != null) {
+        out_pad[n] = '`';
+        n += 1;
+        out_pad[n] = 'x';
+        n += 1;
+    }
+    if (span.run > 0 and span.run < 3) {
+        for (0..span.run) |_| {
+            out_pad[n] = '`';
+            n += 1;
+        }
+    } else if (fence_cont) {
+        for (0..3) |_| {
+            out_pad[n] = '`';
+            n += 1;
+        }
+    }
+    return out_pad[0..n];
+}
+
+/// Synthetic non-fence prefix preserving the active inline code-span / trailing-backtick-run state
+/// at the end of a delivered `tail` when `.split_think` clears `text_buf` and resets `think_scan`.
+/// Prefixed with `'x'` so a trailing backtick run never looks like a start-of-line markdown fence.
+pub fn openCodeSpanSeed(reading: Reading, tail: []const u8, out_pad: *[8]u8) []const u8 {
+    if (reading != .text or tail.len == 0) return "";
+    const line_start = if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |nl| nl + 1 else 0;
+    const prefix = tail[line_start..];
+    if (prefix.len == 0) return "";
+    var span = CodeSpan{};
+    span.feed(prefix);
+    if (span.open == null and span.run == 0) return "";
+    var n: usize = 0;
+    out_pad[n] = 'x';
+    n += 1;
+    if (span.open != null) {
+        out_pad[n] = '`';
+        n += 1;
+        out_pad[n] = 'x';
+        n += 1;
+    }
+    if (span.run > 0 and span.run < 3) {
+        for (0..span.run) |_| {
+            out_pad[n] = '`';
+            n += 1;
+        }
+    } else if (span.run >= 3) {
+        for (0..3) |_| {
+            out_pad[n] = '`';
+            n += 1;
+        }
+    }
+    return out_pad[0..n];
+}
+
+/// Return `full_buf[delivered..]`, prepending the active inline code-span state from the
+/// current line of `full_buf[0..delivered]` when a backtick span is still open or ends mid-run.
+pub fn spanContextSlice(reading: Reading, allocator: std.mem.Allocator, full_buf: []const u8, delivered: usize) !SpanContext {
+    var pad_buf: [6]u8 = undefined;
+    const pad = openCodeSpanPad(reading, full_buf, delivered, &pad_buf);
+    const tail = full_buf[delivered..];
+    if (pad.len == 0) return .{ .text = tail };
+    const joined = try std.mem.concat(allocator, u8, &.{ pad, tail });
+    return .{ .owned = joined, .text = joined, .pad_len = pad.len };
+}
+
+/// Segments parsed from the tail of `think_buf` after a closing tag when the plain stream
+/// held multiple tokens behind an unresolved code span until `\n` or EOS.
+pub const CloseTail = struct {
+    pre_content: []const u8 = "",
+    closed_reasoning: []const u8 = "",
+    had_closed_thought: bool = false,
+    post_content: []const u8 = "",
+    content: []const u8 = "",
+    open_thought: []const u8 = "",
+    bufs: [3]?[]u8 = .{ null, null, null },
+
+    pub fn deinit(self: *CloseTail, allocator: std.mem.Allocator) void {
+        for (self.bufs) |b| if (b) |slice| allocator.free(slice);
+    }
+};
+
+fn splitTrailingOpenThought(clean: []const u8, open: ?ThinkOpen) struct { vis: []const u8, open: []const u8 } {
+    if (open) |o| {
+        return .{
+            .vis = std.mem.trimEnd(u8, std.mem.trimStart(u8, clean[0..o.pos], "\n "), "\n "),
+            .open = clean[o.pos..],
+        };
+    }
+    return .{ .vis = std.mem.trimStart(u8, clean, "\n "), .open = "" };
+}
+
+/// Decompose the slice immediately after a closing think/channel tag in the plain stream's `think_buf`.
+pub fn parseCloseTail(reading: Reading, allocator: std.mem.Allocator, after: []const u8) !CloseTail {
+    const start = skipContentChannelTag(reading, after, 0);
+    const s = after[start..];
+    if (s.len == 0) return .{};
+
+    // Strip any orphan close tags preceding the first opener before looking for closed thoughts,
+    // since `lastClosedThoughtEnd` treats a leading close as an unprompted block boundary.
+    const s_stripped = try stripLeadingOrphanClosers(reading, allocator, s);
+    errdefer if (s_stripped) |b| allocator.free(b);
+    const clean_s = s_stripped orelse s;
+
+    const cut = lastClosedThoughtEnd(reading, clean_s, false) orelse {
+        const tail = splitTrailingOpenThought(clean_s, nextThinkOpen(reading, clean_s, 0));
+        return .{
+            .content = tail.vis,
+            .open_thought = tail.open,
+            .bufs = .{ s_stripped, null, null },
+        };
+    };
+
+    const head = clean_s[0..cut];
+    const rest = clean_s[cut..];
+    const prefix_len = firstThoughtPrefixLen(reading, head, false);
+    const pre_content = std.mem.trimEnd(u8, std.mem.trimStart(u8, head[0..prefix_len], "\n "), "\n ");
+    const post_head = head[prefix_len..];
+    const post_norm = try normalizeEmbeddedThinkBlocks(reading, allocator, post_head, false);
+    errdefer if (post_norm) |b| allocator.free(b);
+    const post_split = splitThinkBlock(reading, post_norm orelse post_head, true, false);
+
+    const rest_stripped = try stripLeadingOrphanClosers(reading, allocator, rest);
+    errdefer if (rest_stripped) |b| allocator.free(b);
+    const clean_rest = rest_stripped orelse rest;
+    const tail = splitTrailingOpenThought(clean_rest, nextThinkOpen(reading, clean_rest, 0));
+    return .{
+        .pre_content = pre_content,
+        .closed_reasoning = post_split.reasoning_content orelse "",
+        .had_closed_thought = true,
+        .post_content = post_split.content,
+        .content = tail.vis,
+        .open_thought = tail.open,
+        .bufs = .{ s_stripped, post_norm, rest_stripped },
+    };
+}
+
+/// A byte range of the text a reply was generated as.
+pub const Span = struct { from: usize, to: usize };
+
+/// Byte spans `[from, to)` of every thought body inside `text` (decoded under `reading` via `ReplyDecoder`), in order,
+/// excluding opener/closer tags, visible content, and trimmed leaked call markup. Matches the exact block grammar of
+/// `normalizeEmbeddedThinkBlocks` + `splitThinkBlock`. Caller owns the returned slice.
+pub fn thoughtBodySpans(reading: Reading, allocator: std.mem.Allocator, text: []const u8, opened_by_template: bool) ![]Span {
+    var spans = std.ArrayList(Span).empty;
+    errdefer spans.deinit(allocator);
+    const appendSlice = struct {
+        fn run(al: std.mem.Allocator, list: *std.ArrayList(Span), base: []const u8, sub: []const u8) !void {
+            if (sub.len == 0) return;
+            const from = @intFromPtr(sub.ptr) - @intFromPtr(base.ptr);
+            try list.append(al, .{ .from = from, .to = from + sub.len });
+        }
+    }.run;
+
+    var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    var pos: usize = 0;
+    var closed_blocks: usize = 0;
+
+    const starts_with_open = startsWithThinkOpen(reading, text);
+
+    // Template-opened leading block: when the prompt opened the thought and the
+    // reply did not start with its own opener, everything up to the first close
+    // tag (or end of reply if unclosed) is reasoning.
+    if (opened_by_template and !starts_with_open) {
+        if (nextThinkCloseIn(&tags, text, 0)) |lc| {
+            const body = trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n "));
+            try appendSlice(allocator, &spans, text, body);
+            closed_blocks += 1;
+            pos = skipContentChannelTag(reading, text, lc.after);
+        } else {
+            const body = trimLeakedToolMarkup(reading, std.mem.trimStart(u8, text, "\n "));
+            try appendSlice(allocator, &spans, text, body);
+            return spans.toOwnedSlice(allocator);
+        }
+    }
+
+    while (nextThinkOpenIn(&tags, text, pos)) |o| {
+        const found: ?TagAt = tool_reading.firstOutsideCalls(text, o.after, true, &tags, if (o.is_think_style) .think_close else .channel_close);
+        if (found) |close| {
+            const body = trimThoughtMarkup(reading, std.mem.trim(u8, text[o.after..close.pos], "\n "));
+            try appendSlice(allocator, &spans, text, body);
+            closed_blocks += 1;
+            pos = skipContentChannelTag(reading, text, close.pos + close.len);
+        } else {
+            const raw_body = if (closed_blocks > 0)
+                std.mem.trim(u8, text[o.after..], "\n ")
+            else
+                std.mem.trimStart(u8, text[o.after..], "\n ");
+            const body = trimLeakedToolMarkup(reading, raw_body);
+            try appendSlice(allocator, &spans, text, body);
+            return spans.toOwnedSlice(allocator);
+        }
+    }
+
+    if (closed_blocks == 0 and opened_by_template) {
+        const body = trimLeakedToolMarkup(reading, std.mem.trimStart(u8, text, "\n "));
+        try appendSlice(allocator, &spans, text, body);
+    }
+    return spans.toOwnedSlice(allocator);
+}
+
+/// The generated tokens the delivered reasoning `delivered_text` is made of: single-pass decode through
+/// `ReplyDecoder`, thought-body span extraction (never matching `<think>`/`</think>` tags, visible prose, or
+/// synthetic `"\n\n"` multi-thought joins), capped to the delivered bytes, with zero `tok.encode` re-encoding.
+pub fn reasoningTokenCount(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    reading: Reading,
+    opens_think: bool,
+    generated: []const u32,
+    delivered_text: []const u8,
+) !usize {
+    if (delivered_text.len == 0 or generated.len == 0) return 0;
+    const bare_owned = try withoutLead(allocator, delivered_text);
+    defer if (bare_owned) |b| allocator.free(b);
+    const bare = bare_owned orelse delivered_text;
+    if (bare.len == 0) return 0;
+
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(allocator);
+    const tok_spans = try allocator.alloc(Span, generated.len);
+    defer allocator.free(tok_spans);
+
+    var dec: ReplyDecoder = .{ .reading = reading };
+    var carry_start: ?usize = null;
+    for (generated, 0..) |id, i| {
+        const prev_carry = dec.carry_len;
+        const step = try dec.decodeAppend(allocator, tok, id, &raw, &scratch);
+        if (prev_carry > 0 and step.flush_end > tok_spans[carry_start.?].from) {
+            for (carry_start.?..i) |ci| tok_spans[ci].to = step.flush_end;
+        }
+        tok_spans[i] = .{ .from = step.token_from, .to = step.token_to };
+        if (dec.carry_len == 0) {
+            carry_start = null;
+        } else if (carry_start == null) {
+            carry_start = i;
+        }
+    }
+    const tail = dec.flush();
+    if (tail.len > 0) {
+        try raw.appendSlice(allocator, tail);
+        if (carry_start) |cs| {
+            for (cs..generated.len) |ci| tok_spans[ci].to = raw.items.len;
+        }
+    }
+
+    const body_spans = try thoughtBodySpans(reading, allocator, raw.items, opens_think);
+    defer allocator.free(body_spans);
+
+    var single_fallback: [1]Span = undefined;
+    var active: []Span = body_spans;
+    if (body_spans.len > 0) {
+        var bi: usize = 0;
+        var matched_any = false;
+        for (body_spans) |*s| {
+            if (bi >= bare.len) {
+                s.to = s.from;
+                continue;
+            }
+            // Multi-thought delivery joins consecutive non-empty thought bodies with synthetic "\n\n".
+            if (matched_any and std.mem.startsWith(u8, bare[bi..], "\n\n")) {
+                bi += 2;
+            }
+            var p = s.from;
+            var matched_end = s.from;
+            while (p < s.to and bi < bare.len) {
+                if (reading != .text) {
+                    const lead = leadLenAt(raw.items[0..s.to], p);
+                    if (lead > 0) {
+                        p += lead;
+                        continue;
+                    }
+                }
+                if (raw.items[p] != bare[bi]) break;
+                p += 1;
+                bi += 1;
+                matched_end = p;
+            }
+            if (matched_end > s.from) matched_any = true;
+            s.to = matched_end;
+        }
+    } else if (std.mem.indexOf(u8, raw.items, bare)) |from| {
+        // Constrained protocols that route a tag-less reasoning prefix before the payload byte.
+        single_fallback[0] = .{ .from = from, .to = from + bare.len };
+        active = single_fallback[0..1];
+    } else {
+        return 0;
+    }
+
+    var count: usize = 0;
+    var si: usize = 0;
+    for (tok_spans) |ts| {
+        if (ts.from == ts.to) continue;
+        while (si < active.len and (active[si].to <= ts.from or active[si].from == active[si].to)) si += 1;
+        if (si >= active.len) break;
+        if (ts.to > active[si].from) count += 1;
+    }
+    return count;
+}
+
+/// The pieces of `text[from..to]` between its think/thought closers, appended to `spans`: a stream drops a closer's marker
+/// token (`ContentStream.deliver`), and a closer inside a code span is text on both. Whether any closer was cut.
+fn spansWithoutClosers(reading: Reading, allocator: std.mem.Allocator, spans: *std.ArrayList(Span), text: []const u8, from: usize, to: usize) !bool {
+    const part = text[from..to];
+    var tags: Tags = .{ .reading = reading };
+    var pos: usize = 0;
+    var cut = false;
+    while (nextThinkCloseIn(&tags, part, pos)) |c| {
+        try spans.append(allocator, .{ .from = from + pos, .to = from + c.pos });
+        pos = c.after;
+        cut = true;
+    }
+    try spans.append(allocator, .{ .from = from + pos, .to = to });
+    return cut;
+}
+
+/// `spans` with "\n " trimmed from the start of the first and the end of the last byte they cover, as `std.mem.trim` reads
+/// their concatenation; spans that trim to nothing go.
+fn trimSpans(text: []const u8, spans: []Span) []Span {
+    var a: usize = 0;
+    var b = spans.len;
+    while (a < b) : (a += 1) {
+        const s = &spans[a];
+        while (s.from < s.to and (text[s.from] == '\n' or text[s.from] == ' ')) s.from += 1;
+        if (s.from < s.to) break;
+    }
+    while (b > a) : (b -= 1) {
+        const s = &spans[b - 1];
+        while (s.to > s.from and (text[s.to - 1] == '\n' or text[s.to - 1] == ' ')) s.to -= 1;
+        if (s.from < s.to) break;
+    }
+    return spans[a..b];
+}
+
+/// The bytes that join two content parts of a reply around a thought (`normalizeEmbeddedThinkBlocks`, `ContentStream`).
+pub const content_join = "\n";
 
 /// Merge ALL closed think/thought blocks in `text` into one leading block.
 ///
@@ -798,16 +1535,15 @@ fn contentWithoutClosers(allocator: std.mem.Allocator, owned: *std.ArrayList([]u
 /// Returns null when no rewrite is needed (zero or one LEADING closed block —
 /// the overwhelmingly common case, zero-cost). An unclosed trailing opener is
 /// left in place for the existing trailing-strip logic.
-pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocator, text: []const u8, opened_by_template: bool) !?[]u8 {
     var reasoning_parts = std.ArrayList([]const u8).empty;
     defer reasoning_parts.deinit(allocator);
-    var content_parts = std.ArrayList([]const u8).empty;
-    defer content_parts.deinit(allocator);
-    var stripped = std.ArrayList([]u8).empty;
-    defer {
-        for (stripped.items) |part| allocator.free(part);
-        stripped.deinit(allocator);
-    }
+    // The pieces of every content part in order, and where each part's pieces end.
+    var spans = std.ArrayList(Span).empty;
+    defer spans.deinit(allocator);
+    var part_ends = std.ArrayList(usize).empty;
+    defer part_ends.deinit(allocator);
+    var stripped_closer = false;
 
     var style_think = false;
     var style_set = false;
@@ -815,76 +1551,134 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
     var first_block_leading = false;
     var pos: usize = 0;
 
-    // Template-opened leading block: a close tag BEFORE any opener (Qwen
-    // renders `…assistant\n<think>\n` into the prompt, so output starts
-    // mid-thought and contains only the close).
-    if (nextThinkClose(text, 0)) |lc| {
-        const open_pos = if (nextThinkOpen(text, 0)) |o| o.pos else text.len;
-        if (lc.pos < open_pos) {
-            try reasoning_parts.append(allocator, std.mem.trim(u8, text[0..lc.pos], "\n "));
+    const starts_with_open = startsWithThinkOpen(reading, text);
+
+    // Template-opened leading block: when the prompt opened the thought and the
+    // reply did not start with its own opener, everything up to the first close
+    // tag is reasoning.
+    var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    if (opened_by_template and !starts_with_open) {
+        if (nextThinkCloseIn(&tags, text, 0)) |lc| {
+            try reasoning_parts.append(allocator, trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n ")));
             style_think = lc.is_think_style;
             style_set = true;
             closed_blocks += 1;
             first_block_leading = true;
-            pos = skipContentChannelTag(text, lc.after);
+            pos = skipContentChannelTag(reading, text, lc.after);
         }
     }
 
     while (true) {
-        const o = nextThinkOpen(text, pos) orelse {
-            try content_parts.append(allocator, try contentWithoutClosers(allocator, &stripped, text[pos..]));
+        const o = nextThinkOpenIn(&tags, text, pos) orelse {
+            stripped_closer = try spansWithoutClosers(reading, allocator, &spans, text, pos, text.len) or stripped_closer;
+            try part_ends.append(allocator, spans.items.len);
             break;
         };
-        const found: ?TagAt = if (o.is_think_style)
-            indexOfThinkCloseTag(text, o.after)
-        else if (std.mem.indexOfPos(u8, text, o.after, "<channel|>")) |cp|
-            TagAt{ .pos = cp, .len = "<channel|>".len }
-        else
-            null;
+        const found: ?TagAt = tool_reading.firstOutsideCalls(text, o.after, true, &tags, if (o.is_think_style) .think_close else .channel_close);
         const close = found orelse {
-            // With no closed block the split's own unclosed arm reads the opener.
+            // With no closed block the split's own unclosed arm reads the opener;
+            // still strip any orphan close tags preceding the opener so prose stays clean.
             if (closed_blocks == 0) {
-                try content_parts.append(allocator, text[pos..]);
+                stripped_closer = try spansWithoutClosers(reading, allocator, &spans, text, pos, o.pos) or stripped_closer;
+                if (stripped_closer) try spans.append(allocator, .{ .from = o.pos, .to = text.len });
                 break;
             }
-            // A thought re-opened and cut by the end of the reply is reasoning, as a stream delivers it.
-            try content_parts.append(allocator, try contentWithoutClosers(allocator, &stripped, text[pos..o.pos]));
-            try reasoning_parts.append(allocator, std.mem.trim(u8, text[o.after..], "\n "));
+            // A thought re-opened and cut by the end of the reply is reasoning, cut as an unclosed thought just as a stream cuts it.
+            stripped_closer = try spansWithoutClosers(reading, allocator, &spans, text, pos, o.pos) or stripped_closer;
+            try part_ends.append(allocator, spans.items.len);
+            try reasoning_parts.append(allocator, trimLeakedToolMarkup(reading, std.mem.trim(u8, text[o.after..], "\n ")));
             closed_blocks += 1;
             break;
         };
-        try content_parts.append(allocator, try contentWithoutClosers(allocator, &stripped, text[pos..o.pos]));
-        try reasoning_parts.append(allocator, std.mem.trim(u8, text[o.after..close.pos], "\n "));
+        stripped_closer = try spansWithoutClosers(reading, allocator, &spans, text, pos, o.pos) or stripped_closer;
+        try part_ends.append(allocator, spans.items.len);
+        try reasoning_parts.append(allocator, trimThoughtMarkup(reading, std.mem.trim(u8, text[o.after..close.pos], "\n ")));
         if (!style_set) {
             style_think = o.is_think_style;
             style_set = true;
         }
         closed_blocks += 1;
         if (o.pos == 0) first_block_leading = true;
-        pos = skipContentChannelTag(text, close.pos + close.len);
+        pos = skipContentChannelTag(reading, text, close.pos + close.len);
     }
 
-    // Rewrite only when a closed block exists beyond the single leading one.
-    if (closed_blocks == 0) return null;
-    if (closed_blocks == 1 and first_block_leading and stripped.items.len == 0) return null;
+    // Rewrite when any orphan closer was stripped (even with zero closed blocks) or
+    // when a closed block exists beyond a single leading one.
+    if (closed_blocks == 0) {
+        if (!stripped_closer) return null;
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        for (spans.items) |k| {
+            if (k.from < k.to) try out.appendSlice(allocator, text[k.from..k.to]);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+    if (closed_blocks == 1 and first_block_leading and !stripped_closer) return null;
+
+    var joined = std.ArrayList(u8).empty;
+    defer joined.deinit(allocator);
+    var non_empty_parts: usize = 0;
+    for (reasoning_parts.items) |r| {
+        if (r.len == 0) continue;
+        if (non_empty_parts > 0) try joined.appendSlice(allocator, "\n\n");
+        try joined.appendSlice(allocator, r);
+        non_empty_parts += 1;
+    }
+    // Each thought was cut individually above; if joining two thoughts pairs an earlier unfinished opener with a later
+    // stray closer, mark the synthetic opener so `splitThinkBlock` does not re-cut across the thought boundary.
+    const cross_boundary = non_empty_parts > 1 and tool_reading.closedThoughtMarkupStart(reading, joined.items) != null;
+
+    // Never wrap `joined` with a style whose closer appears unescaped inside `joined`:
+    // downstream `splitThinkBlock` would split early and dump the tail + synthetic closer into content.
+    const has_think_closer = blk: {
+        var ct: Tags = .{ .reading = reading, .opened = true };
+        break :blk indexOfThinkCloseTagIn(&ct, joined.items, 0) != null;
+    };
+    const has_chan_closer = if (reading.readsChannel()) blk: {
+        var ct: Tags = .{ .reading = reading, .opened = true };
+        break :blk tool_reading.firstOutsideCalls(joined.items, 0, true, &ct, .channel_close) != null;
+    } else false;
+    if (style_think and has_think_closer and reading.readsChannel() and !has_chan_closer) {
+        style_think = false;
+    } else if (!style_think and has_chan_closer and !has_think_closer) {
+        style_think = true;
+    }
+    const need_escape_closer = (style_think and has_think_closer) or (!style_think and has_chan_closer);
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, if (style_think) "<think>\n" else "<|channel>thought\n");
-    var first = true;
-    for (reasoning_parts.items) |r| {
-        if (r.len == 0) continue;
-        if (!first) try out.appendSlice(allocator, "\n\n");
-        try out.appendSlice(allocator, r);
-        first = false;
+    try out.appendSlice(allocator, if (style_think) reading.open() else "<|channel>thought");
+    if (cross_boundary) try out.appendSlice(allocator, Reading.token.lead());
+    try out.append(allocator, '\n');
+    if (need_escape_closer) {
+        // Both closer families appear unescaped in `joined`: break inner matches of the chosen closer with
+        // `tag_lead` (which `withoutLead` strips at every output surface) so `splitThinkBlock` reads past them.
+        const needle = if (style_think) reading.close() else "<channel|>";
+        const split_at: usize = if (style_think) reading.lead().len + 2 else 1;
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, joined.items, from, needle)) |at| {
+            try out.appendSlice(allocator, joined.items[from .. at + split_at]);
+            try out.appendSlice(allocator, Reading.token.lead());
+            try out.appendSlice(allocator, needle[split_at..]);
+            from = at + needle.len;
+        }
+        try out.appendSlice(allocator, joined.items[from..]);
+    } else {
+        try out.appendSlice(allocator, joined.items);
     }
-    try out.appendSlice(allocator, if (style_think) "</think>\n" else "<channel|>\n");
-    first = true;
-    for (content_parts.items) |c| {
-        const trimmed = std.mem.trim(u8, c, "\n ");
-        if (trimmed.len == 0) continue;
-        if (!first) try out.append(allocator, '\n');
-        try out.appendSlice(allocator, trimmed);
+    try out.appendSlice(allocator, if (style_think) reading.close() else "<channel|>");
+    try out.append(allocator, '\n');
+    var first = true;
+    var part_from: usize = 0;
+    for (part_ends.items) |part_to| {
+        defer part_from = part_to;
+        const kept = trimSpans(text, spans.items[part_from..part_to]);
+        if (kept.len == 0) continue;
+        if (!first) try out.appendSlice(allocator, content_join);
+        for (kept) |k| {
+            if (k.from == k.to) continue;
+            try out.appendSlice(allocator, text[k.from..k.to]);
+        }
         first = false;
     }
     return try out.toOwnedSlice(allocator);
@@ -899,12 +1693,16 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
 /// Can a thought that begins with `buf` still grow into an opener the streaming gates strip?
 /// Every opener starts with `<`, so any other first byte is decided at once instead of waiting
 /// for the gates' 7 bytes.
-pub fn thinkOpenerPossible(buf: []const u8) bool {
+pub fn thinkOpenerPossible(reading: Reading, buf: []const u8) bool {
     const rest = std.mem.trimStart(u8, buf, " \n");
-    return rest.len == 0 or rest[0] == '<';
+    const lead = reading.lead();
+    if (lead.len == 0) return rest.len == 0 or rest[0] == '<';
+    return rest.len == 0 or std.mem.startsWith(u8, rest, lead) or std.mem.startsWith(u8, lead, rest);
 }
 
-pub fn endsWithPartialThinkOpen(buf: []const u8) bool {
+pub fn endsWithPartialThinkOpen(reading: Reading, buf: []const u8) bool {
+    // Token readings emit think openers as one special token and never open Gemma channels.
+    if (reading != .text) return false;
     const tags = [_][]const u8{ "<|channel>thought", "<think>" };
     for (tags) |tag| {
         // Strictly-partial prefixes only — a COMPLETE opener in the buffer is
@@ -922,77 +1720,52 @@ pub fn endsWithPartialThinkOpen(buf: []const u8) bool {
 ///
 /// True when:
 ///   * `buf` contains `<tool` followed by a valid tag terminator
-///     (`>`, ` `, `\t`, `\n`, `_`, `|`) somewhere — that's any of the
+///     (`>`, ` `, `\t`, `\n`, `_`) somewhere — that's any of the
 ///     accepted families: `<tool>`, `<tool …>`, `<tool_call…>`, `<tool_calls…>`,
 ///     `<tool_request…>`, `<tool_requests…>` (mirrors `parseToolCalls`).
-///   * `buf` contains the Gemma 4 `<|tool_call` substring.
-///   * `functionOpenerHoldsForTools(buf)` — a MiniCPM5 `<function name="…">`
-///     opener still unresolved, or resolved into a real call. `<functional`,
-///     `<function>` and `<function foo>` are not this dialect and keep flowing.
-///     NOTE the bare equals-sign Hermes `<function=NAME>` form is deliberately
-///     NOT held here: `parseToolCalls` accepts it wrapper-less, so the gate is
-///     narrower than the parser for THAT dialect. Pre-existing on main, tracked
-///     separately — two attempts at closing it inside this change were both
-///     wrong, and real captures show non-adjacent `<parameter=` openers.
+///   * `functionOpenerHoldsForTools(buf)` — a bare Hermes `<function=` opener
+///     (or truncated `<function` that may still grow into `<function=` or
+///     `<function_calls>`). `<functional`, `<function>` and `<function foo>`
+///     keep flowing.
 ///   * `buf[0] == '{'` and `buf` contains `"name"` (raw JSON tool-call shape).
 ///   * `buf` ends with a partial prefix that could grow into one of the above
-///     in the next token (`<`, `<t`, `<to`, `<too`, `<tool`, or any prefix
-///     of `<|tool_call`).
+///     in the next token (`<`, `<t`, `<to`, `<too`, `<tool`, `<f`…`<function`,
+///     DSML prefixes, or `<invoke`).
 ///
 /// Conservatively false on `<toolkit>`, `<toolbar>`, etc. — anything where
 /// the char after `<tool` isn't a valid tag terminator. That keeps prose
 /// that happens to mention HTML-ish tags flowing through normally.
-pub fn streamShouldBufferForTools(buf: []const u8) bool {
-    if (buf.len == 0) return false;
-
-    // Raw JSON tool-call shape: starts with `{` and has `"name"` somewhere.
-    if (buf[0] == '{' and std.mem.indexOf(u8, buf, "\"name\"") != null) return true;
-
-    // Gemma 4 fully-formed canonical open.
-    if (std.mem.indexOf(u8, buf, "<|tool_call") != null) return true;
-
-    // DeepSeek-V4 DSML: everything from `<｜DSML｜` on is a tool-call block.
-    if (std.mem.indexOf(u8, buf, "<｜DSML｜") != null) return true;
-    if (std.mem.indexOf(u8, buf, "</｜DSML｜") != null) return true;
-
-    // `<tool…` family: walk every `<tool` occurrence, accept the first one
-    // whose terminator is valid (mirrors parseToolCalls' acceptance rule).
-    var scan: usize = 0;
-    while (std.mem.indexOf(u8, buf[scan..], "<tool")) |rel| {
-        const after = scan + rel + "<tool".len;
-        if (after >= buf.len) return true; // truncated mid-prefix → in progress
-        const c = buf[after];
-        if (c == '>' or c == ' ' or c == '\t' or c == '\n' or c == '_' or c == '|') return true;
-        scan = after;
-    }
-
-    // `<function…` family: MiniCPM5's `<function name="…">`.
-    if (functionOpenerHoldsForTools(buf)) return true;
-    // Claude-style `<function_calls>` / `<invoke name="…">`.
-    if (invokeOpenerHoldsForTools(buf)) return true;
-
-    return toolTailHolds(buf);
+pub fn streamShouldBufferForTools(reading: Reading, buf: []const u8) bool {
+    var scan: ToolHoldScan = .{ .reading = reading };
+    return streamShouldBufferForToolsScan(buf, &scan);
 }
 
 /// Trailing partial prefixes — the next streamed token could complete any
 /// of these into a real tool open.
 fn toolTailHolds(buf: []const u8) bool {
     const tail_prefixes = [_][]const u8{
-        "<",     "<t",     "<to",     "<too",     "<tool",
-        "<|",    "<|t",    "<|to",    "<|too",    "<|tool",
-        "<|tool_", "<|tool_c", "<|tool_ca", "<|tool_cal",
-        // MiniCPM5 V3 `<function name="…">` — COMPLETE ladder. `<funct` is a
-        // real decomposition in this vocabulary (`<f` id 54303 + `unct` id
-        // 14185 decode to exactly `<funct`); omitting that one rung flushed the
-        // fragment and leaked the rest of the tag. The rungs are DERIVED in the
-        // test, so a future gap fails there instead of shipping.
-        "<f", "<fu", "<fun", "<func", "<funct", "<functi", "<functio", "<function",
+        "<",       "<t",       "<to",        "<too",  "<tool",
+        // Bare Hermes `<function=` and `<function_calls>` prefix ladder.
+        "<f",      "<fu",      "<fun",       "<func", "<funct",
+        "<functi", "<functio", "<function",
         // DSML fullwidth-bar prefixes (`｜` = 3 bytes; cover mid-codepoint
         // splits too in case the tokenizer spells the marker in pieces)
-        "<\xef",  "<\xef\xbd", "<｜",  "<｜D", "<｜DS", "<｜DSM",
-        "<｜DSML", "<｜DSML\xef", "<｜DSML\xef\xbd",
-        "</", "</\xef", "</\xef\xbd", "</｜", "</｜D", "</｜DS", "</｜DSM",
-        "</｜DSML", "</｜DSML\xef", "</｜DSML\xef\xbd",
+         "<\xef", "<\xef\xbd",
+        "<｜",
+        "<｜D",
+        "<｜DS",
+        "<｜DSM",
+        "<｜DSML",
+        "<｜DSML\xef",
+        "<｜DSML\xef\xbd",
+        "</",      "</\xef",   "</\xef\xbd",
+        "</｜",
+        "</｜D",
+        "</｜DS",
+        "</｜DSM",
+        "</｜DSML",
+        "</｜DSML\xef",
+        "</｜DSML\xef\xbd",
     };
     for (tail_prefixes) |p| {
         if (std.mem.endsWith(u8, buf, p)) return true;
@@ -1000,45 +1773,15 @@ fn toolTailHolds(buf: []const u8) bool {
     return false;
 }
 
-/// Streaming-only: does a `<function …` opener anywhere in `buf` still hold?
-/// Three arrival states:
-///
-///   unresolved (no `>` yet)        → HOLD; the next token may complete a call
-///   resolved WITH a quoted name=   → HOLD; it is a MiniCPM5 V3 call
-///   resolved WITHOUT one          → RELEASE and keep scanning; the parser
-///                                    (parseMiniCpm5ToolCalls) will decline it
-///
-/// The `name=` test delegates to `miniCpm5AttrValue`, so the gate's acceptance
-/// is DERIVED from the parser's instead of hand-mirrored. That direction
-/// matters: the gate must stay a strict SUPERSET of the parser. A stricter gate
-/// (e.g. one demanding `name=` immediately after the whitespace) would flush a
-/// real call's opener as content — `<function foo name="x">` does parse — and
-/// the end-of-stream parse would then emit the call anyway: leak AND duplicate.
-///
-/// Releasing the resolved-non-call case is what keeps prose usable. The hold is
-/// monotonic over a buffer that never shrinks, so treating any `<function foo>`
-/// as a call silences every remaining token of a tool-enabled turn.
+/// Streaming-only: does a bare `<function=` opener (or unresolved `<function` at
+/// buffer end) anywhere in `buf` still hold?
 fn functionOpenerHoldsForTools(buf: []const u8) bool {
     var scan: usize = 0;
     while (std.mem.indexOf(u8, buf[scan..], "<function")) |rel| {
         const after = scan + rel + "<function".len;
-        // Truncated mid-marker — the next token decides what this is.
         if (after >= buf.len) return true;
-        // `<functional`, `<function=NAME>` (the equals-sign Hermes form) and
-        // `<function>` are not this dialect; skip and keep scanning so ordinary
-        // prose keeps flowing. Gating the bare `<function=` dialect is a
-        // SEPARATE problem with its own evidence — see the follow-up issue.
-        if (!std.ascii.isWhitespace(buf[after])) {
-            scan = after;
-            continue;
-        }
-        const tag_rel = std.mem.indexOfScalar(u8, buf[after..], '>') orelse return true;
-        const tag_end = after + tag_rel;
-        // Empty `name=""` is rejected by the parser too, so it releases here.
-        if (miniCpm5AttrValue(buf[after..tag_end], "name")) |v| {
-            if (v.len > 0) return true;
-        }
-        scan = tag_end + 1;
+        if (buf[after] == '=') return true;
+        scan = after;
     }
     return false;
 }
@@ -1047,24 +1790,76 @@ fn functionOpenerHoldsForTools(buf: []const u8) bool {
 /// overlap, not the whole reply. A marker is judged from bytes that cannot change, so its verdict latches
 /// (`held`); only an opener still arriving (`pending`) is judged again. Reset wherever the buffer is cleared.
 pub const ToolHoldScan = struct {
+    /// Which `<tool_call` opens a call: in `.call_token` only the model's token, behind its lead.
+    reading: Reading,
+    /// Optional OpenAI-shape tools JSON so leading bare-args JSON matching a declared tool property
+    /// stays buffered in streaming identically to batch `inferBareJsonToolCalls`.
+    tools_json: ?[]const u8 = null,
     checked: usize = 0,
     held: bool = false,
     pending: bool = false,
     tool_from: usize = 0,
     func_from: usize = 0,
-    /// Bytes before this hold no `>` for the `<function` opener at `func_from`, once `func_open`.
-    func_gt: usize = 0,
-    func_open: bool = false,
     invoke_from: usize = 0,
+    /// End offset of the latest closed think/channel block seen so far; a rejected `{` before this
+    /// point lived inside a thought and must not blind `bare_json` to a call after `</think>`.
+    thought_end: usize = 0,
+    /// The first `{` of the text, where a bare JSON call starts, and how far it was looked for.
+    brace: ?usize = null,
+    brace_scan: usize = 0,
+    bare_json: tool_reading.BareJsonCandidate = .{},
     /// Bytes the last call searched; test-visible.
     last_scan_span: usize = 0,
 
-    const needles = [_][]const u8{ "<|tool_call", "<｜DSML｜", "</｜DSML｜", FUNCTION_CALLS_TAG };
+    const needles = [_][]const u8{ "<｜DSML｜", "</｜DSML｜", FUNCTION_CALLS_TAG };
     const overlap = blk: {
         var longest: usize = "\"name\"".len;
-        for (needles ++ [_][]const u8{ "<tool", "<function", BARE_INVOKE.invoke }) |n| longest = @max(longest, n.len);
+        for (needles ++ [_][]const u8{ "<tool", "<function", BARE_INVOKE.invoke, Reading.token.close(), "<channel|>" }) |n| longest = @max(longest, n.len);
         break :blk longest - 1;
     };
+
+    fn isLeadingContentForBrace(buf: []const u8, thought_end: usize, brace: usize) bool {
+        if (brace < thought_end) return false;
+        var trimmed = std.mem.trimStart(u8, buf[thought_end..brace], "\n \t\r");
+        if (std.mem.startsWith(u8, trimmed, "```")) {
+            const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return false;
+            trimmed = std.mem.trimStart(u8, trimmed[nl + 1 ..], "\n \t\r");
+        }
+        return trimmed.len == 0;
+    }
+
+    fn nextThoughtCloseEnd(reading: Reading, buf: []const u8, from: usize) ?usize {
+        if (from >= buf.len) return null;
+        var best: ?usize = null;
+        const close = reading.close();
+        if (std.mem.indexOfPos(u8, buf, from, close)) |p| {
+            best = p + close.len;
+        }
+        if (reading.readsChannel()) {
+            if (std.mem.indexOfPos(u8, buf, from, "<channel|>")) |p| {
+                const end = p + "<channel|>".len;
+                if (best == null or end < best.?) best = end;
+            }
+        }
+        return best;
+    }
+
+    fn bareJsonCall(self: *ToolHoldScan, buf: []const u8) bool {
+        if (self.brace == null) {
+            self.brace = std.mem.indexOfScalarPos(u8, buf, self.brace_scan, '{');
+            self.brace_scan = buf.len;
+        }
+        const leading_tools = if (self.tools_json) |tj|
+            (if (self.brace) |b| (if (isLeadingContentForBrace(buf, self.thought_end, b)) tj else null) else null)
+        else
+            null;
+        switch (self.bare_json.advanceWithTools(buf, self.brace, leading_tools)) {
+            .call => return true,
+            .wait => self.pending = true,
+            .none => {},
+        }
+        return false;
+    }
 
     fn advance(self: *ToolHoldScan, buf: []const u8) void {
         self.pending = false;
@@ -1072,7 +1867,21 @@ pub const ToolHoldScan = struct {
         const from = self.checked -| overlap;
         self.last_scan_span = buf.len - from;
         const win = buf[from..];
-        if (buf.len > 0 and buf[0] == '{' and std.mem.indexOf(u8, win, "\"name\"") != null) return self.latch();
+        if (self.bareJsonCall(buf)) return self.latch();
+        var close_scan = @max(self.thought_end, from);
+        while (nextThoughtCloseEnd(self.reading, buf, close_scan)) |close_end| {
+            close_scan = close_end;
+            if (close_end > self.thought_end) {
+                self.thought_end = close_end;
+                if (self.brace == null or self.brace.? < close_end) {
+                    self.brace = null;
+                    self.brace_scan = close_end;
+                    self.bare_json.reset();
+                    self.pending = false;
+                    if (self.bareJsonCall(buf)) return self.latch();
+                }
+            }
+        }
         for (needles) |n| if (std.mem.indexOf(u8, win, n) != null) return self.latch();
 
         var scan = @max(self.tool_from, from);
@@ -1082,37 +1891,31 @@ pub const ToolHoldScan = struct {
                 self.pending = true;
                 break;
             }
-            switch (buf[after]) {
-                '>', ' ', '\t', '\n', '_', '|' => return self.latch(),
-                else => {},
+            const call_tag = "<tool_call";
+            const rest = buf[p..];
+            if (self.reading == .call_token and rest.len < call_tag.len and std.mem.startsWith(u8, call_tag, rest)) {
+                // Plain pieces still spelling `<tool_call`: text once whole, so only this token waits.
+                self.pending = true;
+                break;
             }
+            if (!spelledTokenOpener(self.reading, buf, p)) switch (buf[after]) {
+                '>', ' ', '\t', '\n', '_' => return self.latch(),
+                else => {},
+            };
             scan = after;
             self.tool_from = after;
         }
 
-        scan = if (self.func_open) self.func_from else @max(self.func_from, from);
-        self.func_open = false;
+        scan = @max(self.func_from, from);
         while (std.mem.indexOfPos(u8, buf, scan, "<function")) |p| {
             const after = p + "<function".len;
             if (after >= buf.len) {
                 self.pending = true;
                 break;
             }
-            if (!std.ascii.isWhitespace(buf[after])) {
-                scan = after;
-                self.func_from = after;
-                continue;
-            }
-            const gt = std.mem.indexOfScalarPos(u8, buf, @max(after, self.func_gt), '>') orelse {
-                self.func_from = p;
-                self.func_gt = buf.len;
-                self.func_open = true;
-                self.pending = true;
-                break;
-            };
-            if (miniCpm5AttrValue(buf[after..gt], "name")) |v| if (v.len > 0) return self.latch();
-            scan = gt + 1;
-            self.func_from = scan;
+            if (buf[after] == '=') return self.latch();
+            scan = after;
+            self.func_from = after;
         }
 
         scan = @max(self.invoke_from, from);
@@ -1132,11 +1935,16 @@ pub const ToolHoldScan = struct {
     fn latch(self: *ToolHoldScan) void {
         self.held = true;
     }
+
+    pub fn reset(self: *ToolHoldScan) void {
+        self.* = .{ .reading = self.reading, .tools_json = self.tools_json };
+    }
 };
 
-/// `streamShouldBufferForTools` with the per-token rescan memoized; the same verdict at every prefix.
+/// Whether a tools stream holds `buf`, kept over the growing buffer (`ToolHoldScan`); the same verdict at every prefix
+/// as a scan that starts on it.
 pub fn streamShouldBufferForToolsScan(buf: []const u8, scan: *ToolHoldScan) bool {
-    if (buf.len < scan.checked) scan.* = .{};
+    if (buf.len < scan.checked) scan.reset();
     scan.advance(buf);
     return scan.held or scan.pending or toolTailHolds(buf) or invokeTailHolds(buf);
 }
@@ -1164,8 +1972,8 @@ pub const StreamThinkGate = enum { flush_text, hold_thinking, split_think };
 /// gates its `<think>` on `enable_thinking` renders the closed `<think></think>`
 /// signature (or no tag at all) when thinking is off, so the flag is false for
 /// them and this stays their exact behavior.
-pub fn streamThinkGate(buf: []const u8, enable_thinking: bool, think_closed: bool) StreamThinkGate {
-    return streamThinkGate2(buf, enable_thinking, think_closed, false);
+pub fn streamThinkGate(reading: Reading, buf: []const u8, enable_thinking: bool, think_closed: bool) StreamThinkGate {
+    return streamThinkGate2(reading, buf, enable_thinking, think_closed, false);
 }
 
 /// `prompt_opened_think`: the rendered generation prompt ended with an OPEN
@@ -1193,23 +2001,44 @@ pub fn streamThinkGate(buf: []const u8, enable_thinking: bool, think_closed: boo
 /// a marker, nothing straddles the boundary at all. So the resume point is
 /// exact and bounded, with no overlap constant to get wrong.
 pub const ThinkScan = struct {
+    reading: Reading,
     /// Bytes already examined. Never trusted when the buffer is SHORTER than
     /// this (the loop reset the buffer without resetting the scan).
     checked_upto: usize = 0,
     /// Index of the last `<` seen, or null. The only position a marker can
     /// straddle the boundary from.
     last_lt: ?usize = null,
-    saw_channel_thought: bool = false,
-    saw_open: bool = false,
+    /// First `<|channel>thought` opener in the buffer (`.text` reading only).
+    channel_open: ?usize = null,
+    /// First `<think>` opener outside calls in the buffer.
+    open: ?TagAt = null,
     saw_channel_close: bool = false,
-    /// Tool markup anywhere in the buffer. This is what makes a found close
-    /// UNSTABLE and therefore un-latchable: `thinkCloseIsToolCallPayload`
-    /// reclassifies a close as an argument value once a `</tool_call` arrives
-    /// AFTER it, so a close that was real at token N is payload at token N+k.
-    /// With no tool markup the close is stable and latching is exact.
+    /// A call opener's start anywhere in the buffer. This is what makes a found close
+    /// UNSTABLE and therefore un-latchable: `tool_reading.outsideCalls` reclassifies a
+    /// close as a call's value once the call's closer arrives AFTER it, so a close that
+    /// was real at token N is payload at token N+k. With no call opener the close is
+    /// stable and latching is exact.
     saw_tool_marker: bool = false,
+    /// Whether an initial thought may close from byte 0 (`(enable_thinking or prompt_opened_think) and !think_closed`).
+    /// When false, only a closer after an opener in the buffer closes a thought, so stray closers in prose never latch.
+    initial_thought: bool = false,
+    /// The buffer starts inside a thought the prompt opened (`Tags.opened`); the same from one `reset` to the next.
+    opened: bool = false,
     /// First real close tag, once found and stable.
     close: ?TagAt = null,
+    /// The last line leaves a backtick open that no closing run has paired, with a think tag after it: that tag's verdict
+    /// waits for the line's end or the closing run, so no tag is looked for and the gate holds. `floor` is where the
+    /// tags the wait left unjudged start.
+    unresolved: bool = false,
+    floor: ?usize = null,
+    span: CodeSpan = .{},
+    tag_in_span: bool = false,
+    tag_scan: usize = 0,
+    span_open: ?usize = null,
+    /// Memoized state for trailing unclosed opener after a close (`lastUnclosedThinkOpen` equivalent).
+    trailing_scan_from: usize = 0,
+    trailing_open: ?ThinkOpen = null,
+    has_trailing_unclosed: bool = false,
     /// Bytes examined by the last call, INCLUDING the exact full re-scan the
     /// tool-markup case falls back to. Test-visible: the invariant is that this
     /// stays FLAT as the buffer grows for traffic with no tool markup — which
@@ -1222,7 +2051,29 @@ pub const ThinkScan = struct {
     const substr_overlap: usize = 16;
 
     pub fn reset(self: *ThinkScan) void {
-        self.* = .{};
+        self.* = .{ .reading = self.reading };
+    }
+
+    /// Reads the bytes since the last scan into the buffer's last-line span, and whether a think tag stands after its
+    /// still unpaired opening backtick.
+    fn followSpan(self: *ThinkScan, buf: []const u8) void {
+        if (self.reading != .text) return;
+        self.span.feed(buf[self.checked_upto..]);
+        const open = self.span.open;
+        if (open != self.span_open) {
+            self.span_open = open;
+            self.tag_in_span = false;
+            self.tag_scan = open orelse 0;
+        }
+        if (open) |o| {
+            if (!self.tag_in_span) {
+                const win = buf[@max(o, self.tag_scan -| 7)..];
+                self.tag_in_span = std.mem.indexOf(u8, win, BARE_THINK_OPENER) != null or std.mem.indexOf(u8, win, BARE_THINK_CLOSER) != null;
+                self.tag_scan = buf.len;
+            }
+            if (self.tag_in_span) self.floor = if (self.floor) |f| @min(f, o) else o;
+        }
+        self.unresolved = open != null and self.tag_in_span;
     }
 
     /// Where the next scan must start so no marker spanning the boundary is
@@ -1232,6 +2083,7 @@ pub const ThinkScan = struct {
     fn resumeFrom(self: *const ThinkScan, buf: []const u8) usize {
         const upto = @min(self.checked_upto, buf.len);
         const substr_from = upto -| substr_overlap;
+        if (self.reading != .text) return substr_from;
         const lt = self.last_lt orelse return substr_from;
         if (lt >= upto) return substr_from;
         const tail = buf[lt..upto];
@@ -1243,54 +2095,133 @@ pub const ThinkScan = struct {
     }
 
     fn advance(self: *ThinkScan, buf: []const u8) void {
-        if (buf.len < self.checked_upto) self.reset(); // buffer was cleared under us
+        if (buf.len < self.checked_upto) {
+            const opened = self.opened;
+            const initial = self.initial_thought;
+            self.reset(); // buffer was cleared under us
+            self.opened = opened;
+            self.initial_thought = initial;
+        }
         if (buf.len == self.checked_upto and self.checked_upto != 0) {
             self.last_scan_span = 0;
         } else {
             const from = self.resumeFrom(buf);
             self.last_scan_span = buf.len - from;
             const win = buf[from..];
-            if (std.mem.lastIndexOfScalar(u8, win, '<')) |rel| self.last_lt = from + rel;
-            if (!self.saw_channel_thought and std.mem.indexOf(u8, win, "<|channel>thought") != null)
-                self.saw_channel_thought = true;
-            if (!self.saw_channel_close and std.mem.indexOf(u8, win, "<channel|>") != null)
-                self.saw_channel_close = true;
-            if (!self.saw_tool_marker and std.mem.indexOf(u8, win, "tool_call") != null)
-                self.saw_tool_marker = true;
+            if (self.reading == .text) if (std.mem.lastIndexOfScalar(u8, win, '<')) |rel| {
+                self.last_lt = from + rel;
+            };
+            if (self.reading.readsChannel()) {
+                if (self.channel_open == null) if (std.mem.indexOf(u8, win, "<|channel>thought")) |rel| {
+                    self.channel_open = from + rel;
+                };
+                const ch_close_floor: ?usize = if (self.initial_thought) 0 else if (self.channel_open) |co| co + "<|channel>thought".len else null;
+                if (ch_close_floor) |cf| if (!self.saw_channel_close) {
+                    const ch_from = @max(from, cf);
+                    if (ch_from < buf.len and std.mem.indexOf(u8, buf[ch_from..], "<channel|>") != null)
+                        self.saw_channel_close = true;
+                };
+            }
+            // An opener's `name=` may arrive a token after its `<function`: judge it with the bytes it can straddle.
+            if (!self.saw_tool_marker and hasCallMarker(self.reading, buf, from -| 256)) self.saw_tool_marker = true;
+            self.followSpan(buf);
             // The open scan takes the FULL buffer with a start offset: it
             // consults nothing before the match, but a windowed slice would
             // shift the reported position. Monotone — a complete opener stays
             // one — so latching is exact.
-            if (!self.saw_open and indexOfThinkOpenTag(buf, from) != null) self.saw_open = true;
-            if (self.close == null and !self.saw_tool_marker)
-                self.close = indexOfThinkCloseTag(buf, from);
+            if (!self.unresolved) {
+                const tags_from = if (self.floor) |f| @min(from, f) else from;
+                self.floor = null;
+                if (self.open == null) self.open = indexOfThinkOpenTag(self.reading, buf, tags_from);
+                const close_floor: ?usize = if (self.initial_thought) 0 else if (self.open) |o| o.pos + o.len else null;
+                if (close_floor) |cf| if (self.close == null and !self.saw_tool_marker) {
+                    self.close = tool_reading.outsideCalls(self.reading, self.opened, buf, @max(tags_from, cf), .think_close);
+                };
+                if (!self.saw_tool_marker) self.updateTrailingUnclosed(buf, tags_from);
+            }
             self.checked_upto = buf.len;
         }
-        if (self.saw_tool_marker) {
+        if (self.saw_tool_marker and !self.unresolved) {
             // Exact, and only here: the payload classification looks FORWARD
             // past the close for a `</tool_call`, so it must be recomputed on
             // the whole buffer. The caller latches `think_closed` right after a
             // split, so this runs for a handful of tokens, not a whole block.
-            self.close = indexOfThinkCloseTag(buf, 0);
+            const close_floor: ?usize = if (self.initial_thought) 0 else if (self.open) |o| o.pos + o.len else null;
+            self.close = if (close_floor) |cf| tool_reading.outsideCalls(self.reading, self.opened, buf, cf, .think_close) else null;
+            self.has_trailing_unclosed = lastUnclosedThinkOpen(self.reading, buf) != null;
             self.last_scan_span = buf.len;
+        }
+    }
+
+    fn updateTrailingUnclosed(self: *ThinkScan, buf: []const u8, tags_from: usize) void {
+        var tags: Tags = .{ .reading = self.reading };
+        while (true) {
+            if (self.trailing_open == null) {
+                const open_from = @max(self.trailing_scan_from, tags_from);
+                self.trailing_open = nextThinkOpenIn(&tags, buf, open_from);
+            }
+            const o = self.trailing_open orelse {
+                self.has_trailing_unclosed = false;
+                return;
+            };
+            const close_from = @max(o.after, tags_from);
+            const close = tool_reading.firstOutsideCalls(buf, close_from, true, &tags, if (o.is_think_style) .think_close else .channel_close);
+            if (close) |c| {
+                self.trailing_scan_from = c.pos + c.len;
+                self.trailing_open = null;
+                continue;
+            }
+            self.has_trailing_unclosed = true;
+            return;
         }
     }
 };
 
+/// Whether the `<tool` at `p` is a token opener (`<tool_call…`) that plain pieces spell: text in the `.call_token`
+/// reading, where the opener is structure only behind its lead.
+fn spelledTokenOpener(reading: Reading, text: []const u8, p: usize) bool {
+    if (reading != .call_token or !std.mem.startsWith(u8, text[p..], "<tool_call")) return false;
+    return leadLenBefore(text, p) == 0;
+}
+
+/// Whether the `<tool` at `p` in `buf` is a spelled `<tool_call…` (or a strict prefix still arriving at the buffer tail)
+/// without a leading structural token marker: text in `.call_token`, never latching `saw_tool_marker`.
+fn spelledTokenOpenerOrPrefix(reading: Reading, buf: []const u8, p: usize) bool {
+    if (reading != .call_token or leadLenBefore(buf, p) != 0) return false;
+    const rest = buf[p..];
+    return std.mem.startsWith(u8, rest, "<tool_call") or std.mem.startsWith(u8, "<tool_call", rest);
+}
+
+/// Whether `buf[start..]` holds the start of a call opener of any family (`tool_reading.families`): `<function foo>` and
+/// `<invoke>` with no name attribute near by never open a call.
+fn hasCallMarker(reading: Reading, buf: []const u8, start: usize) bool {
+    var tool: usize = start;
+    while (std.mem.indexOfPos(u8, buf, tool, "<tool")) |p| : (tool = p + 1) if (!spelledTokenOpenerOrPrefix(reading, buf, p)) return true;
+    const win = buf[start..];
+    inline for (.{ "<|tool", "<function=", "<｜DSML" }) |m| if (std.mem.indexOf(u8, win, m) != null) return true;
+    inline for (.{ "<function", "<invoke" }) |m| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, win, from, m)) |p| : (from = p + m.len) {
+            if (std.mem.indexOf(u8, win[p..@min(win.len, p + 256)], "name=") != null) return true;
+        }
+    }
+    return false;
+}
+
 /// The settled reasoning of a thought still open on a tools stream, or null when it must wait for
 /// its close: only a thought that starts the undelivered buffer (prompt-opened, or its opener first)
 /// splits to the same prefix while open as once closed, so its deltas add up to the closed thought.
-pub fn heldThoughtSoFar(buf: []const u8, opens_think: bool, think_closed: bool) ?[]const u8 {
+pub fn heldThoughtSoFar(reading: Reading, buf: []const u8, opens_think: bool, think_closed: bool) ?[]const u8 {
     const prompt_opened = opens_think and !think_closed;
-    if (!prompt_opened and thinkOpenTagLenAt(buf) == null) return null;
-    const reasoning = splitThinkBlock(buf, true, prompt_opened).reasoning_content orelse return null;
-    return settledReasoning(reasoning);
+    if (!prompt_opened and thinkOpenLenAt(reading, buf) == null) return null;
+    const reasoning = splitThinkBlock(reading, buf, true, prompt_opened).reasoning_content orelse return null;
+    return settledReasoning(reading, reasoning);
 }
 
 /// `heldThoughtSoFar` kept over the growing undelivered text: the close scan is a `ThinkScan`, and the
 /// leaked-markup cut is judged once per byte. Reset whenever the undelivered text starts anew.
 pub const ThoughtScan = struct {
-    think: ThinkScan = .{},
+    think: ThinkScan,
     /// Offset in the undelivered text of the thought body the fields below describe.
     body_at: usize = 0,
     checked: usize = 0,
@@ -1303,7 +2234,7 @@ pub const ThoughtScan = struct {
     const overlap = @max("<function".len, "</function>".len) - 1;
 
     pub fn reset(self: *ThoughtScan) void {
-        self.* = .{};
+        self.* = .{ .think = .{ .reading = self.think.reading } };
     }
 
     fn advance(self: *ThoughtScan, body: []const u8, body_at: usize) void {
@@ -1347,15 +2278,19 @@ pub fn heldThoughtSoFarScan(
     scan: *ThoughtScan,
 ) ?[]const u8 {
     const prompt_opened = opens_think and !think_closed;
-    if (!prompt_opened and thinkOpenTagLenAt(buf) == null) return null;
+    const reading = scan.think.reading;
+    if (!prompt_opened and thinkOpenLenAt(reading, buf) == null) return null;
+    if (scan.think.checked_upto > 0 and scan.think.initial_thought != prompt_opened) scan.think.reset();
+    scan.think.initial_thought = prompt_opened;
+    scan.think.opened = prompt_opened;
     scan.think.advance(buf);
-    if (hold.held or hold.pending or scan.think.saw_channel_close or scan.think.close != null)
-        return heldThoughtSoFar(buf, opens_think, think_closed);
-    const body = openThoughtBody(buf, prompt_opened).?;
+    if (hold.held or hold.pending or scan.think.saw_channel_close or scan.think.close != null or scan.think.unresolved)
+        return heldThoughtSoFar(reading, buf, opens_think, think_closed);
+    const body = openThoughtBody(reading, buf, prompt_opened).?;
     scan.advance(body, @intFromPtr(body.ptr) - @intFromPtr(buf.ptr));
     const cut = if (scan.mini_evidence) scan.mini_cut orelse body.len else body.len;
     const kept = if (cut == body.len) body else std.mem.trimEnd(u8, body[0..cut], "\n\r\t ");
-    return if (kept.len > 0) settledReasoning(kept) else null;
+    return if (kept.len > 0) settledReasoning(reading, kept) else null;
 }
 
 /// `streamThinkGate2` with the per-token rescan memoized. Byte-identical
@@ -1369,31 +2304,33 @@ pub fn streamThinkGateScan(
     prompt_opened_think: bool,
     scan: *ThinkScan,
 ) StreamThinkGate {
+    _ = enable_thinking;
+    const initial_thought = prompt_opened_think and !think_closed;
+    if (scan.checked_upto > 0 and scan.initial_thought != initial_thought) scan.reset();
+    scan.initial_thought = initial_thought;
+    scan.opened = prompt_opened_think and !think_closed;
     scan.advance(buf);
-    const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
-        scan.saw_channel_thought or
-        scan.saw_open or
-        (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
-        (std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
-        endsWithPartialThinkOpen(buf);
+    // A think tag that waits on a backtick's partner is neither prose to flush nor a close to split at.
+    if (scan.unresolved) return .hold_thinking;
+    const has_thinking = initial_thought or
+        scan.channel_open != null or
+        scan.open != null or
+        (scan.reading.readsChannel() and std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
+        (scan.reading == .text and std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
+        endsWithPartialThinkOpen(scan.reading, buf);
     if (!has_thinking) return .flush_text;
-    return if (scan.saw_channel_close or scan.close != null) .split_think else .hold_thinking;
+    if (!(scan.saw_channel_close or scan.close != null)) return .hold_thinking;
+    // A buffer that re-opened a thought after an earlier close (or ends with a partial opener)
+    // is still mid-thought; keep holding until it closes or EOS flushes the whole buffer.
+    if (scan.has_trailing_unclosed or endsWithPartialThinkOpen(scan.reading, buf))
+        return .hold_thinking;
+    return .split_think;
 }
 
-pub fn streamThinkGate2(buf: []const u8, enable_thinking: bool, think_closed: bool, prompt_opened_think: bool) StreamThinkGate {
-    const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
-        std.mem.indexOf(u8, buf, "<|channel>thought") != null or
-        indexOfThinkOpenTag(buf, 0) != null or
-        (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
-        (std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
-        // A partial opener at the buffer TAIL (mid-text re-opened channel
-        // arriving token by token) must hold the flush — flushing leaks tag
-        // fragments like a glued "thought".
-        endsWithPartialThinkOpen(buf);
-    if (!has_thinking) return .flush_text;
-    const has_close = std.mem.indexOf(u8, buf, "<channel|>") != null or
-        indexOfThinkCloseTag(buf, 0) != null;
-    return if (has_close) .split_think else .hold_thinking;
+/// The gate over a whole buffer: the stream's scan (`streamThinkGateScan`) run once to its end.
+pub fn streamThinkGate2(reading: Reading, buf: []const u8, enable_thinking: bool, think_closed: bool, prompt_opened_think: bool) StreamThinkGate {
+    var scan: ThinkScan = .{ .reading = reading };
+    return streamThinkGateScan(buf, enable_thinking, think_closed, prompt_opened_think, &scan);
 }
 
 /// End-of-stream classification for a think buffer that never saw a close tag:
@@ -1431,20 +2368,12 @@ pub fn streamTailIsReasoning(in_think_block: bool, prompt_opened_think: bool, sa
 /// Leading whitespace is the ONE thing a stream can still withhold: nothing
 /// visible has been sent yet, so this is a suppression, never a retraction.
 ///
-/// It suppresses a chunk that is ENTIRELY whitespace, never a prefix of one. A
-/// partial trim would ship a logprobs entry whose `token` no longer appears in
-/// `content` — the collector describes whole tokens and cannot split one — so
-/// the two contracts are kept consistent by never cutting inside a token. A
-/// single token mixing leading whitespace with visible text is the residual
-/// case, and it keeps its whitespace on both surfaces' terms: the stream ships
-/// it, and the caller flips `content_started` so nothing later is touched.
+/// It cuts the leading whitespace of a chunk, inside a token too.
 ///
 /// `content_started` must flip on the first NON-EMPTY emission, so a suppressed
 /// whitespace token leaves the next one still eligible.
 pub fn streamContentLead(chunk: []const u8, content_started: bool) []const u8 {
-    if (content_started) return chunk;
-    if (std.mem.trimStart(u8, chunk, "\n ").len == 0) return "";
-    return chunk;
+    return if (content_started) chunk else std.mem.trimStart(u8, chunk, "\n ");
 }
 
 /// turn must send only the remainder or the client sees the thought twice.
@@ -1454,22 +2383,24 @@ pub fn streamContentLead(chunk: []const u8, content_started: bool) []const u8 {
 /// cuts the tail. An SSE delta cannot be retracted, so the honest behavior is to
 /// send nothing further — never to resend from the top.
 /// The part of a still-open thought's split a stream may ship. A closed thought
-/// is delivered as `trim(thought, "\n ")`, so a trailing run of those bytes, and
-/// a close tag still arriving, wait for what follows.
-pub fn settledReasoning(open: []const u8) []const u8 {
-    return std.mem.trimEnd(u8, open[0 .. open.len - partialThinkCloseSuffixLen(open)], "\n ");
+/// is delivered as `trim(thought, "\n ")` and `trimThoughtMarkup` / `trimLeakedToolMarkup`
+/// trim `"\n\r\t "` before a call, so a trailing run of those bytes and a close tag still
+/// arriving wait for what follows.
+pub fn settledReasoning(reading: Reading, open: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, open[0 .. open.len - partialThinkCloseSuffixLen(reading, open)], "\n\r\t ");
 }
 
 pub const OpenThoughtFlush = struct { skip: usize, ship: usize };
 
 /// How a stream flushes an open thought's raw bytes (everything since its last
-/// delta) so the deltas add up to the closed thought's `trim(thought, "\n ")`:
-/// `skip` leading bytes drop before the first delta, `ship` bytes go out, and the
-/// rest (a trailing "\n " run, a partial close tag, a split code point) waits.
-pub fn openThoughtFlush(buf: []const u8, shipped: bool) OpenThoughtFlush {
+/// delta) so the deltas add up to the closed thought's `trim(thought, "\n ")` and
+/// `trimThoughtMarkup`: `skip` leading bytes drop before the first delta, `ship`
+/// bytes go out, and the rest (a trailing `"\n\r\t "` run, a partial close tag, a
+/// split code point) waits.
+pub fn openThoughtFlush(reading: Reading, buf: []const u8, shipped: bool) OpenThoughtFlush {
     const skip = if (shipped) 0 else buf.len - std.mem.trimStart(u8, buf, "\n ").len;
-    const whole = @max(buf.len - partialThinkCloseSuffixLen(buf), skip);
-    var end = skip + std.mem.trimEnd(u8, buf[skip..whole], "\n ").len;
+    const whole = @max(buf.len - partialThinkCloseSuffixLen(reading, buf), skip);
+    var end = skip + std.mem.trimEnd(u8, buf[skip..whole], "\n\r\t ").len;
     // An open code span stays in the buffer: `indexOfThinkCloseTag` reads its backtick to know a tag inside is quoted.
     end = @max(@min(end, spanSettledLen(buf[0..whole])), skip);
     while (end > skip and end < buf.len and (buf[end] & 0xC0) == 0x80) end -= 1;
@@ -1484,12 +2415,12 @@ pub fn closedThoughtDelta(body: []const u8, shipped: bool) []const u8 {
 /// The last delta of a thought the generation cut while still open, from the
 /// bytes the stream still holds: an opener not yet consumed is structure, and a
 /// thought that shipped nothing drops its leading "\n " as the split does.
-pub fn cutThoughtDelta(held: []const u8, opener_consumed: bool, shipped: bool) []const u8 {
+pub fn cutThoughtDelta(reading: Reading, held: []const u8, opener_consumed: bool, shipped: bool) []const u8 {
     var body = held;
     if (!opener_consumed) {
-        if (thinkOpenTagLenAt(body)) |l| {
+        if (thinkOpenLenAt(reading, body)) |l| {
             body = body[l..];
-        } else if (std.mem.startsWith(u8, body, "<|channel>thought")) {
+        } else if (reading.readsChannel() and std.mem.startsWith(u8, body, "<|channel>thought")) {
             body = body["<|channel>thought".len..];
         }
     }
@@ -1501,938 +2432,67 @@ pub fn unstreamedReasoning(reasoning: []const u8, already: usize) ?[]const u8 {
     return reasoning[already..];
 }
 
-test "split content: think tags never reach content" {
-    try testing.expectEqualStrings("Hello", splitThinkBlock("<think>reasoning</think>Hello", true, false).content);
-    try testing.expectEqualStrings("Hello", splitThinkBlock("<think>reasoning</think>\nHello", true, false).content);
-    try testing.expectEqualStrings("Hello", splitThinkBlock("<think>reasoning</think>\n\nHello", true, false).content);
-}
+pub const BudgetedReasoning = struct {
+    text: []const u8,
+    owned: bool,
+    truncated: bool = false,
+    total_tokens: usize = 0,
+};
 
-test "split content: empty for open think tag (truncated thought is never content)" {
-    try testing.expectEqualStrings("", splitThinkBlock("<think>still thinking...", true, false).content);
-}
-
-test "indexOfThinkCloseTag: a literal tool close inside the argument does not end the call" {
-    const literal_close = "<tool_call>write<arg_value>see </tool_call> and </think> here</arg_value></tool_call>";
-    try testing.expect(indexOfThinkCloseTag(literal_close, 0) == null);
-    const hermes = "<tool_call><function=write><parameter=content>see </tool_call> and </think> here</parameter></function></tool_call>";
-    try testing.expect(indexOfThinkCloseTag(hermes, 0) == null);
-}
-
-test "indexOfThinkCloseTag: a close inside an OPEN tool call is argument payload, not a block close" {
-    // Agent traffic writes files about prompts, and the think split runs
-    // BEFORE the tool parse — so this cut used to destroy the whole call.
-    const payload = "<tool_call>write\n<arg_key>content</arg_key>\n" ++
-        "<arg_value>a thought ends with </think> here</arg_value>\n</tool_call>";
-    try testing.expect(indexOfThinkCloseTag(payload, 0) == null);
-
-    // A call the model emitted and CLOSED inside its thought: the `</think>`
-    // after it is a REAL close and the answer stays content.
-    const in_thought = "<think>let me try <tool_call>read</tool_call> hmm</think>The answer is 4.";
-    const c = indexOfThinkCloseTag(in_thought, 0) orelse return error.MissingClose;
-    try testing.expectEqualStrings("The answer is 4.", in_thought[c.pos + c.len ..]);
-    try testing.expectEqualStrings("The answer is 4.", splitThinkBlock(in_thought, true, false).content);
-
-    // An opener that NEVER closes is leaked markup, not a payload container:
-    // the close still ends the block, and trimLeakedToolMarkup takes the tail.
-    const unclosed = "<think>starting <tool_call>partial</think>Answer.";
-    try testing.expect(indexOfThinkCloseTag(unclosed, 0) != null);
-
-    // Ordinary shapes are untouched.
-    try testing.expect(indexOfThinkCloseTag("<think>r</think>a", 0).?.pos == 8);
-    try testing.expect(indexOfThinkCloseTag("<think>r</think>a<tool_call>x</tool_call>", 0).?.pos == 8);
-}
-
-test "indexOfThinkCloseTag: a close quoted in a code span does not end the thought" {
-    // The model's reasoning quoting the raw string it was asked about.
-    const quoted = "The user wants `<think>plan A</think>Done` parsed.\n</think>\n\nOPEN plan A CLOSE";
-    const split = splitThinkBlock(quoted, true, true);
-    try testing.expectEqualStrings("The user wants `<think>plan A</think>Done` parsed.", split.reasoning_content.?);
-    try testing.expectEqualStrings("OPEN plan A CLOSE", split.content);
-    // Double backticks are a span too; a span ends with its line.
-    try testing.expect(indexOfThinkCloseTag("see ``</think>`` here", 0) == null);
-    try testing.expect(indexOfThinkCloseTag("a stray ` tick\n</think>x", 0) != null);
-    // A fence is not a span, so the close after it is the real one.
-    try testing.expect(indexOfThinkCloseTag("```\ncode\n```</think>x", 0) != null);
-    // A closed span is behind the tag.
-    try testing.expect(indexOfThinkCloseTag("the `tag` is done</think>x", 0) != null);
-    // Nothing after the span changes the verdict on a tag inside it.
-    try testing.expect(indexOfThinkCloseTag("a `</think>", 0) == null);
-    try testing.expect(indexOfThinkCloseTag("a `</think>`", 0) == null);
-}
-
-test "CodeSpan: fed a byte at a time, it reads every prefix as the whole-text scan does" {
-    const texts = [_][]const u8{ "a `b` c `d", "``x`` `y\nz `", "```\nq\n``` `r", "` ` `", "x ``` y `z", "`a``b`" };
-    for (texts) |text| for (0..text.len + 1) |n| {
-        var span = CodeSpan{};
-        for (text[0..n]) |b| span.feed(&.{b});
-        try testing.expectEqual(openCodeSpanStart(text[0..n]), span.openStart());
+pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer, reasoning: []const u8, budget: i32) !BudgetedReasoning {
+    if (budget < 0) return .{ .text = reasoning, .owned = false };
+    const bare = try withoutLead(allocator, reasoning);
+    const clean = bare orelse reasoning;
+    const ids = tok.encode(allocator, clean) catch |err| {
+        if (bare) |b| allocator.free(b);
+        return err;
     };
-}
-
-test "ContentStream: a think tag is text only inside an open code span" {
-    const allocator = testing.allocator;
-    var content = ContentStream{};
-    defer content.deinit(allocator);
-    try testing.expect((try content.deliver(allocator, BARE_THINK_CLOSER)) == .marker);
-    try testing.expectEqualStrings("say `", (try content.deliver(allocator, "say `")).send);
-    try testing.expect(content.thoughtOpener(false, BARE_THINK_OPENER) == null);
-    try testing.expectEqualStrings(BARE_THINK_CLOSER, (try content.deliver(allocator, BARE_THINK_CLOSER)).send);
-    try testing.expect((try content.deliver(allocator, "<channel|>")) == .marker);
-    try testing.expectEqualStrings("` done", (try content.deliver(allocator, "` done")).send);
-    try testing.expect((try content.deliver(allocator, BARE_THINK_CLOSER)) == .marker);
-    try testing.expect(content.thoughtOpener(false, BARE_THINK_OPENER) != null);
-}
-
-test "ContentStream: parts around a thought are trimmed and joined by one newline" {
-    const allocator = testing.allocator;
-    var content = ContentStream{};
-    defer content.deinit(allocator);
-    try testing.expect((try content.deliver(allocator, "\n\n")) == .drop);
-    try testing.expectEqualStrings("A", (try content.deliver(allocator, "A")).send);
-    try testing.expect((try content.deliver(allocator, " ")) == .hold);
-    try testing.expect((try content.deliver(allocator, "\n")) == .hold);
-    content.endPart();
-    try testing.expect((try content.deliver(allocator, "\n")) == .drop);
-    try testing.expectEqualStrings("\nB", (try content.deliver(allocator, "B")).send);
-    try testing.expect((try content.deliver(allocator, " ")) == .hold);
-    try testing.expectEqualStrings(" C", (try content.deliver(allocator, "C")).send);
-    try testing.expect((try content.deliver(allocator, "\n")) == .hold);
-    try testing.expectEqualStrings("\n", content.finish(false));
-}
-
-test "ContentStream: a token's trailing whitespace waits, and a trimmed tail never ships" {
-    const allocator = testing.allocator;
-    var content = ContentStream{};
-    defer content.deinit(allocator);
-    try testing.expectEqualStrings("Checking.", (try content.deliver(allocator, "Checking.\n\n")).send);
-    try testing.expectEqualStrings("\n\nNext", (try content.deliver(allocator, "Next")).send);
-    try testing.expectEqualStrings("end", (try content.deliver(allocator, "end \n")).send);
-    try testing.expectEqualStrings("", content.finish(true));
-    try testing.expectEqualStrings("", content.finish(false));
-    try testing.expectEqualStrings("more", (try content.deliver(allocator, "more \n")).send);
-    try testing.expectEqualStrings(" \n", content.finish(false));
-}
-
-test "ThoughtJoin: a later thought's first delta follows one blank line" {
-    var join = ThoughtJoin{};
-    try testing.expectEqualStrings("", join.lead("t"));
-    try testing.expectEqualStrings("", join.lead("u"));
-    join.close();
-    try testing.expectEqualStrings("", join.lead(""));
-    join.close();
-    try testing.expectEqualStrings("\n\n", join.lead("v"));
-    try testing.expectEqualStrings("", join.lead("w"));
-    try testing.expectEqualStrings("w", join.cutTail("w\n "));
-    try testing.expectEqualStrings("w\n", (ThoughtJoin{}).cutTail("w\n"));
-}
-
-test "normalizeEmbeddedThinkBlocks: a thought re-opened and cut by the end of the reply is reasoning" {
-    const merged = (try normalizeEmbeddedThinkBlocks(testing.allocator, "<think>t</think>A\n<think>\nu")).?;
-    defer testing.allocator.free(merged);
-    const split = splitThinkBlock(merged, true, false);
-    try testing.expectEqualStrings("t\n\nu", split.reasoning_content.?);
-    try testing.expectEqualStrings("A", split.content);
-}
-
-test "trimTrailingThinkClosers: a closer inside an open code span is text" {
-    try testing.expectEqualStrings("Use `</think>", trimTrailingThinkClosers("Use `</think>"));
-    try testing.expectEqualStrings("Use `x`", trimTrailingThinkClosers("Use `x`</think>\n</think>"));
-}
-
-test "a visible answer quoting a think block in a code span stays one answer" {
-    // The answer after a closed thought writes the tags it was asked not to; they are text, not a second thought.
-    const answer = "Reading `<think>plan A</think>Done` gives plan A and Done.";
-    try testing.expect(indexOfThinkOpenTag(answer, 0) == null);
-    try testing.expect(try normalizeEmbeddedThinkBlocks(testing.allocator, answer) == null);
-    // The same tags outside a span still open and close a thought.
-    try testing.expect(indexOfThinkOpenTag("Answer.\n<think>plan A</think>Done", 0) != null);
-    const merged = (try normalizeEmbeddedThinkBlocks(testing.allocator, "Answer.\n<think>plan A</think>Done")).?;
-    defer testing.allocator.free(merged);
-    try testing.expectEqualStrings("<think>\nplan A</think>\nAnswer.\nDone", merged);
-}
-
-test "openThoughtFlush: an open code span waits so the tag inside it stays quoted" {
-    // `` ` `` + `<think>x` arrived: the span's backtick must still be in the buffer when `</think>` lands.
-    const open = openThoughtFlush("the string `<think>plan", false);
-    try testing.expectEqual(@as(usize, 0), open.skip);
-    try testing.expectEqual(@as(usize, "the string ".len), open.ship);
-    // A run of backticks may still grow; a closed span ships.
-    try testing.expectEqual(@as(usize, "word ".len), openThoughtFlush("word `", false).ship);
-    try testing.expectEqual(@as(usize, "word `x`y".len), openThoughtFlush("word `x`y", false).ship);
-    // A line break ends the span.
-    try testing.expectEqual(@as(usize, "a ` b\nc".len), openThoughtFlush("a ` b\nc", false).ship);
-}
-
-test "split content: text without think tags passes through" {
-    try testing.expectEqualStrings("Hello world", splitThinkBlock("Hello world", true, false).content);
-}
-
-test "splitThinkBlock with complete think block" {
-    const result = splitThinkBlock("<think>reasoning here</think>answer here", false, false);
-    try testing.expectEqualStrings("reasoning here", result.reasoning_content.?);
-    try testing.expectEqualStrings("answer here", result.content);
-}
-
-test "splitThinkBlock with empty reasoning" {
-    const result = splitThinkBlock("<think>\n\n</think>\n\nactual content", false, false);
-    try testing.expect(result.reasoning_content == null);
-    try testing.expectEqualStrings("actual content", result.content);
-}
-
-test "splitThinkBlock thinking=true no close tag, literal opener present" {
-    // Model entered thinking but ran out of tokens before closing.
-    const result = splitThinkBlock("<think>partial reasoning", true, false);
-    try testing.expectEqualStrings("partial reasoning", result.reasoning_content.?);
-    try testing.expectEqualStrings("", result.content);
-}
-
-test "splitThinkBlock thinking=true no close tag, template-opened block" {
-    // Qwen 3.6 truncated-thinking leak (regression): the chat template injects
-    // `<think>\n` into the generation prompt, so the model's output starts
-    // INSIDE the think block with no literal opener. If generation stops
-    // (length) before `</think>`, every token so far is reasoning — it must
-    // land in reasoning_content, never in content. Matches the streaming path.
-    const result = splitThinkBlock("The user wants 17*23. Let me compute", true, true);
-    try testing.expectEqualStrings("The user wants 17*23. Let me compute", result.reasoning_content.?);
-    try testing.expectEqualStrings("", result.content);
-}
-
-test "splitThinkBlock thinking=true no close tag, no opener, template did NOT open" {
-    // Gemma-style direct answer: thinking enabled but the template injects no
-    // opener and the model answered without a thought channel. The answer must
-    // stay visible as content.
-    const result = splitThinkBlock("It is currently 8:15 AM PDT.", true, false);
-    try testing.expect(result.reasoning_content == null);
-    try testing.expectEqualStrings("It is currently 8:15 AM PDT.", result.content);
-}
-
-test "splitThinkBlock template-opened block with close tag still splits" {
-    // Normal Qwen 3.6 round: no literal opener (template-injected), close tag
-    // present — reasoning before it, content after.
-    const result = splitThinkBlock("compute 340+51=391</think>\n\n391.", true, true);
-    try testing.expectEqualStrings("compute 340+51=391", result.reasoning_content.?);
-    try testing.expectEqualStrings("391.", result.content);
-}
-
-test "splitThinkBlock thinking=false no tags" {
-    const result = splitThinkBlock("just content", false, false);
-    try testing.expect(result.reasoning_content == null);
-    try testing.expectEqualStrings("just content", result.content);
-}
-
-test "splitThinkBlock strips think prefix in thinking mode" {
-    const result = splitThinkBlock("<think>my reasoning", true, false);
-    try testing.expectEqualStrings("my reasoning", result.reasoning_content.?);
-    try testing.expectEqualStrings("", result.content);
-}
-
-test "promptTailOpensThink detects template-injected opener" {
-    // Qwen 3.6 generation prompt tail with thinking on
-    try testing.expect(promptTailOpensThink("<|im_start|>assistant\n<think>\n"));
-    try testing.expect(promptTailOpensThink("<|im_start|>assistant\n<think>"));
-    // Thinking off renders a CLOSED empty block — must not match
-    try testing.expect(!promptTailOpensThink("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-    // Gemma 4 prompt tail (no injected opener)
-    try testing.expect(!promptTailOpensThink("<|turn>model\n"));
-    try testing.expect(!promptTailOpensThink(""));
-}
-
-test "promptThinkTailClass resolves bare and plain tails" {
-    try testing.expectEqual(ThinkTailClass.bare, promptThinkTailClass("<|im_start|>assistant\n<think>\n"));
-    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<think:opensource>"));
-    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<|im_start|>assistant\n"));
-    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<|start|>assistant"));
-    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass(""));
-    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<think"));
-}
-
-test "endsWithPartialThinkOpen holds back partial opener tails (pi GGUF leak repro)" {
-    // The exact failure shape: `<|channel>` flushed as content before
-    // "thought" arrived; the buffer tail was a partial opener at every step.
-    try testing.expect(endsWithPartialThinkOpen("prose ends here.<|channel>"));
-    try testing.expect(endsWithPartialThinkOpen("prose ends here.<|chan"));
-    try testing.expect(endsWithPartialThinkOpen("prose ends here.<|channel>thoug"));
-    try testing.expect(endsWithPartialThinkOpen("prose <"));
-    try testing.expect(endsWithPartialThinkOpen("prose <think"));
-    try testing.expect(endsWithPartialThinkOpen("<th"));
-    // Prose and HTML-ish tags keep flowing.
-    try testing.expect(!endsWithPartialThinkOpen("just prose."));
-    try testing.expect(!endsWithPartialThinkOpen("prose <table"));
-    try testing.expect(!endsWithPartialThinkOpen("a > b"));
-    try testing.expect(!endsWithPartialThinkOpen(""));
-}
-
-test "splitThinkBlock with think block before tool call" {
-    const text = "<think>I need to call the calculator</think>\n<tool_call>\n{\"name\": \"calc\", \"arguments\": {\"a\": 5}}\n</tool_call>";
-    const result = splitThinkBlock(text, false, false);
-    try testing.expectEqualStrings("I need to call the calculator", result.reasoning_content.?);
-    // `content` is VISIBLE text, so the call block is cut: parseToolCalls runs
-    // on the raw output, and whatever it leaves behind is markup the client
-    // must never render.
-    try testing.expectEqualStrings("", result.content);
-    // The keeping-markup variant is what the one parse-from-content caller
-    // (/v1/messages non-streaming) uses, and it still hands over the block.
-    const raw = splitThinkBlockKeepingMarkup(text, false, false);
-    try testing.expect(std.mem.startsWith(u8, raw.content, "<tool_call>"));
-}
-
-test "splitThinkBlock with think block before regular content" {
-    const text = "<think>Let me think about this</think>\n\nThe answer is 42.";
-    const result = splitThinkBlock(text, false, false);
-    try testing.expectEqualStrings("Let me think about this", result.reasoning_content.?);
-    try testing.expectEqualStrings("The answer is 42.", result.content);
-}
-
-test "splitThinkBlock with empty think block" {
-    const text = "<think>\n\n</think>\n\nJust content here.";
-    const result = splitThinkBlock(text, false, false);
-    try testing.expect(result.reasoning_content == null);
-    try testing.expectEqualStrings("Just content here.", result.content);
-}
-
-test "splitThinkBlock no think tags with tool call" {
-    const text = "<tool_call>\n{\"name\": \"search\", \"arguments\": {}}\n</tool_call>";
-    const result = splitThinkBlock(text, false, false);
-    try testing.expect(result.reasoning_content == null);
-    try testing.expectEqualStrings("", result.content);
-    try testing.expectEqualStrings(text, splitThinkBlockKeepingMarkup(text, false, false).content);
-}
-
-test "split content: Gemma 4 channel tags never reach content" {
-    try testing.expectEqualStrings("Hello", splitThinkBlock("<|channel>thought\nreasoning here<channel|>Hello", true, false).content);
-    try testing.expectEqualStrings("Hello", splitThinkBlock("<|channel>thought\nreasoning<channel|>\nHello", true, false).content);
-    try testing.expectEqualStrings("", splitThinkBlock("<|channel>thought\nstill thinking...", true, false).content);
-}
-
-test "splitThinkBlock Gemma 4 channel tags" {
-    const result = splitThinkBlock("<|channel>thought\nmy reasoning<channel|>answer here", false, false);
-    try testing.expectEqualStrings("my reasoning", result.reasoning_content.?);
-    try testing.expectEqualStrings("answer here", result.content);
-}
-
-test "splitThinkBlock Gemma 4 thinking in progress" {
-    const result = splitThinkBlock("<|channel>thought\npartial reasoning", true, false);
-    try testing.expectEqualStrings("partial reasoning", result.reasoning_content.?);
-    try testing.expectEqualStrings("", result.content);
-}
-
-test "splitThinkBlock truncated mid-thinking does not leak channel tag" {
-    // Truncation regression: the model emitted the Gemma 4 *content* channel
-    // opener (`<|channel>\n…`) directly — no thought block and no `<channel|>`
-    // close — then hit the output cap. The raw `<|channel>` control tag must
-    // never reach visible content (it used to leak straight through).
-    {
-        const r = splitThinkBlock("<|channel>\nThe answer is 42.", true, false);
-        try testing.expect(r.reasoning_content == null);
-        try testing.expectEqualStrings("The answer is 42.", r.content);
+    defer allocator.free(ids);
+    const n: usize = @intCast(budget);
+    if (ids.len <= n) {
+        return if (bare) |b|
+            .{ .text = b, .owned = true, .truncated = false, .total_tokens = ids.len }
+        else
+            .{ .text = reasoning, .owned = false, .truncated = false, .total_tokens = ids.len };
     }
-    // Bare dangling opener (cut off right after the tag) → nothing visible.
-    {
-        const r = splitThinkBlock("<|channel>", true, false);
-        try testing.expectEqualStrings("", r.content);
-    }
-    {
-        const r = splitThinkBlock("<|channel>\n", true, false);
-        try testing.expectEqualStrings("", r.content);
-    }
-    // The template-injected-but-no-tags case must still pass through untouched.
-    {
-        const r = splitThinkBlock("It is currently 8:15 AM PDT.", true, false);
-        try testing.expect(r.reasoning_content == null);
-        try testing.expectEqualStrings("It is currently 8:15 AM PDT.", r.content);
-    }
+    if (bare) |b| allocator.free(b);
+    const cut = try tok.decode(allocator, ids[0..n]);
+    const whole = wholeCharsLen(cut);
+    if (whole == cut.len) return .{ .text = cut, .owned = true, .truncated = true, .total_tokens = ids.len };
+    defer allocator.free(cut);
+    return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true, .truncated = true, .total_tokens = ids.len };
 }
 
-test "splitThinkBlock trailing unclosed thought opener does not leak (Gemma 12B pi regression)" {
-    // Gemma 4 12B answers in prose, then opens a NEW thought channel right
-    // before the turn ends (its known channel-thought tail behavior). The raw
-    // `<|channel>thought` opener — and any unclosed thought text after it —
-    // must never reach visible content; pi rendered the literal tag to users.
-    {
-        // Bare trailing opener, nothing after.
-        const r = splitThinkBlock("Here is the design.\n<|channel>thought", true, false);
-        try testing.expectEqualStrings("Here is the design.", r.content);
-        try testing.expect(r.reasoning_content == null);
+/// The length of `text` without a trailing character a token cut left half-written.
+fn wholeCharsLen(text: []const u8) usize {
+    var i = text.len;
+    while (i > text.len -| 3) {
+        i -= 1;
+        if (text[i] & 0xC0 == 0x80) continue;
+        const want = std.unicode.utf8ByteSequenceLength(text[i]) catch return text.len;
+        return if (i + want > text.len) i else text.len;
     }
-    {
-        // Trailing opener with unclosed thought text → thought is reasoning.
-        const r = splitThinkBlock("Here is the design.\n<|channel>thought\nI should now write the file", true, false);
-        try testing.expectEqualStrings("Here is the design.", r.content);
-        try testing.expectEqualStrings("I should now write the file", r.reasoning_content.?);
-    }
-    {
-        // Same shape for the <think> family.
-        const r = splitThinkBlock("Done.\n<think>wait, maybe I", true, false);
-        try testing.expectEqualStrings("Done.", r.content);
-        try testing.expectEqualStrings("wait, maybe I", r.reasoning_content.?);
-    }
+    return text.len;
 }
 
-test "split content: trailing unclosed thought opener does not leak" {
-    // The visible text must be truncated at a trailing unclosed opener (the
-    // tag and dangling thought are reasoning, never content).
-    try testing.expectEqualStrings("Here is the design.", splitThinkBlock("Here is the design.\n<|channel>thought", true, false).content);
-    try testing.expectEqualStrings("Here is the design.", splitThinkBlock("Here is the design.\n<|channel>thought\nI should now write", true, false).content);
-    try testing.expectEqualStrings("Done.", splitThinkBlock("Done.\n<think>hmm", true, false).content);
-}
-
-test "trimLeakedToolMarkup cuts at the first unparsed tool-call opener" {
-    // Untouched when there is no marker (the overwhelmingly common case —
-    // the returned slice must be the input itself, not a trimmed copy).
-    try testing.expectEqualStrings("plain prose", trimLeakedToolMarkup("plain prose"));
-    try testing.expectEqualStrings("ends in a tag <b>", trimLeakedToolMarkup("ends in a tag <b>"));
-
-    // Every wrapper family cuts, and the trailing whitespace before the
-    // marker goes with it.
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\">"));
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n<|tool_call>{}"));
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n<tool_call>{}"));
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n<tool_calls>"));
-
-    // A marker with nothing before it leaves nothing behind — a bare marker
-    // is not an answer (live: DSV4 answered a question and then emitted a
-    // lone `<｜DSML｜` with no call behind it).
-    try testing.expectEqualStrings("", trimLeakedToolMarkup("\n\n<｜DSML｜\n"));
-
-    // Earliest marker wins when several families appear.
-    try testing.expectEqualStrings("a", trimLeakedToolMarkup("a<tool_call>b<｜DSML｜c"));
-}
-
-test "in-thought tool markup never rides out as reasoning" {
-    // Live 2026-08-01 (DeepSeek-V4-Flash-0731 agent session): the model
-    // emitted a complete DSML call INSIDE its think block, closed the block,
-    // then issued a different call in content. parseToolCalls works on the
-    // post-think text, so the in-thought call is deliberately skipped — but
-    // it rode out verbatim in reasoning_content, and the client round-tripped
-    // it into every later prompt.
-    const raw = "Let me check the directory.<｜DSML｜tool_calls>\n" ++
-        "<｜DSML｜invoke name=\"listFiles\">\n" ++
-        "<｜DSML｜parameter name=\"path\" string=\"true\">quake</｜DSML｜parameter>\n" ++
-        "</｜DSML｜invoke>\n</｜DSML｜tool_calls></think>I'll build it.";
-    const split = splitThinkBlock(raw, true, true);
-    try testing.expectEqualStrings("Let me check the directory.", split.reasoning_content.?);
-    try testing.expectEqualStrings("I'll build it.", split.content);
-
-    // Reasoning that is NOTHING but markup reports no reasoning at all.
-    const only_markup = splitThinkBlock("<｜DSML｜tool_calls>\n</｜DSML｜tool_calls></think>answer", true, true);
-    try testing.expectEqual(@as(?[]const u8, null), only_markup.reasoning_content);
-    try testing.expectEqualStrings("answer", only_markup.content);
-}
-
-test "a tool marker split across tokens is only visible once concatenated" {
-    // The streaming tools flush holds a tail that looked like a tool call and
-    // ships it when nothing parses. DSV4 spells the DSML marker as `<` then
-    // `｜DSML｜` (two tokens), so a per-token filter sees neither piece as a
-    // marker and both went out as visible content (live 2026-08-01). The
-    // flush concatenates first for exactly this reason.
-    const pieces = [_][]const u8{ "My name is", "<", "｜DSML｜", "\n" };
-    var joined: [64]u8 = undefined;
-    var n: usize = 0;
-    for (pieces) |p| {
-        @memcpy(joined[n .. n + p.len], p);
-        n += p.len;
-    }
-    for (pieces) |p| try testing.expectEqualStrings(p, trimLeakedToolMarkup(p));
-    try testing.expectEqualStrings("My name is", trimLeakedToolMarkup(joined[0..n]));
-}
-
-test "splitThinkBlock re-opened thought opener right after close does not leak" {
-    // 2026-06-19 live regression (gemma-4): the model closed its thought
-    // channel and IMMEDIATELY re-opened a fresh one with nothing between, then
-    // the turn ended. The leading-strip consumed the first closed block,
-    // leaving the bare re-opened opener at pos 0 of the remainder — it must
-    // still vanish, and `<|channel>thought` must never be mis-stripped as a
-    // CONTENT channel (`<|channel>`), which leaked a glued "thought".
-    {
-        const r = splitThinkBlock("<|channel>thought\nLet me plan.<channel|>\n<|channel>thought\n", true, false);
-        try testing.expectEqualStrings("", r.content);
-        try testing.expectEqualStrings("Let me plan.", r.reasoning_content.?);
-    }
-    {
-        // <think> family equivalent.
-        const r = splitThinkBlock("<think>plan</think>\n<think>", true, false);
-        try testing.expectEqualStrings("", r.content);
-    }
-    {
-        // Content BETWEEN the close and the re-open must survive the cut.
-        const r = splitThinkBlock("<|channel>thought\nPlan.<channel|>\nReady.<|channel>thought\n", true, false);
-        try testing.expectEqualStrings("Ready.", r.content);
-    }
-}
-
-test "split content: re-opened thought opener right after close does not leak" {
-    // Same regression, content side — this is the exact form that reached
-    // chat-history.json (`<|channel>thought\n` as the whole content).
-    try testing.expectEqualStrings("", splitThinkBlock("<|channel>thought\nLet me plan.<channel|>\n<|channel>thought\n", true, false).content);
-    try testing.expectEqualStrings("Ready.", splitThinkBlock("<|channel>thought\nPlan.<channel|>\nReady.<|channel>thought\n", true, false).content);
-    try testing.expectEqualStrings("", splitThinkBlock("<think>plan</think>\n<think>", true, false).content);
-}
-
-test "renderChatTemplate: the Flash-Next template renders its own efforts and thinking-off (hermetic)" {
-    // The template answers thinking-off with a CLOSED `<think>\n\n</think>\n\n`
-    // and no reasoning-instructions preamble (its effort validation lives INSIDE
-    // the thinking-on branch), so thinking-off must not be forced onto the
-    // thinking-on arm. The effort mapping is keyed on `'xhigh'`: the template
-    // raises on OpenAI's "high".
-    const allocator = testing.allocator;
-    const tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
-
-    var config = ChatConfig{
-        .chat_template = tpl,
-        .bos_token = null,
-        .eos_token = "<|im_end|>",
-        .add_bos_token = false,
-        .allocator = allocator,
-    };
-
-    const tools_json =
-        \\[{"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{"timezone":{"type":"string"}},"required":["timezone"]}}}]
-    ;
-    const messages = [_]Message{
-        .{ .role = "user", .content = "What time is it?" },
-    };
-
-    // Thinking ON is unchanged: OpenAI's "high" still has to become this
-    // family's "xhigh" or the render raises and silently falls back.
-    {
-        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, "high", false);
-        defer allocator.free(rendered);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to xhigh.") != null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "You have access to the following functions:") != null);
-        try testing.expect(std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n<think>\n"));
-        try testing.expect(promptTailOpensThink(rendered));
-    }
-    // Absent client effort takes OUR default (low), not the template's xhigh.
-    {
-        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, null, false);
-        defer allocator.free(rendered);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to low.") != null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "set to xhigh") == null);
-    }
-    // "medium" injects no preamble.
-    {
-        const med = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, "medium", false);
-        defer allocator.free(med);
-        try testing.expect(std.mem.indexOf(u8, med, "Reasoning effort is set to") == null);
-        try testing.expect(std.mem.indexOf(u8, med, "You have access to the following functions:") != null);
-    }
-    // A tool round renders through the template's own call and response markup.
-    {
-        const tc = [_]ToolCall{.{ .id = "tc_0", .name = "get_time", .arguments = "{\"timezone\": \"UTC\"}" }};
-        const round = [_]Message{
-            .{ .role = "user", .content = "What time is it?" },
-            .{ .role = "assistant", .content = "", .tool_calls = &tc },
-            .{ .role = "tool", .content = "12:34 UTC", .tool_call_id = "tc_0" },
+/// Remainder of `reasoning` past the `already` bytes streamed (in raw `reasoning` coordinates), capped to `budget`.
+/// When `budget >= 0`, `reasoningWithinBudget` drops structural tag leads, so `already` maps to its lead-free byte count.
+pub fn unstreamedBudgetedReasoning(
+    allocator: std.mem.Allocator,
+    tok: ?*const Tokenizer,
+    reasoning: []const u8,
+    already: usize,
+    budget: i32,
+) !struct { capped: BudgetedReasoning, rest: ?[]const u8 } {
+    if (budget < 0 or tok == null) {
+        return .{
+            .capped = .{ .text = reasoning, .owned = false },
+            .rest = unstreamedReasoning(reasoning, already),
         };
-        const rendered = try renderChatTemplate(allocator, &round, &config, tools_json, null, true, null, false);
-        defer allocator.free(rendered);
-        try testing.expect(std.mem.indexOf(u8, rendered, "<function=get_time>") != null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "<parameter=timezone>\nUTC\n</parameter>") != null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "<tool_response>\n12:34 UTC\n</tool_response>") != null);
     }
-    // Thinking OFF renders the template's OWN no-think prompt: closed block,
-    // no reasoning preamble, and nothing appended after it.
-    {
-        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, false, null, false);
-        defer allocator.free(rendered);
-        try testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to") == null);
-        try testing.expect(std.mem.indexOf(u8, rendered, "You have access to the following functions:") != null);
-        try testing.expect(std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        try testing.expect(!promptTailOpensThink(rendered));
-    }
-}
-
-test "streamShouldBufferForTools: empty + plain prose" {
-    try testing.expect(!streamShouldBufferForTools(""));
-    try testing.expect(!streamShouldBufferForTools("hello world"));
-    try testing.expect(!streamShouldBufferForTools("Let me look at this."));
-}
-
-test "streamShouldBufferForTools: trailing partial prefixes of <tool" {
-    // The exact regression from the screenshot: model emits `<tool` as a
-    // single BPE token, server must buffer instead of streaming it as
-    // content (so the next token can either complete the open or be flushed
-    // together as harmless prose).
-    try testing.expect(streamShouldBufferForTools("<"));
-    try testing.expect(streamShouldBufferForTools("<t"));
-    try testing.expect(streamShouldBufferForTools("<to"));
-    try testing.expect(streamShouldBufferForTools("<too"));
-    try testing.expect(streamShouldBufferForTools("<tool"));
-    try testing.expect(streamShouldBufferForTools("Let me look at the CLI help:\n<tool"));
-}
-
-test "streamShouldBufferForTools: trailing partial prefixes of <|tool_call" {
-    try testing.expect(streamShouldBufferForTools("<|"));
-    try testing.expect(streamShouldBufferForTools("<|t"));
-    try testing.expect(streamShouldBufferForTools("<|too"));
-    try testing.expect(streamShouldBufferForTools("<|tool"));
-    try testing.expect(streamShouldBufferForTools("<|tool_"));
-    try testing.expect(streamShouldBufferForTools("<|tool_c"));
-    try testing.expect(streamShouldBufferForTools("<|tool_cal"));
-}
-
-test "streamShouldBufferForTools: bare <tool> open (DSV4)" {
-    try testing.expect(streamShouldBufferForTools("<tool>"));
-    try testing.expect(streamShouldBufferForTools("<tool>{\"name\":\"shell\""));
-    try testing.expect(streamShouldBufferForTools("<tool name=\"shell\">"));
-    try testing.expect(streamShouldBufferForTools("hello <tool>{}"));
-}
-
-test "streamShouldBufferForTools: canonical <tool_call*> opens" {
-    try testing.expect(streamShouldBufferForTools("<tool_call>"));
-    try testing.expect(streamShouldBufferForTools("<tool_call>{\"name\":"));
-    try testing.expect(streamShouldBufferForTools("<tool_calls>"));
-    try testing.expect(streamShouldBufferForTools("<tool_request>"));
-    try testing.expect(streamShouldBufferForTools("prose first then <tool_call>"));
-}
-
-test "streamShouldBufferForTools: Gemma 4 <|tool_call" {
-    try testing.expect(streamShouldBufferForTools("<|tool_call>"));
-    try testing.expect(streamShouldBufferForTools("hello <|tool_call name=\"x\">"));
-}
-
-test "streamShouldBufferForTools: false positives — <toolkit> etc." {
-    // `<toolkit>` and `<toolbar>` have `<tool` as a prefix but the char
-    // after is `k` / `b` — not a tag terminator. Must NOT buffer.
-    try testing.expect(!streamShouldBufferForTools("here is <toolkit>"));
-    try testing.expect(!streamShouldBufferForTools("here is <toolbar>"));
-    try testing.expect(!streamShouldBufferForTools("HTML: <toolset>"));
-    // But a later real `<tool>` should still trip detection:
-    try testing.expect(streamShouldBufferForTools("HTML: <toolset> then <tool>{"));
-}
-
-test "streamShouldBufferForTools: raw JSON shape" {
-    try testing.expect(streamShouldBufferForTools("{\"name\":\"shell\",\"arguments\":{}}"));
-    try testing.expect(streamShouldBufferForTools("{\"name\":\"shell\""));
-    // Just `{` or JSON without `"name"` shouldn't false-trigger.
-    try testing.expect(!streamShouldBufferForTools("{"));
-    try testing.expect(!streamShouldBufferForTools("{\"foo\":1}"));
-}
-
-test "streamThinkGate: template-opened thinking holds tag-free prose" {
-    // The Claude Code leak class: with thinking on and the opener injected by
-    // the template, the model's prose has NO tags — it must still be held,
-    // never flushed as visible text.
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("The user is asking about their system specs.", true, false));
-    // …and split exactly when the close tag arrives.
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate("The user is asking.\n</think>\n\nI don't have direct access.", true, false));
-}
-
-test "streamThinkGate: after the split, prose flushes (hidden-answer guard)" {
-    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate("The visible answer streams normally.", true, true));
-}
-
-test "streamThinkGate: explicit openers hold even with thinking off or closed" {
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("Sure.<|channel>thought\nlet me reconsider", true, true));
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("<think>hmm", false, false));
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate("<|channel>thought\nplan<channel|>done", false, false));
-}
-
-test "streamThinkGate: partial opener at the buffer tail holds" {
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("The answer is 391.\n<|channel>", false, false));
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("Done. <thi", false, false));
-}
-
-test "streamThinkGate: plain prose with thinking off flushes" {
-    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate("17 × 23 = 391.", false, false));
-}
-
-test "streamThinkGate: a prompt-opened block is held even with thinking OFF" {
-    // LFM2.5 renders `…assistant\n<think>` UNCONDITIONALLY — there is no
-    // enable_thinking branch in its template, so the model always reasons and
-    // the opener is never in the OUTPUT. The gate saw tag-free prose with
-    // thinking off and flushed the entire chain-of-thought as the answer
-    // (live 2026-08-04, streaming only — non-streaming strips it because the
-    // `</think>` is present by the time the text is split).
-    //
-    // Whether the prompt ends inside a think block is a fact about the
-    // RENDERED BYTES, not about our request flag, which is why it needs its
-    // own argument rather than riding `enable_thinking`.
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2("The user wants me to say hi in 5 words.", false, false, true));
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate2("The user wants 5 words.</think>Hi there, how are you?", false, false, true));
-
-    // Containment, both directions. Same buffers with the prompt flag FALSE
-    // behave exactly as before — every other family's template renders the
-    // closed `<think></think>` signature (or no tag) when thinking is off, so
-    // `promptTailOpensThink` is false for them and this term can never fire.
-    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate2("The user wants me to say hi in 5 words.", false, false, false));
-    // And once the block has closed, a prompt-opened flag must not re-hold the
-    // visible answer — that would hide every reply after the first.
-    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate2("Hi there, how are you?", false, true, true));
-}
-
-test "unstreamedReasoning: only the remainder, and never a resend" {
-    try testing.expectEqualStrings("cde", unstreamedReasoning("abcde", 2).?);
-    try testing.expectEqualStrings("abcde", unstreamedReasoning("abcde", 0).?);
-    // Nothing new since the last delta.
-    try testing.expect(unstreamedReasoning("abcde", 5) == null);
-    // The split SHRANK (a tool marker appeared mid-thought and the leaked-markup
-    // cut took the tail). Deltas cannot be retracted, so send nothing more —
-    // resending from the top would duplicate the whole thought.
-    try testing.expect(unstreamedReasoning("ab", 5) == null);
-    try testing.expect(unstreamedReasoning("", 0) == null);
-}
-
-test "streamTailIsReasoning: an unopened block was content all along" {
-    // Gemma 4 with enable_thinking:true answering "391" directly — no opener
-    // in the prompt (its template renders a bare `<|turn>model\n`) and none in
-    // the output. Streamed, the whole answer arrived as reasoning_content with
-    // EMPTY content while non-streaming returned it as content (live
-    // 2026-08-04). Content is the correct reading: nothing ever opened.
-    try testing.expect(!streamTailIsReasoning(true, false, false));
-
-    // A template-opened block that never closed IS reasoning — the truncated
-    // thought must not leak into content (Qwen/LFM2.5 pre-inject the opener).
-    try testing.expect(streamTailIsReasoning(true, true, false));
-    // A model-emitted opener is the same evidence (Gemma's `<|channel>thought`,
-    // a `<think>` the model writes itself), even with no prompt opener.
-    try testing.expect(streamTailIsReasoning(true, false, true));
-    // Already closed and split ⇒ the tail is the visible answer.
-    try testing.expect(!streamTailIsReasoning(false, true, true));
-}
-
-test "cutThoughtDelta: a thought cut at its opener delivers nothing, as the split does" {
-    // `max_tokens: 1` on a model that opens its own block: the stream holds only the seeded opener.
-    try testing.expectEqualStrings("", cutThoughtDelta("<think>", false, false));
-    try testing.expectEqualStrings("", cutThoughtDelta("<|channel>thought", false, false));
-    try testing.expectEqualStrings("", splitThinkBlock("<think>", true, false).reasoning_content orelse "");
-    // A prompt-opened thought cut before its first word, and one cut after it.
-    try testing.expectEqualStrings("", cutThoughtDelta("\n", false, false));
-    try testing.expectEqualStrings("Ok", cutThoughtDelta("\nOk", false, false));
-    // Once the opener is consumed, the same bytes are the thought's own text.
-    try testing.expectEqualStrings("<think>", cutThoughtDelta("<think>", true, false));
-    // After a delta shipped, the held run (withheld whitespace, a partial close) goes out as is.
-    try testing.expectEqualStrings(" \n</thi", cutThoughtDelta(" \n</thi", true, true));
-}
-
-test "promptTailOpensThink does not match Gemma's channel opener" {
-    // The containment boundary for the prompt-opened-think stream arm: it
-    // detects the close with `</think>` ONLY, which is sound exactly because
-    // the flag can only be set by a `<think`-family opener. Gemma 4 opens with
-    // `<|channel>thought` and closes with `<channel|>`, so it never enters
-    // that arm and its streaming is byte-unchanged.
-    //
-    // If `thinkOpenTagLenAt` ever grows the channel opener, this test fails —
-    // and `server.zig`'s arm then needs `<channel|>` in its close check, or a
-    // Gemma turn would be held forever waiting for a tag that never arrives.
-    try testing.expect(!promptTailOpensThink("<|turn>model\n<|channel>thought\n"));
-    try testing.expect(!promptTailOpensThink("<|turn>model\n"));
-    // The `<think>` family it DOES match.
-    try testing.expect(promptTailOpensThink("<|im_start|>assistant\n<think>"));
-}
-
-test "streamThinkGate: the 3-arg form is the 4-arg form with no prompt opener" {
-    // The old signature is kept as the no-prompt-opener case so every existing
-    // call site and test pins the SAME behavior it always did.
-    const cases = [_][]const u8{
-        "The user is asking about their system specs.",
-        "The user is asking.\n</think>\n\nI don't have direct access.",
-        "<think>hmm",
-        "17 × 23 = 391.",
-        "The answer is 391.\n<|channel>",
-    };
-    for (cases) |c| {
-        for ([_]bool{ true, false }) |think| {
-            for ([_]bool{ true, false }) |closed| {
-                try testing.expectEqual(streamThinkGate(c, think, closed), streamThinkGate2(c, think, closed, false));
-            }
-        }
-    }
-}
-
-test "split content: trailing <channel|> close-marker spam never leaks (degenerate model output)" {
-    // Live soak capture (record 2151, a Gemma reasoning variant): the model emitted
-    // reasoning, one <channel|> close, a scrap of content, then SPAMMED 16 more bare
-    // <channel|> close markers. The leading cut takes the FIRST close, and the
-    // trailing-open cut only handles unclosed OPENERS — so the 16 stray CLOSE markers
-    // leaked into visible content. A close marker is never valid at the tail of
-    // content; trailing closers (and openers) are trimmed so <channel|> can't leak.
-    const text = "Reasoning here about the file.\n<channel|>`glob` `./game.js`\n\n" ++
-        "<channel|><channel|><channel|><channel|><channel|>";
-    const content = splitThinkBlock(text, true, false).content;
-    try testing.expect(std.mem.indexOf(u8, content, "<channel|>") == null);
-    // The scrap of real content before the spam survives.
-    try testing.expect(std.mem.indexOf(u8, content, "glob") != null);
-}
-
-test "split content: trailing </think> close spam never leaks" {
-    const text = "<think>plan</think>The answer.</think></think></think>";
-    const content = splitThinkBlock(text, true, false).content;
-    try testing.expect(std.mem.indexOf(u8, content, "</think>") == null);
-    try testing.expect(std.mem.indexOf(u8, content, "The answer.") != null);
-}
-
-test "split content: orphan Gemma <tool_call|> close never leaks (no-tag-leak)" {
-    // Live 2026-07-16 soak (gemma-4-26B-A4B-it-qat-4bit, tools present, a "no
-    // tools needed" probe at temp 0.7): the model degenerated into a bare
-    // 1-token <tool_call|> CLOSE with NO <|tool_call> opener, so parseToolCalls
-    // found no call and the orphan control token leaked as the ENTIRE visible
-    // content (server response content == "<tool_call|>"). A tool CLOSE marker is
-    // never valid at the tail of content — same class as the <channel|> spam.
-    // parseToolCalls already extracted any real call before this split runs, so
-    // any residual <tool_call|> here is orphan by construction.
-    try testing.expectEqualStrings("", splitThinkBlock("<tool_call|>", true, false).content);
-    try testing.expectEqualStrings("Sure.", splitThinkBlock("Sure.<tool_call|>", true, false).content);
-    // Legit prose (no control token) is untouched.
-    try testing.expectEqualStrings("2 + 2 = 4", splitThinkBlock("2 + 2 = 4", true, false).content);
-}
-
-test "splitThinkBlock content never keeps trailing channel close spam" {
-    const text = "<|channel>thought\nplan<channel|>\n<|channel>\nThe answer.<channel|><channel|><channel|>";
-    const split = splitThinkBlock(text, true, false);
-    try testing.expect(std.mem.indexOf(u8, split.content, "<channel|>") == null);
-    try testing.expect(std.mem.indexOf(u8, split.content, "The answer.") != null);
-}
-
-test "streamThinkGate holds a partial re-opened <think at the tail" {
-    // Template-opened thinking: reasoning streams in with no literal opener.
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("partial reasoning", true, false));
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate("reasoning</think>ans", true, false));
-    // Mid-text re-open arriving token by token: the partial tail must hold the
-    // flush (leaking "<thin" into visible text is the tag-leak class).
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate("visible<thin", false, true));
-    // Prose that merely mentions "<think about it" is NOT a partial opener.
-    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate("let's <think about it", false, true));
-}
-
-test "streamShouldBufferForTools: lone DSML closer holds, ordinary closing tags flush" {
-    try testing.expect(streamShouldBufferForTools("Done.\n\n</｜DSML｜ parameter>"));
-    try testing.expect(streamShouldBufferForTools("Done. </"));
-    try testing.expect(streamShouldBufferForTools("Done. </｜DS"));
-    try testing.expect(streamShouldBufferForTools("Done. </｜DSML\xef\xbd"));
-    try testing.expect(!streamShouldBufferForTools("Use </div> here"));
-    try testing.expect(!streamShouldBufferForTools("a </b> then more"));
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n\n</｜DSML｜ calls>"));
-}
-
-test "streamShouldBufferForTools: DSML marker and partial fullwidth prefixes hold" {
-    try testing.expect(streamShouldBufferForTools("Sure.\n\n<｜DSML｜tool_calls>"));
-    try testing.expect(streamShouldBufferForTools("<｜DSML｜invoke name=\"x\">"));
-    // partial fullwidth-bar prefix at the tail — next token may complete it
-    try testing.expect(streamShouldBufferForTools("answer text <｜DSML"));
-    try testing.expect(streamShouldBufferForTools("answer text <｜"));
-    // plain prose with a fullwidth bar elsewhere must NOT hold
-    try testing.expect(!streamShouldBufferForTools("the ｜ character is fun"));
-}
-
-test "renderChatTemplate: thinking-off closes a template-opened think block" {
-    // The GLM template opens `<think>` unconditionally; thinking-off used to
-    // mean generating the whole reasoning pass and discarding it. Closing the
-    // block in the prompt skips it. Thinking ON keeps the opener untouched.
-    const allocator = testing.allocator;
-    var config = ChatConfig{
-        .chat_template = @embedFile("fixtures/glm53_chat_template.jinja"),
-        .bos_token = null,
-        .eos_token = null,
-        .add_bos_token = false,
-        .allocator = allocator,
-    };
-    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
-
-    const off = try renderChatTemplate(allocator, &messages, &config, null, null, false, null, false);
-    defer allocator.free(off);
-    try testing.expect(std.mem.endsWith(u8, off, "<|assistant|><think></think>"));
-    try testing.expect(!promptTailOpensThink(off));
-
-    const on = try renderChatTemplate(allocator, &messages, &config, null, null, true, null, false);
-    defer allocator.free(on);
-    try testing.expect(std.mem.endsWith(u8, on, "<|assistant|><think>"));
-}
-
-test "streamShouldBufferForTools: every prefix of a bare <invoke> call holds; prose releases" {
-    const text = "<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n</function_calls>";
-    for ([_]usize{ 0, std.mem.indexOf(u8, text, "<invoke").? }) |start| {
-        var end = start + 2;
-        while (end <= text.len) : (end += 1) {
-            testing.expect(streamShouldBufferForTools(text[start..end])) catch |e| {
-                std.debug.print("gate flushed a prefix of an accepted call: '{s}'\n", .{text[start..end]});
-                return e;
-            };
-        }
-    }
-    try testing.expect(!streamShouldBufferForTools("I <invoked> the <function_callback> helper"));
-}
-
-test "ThinkScan: incremental gate matches the fresh gate at every prefix length" {
-    // The gate is O(buffer) per token today (measured 47.99 us/token at 113 KB
-    // with no close in the buffer), i.e. O(n^2) over a reasoning block. A
-    // cursor makes it O(new bytes) — but only if it is EXACT, and the failure
-    // a naive cursor introduces is a marker split across two token arrivals.
-    // Feeding prefix-by-prefix IS that case, at every possible split point.
-    const corpus = [_][]const u8{
-        "plain visible prose with no markup at all",
-        "<think>reasoning here</think>the answer",
-        // A </think> inside a tool ARGUMENT is payload, not a block close.
-        "<think>plan<tool_call>f<arg_key>k</arg_key><arg_value>closes with </think> inside</arg_value></tool_call>done</think>visible",
-        "<|channel>thought hidden<channel|>visible",
-        "prose where a < b and nothing else happens",
-        "trailing partial opener at the end <thi",
-        "trailing partial close </thin",
-    };
-    const flags = [_][2]bool{ .{ true, false }, .{ false, false }, .{ false, true } };
-    for (corpus) |full| {
-        for (flags) |f| {
-            const enable_thinking = f[0];
-            const prompt_opened = f[1];
-            var scan: ThinkScan = .{};
-            var n: usize = 0;
-            while (n <= full.len) : (n += 1) {
-                const buf = full[0..n];
-                const want = streamThinkGate2(buf, enable_thinking, false, prompt_opened);
-                const got = streamThinkGateScan(buf, enable_thinking, false, prompt_opened, &scan);
-                if (want != got) {
-                    std.debug.print("prefix {d} of \"{s}\" (think={}, opened={}): {any} != {any}\n", .{ n, full, enable_thinking, prompt_opened, got, want });
-                    return error.IncrementalGateDiverged;
-                }
-            }
-        }
-    }
-}
-
-test "ThinkScan: per-token work is FLAT in buffer size, not linear" {
-    // The whole point. A smaller constant is not the fix — the re-examined
-    // span must not grow with the buffer, or a 32K-token thought pays 8x what
-    // the 113 KB bench measured.
-    var scan: ThinkScan = .{};
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(testing.allocator);
-    var max_span: usize = 0;
-    var i: usize = 0;
-    while (i < 400) : (i += 1) {
-        // A think block that never closes — the expensive arm of the bench.
-        try buf.appendSlice(testing.allocator, if (i == 0) "<think>" else "token words and more ");
-        _ = streamThinkGateScan(buf.items, true, false, false, &scan);
-        if (i > 0 and scan.last_scan_span > max_span) max_span = scan.last_scan_span;
-    }
-    try testing.expect(buf.items.len > 8_000);
-    // Bounded by one token's bytes plus the trailing partial-marker candidate.
-    try testing.expect(max_span <= 64);
-
-    // A growing partial marker at the tail is re-examined, and only it.
-    var scan2: ThinkScan = .{};
-    var buf2 = std.ArrayList(u8).empty;
-    defer buf2.deinit(testing.allocator);
-    try buf2.appendSlice(testing.allocator, "<think>");
-    var j: usize = 0;
-    while (j < 500) : (j += 1) try buf2.appendSlice(testing.allocator, "filler ");
-    _ = streamThinkGateScan(buf2.items, true, false, false, &scan2);
-    for ("</think:opensou") |c| {
-        try buf2.append(testing.allocator, c);
-        _ = streamThinkGateScan(buf2.items, true, false, false, &scan2);
-        try testing.expect(scan2.last_scan_span <= 64);
-    }
-}
-
-test "ThinkScan: reset() re-arms the cursor when the stream buffer is cleared" {
-    // The buffer is NOT append-only — the stream loop trims and resets it at
-    // every emit. A stale cursor then points past the end or into different
-    // bytes, which is the second failure mode a naive cursor introduces.
-    var scan: ThinkScan = .{};
-    const first = "<think>reasoning</think>";
-    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGateScan(first, true, false, false, &scan));
-    scan.reset();
-    // Same scan struct, fresh (shorter) buffer: must not carry the old close.
-    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGateScan("<think>more", true, false, false, &scan));
+    const capped = try reasoningWithinBudget(allocator, tok.?, reasoning, budget);
+    const offset = bareLen(reasoning[0..@min(already, reasoning.len)]);
+    return .{ .capped = capped, .rest = unstreamedReasoning(capped.text, offset) };
 }
 
 /// Drives the memoized tool gate and held-thought split chunk by chunk over `raw` and fails at the first
@@ -2441,208 +2501,39 @@ test "ThinkScan: reset() re-arms the cursor when the stream buffer is cleared" {
 /// then covers only the undelivered rest, as the stream resets it).
 pub fn expectIncrementalGatesAgree(raw: []const u8, seed: usize) !void {
     const max_steps = 300;
-    for ([_]usize{ 0, raw.len / 3 }) |delivered| {
-        for ([_]bool{ false, true }) |opens_think| {
-            var hold: ToolHoldScan = .{};
-            var thought: ThoughtScan = .{};
-            var rng = std.Random.DefaultPrng.init(seed);
-            var n: usize = 0;
-            while (n < raw.len) {
-                n = @min(raw.len, n + @max(1 + rng.random().uintLessThan(usize, 9), raw.len / max_steps));
-                const buf = raw[0..n];
-                const want_hold = streamShouldBufferForTools(buf);
-                const got_hold = streamShouldBufferForToolsScan(buf, &hold);
-                if (want_hold != got_hold) {
-                    std.debug.print("tool gate at {d} of \"{s}\": {} != {}\n", .{ n, raw[0..@min(raw.len, 300)], got_hold, want_hold });
-                    return error.IncrementalGateDiverged;
-                }
-                if (want_hold or n < delivered) continue;
-                const undelivered = buf[delivered..];
-                const want = heldThoughtSoFar(undelivered, opens_think, false);
-                const got = heldThoughtSoFarScan(undelivered, opens_think, false, &hold, &thought);
-                const same = if (want) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
-                if (!same) {
-                    std.debug.print("held thought at {d} (delivered {d}, opens {}) of \"{s}\": {?s} != {?s}\n", .{ n, delivered, opens_think, raw[0..@min(raw.len, 300)], got, want });
-                    return error.IncrementalGateDiverged;
+    for ([_]Reading{ .text, .call_token, .dsml }) |reading| {
+        for ([_]usize{ 0, raw.len / 3 }) |delivered| {
+            for ([_]bool{ false, true }) |opens_think| {
+                var hold: ToolHoldScan = .{ .reading = reading };
+                var thought: ThoughtScan = .{ .think = .{ .reading = reading } };
+                var rng = std.Random.DefaultPrng.init(seed);
+                var n: usize = 0;
+                while (n < raw.len) {
+                    n = @min(raw.len, n + @max(1 + rng.random().uintLessThan(usize, 9), raw.len / max_steps));
+                    const buf = raw[0..n];
+                    const want_hold = streamShouldBufferForTools(reading, buf);
+                    const got_hold = streamShouldBufferForToolsScan(buf, &hold);
+                    if (want_hold != got_hold) {
+                        std.debug.print("tool gate [{s}] at {d} of \"{s}\": {} != {}\n", .{ @tagName(reading), n, raw[0..@min(raw.len, 300)], got_hold, want_hold });
+                        return error.IncrementalGateDiverged;
+                    }
+                    if (want_hold or n < delivered) continue;
+                    const undelivered = buf[delivered..];
+                    const want = heldThoughtSoFar(reading, undelivered, opens_think, false);
+                    const got = heldThoughtSoFarScan(undelivered, opens_think, false, &hold, &thought);
+                    const same = if (want) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
+                    if (!same) {
+                        std.debug.print("held thought [{s}] at {d} (delivered {d}, opens {}) of \"{s}\": {?s} != {?s}\n", .{ @tagName(reading), n, delivered, opens_think, raw[0..@min(raw.len, 300)], got, want });
+                        return error.IncrementalGateDiverged;
+                    }
                 }
             }
         }
     }
 }
 
-test "ToolHoldScan and ThoughtScan: incremental verdicts match the full rescan at every split" {
-    const corpus = [_][]const u8{
-        "plain visible prose with no markup at all",
-        "<think>reasoning here</think>the answer",
-        "<think>plan <tool_call>f</tool_call> done",
-        "<think>use `<function name=\"x\">` here\n<param>a</param> then <function name=\"shell\">",
-        "<think>say <function foo> then <function bar baz> and <functional> and <function\tname=\"\"> end",
-        "<think>x <function name=> <param a> y <function name=\"s\"> z",
-        "<think>a < b, <functio, <tool, <toolkit>, <tools> end</think>ok",
-        "<think>write <invoke> then <invoked> and <invoke name=\"a\"><parameter name=\"b\">1</parameter></invoke>",
-        "<think>note </invoke> and <parameter x> only",
-        "<think>call <function_calls><invoke name=\"a\"></invoke></function_calls>",
-        "{\"name\":\"shell\",\"arguments\":{}}",
-        "{\"a\":1} and later \"name\" appears",
-        "<think>dsml <\xef\xbd\x9cDSML\xef\xbd\x9ctool_calls> and </\xef\xbd\x9cDSML\xef\xbd\x9c end",
-        "<|channel>thought plan<channel|>visible <|tool_call>call:x{}<tool_call|>",
-        "<think>  \n  spaced   </think>  after",
-        "<think>a</think>b<think>c <function name=\"q\"> <param>",
-        "<think>\n\n  <think>nested",
-    };
-    for (corpus, 0..) |raw, i| try expectIncrementalGatesAgree(raw, i);
-}
+const self_mod = @This();
 
-test "ToolHoldScan and ThoughtScan: per-token work does not grow with the reply" {
-    var hold: ToolHoldScan = .{};
-    var thought: ThoughtScan = .{};
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(testing.allocator);
-    var max_hold: usize = 0;
-    var max_thought: usize = 0;
-    var i: usize = 0;
-    while (i < 20_000) : (i += 1) {
-        const token = if (i == 0) "<think>" else if (i % 50 == 0) " <functional> <function foo> " else "reasoning words ";
-        try buf.appendSlice(testing.allocator, token);
-        try testing.expect(!streamShouldBufferForToolsScan(buf.items, &hold));
-        _ = heldThoughtSoFarScan(buf.items, false, false, &hold, &thought);
-        if (i == 0) continue;
-        max_hold = @max(max_hold, hold.last_scan_span);
-        max_thought = @max(max_thought, thought.last_scan_span);
-    }
-    try testing.expect(buf.items.len > 300_000);
-    // One token plus the longest marker's overlap, not the 300 KB reply.
-    try testing.expect(max_hold <= 64);
-    try testing.expect(max_thought <= 128);
-}
-
-test "streaming content agrees with the non-streaming split on leading whitespace" {
-    // LFM2.5 class: the template opens <think> unconditionally, so the first
-    // generated token is the newline pair after the closer. The non-streaming
-    // split drops it; the stream must reach the same bytes.
-    const out = "\n\nOne, two, three.";
-    const expected = splitThinkBlock(out, true, false).content;
-    try testing.expectEqualStrings("One, two, three.", expected);
-
-    const tokens = [_][]const u8{ "\n\n", "One", ", two", ", three." };
-    var streamed: std.ArrayList(u8) = .empty;
-    defer streamed.deinit(testing.allocator);
-    var content_started = false;
-    for (tokens) |tt| {
-        const emit = streamContentLead(tt, content_started);
-        if (emit.len == 0) continue;
-        content_started = true;
-        try streamed.appendSlice(testing.allocator, emit);
-    }
-    try testing.expectEqualStrings(expected, streamed.items);
-}
-test "streamContentLead never touches whitespace inside the answer" {
-    // Only the LEAD is suppressed: once anything visible has been sent, a
-    // newline token is ordinary content (markdown paragraphs, code blocks).
-    try testing.expectEqualStrings("\n\n", streamContentLead("\n\n", true));
-    try testing.expectEqualStrings("  x", streamContentLead("  x", true));
-    // And a lead that is not whitespace is untouched.
-    try testing.expectEqualStrings("Hello", streamContentLead("Hello", false));
-    // A token is never cut in half: one carrying whitespace AND text rides
-    // whole, so its logprobs entry still describes bytes that reached content.
-    try testing.expectEqualStrings("\nHello", streamContentLead("\nHello", false));
-}
-
-test "streamShouldBufferForTools: MiniCPM5 <function name=...> open" {
-    try testing.expect(streamShouldBufferForTools("<function name=\"shell\">"));
-    try testing.expect(streamShouldBufferForTools("<function name=\"shell\">\n  <param name=\"command\">pwd"));
-    try testing.expect(streamShouldBufferForTools("<function name=\"shell\">\n  <param name=\"command\">pwd</param></functio"));
-    try testing.expect(streamShouldBufferForTools("Sure, running that:\n<function name=\"shell\">"));
-}
-
-test "streamShouldBufferForTools: EVERY growing prefix of <function holds" {
-    // DERIVED, not enumerated. The previous version of this test was a second
-    // hand-written copy of `tail_prefixes` and inherited its hole: `<funct` was
-    // missing from BOTH, so a token boundary landing exactly there flushed the
-    // fragment and leaked the rest of the tag (`<f` id 54303 + `unct` id 14185
-    // decode to exactly `<funct` in this vocabulary — a real decomposition, not
-    // a hypothetical). Generating the assertions from the marker string means a
-    // rung missing from the array fails here even if nobody remembers to add an
-    // assertion for it.
-    const marker = "<function";
-    var i: usize = 2;
-    while (i <= marker.len) : (i += 1) {
-        try testing.expect(streamShouldBufferForTools(marker[0..i]));
-    }
-}
-
-test "streamShouldBufferForTools: MiniCPM5 opener holds while unresolved, releases when resolved-and-not-a-call" {
-    // HOLD — the opener is either unresolved (no `>` yet, so the next token
-    // could still complete a real call) or resolved WITH a quoted name.
-    const hold = [_][]const u8{
-        "<f",                        "<fu",
-        "<fun",                      "<func",
-        "<funct",                    "<functi",
-        "<functio",                  "<function",
-        "<function ",                "<function n",
-        "<function na",              "<function name",
-        "<function name=",           "<function name=\"",
-        "<function name=\"shell",    "<function name=\"shell\">",
-        // Parser-ACCEPTED oddity: miniCpm5AttrValue finds `name=` anywhere in
-        // the opener, so this IS a real call. The gate must therefore hold it —
-        // a gate stricter than its parser flushes a genuine call's opener as
-        // content and then the end-of-stream parse emits the call anyway: leak
-        // AND duplicate, the exact class this work exists to fix.
-        "<function foo name=\"x\">",
-    };
-    for (hold) |buf| {
-        testing.expect(streamShouldBufferForTools(buf)) catch |e| {
-            std.debug.print("expected HOLD, got flush: '{s}'\n", .{buf});
-            return e;
-        };
-    }
-
-    // RELEASE — resolved (`>` seen) and demonstrably not a MiniCPM5 call, or
-    // never this dialect at all. Holding these buys nothing and costs the whole
-    // remainder of the response: the hold is monotonic, so one `<function foo>`
-    // in prose silences every later token of a tool-enabled turn.
-    const release = [_][]const u8{
-        "<functional",
-        "<function-like>",
-        "<function>",
-        "<function foo>",
-        "<function >",
-        "<function name=unquoted>",
-        // Empty name: the parser rejects it (`fn_name.len == 0` → skip), so the
-        // gate releases too. The strictly-earlier prefix `<function name="` is
-        // pinned in the hold set above, so the unresolved form still holds.
-        "<function name=\"\">",
-        "Use a <function foo> block to wrap it, then carry on writing prose.",
-    };
-    for (release) |buf| {
-        testing.expect(!streamShouldBufferForTools(buf)) catch |e| {
-            std.debug.print("expected RELEASE, got hold: '{s}'\n", .{buf});
-            return e;
-        };
-    }
-}
-
-test "streamShouldBufferForTools: false positive — bare <function> with no attribute" {
-    try testing.expect(!streamShouldBufferForTools("here is <function>"));
-    try testing.expect(!streamShouldBufferForTools("Wrap it in a <functional> block"));
-}
-
-test "a model-opened think block latches from its own opener token" {
-    // Both openers are dropped from visible deltas as channel markers, so without
-    // this latch the whole thought streams as the answer (LFM2.5-8B-A1B, Gemma 4).
-    try std.testing.expectEqualStrings("<think>", modelThinkOpener(false, "<think>").?);
-    try std.testing.expectEqualStrings("<think>", modelThinkOpener(false, "<think>\n").?);
-    try std.testing.expectEqualStrings("<|channel>thought", modelThinkOpener(true, "thought").?);
-    try std.testing.expect(modelThinkOpener(false, "thought") == null);
-    // Prose that merely BEGINS with the word is not the opener token.
-    try std.testing.expect(modelThinkOpener(true, "thoughts") == null);
-    try std.testing.expect(modelThinkOpener(true, "\n") == null);
-    try std.testing.expect(modelThinkOpener(false, "<think>x") == null);
-}
-
-test "heldThoughtSoFar: a held thought streams only while its start cannot move" {
-    try testing.expectEqualStrings("The user asks", heldThoughtSoFar("The user asks\n</thi", true, false).?);
-    try testing.expectEqualStrings("plan", heldThoughtSoFar("<think>plan", false, true).?);
-    try testing.expect(heldThoughtSoFar("Done. <think>plan", true, true) == null);
-    try testing.expect(heldThoughtSoFar("Done. <th", true, true) == null);
-}
+pub const test_hooks = if (builtin.is_test) struct {
+    pub const indexOfThinkOpenTag = self_mod.indexOfThinkOpenTag;
+} else struct {};

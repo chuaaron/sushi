@@ -2,6 +2,7 @@
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 const forward = @import("glm5_forward.zig");
 const draft = @import("../dflash.zig");
 const tree = @import("glm5_dflash_tree.zig");
@@ -89,7 +90,7 @@ test "GLM DFlash request fork keeps rejected pool and recurrence state isolated"
     try mlx.check(mlx.mlx_array_set(&branch.layers[0].recurrent.ssm_state, try ops.zeros(&.{ 1, 1, 2, 2 }, .float32)));
     try std.testing.expectEqual(@as(usize, 3), source.layers[0].attention.processed);
     try std.testing.expectEqual(@as(usize, 4), branch.layers[0].attention.processed);
-    try std.testing.expect(source.layers[0].attention.pooled.ctx == null);
+    try std.testing.expect(source.layers[0].attention.pooled.array.ctx == null);
     try std.testing.expectEqual(@as(c_int, 3), mlx.getShape(source.layers[0].attention.tail_keys)[0]);
     try mlx.check(mlx.mlx_array_eval(source.layers[0].recurrent.ssm_state));
     try std.testing.expectEqual(@as(f32, 1), mlx.mlx_array_data_float32(source.layers[0].recurrent.ssm_state).?[0]);
@@ -191,6 +192,11 @@ fn cloneContext(assistant: *const draft.DflashModel, source: *const draft.Dflash
     var copy = try draft.DflashCtx.init(assistant.allocator, assistant, source.base_pos);
     errdefer copy.deinit();
     try copy.cache.restore(&snapshot);
+    // The copy holds what its source does.
+    if (source.cache.hold()) |h| {
+        copy.cache.reserve(@intCast(h.reserve));
+        copy.cache.bound(@intCast(h.end));
+    }
     return copy;
 }
 
@@ -198,17 +204,22 @@ fn cropCommitContext(assistant: *const draft.DflashModel, next: *draft.DflashCtx
     const cfg = &assistant.config;
     if (assistant.layers.len != 5 or cfg.block_size != 8 or cfg.sliding_window != 2048 or next.cache.config.scheme != .off or next.cache.step < 2048) return;
     for (assistant.layers, next.cache.entries) |layer, entry| {
-        if (layer.layer_type != .sliding_attention or !entry.initialized or entry.ringed or entry.base != 0 or entry.offset != next.cache.step or mlx.mlx_array_dtype(entry.keys) != .bfloat16 or mlx.mlx_array_dtype(entry.values) != .bfloat16) return;
+        if (layer.layer_type != .sliding_attention or !entry.initialized or entry.ringed or entry.base != 0 or entry.offset != next.cache.step or mlx.mlx_array_dtype(entry.keys.array) != .bfloat16 or mlx.mlx_array_dtype(entry.values.array) != .bfloat16) return;
     }
     const keep = cfg.sliding_window - 1;
     const drop = next.cache.step - keep;
     var ops = Ops{ .s = assistant.s };
     defer ops.deinit();
     for (next.cache.entries) |*entry| {
-        const k = try ops.slice(entry.keys, 2, @intCast(drop), @intCast(next.cache.step));
-        const v = try ops.slice(entry.values, 2, @intCast(drop), @intCast(next.cache.step));
-        try mlx.check(mlx.mlx_array_set(&entry.keys, k));
-        try mlx.check(mlx.mlx_array_set(&entry.values, v));
+        const k = try ops.slice(entry.keys.array, 2, @intCast(drop), @intCast(next.cache.step));
+        const v = try ops.slice(entry.values.array, 2, @intCast(drop), @intCast(next.cache.step));
+        for ([_]struct { *mlx_pages.InPlace, mlx.mlx_array }{ .{ &entry.keys, k }, .{ &entry.values, v } }) |slot| {
+            var shared = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(shared);
+            try mlx.check(mlx.mlx_array_set(&shared, slot[1]));
+            slot[0].deinit();
+            slot[0].* = mlx_pages.InPlace.adopt(shared, .paged);
+        }
         entry.offset = keep;
     }
     next.cache.step = keep;
@@ -385,7 +396,7 @@ test "GLM DFlash actual branch oracle and commit match independent serial states
     try mlx.requireGpu();
     const allocator = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(allocator);
+    var weights = @import("../model_weights.zig").Weights.init(allocator);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iter = weights.map.iterator();
@@ -443,6 +454,7 @@ test "GLM DFlash actual branch oracle and commit match independent serial states
     };
     var context = try draft.DflashCtx.init(allocator, &assistant, 0);
     defer context.deinit();
+    context.cache.bound(draft.test_context_rows);
     try draft.appendContext(&assistant, &context, captures.hook.out, 0);
     try evaluateContext(&context);
     const proposal = try proposeTree(&assistant, &context, &target, 1, 4);
@@ -525,6 +537,7 @@ test "GLM DFlash actual branch oracle and commit match independent serial states
     request.reset();
     context.deinit();
     context = try draft.DflashCtx.init(allocator, &assistant, 0);
+    context.cache.bound(draft.test_context_rows);
     const pending = try prefill(&assistant, &context, &target, &request, prefix_ids);
     const round = try roundTreeOracle(std.Io.Threaded.global_single_threaded.io(), &assistant, &context, &target, &request, pending, 4, 2, &.{});
     try std.testing.expect(round.count >= 1 and round.count <= 2);
@@ -565,7 +578,7 @@ test "GLM DFlash bounds proposal depth by budget and remaining context before ve
     try mlx.requireGpu();
     const allocator = std.testing.allocator;
     const s = mlx.gpuStream();
-    var weights = @import("../model.zig").Weights.init(allocator);
+    var weights = @import("../model_weights.zig").Weights.init(allocator);
     defer weights.deinit();
     const cfg = try forward.completeFixture(&weights);
     var iter = weights.map.iterator();
@@ -604,6 +617,7 @@ test "GLM DFlash bounds proposal depth by budget and remaining context before ve
     };
     var context = try draft.DflashCtx.init(allocator, &assistant, 0);
     defer context.deinit();
+    context.cache.bound(draft.test_context_rows);
     var prefix: [14]u32 = undefined;
     for (&prefix, 0..) |*t, i| t.* = @intCast(i % 4);
     const prefix_ids = try ops.own(mlx.mlx_array_new_data(&prefix, &[_]c_int{ 1, 14 }, 2, .uint32));
@@ -648,6 +662,7 @@ test "GLM DFlash bounds proposal depth by budget and remaining context before ve
     defer open_request.deinit();
     var open_context = try draft.DflashCtx.init(allocator, &assistant, 0);
     defer open_context.deinit();
+    open_context.cache.bound(draft.test_context_rows);
     var open_prefix: [6]u32 = undefined;
     for (&open_prefix, 0..) |*t, i| t.* = @intCast(i % 4);
     const open_ids = try ops.own(mlx.mlx_array_new_data(&open_prefix, &[_]c_int{ 1, 6 }, 2, .uint32));

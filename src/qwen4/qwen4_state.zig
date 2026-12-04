@@ -8,15 +8,88 @@ const mrope_mod = @import("../mrope.zig");
 const layer_weights = @import("../layer_weights.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
+const arch_config = @import("../arch/config.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_gdn = @import("qwen4_gdn.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
-const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+const qwen4_plan = @import("qwen4_plan_exec.zig");
+const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+const model_weights = @import("../model_weights.zig");
+const model = @import("../model.zig");
 const Trunk = trunk.Trunk;
+
+pub fn controlVectorPath() ?[]const u8 {
+    const path = std.mem.span(std.c.getenv("SUSHI_CONTROL_VECTOR") orelse return null);
+    return if (path.len == 0) null else path;
+}
+
+fn loadControlVectors(allocator: std.mem.Allocator, path: []const u8, s: mlx.mlx_stream, hidden_size: u32) !qwen4_mod.ControlVectorLayers {
+    var cv_weights = model_weights.Weights.init(allocator);
+    defer cv_weights.deinit();
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    try model_weights.loadSafetensorsFile(allocator, &cv_weights, path_z, s, false);
+    const dir_arr = cv_weights.get("directions") orelse return error.MissingControlVectorDirections;
+    try mlx.check(mlx.mlx_array_eval(dir_arr));
+    const shape = mlx.getShape(dir_arr);
+    if (shape.len != 2 or shape[0] != 48 or shape[1] != hidden_size) return error.InvalidControlVectorShape;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var cv_layers: qwen4_mod.ControlVectorLayers = .{
+        .d_col = @splat(.{ .ctx = null }),
+        .d_row = @splat(.{ .ctx = null }),
+    };
+    errdefer cv_layers.deinit();
+    const hidden: c_int = @intCast(hidden_size);
+    const col_shape = [_]c_int{ hidden, 1 };
+    const row_shape = [_]c_int{ 1, 1, 1, hidden };
+    for (0..48) |l_idx| {
+        const l_int: c_int = @intCast(l_idx);
+        var d_1d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d_1d);
+        try mlx.check(mlx.mlx_slice(
+            &d_1d,
+            dir_arr,
+            &[_]c_int{ l_int, 0 },
+            2,
+            &[_]c_int{ l_int + 1, hidden },
+            2,
+            &[_]c_int{ 1, 1 },
+            2,
+            s,
+        ));
+        var d_bf16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d_bf16);
+        try mlx.check(mlx.mlx_astype(&d_bf16, d_1d, .bfloat16, s));
+        var col = mlx.mlx_array_new();
+        {
+            errdefer _ = mlx.mlx_array_free(col);
+            try mlx.check(mlx.mlx_reshape(&col, d_bf16, &col_shape, 2, s));
+            try mlx.check(mlx.mlx_array_eval(col));
+        }
+        const words = mlx.mlx_array_data_bfloat16(col) orelse {
+            _ = mlx.mlx_array_free(col);
+            return error.ControlVectorReadback;
+        };
+        digest.update(std.mem.sliceAsBytes(words[0..hidden_size]));
+        cv_layers.d_col[l_idx] = col;
+        var row = mlx.mlx_array_new();
+        {
+            errdefer _ = mlx.mlx_array_free(row);
+            try mlx.check(mlx.mlx_reshape(&row, d_bf16, &row_shape, 4, s));
+            try mlx.check(mlx.mlx_array_eval(row));
+        }
+        cv_layers.d_row[l_idx] = row;
+    }
+    digest.final(&cv_layers.digest);
+    return cv_layers;
+}
 
 /// The model-lifetime state.
 pub const State = struct {
@@ -31,18 +104,23 @@ pub const State = struct {
     qsa_consts: qwen4_qsa_select.QsaBlockConsts = .{},
     /// QSA pooled-block cos/sin, built once per forward.
     qsa_pooled_rope: qwen4_qsa_select.QsaPooledRope = .{},
+    /// True while `qwen4_plan` owns the active execution/dry-probe scope and will call `clearExecCaches`
+    /// before that execution ends; false when an external arena/recording wraps a Qwen4 forward.
+    exec_caches_owned: bool = false,
     /// Test meter: how many times `qsaScoreBank` built or extended the transposed f32 operand.
     qsa_score_bank_builds: usize = 0,
     /// The MTP head, loaded when the pack carries `mtp.*`.
-    mtp: ?qwen4_forward.Qwen4Mtp = null,
+    mtp: ?qwen4_mtp.Qwen4Mtp = null,
     /// Whose per-request state the head currently holds (`qwen4MtpActivate`).
-    mtp_owner: ?*qwen4_forward.Qwen4MtpState = null,
+    mtp_owner: ?*qwen4_mtp.Qwen4MtpState = null,
     /// GatedDeltaNet decode constants, built on first use: ones([dk]) for the parameter-free rms_norm, the bf16
     /// scalars 1/dk and 1/sqrt(dk), and the f32 `rms_norm_eps` of the fused norm-gate kernel.
     gdn_ones_w: ?mlx.mlx_array = null,
     gdn_q_scale: ?mlx.mlx_array = null,
     gdn_k_scale: ?mlx.mlx_array = null,
     gdn_eps: ?mlx.mlx_array = null,
+    gdn_zero_state: ?mlx.mlx_array = null,
+    gdn_zero_conv: ?mlx.mlx_array = null,
     /// exp(-exp(A_log)·softplus(a+dt_bias)) as one kernel.
     compiled_gdn_gate: ?mlx.mlx_closure = null,
     /// The hyper-connection elementwise tails, one kernel each: silu(down), mean(σ(up)·normed), 2σ(inject),
@@ -54,6 +132,19 @@ pub const State = struct {
     ssm_group: trunk.PersistentSsmGroup = .{},
     /// The batched decode's async-eval layer stride (0 = off); serial decode uses the trunk's `decode_async_ladder`.
     decode_async_ladder: u32 = 0,
+    /// D97 static-bill arena plans (`qwen4_plan`): `recorded` between `planRecord` and `planBuild`; `plans` once live.
+    recorded: ?*qwen4_plan.Plans = null,
+    plans: ?*qwen4_plan.Plans = null,
+    /// Cooler-native looped reasoning runtime (`qwen4_loop_rt`); null when loop is off (`T = 1` stock bypass).
+    loop: ?*qwen4_loop_rt.LoopRuntime = null,
+    /// Active layer's GPU LoRA bundle during a core pass >= 1 or coda visit (scoped per visit; null when off).
+    active_lora: ?*const qwen4_common.LayerLoraGpu = null,
+    ones_hidden: ?mlx.mlx_array = null,
+    /// Test seam only (no env): `false` runs the old per-tick merge/split path so the
+    /// transition tests can compare bytes. The persistent group is an exact change.
+    persistent_group_state_override: ?bool = null,
+    /// Test seam only (no env): `false` runs the old per-slot KV update for byte comparisons.
+    batched_kv_append_override: ?bool = null,
 
     /// The n-gram hash and table are read-only. Every per-request thing lives on the slot's `SSMCacheEntry` (GDN pair,
     /// PLE window and tokens, QSA keys and pooled blocks), so slots interleave and batch; the MTP head's cache is the
@@ -89,14 +180,14 @@ pub const State = struct {
 
     pub fn compile(t: *Trunk, set: arch_state.CompileSet) void {
         if (!isLoaded(t)) return;
-        if (t.config.linear_num_key_heads > 0) qwen4_forward.compileGdnGate(t);
-        if (set == .all) qwen4_forward.compileQwen4Hc(t);
+        if (t.config.linear_num_key_heads > 0) qwen4_gdn.compileGdnGate(t);
+        if (set == .all) qwen4_hc.compileQwen4Hc(t);
     }
 
-    pub const applyHeadKvQuant = qwen4_forward.qwen4MtpApplyKvQuant;
-    pub const buildDraftRerank = qwen4_forward.qwen4BuildDraftRerank;
-    pub const draftShortlists = qwen4_forward.qwen4DraftShortlistsBatched;
-    pub const markHeadCheckpoint = qwen4_forward.qwen4MtpMarkQsaLeftover;
+    pub const applyHeadKvQuant = qwen4_mtp.qwen4MtpApplyKvQuant;
+    pub const buildDraftRerank = qwen4_mtp.qwen4BuildDraftRerank;
+    pub const draftShortlists = qwen4_mtp.qwen4DraftShortlistsBatched;
+    pub const markHeadCheckpoint = qwen4_mtp.qwen4MtpMarkQsaLeftover;
 
     pub fn logHeadCheckpointFailure(e: anyerror) void {
         log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{@errorName(e)});
@@ -124,17 +215,34 @@ pub const State = struct {
 
     /// Frees what `init` made and what the forward grew beside it; safe to call twice.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        if (self.plans) |p| {
+            p.deinit();
+            allocator.destroy(p);
+            self.plans = null;
+        }
+        if (self.recorded) |p| {
+            p.deinit();
+            allocator.destroy(p);
+            self.recorded = null;
+        }
+        if (self.loop) |lp| {
+            lp.deinit();
+            allocator.destroy(lp);
+            self.loop = null;
+        }
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();
         if (self.mtp) |*m| m.deinit(allocator);
         self.mtp = null;
+        self.mtp_owner = null;
+        self.mixer = null;
         if (self.model) |st| {
             st.deinit();
             allocator.destroy(st);
             self.model = null;
         }
         self.clearCompiled();
-        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps }) |a| {
+        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps, &self.gdn_zero_state, &self.gdn_zero_conv, &self.ones_hidden }) |a| {
             if (a.*) |arr| _ = mlx.mlx_array_free(arr);
             a.* = null;
         }
@@ -162,11 +270,11 @@ pub fn isLoaded(t: *const Trunk) bool {
 }
 
 /// The loaded MTP head; null without one.
-pub fn mtpOf(t: *Trunk) ?*qwen4_forward.Qwen4Mtp {
+pub fn mtpOf(t: *Trunk) ?*qwen4_mtp.Qwen4Mtp {
     return if (stateOf(t).mtp) |*m| m else null;
 }
 
-pub fn mtpOfConst(t: *const Trunk) ?*const qwen4_forward.Qwen4Mtp {
+pub fn mtpOfConst(t: *const Trunk) ?*const qwen4_mtp.Qwen4Mtp {
     return if (stateOfConst(t).mtp) |*m| m else null;
 }
 
@@ -189,7 +297,7 @@ pub const Ctx = struct {
     /// Which QSA arm served each full-attention call of this request: the `[qsa-arms]` line is a per-request meter
     /// (`logMeters`), and a batched forward notes each call on every slot's own ctx. The MTP head's forward builds its
     /// own ctx, so its QSA layer is not in the trunk's tally.
-    qsa_arms: qwen4_qsa_attn.QsaArmCounts = .{},
+    qsa_arms: qwen4_qsa_state.QsaArmCounts = .{},
     /// MTP head: its one QSA entry, not `ssm_entries[layer]`, and the absolute position of its key row 0. Null/0 on
     /// the trunk.
     qsa_entry: ?*trunk.SSMCacheEntry = null,
@@ -203,6 +311,14 @@ pub const Ctx = struct {
     /// skips the PLE injection (it is not the PLE layer).
     stream_in: ?mlx.mlx_array = null,
     skip_ple: bool = false,
+    /// A speculative verify block: its hidden captures stay lazy and ride the lm_head's dispatch, where a prefill
+    /// chunk's settle so the chunk's arrays go.
+    verify_rows: bool = false,
+
+    /// Marks the forward a speculative verify block (`on`) or not.
+    pub fn setVerifyRows(self: *Ctx, on: bool) void {
+        self.verify_rows = on;
+    }
 
     pub fn mrope(self: *const Ctx) ?mrope_mod.PositionContext {
         const pos = self.mrope_pos orelse return null;
@@ -229,6 +345,10 @@ pub const Ctx = struct {
             .{ @tagName(arm), c.total(), c.mask, c.decode, c.verify, c.prefill },
         );
     }
+
+    /// The widest verify block whose rows keep their decode tick's arithmetic: a trellis trunk's linears keep a row's
+    /// one-row arm only to `rowsMax` rows, past which they take the sorted GEMM; an affine trunk's, at every width.
+    pub const verifyRowsMax = qwen4_gdn.verifyRowsMax;
 };
 
 /// `owned_bf16` takes the mixer's pre-transposed arrays so the trunk frees them with its own.
@@ -242,14 +362,23 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     const owned_bf16 = args.owned_bf16;
     var extra: std.ArrayList(mlx.mlx_array) = .empty;
     defer extra.deinit(allocator);
+    // Until `owned_bf16` takes them, the mixer's arrays are this load's to free.
+    var extra_taken = false;
+    errdefer if (!extra_taken) for (extra.items) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     var mb: [160]u8 = undefined;
-    var mixer = try layer_weights.loadHcWeights(weights, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &extra, allocator, s);
+    var mixer = try layer_weights.loadHcWeights(weights, &config, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &extra, allocator, s);
     try layer_weights.bindHcLinears(&mixer, &config);
     if (extra.items.len > 0) {
+        const eval_vec = mlx.mlx_vector_array_new_data(extra.items.ptr, extra.items.len);
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
         const old = owned_bf16.* orelse &[_]mlx.mlx_array{};
         const merged = try std.mem.concat(allocator, mlx.mlx_array, &.{ old, extra.items });
         if (owned_bf16.*) |o| allocator.free(o);
         owned_bf16.* = merged;
+        extra_taken = true;
     }
     const eos: u32 = config.ngram_eos;
     // The `0` is the PLE's ordinal among the config's injection points, not
@@ -276,68 +405,12 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         st.deinit();
         allocator.destroy(st);
     }
-    if (std.c.getenv("SUSHI_CONTROL_VECTOR")) |c_path| {
-        const cv_path = std.mem.span(c_path);
-        if (cv_path.len > 0) {
-            var loaded_map = mlx.mlx_map_string_to_array_new();
-            defer _ = mlx.mlx_map_string_to_array_free(loaded_map);
-            var meta_map = mlx.mlx_map_string_to_string_new();
-            defer _ = mlx.mlx_map_string_to_string_free(meta_map);
-            const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{cv_path}, 0);
-            defer allocator.free(path_z);
-            const cpu = mlx.mlx_default_cpu_stream_new();
-            defer _ = mlx.mlx_stream_free(cpu);
-            if (mlx.mlx_load_safetensors(&loaded_map, &meta_map, path_z.ptr, cpu) == 0) {
-                var dir_arr = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(dir_arr);
-                if (mlx.mlx_map_string_to_array_get(&dir_arr, loaded_map, "directions") == 0) {
-                    try mlx.check(mlx.mlx_array_eval(dir_arr));
-                    var cv_layers: qwen4_mod.ControlVectorLayers = .{
-                        .d_col = @splat(.{ .ctx = null }),
-                        .d_row = @splat(.{ .ctx = null }),
-                    };
-                    errdefer cv_layers.deinit();
-                    const hidden: c_int = @intCast(config.hidden_size);
-                    const col_shape = [_]c_int{ hidden, 1 };
-                    const row_shape = [_]c_int{ 1, 1, 1, hidden };
-                    for (0..48) |l_idx| {
-                        const l_int: c_int = @intCast(l_idx);
-                        var d_1d = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(d_1d);
-                        try mlx.check(mlx.mlx_slice(
-                            &d_1d,
-                            dir_arr,
-                            &[_]c_int{ l_int, 0 },
-                            2,
-                            &[_]c_int{ l_int + 1, hidden },
-                            2,
-                            &[_]c_int{ 1, 1 },
-                            2,
-                            s,
-                        ));
-                        var d_bf16 = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(d_bf16);
-                        try mlx.check(mlx.mlx_astype(&d_bf16, d_1d, .bfloat16, s));
-
-                        var col = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_reshape(&col, d_bf16, &col_shape, 2, s));
-                        try mlx.check(mlx.mlx_array_eval(col));
-                        cv_layers.d_col[l_idx] = col;
-
-                        var row = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_reshape(&row, d_bf16, &row_shape, 4, s));
-                        try mlx.check(mlx.mlx_array_eval(row));
-                        cv_layers.d_row[l_idx] = row;
-                    }
-                    st.control_vectors = cv_layers;
-                    log.info("[qwen4] loaded & pre-cached control vector from {s} for uncensored projection\n", .{cv_path});
-                } else {
-                    log.err("[qwen4] control vector file {s} missing 'directions' tensor\n", .{cv_path});
-                }
-            } else {
-                log.err("[qwen4] failed to load control vector from {s}\n", .{cv_path});
-            }
-        }
+    if (controlVectorPath()) |cv_path| {
+        st.control_vectors = loadControlVectors(allocator, cv_path, s, config.hidden_size) catch |err| {
+            log.err("[qwen4] failed to load control vector from {s}: {s}\n", .{ cv_path, @errorName(err) });
+            return err;
+        };
+        log.info("[qwen4] loaded & pre-cached control vector from {s}\n", .{cv_path});
     }
     if (st.table.rows != st.hash.total_rows or st.table.dim * st.hash.n_heads != config.ple_embed_dim) {
         log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });
@@ -346,27 +419,50 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     var gpu_bytes: usize = 0;
     _ = mlx.mlx_get_active_memory(&gpu_bytes);
     st.table.calibrateArm();
-    st.table.startWarm(); // the weights load just evicted the table from page cache
-    var mtp = try qwen4_forward.loadQwen4Mtp(allocator, config, weights, name_buf, s);
-    errdefer if (mtp) |*m| m.deinit(allocator);
-    if (config.expert_streaming) {
-        if (mtp) |*mtp_head| try qwen4_forward.evalQwen4MtpResident(mtp_head);
-    }
+    // Overlap bulk expert SSD reads with MTP head loading/eval, `ones_hidden`, and `qwen4_cooler.ownBuiltWeights`.
+    // Qwen4 does not run `probeReadRate()` / SSD prefetch, so streamed cache warming is always safe here when not skipped.
+    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
     var stream: ?Trunk.ExpertStreamParts = null;
     errdefer if (stream) |parts| {
-        if (parts.imatrix) |c| c.deinit();
         parts.engine.deinit();
         allocator.destroy(parts.engine);
+        if (parts.imatrix) |c| c.deinit();
     };
-    if (config.expert_streaming) stream = try Trunk.initExpertStream(allocator, &config, s);
+    if (config.expert_streaming) {
+        stream = try Trunk.initExpertStreamWithOptions(allocator, &config, s, .{ .defer_resident_load = true });
+        const eng = stream.?.engine;
+        if (eng.plan.resident) {
+            try eng.startAsyncResidentLoad();
+        } else if (!skip_warm) {
+            try eng.startAsyncWarmCache();
+        }
+    }
+    var mtp = try qwen4_mtp.loadQwen4Mtp(allocator, config, weights, name_buf, s);
+    errdefer if (mtp) |*m| m.deinit(allocator);
+    if (config.expert_streaming) {
+        if (mtp) |*mtp_head| try qwen4_mtp.evalQwen4MtpResident(mtp_head);
+    }
+    // A hyper-connected trunk: ones(hidden_size) for its weight-less RMS norm.
+    var ones_hidden: ?mlx.mlx_array = null;
+    errdefer if (ones_hidden) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    if (arch_config.hyperConnected(&config)) {
+        const one_val = try trunk.bf16Scalar(1.0, s);
+        defer _ = mlx.mlx_array_free(one_val);
+        const h_shape = [_]c_int{@intCast(config.hidden_size)};
+        ones_hidden = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_full(&ones_hidden.?, &h_shape, 1, one_val, .bfloat16, s));
+    }
     log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (config.expert_streaming and st.table.bits == 16) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
     self.* = .{
         .model = st,
         .mixer = mixer,
         .mtp = mtp,
-        .decode_async_ladder = qwen4_forward.qwen4DecodeLadderStride(
+        .decode_async_ladder = qwen4_common.qwen4DecodeLadderStride(
             if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
         ),
+        .ones_hidden = ones_hidden,
     };
     return stream;
 }
@@ -376,4 +472,14 @@ test "Flash-Next state: an empty state releases as a no-op, twice" {
     state.deinit(std.testing.allocator);
     state.deinit(std.testing.allocator);
     try std.testing.expect(state.model == null and state.mtp == null);
+}
+
+test "Flash-Next state: a speculative verify marks the forward's context, and only for its span" {
+    var cfg = model.ModelConfig{};
+    cfg.model_type = "qwen4_exp"; // arch-scan-exempt: test fixture, not a gate
+    var c: arch_state.Ctx = .{};
+    arch_state.setVerifyRows(&cfg, &c, true);
+    try std.testing.expect(c.qwen4.verify_rows);
+    arch_state.setVerifyRows(&cfg, &c, false);
+    try std.testing.expect(!c.qwen4.verify_rows);
 }

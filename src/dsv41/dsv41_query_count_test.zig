@@ -4,8 +4,11 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const exl3 = @import("sushi_exl3");
 const trunk_mod = @import("../trunk.zig");
-const model_mod = @import("../model.zig");
-const dsv41_model = @import("dsv41_model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
+const dsv41_weights = @import("dsv41_weights.zig");
+const dsv41_moe = @import("dsv41_moe.zig");
+const dsv41_model_test = @import("dsv41_model_test.zig");
 const scope_mod = @import("dsv41_scope.zig");
 const Scope = scope_mod.Scope;
 const Trunk = trunk_mod.Trunk;
@@ -30,7 +33,7 @@ fn activations(sc: *Scope, shape: []const c_int) !mlx.mlx_array {
 
 test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
     defer m.deinit();
     const ly = &m.layers[0];
     const q = ly.wq_a.stq.?;
@@ -65,7 +68,7 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
 
 test "dsv41 queries: an mxfp8 trunk linear reads nothing off its weight (DSV41_TINY)" {
     try mlx.requireGpu();
-    const m = try dsv41_model.tinyModel(try tinyDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try tinyDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
     defer m.deinit();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
@@ -83,7 +86,7 @@ test "dsv41 queries: the shared expert riding the routed chain (DSV41_STQ_TINY)"
     try mlx.requireGpu();
     exl3.rate_groups.prepared_force = true;
     defer exl3.rate_groups.prepared_force = null;
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     const c = &m.cfg;
     const li = c.layers;
@@ -104,7 +107,7 @@ test "dsv41 queries: the shared expert riding the routed chain (DSV41_STQ_TINY)"
         const w = try sc.floats(wts[0..n], &.{ rows, k });
         for (0..2) |_| {
             const before = mlx.query_count;
-            const y = try dsv41_model.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), &m.dspark.?.stq[0], x, slots, w, .{ .layer = .{ .m = m, .li = li } });
+            const y = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), &m.dspark.?.stq[0], x, slots, w, .{ .layer = m.sharedLayer(li, null) });
             _ = mlx.mlx_array_eval(y);
             got[i] = mlx.query_count - before;
         }
@@ -122,12 +125,12 @@ fn sameBits(a: mlx.mlx_array, b: mlx.mlx_array, sc: *Scope) !void {
 
 test "dsv41 stq: a one-bank trunk linear's launches bound at load give the shape-reading launch's bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false }, mlx.gpuStream());
     defer m.deinit();
     const ly = &m.layers[0];
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
-    for ([_]dsv41_model.Stq{ ly.wq_a.stq.?, ly.wq_b.stq.?, ly.shared[2].stq.? }) |q| {
+    for ([_]dsv41_weights.Stq{ ly.wq_a.stq.?, ly.wq_b.stq.?, ly.shared[2].stq.? }) |q| {
         try testing.expect(q.geo != null);
         var bare = q;
         bare.geo = null;
@@ -144,14 +147,14 @@ test "dsv41 stq: the shared bank's lane read at load gives the bytes of the lane
     try mlx.requireGpu();
     exl3.rate_groups.prepared_force = true;
     defer exl3.rate_groups.prepared_force = null;
-    const m = try dsv41_model.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
+    const m = try dsv41_model_test.tinyModel(try stqDir(), .{ .act = .bfloat16, .experts = false, .dspark = true }, mlx.gpuStream());
     defer m.deinit();
     const c = &m.cfg;
     const li = c.layers;
     const ly = &m.layers[li];
     const rb = &m.dspark.?.stq[0];
     const lane = ly.shared_lane orelse return error.TestExpectedLane;
-    const sq = [3]dsv41_model.Stq{ ly.shared[0].stq.?, ly.shared[1].stq.?, ly.shared[2].stq.? };
+    const sq = [3]dsv41_weights.Stq{ ly.shared[0].stq.?, ly.shared[1].stq.?, ly.shared[2].stq.? };
     try testing.expectEqual(exl3.rate_groups.SharedLane.read(.{ .gate = sq[0].p, .up = sq[1].p, .down = sq[2].p }, rb), lane);
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
@@ -167,10 +170,10 @@ test "dsv41 stq: the shared bank's lane read at load gives the bytes of the lane
         }
         const slots = try sc.ints(ids[0..n], &.{ rows, k });
         const w = try sc.floats(wts[0..n], &.{ rows, k });
-        const op: dsv41_model.SharedOp = .{ .layer = .{ .m = m, .li = li } };
-        const bound = try dsv41_model.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
+        const op: dsv41_weights.SharedOp = .{ .layer = m.sharedLayer(li, null) };
+        const bound = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
         m.layers[li].shared_lane = null;
-        const read = try dsv41_model.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
+        const read = try dsv41_moe.stqRouted(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, x, slots, w, op);
         m.layers[li].shared_lane = lane;
         try sameBits(bound, read, &sc);
     }
@@ -190,18 +193,19 @@ fn decodeTokens(env: [:0]const u8) !?[6]u64 {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(std.c.getenv(env) orelse return null);
-    var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
+    var fx = try dsv41_model_test.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     var sc = Scope.plain(a, mlx.gpuStream());
     defer sc.deinit();
-    const ids = try dsv41_model.tokens(&sc, &fx);
+    const ids = try dsv41_model_test.tokens(&sc, &fx);
     defer a.free(ids);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
     config.expert_streaming = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    config.test_skip_warm = true;
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
@@ -218,13 +222,24 @@ fn decodeTokens(env: [:0]const u8) !?[6]u64 {
 
 test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    const kernels = @import("dsv41_kernels.zig");
+    defer kernels.hc_expand_probe_override = null;
     var ran = false;
     for ([_][:0]const u8{ "DSV41_TINY", "DSV41_STQ_TINY" }) |env| {
-        const got = (try decodeTokens(env)) orelse continue;
-        ran = true;
-        // The two counts alternate with the compressed-attention cycle.
-        const want: [6]u64 = if (std.mem.eql(u8, env, "DSV41_TINY")) .{ 1169, 1218, 1169, 1218, 1169, 1218 } else .{ 2373, 2429, 2373, 2429, 2373, 2429 };
-        try testing.expectEqual(want, got);
+        const is_tiny = std.mem.eql(u8, env, "DSV41_TINY");
+        const folds_list: []const bool = if (is_tiny) &.{true} else &.{ true, false };
+        // A GPU whose f32 matmul is true f32 keeps the op chain where the fused expand would serve: both arms, pinned.
+        for (folds_list) |folds| {
+            kernels.hc_expand_probe_override = folds;
+            const got = (try decodeTokens(env)) orelse continue;
+            ran = true;
+            try testing.expectEqual(folds, kernels.hcExpandProbed());
+            // The two counts alternate with the compressed-attention cycle (shared unpacked-picks cache across non-owner
+            // layers; fused STQ decode attention checks array metadata once per layer). The Engram gate reads no width,
+            // and `hcExpandFused` reads `getShape(x)` once (-4 queries/call, -32/token on `DSV41_STQ_TINY` `folds=true`).
+            const want: [6]u64 = if (is_tiny) .{ 1142, 1191, 1142, 1191, 1142, 1191 } else if (folds) .{ 2266, 2322, 2266, 2322, 2266, 2322 } else .{ 2186, 2242, 2186, 2242, 2186, 2242 };
+            try testing.expectEqual(want, got);
+        }
     }
     if (!ran) return error.SkipZigTest;
 }

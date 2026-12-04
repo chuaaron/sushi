@@ -4,6 +4,7 @@
 //! A `serve` part may declare `install`/`uninstall`, `poolCapped(prev)` (no config, so every arch is asked),
 //! `unloadModel(config)`, `enterVision(bill, config)`/`leaveVision(config)`, `plannedBorrowBytes(config, exl3,
 //! cache_bytes)` and `loadLines(config, LoadLog)`; those take a config and only its arch is asked.
+//! An arch module may also declare `followLoop(model)` for tensor-parallel follower execution.
 const std = @import("std");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
@@ -13,17 +14,26 @@ fn flagsOf(comptime tag: registry.Tag) type {
     return registry.Mod(tag).flags;
 }
 
+var installed_flag: std.atomic.Value(bool) = .init(false);
+
 /// Installs the hooks an arch's serving path reads for the life of `serve`; `pool_ram_cap` is the MLX pool's ceiling.
 pub fn install(pool_ram_cap: u64) void {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (comptime @hasDecl(flagsOf(t), "serve")) flagsOf(t).serve.install(pool_ram_cap);
+        if (comptime serveHas(t, "install")) flagsOf(t).serve.install(pool_ram_cap);
     }
+    installed_flag.store(true, .release);
 }
 
 pub fn uninstall() void {
+    installed_flag.store(false, .release);
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (comptime @hasDecl(flagsOf(t), "serve")) flagsOf(t).serve.uninstall();
+        if (comptime serveHas(t, "uninstall")) flagsOf(t).serve.uninstall();
     }
+}
+
+/// Whether `install` is currently active for a live `serve` session.
+pub fn isInstalled() bool {
+    return installed_flag.load(.acquire);
 }
 
 /// Bytes of the n-gram table an arch is warming right now; zero when none is.
@@ -66,6 +76,7 @@ fn serveOf(config: *const model.ModelConfig, comptime name: []const u8, args: an
 /// A model is unloaded: whatever pool cap its arch raised or lowered is given back.
 pub fn unloadModel(config: *const model.ModelConfig) void {
     serveOf(config, "unloadModel", .{config});
+    @import("cooler.zig").unloadModel(config);
 }
 
 /// An image encode of `bill` bytes starts on the vision thread.
@@ -97,4 +108,13 @@ pub const LoadLog = struct {
 /// The arch's own lines of the load log, after the shared KV and MTP lines.
 pub fn loadLines(config: *const model.ModelConfig, ctx: LoadLog) void {
     serveOf(config, "loadLines", .{ config, ctx });
+}
+
+/// Runs the tensor-parallel follower loop for a loaded model whose arch declares `followLoop`;
+/// no-op when `handle` is null or the model's arch does not implement a TP follower loop.
+pub fn followLoop(handle: ?registry.Arch) anyerror!void {
+    const h = handle orelse return;
+    switch (h) {
+        inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "followLoop")) return registry.Mod(t).followLoop(m),
+    }
 }

@@ -2,12 +2,13 @@ const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
 const ModelConfig = model_mod.ModelConfig;
-const cfgF32 = model_mod.cfgF32;
-const cfgInt = model_mod.cfgInt;
-const cfgObject = model_mod.cfgObject;
-const parseConfigFromJson = model_mod.parseConfigFromJson;
-const parseVisionProcessorDefaultsFromJson = model_mod.parseVisionProcessorDefaultsFromJson;
+const cfgF32 = model_parse.cfgF32;
+const cfgInt = model_parse.cfgInt;
+const cfgObject = model_parse.cfgObject;
+const parseConfigFromJson = model_parse.parseConfigFromJson;
+const parseVisionProcessorDefaultsFromJson = model_parse.parseVisionProcessorDefaultsFromJson;
 const testing = std.testing;
 
 /// A test that parses this arch's config needs the arch built (`-Darchs`).
@@ -187,7 +188,6 @@ pub fn parseGlm5Fields(c: *ModelConfig, obj: std.json.ObjectMap) !void {
     c.indexer_compress_ratio = try glmU32(obj, "index_kpool");
     const tail = obj.get("index_kpool_always_select_tail") orelse return error.InvalidGlmConfig;
     if (tail != .bool) return error.InvalidGlmConfig;
-    c.indexer_tail = tail.bool;
     if (obj.get("num_nextn_predict_layers")) |v| c.mtp_layers = try cfgInt(u32, v);
     c.full_attention_interval = 4;
     if (c.hc_count != 4 or c.linear_key_head_dim != 128 or c.linear_conv_kernel_dim < 1 or

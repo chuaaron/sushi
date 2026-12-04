@@ -1,9 +1,11 @@
 //! Flash-Next (`qwen4_exp`) as the registry sees it: its one public face.
 const std = @import("std");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const qwen4_sched = @import("qwen4_sched.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
@@ -21,9 +23,9 @@ pub const packs = struct { // slot:packs (S2h)
     pub const dflash_target = true;
     pub const product = "Qwen3.8-Flash-Next";
     pub const aliases = [_]@import("../arch/packs.zig").Alias{
-        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", .tier_gb = 48, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --prefix-cache-entries 1 --temp 1" },
-        .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 250000 --max-tokens 32000 --prefix-cache-disk 20GB --prefix-cache-entries 1 --temp 1" },
-        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .tier_gb = 96, .recommend_gb = 96, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk 2048 --max-tokens 64000 --prefix-cache-disk 20GB --prefix-cache-entries 1 --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", .tier_gb = 48, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .tier_gb = 96, .recommend_gb = 96, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
     };
 };
 /// A streamed Sushi EXL3 pack keeps its MTP head, whose resident tensors carry the canonical `language_model.mtp.` keys.
@@ -37,6 +39,9 @@ pub const streamed_mtp_head = struct {
 pub const flags = @import("qwen4_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("qwen4_drafter.zig");
+pub const spec_rounds = struct {
+    pub const nextDflash = @import("../dflash_round.zig").nextDflash;
+};
 
 pub const load = @import("qwen4_load.zig");
 
@@ -49,8 +54,8 @@ pub const prefix = @import("qwen4_prefix.zig"); // slot:prefix (S2c)
 pub const bill = @import("qwen4_bill.zig"); // slot:bill (S2d)
 
 pub const kernels = struct {
-    pub const batchedGatherOn = qwen4_qsa_gather.qsaBatchedGatherOn;
-    pub const batchedGatherFloor = qwen4_qsa_gather.qsaBatchedGatherFloor;
+    pub const batchedGatherOn = @import("qwen4_qsa_attn.zig").qsaBatchedGatherOn;
+    pub const batchedGatherFloor = @import("qwen4_qsa_attn.zig").qsaBatchedGatherFloor;
     pub const scoreFusedFor = qwen4_qsa_select.qsaScoreFusedActiveFor;
     pub const warmEnvCaches = @import("qwen4_qsa_attn.zig").warmQsaEnvCaches;
     pub const diagArmed = @import("qwen4_profile_env.zig").profileArmed;
@@ -60,7 +65,7 @@ pub const kernels = struct {
     }
 
     pub inline fn moeStandin() @import("../arch/kernels.zig").MoeStandin {
-        const s = qwen4_forward.qwen4Standin();
+        const s = qwen4_common.qwen4Standin();
         return .{ .moe_shared = s.moe_shared, .moe_router = s.moe_router, .moe_gateup = s.moe_gateup, .moe_down = s.moe_down };
     }
 };
@@ -69,11 +74,17 @@ const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
 pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text" };
 pub const discovery_types = config_types;
-pub const config_facts: arch_config.Facts = .{ .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .mtp_head_marker = "\"language_model.mtp.fc_hidden.weight\"", .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true };
+pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .mtp_head_marker = "\"language_model.mtp.fc_hidden.weight\"", .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
 pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
 pub const samplingDefaults = config_file.samplingDefaults;
+
+/// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`)
+/// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
+pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
+    config.loop = loaded.loop;
+}
 
 pub const media = @import("qwen4_media.zig"); // slot:media (S2f)
 
@@ -85,11 +96,70 @@ test {
 }
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
-    if (config.indexer_budget != 0) {
-        qwen4_qsa_select.qsaScoreFusedArm();
-        qwen4_qsa_gather.qsaNaxArm();
+    var line_buf: [256]u8 = undefined;
+    @import("../log.zig").info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[qwen4] forwards", &config)});
+    const held = mlx.engine.isStream(s);
+    if (held) {
+        const exl3_kernels = @import("sushi_exl3").kernels;
+        if (config.expert_layout == .exl3_k4) {
+            try exl3_kernels.prepareGemmNax(config.expertDecode(), if (config.expert_tile_order == .pair_major) .tile_major else .pack, s);
+            if (config.mtp_expert_quant) |m| {
+                try exl3_kernels.prepareGemmNax(config.mtpExpertDecode(), if (m.tile_order == .pair_major) .tile_major else .pack, s);
+            }
+        }
+        if (config.trunk_quant) |dec| try exl3_kernels.prepareGemmNax(dec, .pack, s);
     }
-    return Trunk.initTrunk(io, allocator, config, weights, s);
+    if (config.indexer_budget != 0) {
+        try qwen4_qsa_select.qsaScoreFusedArm(s);
+        try qwen4_qsa_gather.qsaNaxArm(s);
+    }
+    var xfm = try Trunk.initTrunk(io, allocator, config, weights, s);
+    errdefer {
+        // Join any in-flight background expert SSD read BEFORE releasing trunk/arch state.
+        if (xfm.expert_stream) |eng| {
+            eng.deinit();
+            allocator.destroy(eng);
+            xfm.expert_stream = null;
+        }
+        xfm.arch_state.qwen4.deinit(allocator);
+        xfm.deinitTrunk();
+    }
+    if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
+    if (xfm.config.loop.spec.isRequested()) {
+        const qwen4_loop = @import("qwen4_loop.zig");
+        const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+        const model_dir = if (xfm.config.expert_source_dir) |d|
+            d
+        else if (xfm.config.ngram_table_path) |p|
+            std.fs.path.dirname(p) orelse ""
+        else
+            "";
+        if (try qwen4_loop_rt.loadForConfig(io, allocator, &xfm.config, model_dir, s)) |rt| {
+            xfm.arch_state.qwen4.loop = rt;
+            var loop_line_buf: [256]u8 = undefined;
+            if (flags.loopBootLine(&xfm.config, .{ .loop = xfm.config.loop.spec }, rt.meta, &loop_line_buf)) |ll| {
+                @import("../log.zig").info("{s}\n", .{ll});
+            }
+            if (rt.isActive()) if (xfm.expert_stream) |eng| {
+                const n_visits = qwen4_loop.visits(rt.meta, xfm.config.num_hidden_layers, rt.depth);
+                const sched_layers = try allocator.alloc(u16, n_visits);
+                defer allocator.free(sched_layers);
+                for (0..n_visits) |v| {
+                    sched_layers[v] = @intCast(qwen4_loop.visitLayer(rt.meta, rt.depth, v));
+                }
+                try eng.setVisitSchedule(sched_layers);
+            };
+        }
+    }
+    if (xfm.expert_stream) |eng| {
+        try eng.awaitAsyncResidentLoad();
+        try eng.awaitAsyncWarmCache();
+    }
+    // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs BEFORE the
+    // background 29.8 GB n-gram page-cache warm starts so wiring never contends with page-cache faulting on request 1.
+    if (held) mlx.engine.touchSync();
+    if (xfm.arch_state.qwen4.model) |st| st.table.startWarm();
+    return xfm;
 }
 
 pub fn deinit(xfm: Model) void {
@@ -97,12 +167,196 @@ pub fn deinit(xfm: Model) void {
     xfm.deinitTrunk();
 }
 
+const qwen4_cooler = @import("qwen4_cooler.zig");
+
+/// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
+pub const cooler: @import("../arch/config.zig").Cooler = .{ .opt_out = .{
+    .flag = "--qwen-mlx-engine",
+    .setting = "qwen_cooler",
+} };
+
+pub const cooler_contract = @import("qwen4_contract.zig");
+
+/// A Cooler load runs on the engine's stream.
+pub const coolerGap = qwen4_cooler.coolerGap;
+
+/// The pipeline manifest a Qwen load reads and writes (`arch/cooler_pipelines.zig`): kernels follow the pack's shapes
+/// and formats, never its weights, so two packs alike in these share one.
+/// The served warm's packed gather past the indexer's budget (`qwen4_qsa.warmPackedGather`), over the warm's cache.
+pub const warmPackedGather = @import("qwen4_qsa.zig").warmPackedGather;
+
+/// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
+pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.bfloat16};
+
+pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    var d: manifest.Digest = .{};
+    d.add("model type", config.model_type);
+    for ([_]struct { []const u8, u64 }{
+        .{ "layers", config.num_hidden_layers },                                                     .{ "hidden", config.hidden_size },
+        .{ "heads", config.num_attention_heads },                                                    .{ "vocab", config.vocab_size },
+        .{ "experts", config.num_experts },                                                          .{ "expert width", config.moe_intermediate_size },
+        .{ "indexer budget", config.indexer_budget },                                                .{ "expert layout", @backingInt(config.expert_layout) },
+        .{ "codebook", @backingInt(config.expert_quant_codebook) },                                  .{ "window", @backingInt(config.expert_quant_window) },
+        .{ "table", config.expert_quant_table orelse 0xff },                                         .{ "rate", config.expert_quant_rate.n },
+        .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },                              .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
+        .{ "tile order", @backingInt(config.expert_tile_order) },                                    .{ "quant bits", config.quant_bits },
+        .{ "quant group", config.quant_group_size },                                                 .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
+        .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },     .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },
+        .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },            .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },
+        .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+    }) |f| d.addInt(f[0], f[1]);
+    // The loop as the launch asked for it: the scope is read before `qwen4_loop_rt.loadForConfig` makes it active, and
+    // reads the same once it is, so a stock and a looped load of one pack never share a manifest or a warm marker.
+    const lp = config.loop;
+    if (lp.spec.isRequested() or lp.active) {
+        d.addInt("loop active", 1);
+        d.addInt("loop depth", lp.spec.depth orelse 0);
+        d.addInt("loop cd omega", @as(u32, @bitCast(lp.spec.cd_omega)));
+        d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
+        if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
+    }
+    if (qwen4_state.controlVectorPath() != null) d.addInt("control vector", 1);
+    @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
+    return d.hex();
+}
+
 pub fn resetCache(xfm: Model) !void {
     return xfm.resetTrunk();
 }
 
+fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    var d: manifest.Digest = .{};
+    d.add("qwen4 trunk warm", &scope);
+    d.addInt("kv scheme", @backingInt(kv.scheme));
+    d.addInt("kv bits", kv.bits);
+    d.addInt("kv group", kv.group_size);
+    return d.hex();
+}
+
 pub fn warmup(xfm: Model) !void {
-    return xfm.warmupTrunk();
+    const on_engine = @import("../cooler_side.zig").onEngine(&xfm.config);
+    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
+    const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
+    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+        @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
+        return;
+    };
+    try xfm.warmupTrunk();
+    if (!mlx.engine.isStream(xfm.s)) try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
+    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+}
+
+const qwen4_plan = @import("qwen4_plan.zig");
+const qwen4_sample_plan = @import("qwen4_sample_plan.zig");
+
+pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
+    const qs = &xfm.arch_state.qwen4;
+    if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null or qs.recorded != null) return;
+    if (qs.model == null) return;
+    const bills_policy = @import("../bills_policy.zig");
+    const bills_ledger = @import("../bills_ledger.zig");
+    const reach: usize = bills_ledger.recordReach(&xfm.config);
+    const kv = bills_policy.configuredKvQuantFor(&xfm.config);
+    const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
+    const masks: qwen4_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
+    const vision_tower: ?*@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.keeps_tower)
+        (if (loaded_tower) |t| if (std.meta.activeTag(t.arch) == .qwen4) &t.arch.qwen4 else null else null)
+    else
+        null;
+    const max_patches: u64 = if (vision_tower != null) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
+
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+        qwen4_plan.envelopeKeyFor(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null)
+    else
+        null;
+    if (env_key) |ek| {
+        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, ek)) |loaded_in| {
+            var loaded = loaded_in;
+            defer loaded.deinit(xfm.allocator);
+            qs.recorded = try qwen4_plan.restoreFromEnvelope(xfm, xfm.allocator, reach, kv, joined, masks, &loaded);
+            return;
+        }
+    }
+
+    const p = try qwen4_plan.record(xfm, xfm.allocator, reach, kv, joined);
+    errdefer {
+        p.deinit();
+        xfm.allocator.destroy(p);
+    }
+    try qwen4_sample_plan.record(xfm, p, masks);
+    if (vision_tower) |t| {
+        try qwen4_plan.recordEncode(p, .{ .tower = t, .max_patches = max_patches });
+    }
+    p.envelope_key = env_key;
+    p.envelope_dirty = env_key != null;
+    qs.recorded = p;
+}
+
+pub fn planArena(xfm: Model, chunk: u32) !?u64 {
+    const qs = &xfm.arch_state.qwen4;
+    const p = qs.recorded orelse qs.plans orelse return null;
+    const need = try qwen4_plan.regionAt(xfm, p, @min(@as(usize, chunk), p.reach));
+    return p.billedArenaBytesWith(need);
+}
+
+pub fn planBuild(xfm: Model) !void {
+    const qs = &xfm.arch_state.qwen4;
+    if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null) return;
+    if (qs.model == null) return;
+    try planRecord(xfm, null);
+    const p = qs.recorded orelse return;
+    const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
+    _ = try qwen4_plan.regionAt(xfm, p, chunk);
+    try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, qwen4_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
+    if (p.envelope_dirty) qwen4_plan.saveEnvelope(p);
+    qs.recorded = null;
+    qs.plans = p;
+}
+
+pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
+    return qwen4_sample_plan.begin(xfm, mix);
+}
+
+pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
+    return qwen4_sample_plan.token(xfm, lazy);
+}
+
+pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
+    return qwen4_sample_plan.forced(xfm, id);
+}
+
+pub fn sampleEnd(xfm: Model) !void {
+    return qwen4_sample_plan.end(xfm);
+}
+
+pub fn sampleFail(xfm: Model) void {
+    qwen4_sample_plan.fail(xfm);
+}
+
+pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
+    return qwen4_plan.idsInput(xfm, ids);
+}
+
+pub fn glueBegin(xfm: Model) !bool {
+    const p = xfm.arch_state.qwen4.plans orelse return false;
+    if (@import("../tensor/plan/plan_api.zig").session.mode != .off) return false;
+    p.glue_guard = try p.host.beginNarrow();
+    return true;
+}
+
+pub fn glueKeep(xfm: Model, arr: *mlx.mlx_array) !void {
+    return qwen4_plan.keepGlue(xfm, arr);
+}
+
+pub fn glueEnd(xfm: Model) !void {
+    if (xfm.arch_state.qwen4.plans) |p| try p.glue_guard.finish();
+}
+
+pub fn glueAbort(xfm: Model) void {
+    if (xfm.arch_state.qwen4.plans) |p| p.glue_guard.deinit();
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
@@ -120,9 +374,105 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return false;
 }
 
+/// A quantized pack drops experts by its usage list and its router can favour the cached ones; the BF16 checkpoint's
+/// fused banks are read whole.
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
-    _ = config;
-    return .{};
+    const bf16 = config.expert_layout == .bf16_fused or config.expert_layout == .bf16_individual;
+    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = !bf16 };
+}
+
+pub const memory_bill = struct {
+    pub const envelope_arch: []const u8 = qwen4_plan.envelope_arch;
+
+    pub const OptionState = struct {
+        gdn_f32: ?bool = null,
+    };
+
+    pub const SavedGlobals = struct {
+        gdn_f32: bool = true,
+    };
+
+    pub fn parseFlag(state: *OptionState, args: []const []const u8, i: *usize) ?@import("../arch/memory_bill.zig").FlagParseResult {
+        const a = args[i.*];
+        if (!std.mem.eql(u8, a, "--qwen-gdn")) return null;
+        if (!@import("../flag_value.zig").follows(args, i.*)) {
+            return .{ .err = .{ .code = .missing_value, .flag = a, .detail = "expected 16 or 32" } };
+        }
+        i.* += 1;
+        if (std.mem.eql(u8, args[i.*], "16")) {
+            state.gdn_f32 = false;
+        } else if (std.mem.eql(u8, args[i.*], "32")) {
+            state.gdn_f32 = true;
+        } else {
+            return .{ .err = .{ .code = .bad_value, .flag = a, .detail = "expected 16 or 32" } };
+        }
+        return .consumed;
+    }
+
+    pub fn saveGlobals() SavedGlobals {
+        return .{ .gdn_f32 = @import("../model.zig").qwen_gdn_f32 };
+    }
+
+    pub fn applyGlobals(state: OptionState) void {
+        if (state.gdn_f32) |f32_on| @import("../model.zig").qwen_gdn_f32 = f32_on;
+    }
+
+    pub fn restoreGlobals(saved: SavedGlobals) void {
+        @import("../model.zig").qwen_gdn_f32 = saved.gdn_f32;
+    }
+
+    pub fn fillFlagUse(state: OptionState, use: *@import("../arch/flags.zig").LaunchFlagUse) void {
+        use.qwen_gdn_16 = state.gdn_f32 == false;
+    }
+};
+
+test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and the same after" {
+    const base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
+    const specs = [_]@import("../loop_spec.zig").LoopSpec{
+        .{},
+        .{ .enabled = true, .dir = "/loops/default_t2", .depth = 2 },
+        .{ .enabled = true, .dir = "/loops/default_t2", .depth = 3 },
+        .{ .enabled = true, .dir = "/loops/default_t2", .cd_omega = 0.3, .cd_omega_given = true },
+        .{ .enabled = true, .dir = "/loops/other", .depth = 2 },
+    };
+    var keys: [specs.len][16]u8 = undefined;
+    for (specs, &keys) |spec, *key| {
+        var cfg = base;
+        cfg.loop.spec = spec;
+        // `model_load.beginPipelinesAsync` reads the scope here: no loop is active yet.
+        try std.testing.expect(!cfg.loop.active);
+        key.* = coolerPipelineScope(&cfg);
+        // The loaded loop leaves the key as the load began it (the manifest the warm writes is the one it read).
+        if (spec.isRequested()) {
+            cfg.loop.active = true;
+            cfg.loop.depth = spec.depth orelse 2;
+            cfg.loop.trained_passes = 3;
+            cfg.loop.cd_omega = spec.cd_omega;
+            try std.testing.expectEqualSlices(u8, key, &coolerPipelineScope(&cfg));
+        }
+    }
+    for (keys, 0..) |a, i| for (keys[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    // Stock and looped warm markers follow their scopes apart.
+    const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
+    try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
+}
+
+test "qwen4 coolerPipelineScope hashes both 64-bit halves of expert_quant_rates" {
+    var base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
+    base.expert_quant_rates = 3;
+    const s0 = coolerPipelineScope(&base);
+
+    var high_bit = base;
+    high_bit.expert_quant_rates = (@as(u128, 1) << 70) | 3;
+    const s1 = coolerPipelineScope(&high_bit);
+
+    var other_high = base;
+    other_high.expert_quant_rates = (@as(u128, 1) << 96) | 3;
+    const s2 = coolerPipelineScope(&other_high);
+
+    try std.testing.expect(!std.mem.eql(u8, &s0, &s1));
+    try std.testing.expect(!std.mem.eql(u8, &s0, &s2));
+    try std.testing.expect(!std.mem.eql(u8, &s1, &s2));
 }
 
 test "a model stamped as qwen4 is dispatched to qwen4" {

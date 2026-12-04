@@ -5,13 +5,14 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const trunk = @import("../trunk.zig");
 const dflash_mod = @import("../dflash.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
 const ModelConfig = model.ModelConfig;
-const Weights = model.Weights;
+const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
 
 fn has(comptime t: registry.Tag, comptime name: []const u8) bool {
@@ -132,6 +133,13 @@ pub fn warmSpec(io: std.Io, config: *const ModelConfig, xfm: *Trunk, head: ?*any
     }
 }
 
+/// TP follower warm loop executed on follower ranks while the lead rank warms speculative/served paths.
+pub fn followUntilWarmDone(xfm: *Trunk) !void {
+    switch (xfm.arch) {
+        inline else => |t| if (comptime has(t, "followUntilWarmDone")) try L(t).followUntilWarmDone(xfm),
+    }
+}
+
 /// A drafter the load binds in place of the one it found: `path` is owned, `resident_bytes` the bill with it.
 pub const Prepared = struct { path: []u8, resident_bytes: ?u64 };
 
@@ -213,6 +221,27 @@ pub fn logDflashReady(config: *const ModelConfig, block_size: u32) void {
 pub fn warmUbench(allocator: std.mem.Allocator, xfm: *Trunk, kv: trunk.KVQuantConfig, tok: *tokenizer_mod.Tokenizer) void {
     switch (xfm.arch) {
         inline else => |t| if (comptime has(t, "warmUbench")) L(t).warmUbench(allocator, xfm, kv, tok),
+    }
+}
+
+/// Marks the arch's state for the prefill meter to roll back to; false where the arch keeps no mark.
+pub fn ubenchMark(xfm: *Trunk) !bool {
+    switch (xfm.arch) {
+        inline else => |t| return if (comptime has(t, "ubenchMark")) try L(t).ubenchMark(xfm) else false,
+    }
+}
+
+/// Rolls the state back to `ubenchMark`'s mark, so each timed chunk starts at the same position.
+pub fn ubenchRollback(xfm: *Trunk, ctx: *trunk.ForwardCtx) !void {
+    switch (xfm.arch) {
+        inline else => |t| if (comptime has(t, "ubenchRollback")) try L(t).ubenchRollback(xfm, ctx),
+    }
+}
+
+/// Frees `ubenchMark`'s mark.
+pub fn ubenchDropMark(xfm: *Trunk) void {
+    switch (xfm.arch) {
+        inline else => |t| if (comptime has(t, "ubenchDropMark")) L(t).ubenchDropMark(xfm),
     }
 }
 

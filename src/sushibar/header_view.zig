@@ -25,19 +25,7 @@ const spark_h: f64 = 30;
 const caption_y: f64 = 162;
 pub const spark_window_ms: i64 = 5 * 60 * 1000;
 
-fn Buf(comptime N: usize) type {
-    return struct {
-        data: [N]u8 = undefined,
-        len: usize = 0,
-        fn set(self: *@This(), s: []const u8) void {
-            self.len = @min(s.len, N);
-            @memcpy(self.data[0..self.len], s[0..self.len]);
-        }
-        fn get(self: *const @This()) []const u8 {
-            return self.data[0..self.len];
-        }
-    };
-}
+const Buf = logic.FixedStr;
 
 const Shown = struct {
     version: Buf(96) = .{},
@@ -80,19 +68,16 @@ fn linkSelector(l: Link) [*:0]const u8 {
 }
 
 fn str(s: []const u8) id {
-    var z: [320:0]u8 = undefined;
-    const n = @min(s.len, z.len - 1);
-    @memcpy(z[0..n], s[0..n]);
-    z[n] = 0;
-    return objc.nsString(&z);
+    return objc.nsText(s);
 }
 
-fn color(name: [*:0]const u8) id {
-    return msg(id, objc.class("NSColor"), name, .{});
-}
+const color = objc.color;
 
 fn font(size: f64, weight: f64, mono_digits: bool) id {
-    return msg(id, objc.class("NSFont"), if (mono_digits) "monospacedDigitSystemFontOfSize:weight:" else "systemFontOfSize:weight:", .{ size, weight });
+    return if (mono_digits)
+        msg(id, objc.class("NSFont"), "monospacedDigitSystemFontOfSize:weight:", .{ size, weight })
+    else
+        msg(id, objc.class("NSFont"), "systemFontOfSize:weight:", .{ size, weight });
 }
 
 const weight_regular: f64 = 0.0;
@@ -112,8 +97,9 @@ fn paragraphStyle(line_break: isize, alignment: isize) id {
     if (style_cache_n < style_cache.len) {
         style_cache[style_cache_n] = .{ .line_break = line_break, .alignment = alignment, .style = style };
         style_cache_n += 1;
+        return style;
     }
-    return style;
+    return msg(id, style, "autorelease", .{});
 }
 
 /// `{NSFontAttributeName: font, NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: style}`.
@@ -280,7 +266,7 @@ fn mouseDown(self: id, _: objc.SEL, ev: id) callconv(.c) void {
     const p = msg(NSPoint, self, "convertPoint:fromView:", .{ msg(NSPoint, ev, "locationInWindow", .{}), @as(id, null) });
     for (link_rects, link_kinds) |r, kind| if (inside(r, p)) {
         msg(void, menu, "cancelTracking", .{});
-        msg(void, target, "performSelector:withObject:afterDelay:", .{ objc.sel(linkSelector(kind)), @as(id, null), @as(f64, 0) });
+        msg(void, target, "performSelector:withObject:afterDelay:", .{ objc.selDyn(linkSelector(kind)), @as(id, null), @as(f64, 0) });
         return;
     };
 }
@@ -319,8 +305,8 @@ pub fn create(color_icon: id, outline_icon: id, click_target: id, top_menu: id) 
     return view;
 }
 
-/// What the card draws, to skip a redraw that would change nothing.
-fn signature() u64 {
+/// What the card's text and tiles draw (excluding sparkline points), so a sliding sparkline does not trigger a fade.
+fn textSignature() u64 {
     var w = std.hash.Wyhash.init(0);
     for ([_][]const u8{ shown.version.get(), shown.version_tail.get(), shown.pill_label.get(), shown.line1.get(), shown.pack_line.get(), shown.line2.get(), shown.caption.get() }) |part| {
         w.update(part);
@@ -331,14 +317,20 @@ fn signature() u64 {
         w.update(l.get());
     }
     w.update(std.mem.asBytes(&.{ @intFromEnum(shown.pill_tone), @intFromBool(shown.show_stats), @intFromBool(shown.line1_link) }));
+    return w.final();
+}
+
+fn sparkSignature() u64 {
+    var w = std.hash.Wyhash.init(0);
     for (shown.spark[0..shown.spark_n]) |pt| w.update(std.mem.asBytes(&[_]u32{ @bitCast(pt.x), @bitCast(pt.v), @intFromBool(pt.gap) }));
     return w.final();
 }
 
-var shown_sig: ?u64 = null;
+var shown_text_sig: ?u64 = null;
+var shown_spark_sig: ?u64 = null;
 
-/// Copies `h` and the sparkline in and, when something changed, redraws with a short cross-fade; the view keeps no
-/// pointer into the caller's memory.
+/// Copies `h` and the sparkline in and, when something changed, redraws (with a short cross-fade only when the text
+/// or layout changed, never when only the sparkline slid). The view keeps no pointer into the caller's memory.
 pub fn update(h: logic.Header, spark: []const logic.SparkPoint) void {
     shown.version.set(h.version[0 .. h.version.len - h.version_tail.len]);
     shown.version_tail.set(h.version_tail);
@@ -364,32 +356,28 @@ pub fn update(h: logic.Header, spark: []const logic.SparkPoint) void {
         msg(void, image_view, "setImage:", .{if (h.color_icon) icon_color else icon_outline});
         msg(void, image_view, "setContentTintColor:", .{if (h.color_icon) @as(id, null) else color("labelColor")});
     }
-    const sig = signature();
-    if (shown_sig == sig) return;
-    if (shown_sig != null) objc.fadeNext(view, 0.2);
-    shown_sig = sig;
-    const want_h = shownHeight();
-    msg(void, view, "setFrameSize:", .{objc.NSSize{ .width = width, .height = want_h }});
-    msg(void, view, "setAccessibilityLabel:", .{str(h.a11y)});
+    const tsig = textSignature();
+    const ssig = sparkSignature();
+    if (shown_text_sig == tsig and shown_spark_sig == ssig) return;
+    const text_changed = shown_text_sig != tsig;
+    if (shown_text_sig != null and text_changed) objc.fadeNext(view, 0.2);
+    shown_text_sig = tsig;
+    shown_spark_sig = ssig;
+    if (text_changed) {
+        const want_h = shownHeight();
+        msg(void, view, "setFrameSize:", .{objc.NSSize{ .width = width, .height = want_h }});
+        msg(void, view, "setAccessibilityLabel:", .{str(h.a11y)});
+        const win = msg(id, view, "window", .{});
+        if (win != null) msg(void, win, "invalidateCursorRectsForView:", .{view});
+    }
     msg(void, view, "setNeedsDisplay:", .{true});
-    const win = msg(id, view, "window", .{});
-    if (win != null) msg(void, win, "invalidateCursorRectsForView:", .{view});
 }
 
 /// Renders the header at 2x for `dark` or light appearance into a PNG at `path`; false when it could not.
 pub fn renderPng(path: [*:0]const u8, dark: bool) bool {
     opaque_bg = true;
     defer opaque_bg = false;
-    const h = shownHeight();
-    const name = if (dark) "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua";
-    msg(void, view, "setAppearance:", .{msg(id, objc.class("NSAppearance"), "appearanceNamed:", .{objc.nsString(name)})});
-    const bounds = NSRect{ .x = 0, .y = 0, .w = width, .h = h };
-    const rep = msg(id, view, "bitmapImageRepForCachingDisplayInRect:", .{bounds});
-    if (rep == null) return false;
-    msg(void, view, "cacheDisplayInRect:toBitmapImageRep:", .{ bounds, rep });
-    const data = msg(id, rep, "representationUsingType:properties:", .{ @as(isize, 4), @as(id, null) });
-    if (data == null) return false;
-    return msg(bool, data, "writeToFile:atomically:", .{ objc.nsString(path), true });
+    return objc.renderViewPng(view, .{ .x = 0, .y = 0, .w = width, .h = shownHeight() }, path, dark);
 }
 
 /// The attributes of a problem note in the menu: the menu font in orange.
@@ -397,7 +385,54 @@ pub fn noteAttributes() id {
     return attrs(msg(id, objc.class("NSFont"), "menuFontOfSize:", .{@as(f64, 0)}), color("systemOrangeColor"), clip, align_left);
 }
 
-/// The attributes of the menu bar button's title: 12 pt monospaced digits, dim for a past reading.
-pub fn titleAttributes() id {
-    return attrs(font(12, weight_regular, true), color("labelColor"), clip, align_left);
+/// Fits a single-line NSMenuItem title into `width` (accounting for AppKit's icon gutter and shortcut/submenu
+/// columns on `top_menu`) so neither `note_mi` nor `why_mi` can widen the NSMenu past the 300 pt custom views.
+pub fn fitMenuText(buf: []u8, s: []const u8) []const u8 {
+    if (s.len == 0) return "";
+    const f = msg(id, objc.class("NSFont"), "menuFontOfSize:", .{@as(f64, 0)});
+    const max_w = width - 112;
+    if (textWidth(s, f) <= max_w) return s;
+    const ellipsis = "…";
+    if (buf.len < ellipsis.len) return "";
+    const base = if (std.mem.endsWith(u8, s, ellipsis)) s[0 .. s.len - ellipsis.len] else s;
+    var lo: usize = 0;
+    var hi: usize = @min(base.len, buf.len - ellipsis.len);
+    var best: usize = 0;
+    while (lo <= hi) {
+        const mid = lo + (hi - lo) / 2;
+        const cut = utf8Cut(base, mid);
+        @memcpy(buf[0..cut], base[0..cut]);
+        @memcpy(buf[cut .. cut + ellipsis.len], ellipsis);
+        if (textWidth(buf[0 .. cut + ellipsis.len], f) <= max_w) {
+            best = cut;
+            lo = mid + 1;
+        } else {
+            if (mid == 0) break;
+            hi = mid - 1;
+        }
+    }
+    @memcpy(buf[0..best], base[0..best]);
+    @memcpy(buf[best .. best + ellipsis.len], ellipsis);
+    return buf[0 .. best + ellipsis.len];
+}
+
+fn utf8Cut(s: []const u8, max: usize) usize {
+    var cut = @min(s.len, max);
+    while (cut > 0 and (s[cut] & 0xC0) == 0x80) cut -= 1;
+    return cut;
+}
+
+/// The menu bar readout's caption and value fonts (diskglance's stacked readout: 7.6 pt medium over 11.5 pt semibold),
+/// the value with monospaced digits so its width does not jitter.
+pub fn readoutCaptionFont() id {
+    return font(7.6, weight_medium, false);
+}
+
+pub fn readoutValueFont() id {
+    return font(11.5, weight_semibold, true);
+}
+
+/// The attributes of the button title that reserves the readout's width: the value font, drawn clear.
+pub fn readoutSpacerAttributes() id {
+    return attrs(readoutValueFont(), color("clearColor"), clip, align_left);
 }

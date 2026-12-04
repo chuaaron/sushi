@@ -3,7 +3,8 @@
 # tests/run.sh and tests/lib/boot.sh against a fixture tree and a Python stub `sushi` (serves /health, /props,
 # /v1/models and prints `Model ready`), on a private GPU_LOCK_DIR:
 #   [1] --check: a valid tree passes; a headerless file, a bad header, an unknown folder, a missing matrix row,
-#       a row whose file is gone and an attach script that boots are each refused
+#       a row whose file is gone, an attach script that boots and a script that serves on the default port are
+#       each refused
 #   [2] --list: the plan per pass, tier filters and --only
 #   [3] the helper: pack lookup, profiles, boot/stop (lock, END marker, flags, private HOME and cache root), a boot
 #       that dies or never gets ready, a crash, a server that ignores TERM, the EXIT trap, attach, log slice, require
@@ -20,7 +21,11 @@ has() { check "$1" "$(printf '%s' "$2" | grep -qF -- "$3" && echo 1 || { echo " 
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-export GPU_LOCK_DIR="$WORK/lock.d" GPU_LOCK_POLL_S=0.2
+# A stub holds no memory, so a boot never waits for memory to settle; the meter logs a read that would mean it did.
+export GPU_LOCK_DIR="$WORK/lock.d" GPU_LOCK_POLL_S=0.2 GPU_LOCK_SETTLE_MAX_S=0
+export GPU_LOCK_MEM_CMD="$WORK/mem_read"
+printf '#!/bin/bash\necho read >> "%s"\necho 1000\n' "$WORK/mem_reads.log" > "$GPU_LOCK_MEM_CMD"
+chmod +x "$GPU_LOCK_MEM_CMD"
 LOCK="$PWD/scripts/gpu-lock.sh"
 RUN="$TESTS/run.sh"
 
@@ -96,23 +101,25 @@ m_nolivebo() { mk "$1" test_x.sh tier=live; }
 m_badkey() { mk "$1" test_x.sh tier=host flavour=spicy; }
 m_badtier() { mk "$1" test_x.sh tier=slow; }
 m_bootnotlive() { mk "$1" bench_z.sh tier=bench boot=api; }
-m_packonapi() { mk "$1" test_x.sh tier=live boot=api pack=glm5; }
+m_packonapi() { mk "$1" test_x.sh tier=live boot=api pack=Some-Pack-4bpw; }
 m_second() { mk "$1" test_x.sh tier=host; printf '# sushi-test: boots=2\n' >> "$1/test_x.sh"; }
 m_folder() { mk "$1" other/test_x.sh tier=host; }
 m_norow() { mk "$1" test_new.sh tier=host; }
 m_rowgone() { printf '| `./tests/test_gone.sh` | gone |\n' >> "$1/CLAUDE.md"; }
 m_attachboots() { mk "$1" test_boots.sh tier=live boot=api; printf '"$SUSHI_BIN" --serve --model x\n' >> "$1/test_boots.sh"; matrix "$1"; }
+m_defaultport() { mk "$1" test_dp.sh tier=host; printf '"$BIN" --serve --model "$MISSING" --some-flag\n' >> "$1/test_dp.sh"; matrix "$1"; }
 refused "a headerless file" "test_noheader.sh: no '# sushi-test: ...' header" m_headerless
 refused "a live script without boot=" "a live script needs boot=" m_nolivebo
 refused "an unknown header key" "unknown header key 'flavour'" m_badkey
 refused "an unknown tier" "tier 'slow' is not" m_badtier
 refused "boot= on a bench" "boot= is for tier=live only" m_bootnotlive
-refused "pack= on an api script" "pack= is for boot=own and tier=pack only" m_packonapi
+refused "pack= on an api script" "pack= is for boot=own and tier=pack" m_packonapi
 refused "a second line that is not needs=" "a second header line may only hold needs=" m_second
 refused "an unknown folder" "folder 'other' is not" m_folder
 refused "a script with no matrix row" "test_new.sh: no row in tests/CLAUDE.md" m_norow
 refused "a row whose file is gone" "test_gone.sh: a tests/CLAUDE.md row names a file that is gone" m_rowgone
 refused "an attach script that launches sushi" "test_boots.sh: boot=api is an attach script but launches sushi" m_attachboots
+refused "a script that serves on the default port" "test_dp.sh: launches --serve with no --port" m_defaultport
 d="$WORK/mut-nomatrix"
 cp -R "$FX" "$d"
 m_norow "$d"
@@ -127,9 +134,9 @@ P_QWEN4='pass qwen4
     test_api_a.sh
     test_api_b.py
     test_sleep_inhibit.sh
-  boot exact: --metrics --log-level debug --max-concurrent 4 --prefix-cache-entries 0 --prefix-cache-mem off --prefix-cache-disk off --mtp-min-depth 3 --mtp-max-depth 3
+  boot exact: --metrics --log-level debug --max-concurrent 4 --prefix-cache-mem off --prefix-cache-disk off --mtp-min-depth 3 --mtp-max-depth 3
     test_exact.sh
-  boot ram: --metrics --log-level debug --max-concurrent 4 --prefix-cache-entries 4 --prefix-cache-mem 2GB --prefix-cache-disk off
+  boot ram: --metrics --log-level debug --max-concurrent 4 --prefix-cache-mem 2GB --prefix-cache-disk off
     test_ram.sh
   own qwen4/test_q_own.sh pack=default boots=2
   own test_own_each.sh pack=each boots=1
@@ -139,7 +146,7 @@ P_SHARED='pass shared
   hermetic test_node.cjs needs=node
   host test_host.sh
   pack test_pack.sh
-  boot knobs: --metrics --log-level debug --think medium --think-penalty 2 --prefix-cache-entries 0 --prefix-cache-mem off --prefix-cache-disk off
+  boot knobs: --metrics --log-level debug --think medium --prefix-cache-mem off --prefix-cache-disk off
     test_knobs.sh
   own test_own_def.sh pack=default boots=1
   own test_own_glm.sh pack=glm5 boots=2
@@ -166,9 +173,9 @@ eq "a model with no folder scripts still gets the root attach and each scripts" 
     test_api_a.sh
     test_api_b.py
     test_sleep_inhibit.sh
-  boot exact: --metrics --log-level debug --max-concurrent 4 --prefix-cache-entries 0 --prefix-cache-mem off --prefix-cache-disk off
+  boot exact: --metrics --log-level debug --max-concurrent 4 --prefix-cache-mem off --prefix-cache-disk off
     test_exact.sh
-  boot ram: --metrics --log-level debug --max-concurrent 4 --prefix-cache-entries 4 --prefix-cache-mem 2GB --prefix-cache-disk off
+  boot ram: --metrics --log-level debug --max-concurrent 4 --prefix-cache-mem 2GB --prefix-cache-disk off
     test_ram.sh
   own test_own_each.sh pack=each boots=1
   boots: 3 shared + 1 own"
@@ -180,6 +187,19 @@ eq "--only filters by glob" "$got" "pass qwen4
   boots: 1 shared + 0 own"
 got=$(SUSHI_TESTS_DIR="$FX" "$RUN" --list --tier live --model dsv41 | sed -n 2p)
 eq "a streamed DeepSeek serves one slot on a --ssd-budget-gb" "$got" "  boot api: --metrics --log-level debug --ssd-budget-gb 96 --max-concurrent 1"
+got=$(SUSHI_TESTS_DIR="$FX" "$RUN" --list --tier live --model hy4 | sed -n 1,2p)
+eq "hy4 is a model pass: the shared attach boots run in it" "$got" "pass hy4
+  boot api: --metrics --log-level debug --max-concurrent 4"
+d="$WORK/hy4fx"
+cp -R "$FX" "$d"
+mk "$d" test_hy4_only.sh tier=live boot=api pack=hy4
+mk "$d" hy4/test_h_host.sh tier=host
+matrix "$d"
+SUSHI_TESTS_DIR="$d" "$RUN" --check > /dev/null 2>&1
+eq "--check takes pack=hy4 on an attach script and a tests/hy4 folder" "$?" "0"
+eq "a pack=hy4 script runs in the hy4 pass" "$(SUSHI_TESTS_DIR="$d" "$RUN" --list --tier live --model hy4 | grep -c test_hy4_only.sh)" "1"
+eq "  and in no other pass" "$(SUSHI_TESTS_DIR="$d" "$RUN" --list --tier live --model qwen4 | grep -c test_hy4_only.sh)" "0"
+eq "a tests/hy4 script runs in the hy4 pass" "$(SUSHI_TESTS_DIR="$d" "$RUN" --list --model hy4 | grep -c hy4/test_h_host.sh)" "1"
 out=$(SUSHI_TESTS_DIR="$FX" "$RUN" --list --tier warm 2>&1)
 has "a bad --tier is refused" "$out" "--tier 'warm' is not"
 
@@ -233,7 +253,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         bodies = {
             "/health": b"ok",
-            "/props": json.dumps({"batching": {"supported": True}, "settings": {
+            "/props": json.dumps({"batching": {"supported": True}, "memory": ({"ledger": {"budget": 1}} if os.environ.get("STUB_LEDGER") else {}), "settings": {
+                "kv_cache": {"scheme": "kv8", "source": "default"},
                 "mtp": {"loaded": True}, "vision": {"loaded": False}, "drafter": "none"}}).encode(),
             "/v1/models": json.dumps({"data": [{"capabilities": ["chat", "reasoning"]}]}).encode(),
         }
@@ -252,7 +273,7 @@ if mode != "noready":
 srv.serve_forever()
 PY
 chmod +x "$STUB"
-mkdir -p "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw" "$WORK/models/stubpack"
+mkdir -p "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw" "$WORK/models/Hy4-Flash-Sushi-STQ-4bpw" "$WORK/models/stubpack"
 echo '{"model_type":"qwen4_exp","expert_quant":{"format":"stq"}}' > "$WORK/models/stubpack/config.json"
 echo '{"model_type":"qwen4_exp","expert_quant":{"format":"stq"}}' > "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw/config.json"
 
@@ -333,10 +354,12 @@ attach)
     for cap in mtp batching spec thinking stq; do
         ( sushi_require $cap > /dev/null; ) ; echo "require_$cap=$?"
     done
-    for cap in vision video; do
+    for cap in vision video ledger; do
         out=$( ( sushi_require $cap ) ); echo "require_$cap=$?"
         echo "skip_line_$cap=$out"
     done
+    echo "kv_scheme=$(sushi_kv_scheme)"
+    echo "kv_wire=$(sushi_kv_wire)"
     ( sushi_require bogus ) > /dev/null 2>&1; echo "require_bogus=$?"
     ( unset SUSHI_URL; sushi_attach ) > /dev/null 2>&1; echo "attach_unset=$?"
     python3 - "$TESTS/lib" <<'PY'
@@ -355,6 +378,12 @@ try:
 except SystemExit as e:
     print("py_vision_exit=%s" % e.code)
 PY
+    sushi_stop 0
+    ;;
+ledger)
+    STUB_LEDGER=1 sushi_boot l9 "$pack" > /dev/null || exit 9
+    sushi_attach
+    ( sushi_require ledger > /dev/null ); echo "require_ledger=$?"
     sushi_stop 0
     ;;
 gone)
@@ -387,6 +416,7 @@ PY
 pack)
     export SUSHI_MODELS_DIR="$WORK/models"
     echo "qwen4=$(sushi_pack qwen4)"
+    echo "hy4=$(sushi_pack hy4)"
     sushi_pack glm5 > /dev/null 2> "$WORK/pack.err"
     echo "glm5_rc=$?"
     echo "glm5_err=$(cat "$WORK/pack.err")"
@@ -471,19 +501,24 @@ eq "attach: the nonce is set" "$(val "$out" nonce_head)" "n"
 eq "attach: the log offset is the log size" "$(val "$out" offset_is_size)" "1"
 eq "attach: sushi_log_since is only what came after" "$(val "$out" since)" "line-after-attach|"
 for cap in mtp batching spec thinking stq; do eq "require $cap passes on the stub" "$(val "$out" require_$cap)" "0"; done
-for cap in vision video; do
+for cap in vision video ledger; do
     eq "require $cap exits 3 (SKIP)" "$(val "$out" require_$cap)" "3"
     has "  with one line naming it" "$(val "$out" skip_line_$cap)" "the boot lacks $cap (qwen4_exp)"
 done
+eq "sushi_kv_scheme reads the KV width the load serves" "$(val "$out" kv_scheme)" "kv8"
+eq "sushi_kv_wire spells it as the request field does" "$(val "$out" kv_wire)" "8"
 eq "require of an unknown capability is an error (1)" "$(val "$out" require_bogus)" "1"
 eq "attach without SUSHI_URL exits 1" "$(val "$out" attach_unset)" "1"
 eq "python twin: the nonce" "$(val "$out" py_nonce_head)" "n"
 eq "python twin: log_since slices at attach" "$(val "$out" py_since)" "py-line"
 eq "python twin: require passes and SKIPs with 3" "$(val "$out" py_mtp)/$(val "$out" py_vision_exit)" "ok/3"
 eq "the lock is free after the attach scenario" "$(lock_free)" "1"
+out=$(scen ledger 2> /dev/null)
+eq "require ledger passes on a /props that carries memory.ledger" "$(val "$out" require_ledger)" "0"
 
 out=$(scen pack 2> /dev/null)
 eq "sushi_pack: the default pack under SUSHI_MODELS_DIR" "$(val "$out" qwen4)" "$WORK/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
+eq "sushi_pack: hy4 is the STQ 4bpw pack" "$(val "$out" hy4)" "$WORK/models/Hy4-Flash-Sushi-STQ-4bpw"
 eq "sushi_pack: a missing pack is SKIP (3)" "$(val "$out" glm5_rc)" "3"
 has "  with one line naming it" "$(val "$out" glm5_err)" "SKIP: pack 'glm5' missing"
 eq "sushi_pack: SUSHI_TEST_PACK_<MODEL> overrides" "$(val "$out" override)" "$WORK/elsewhere"
@@ -492,16 +527,14 @@ eq "sushi_pack: an absolute path is taken as it is" "$(val "$out" abs)" "$WORK/e
 
 PROF="$WORK/profiles.sh"
 printf '. "%s/lib/profiles.sh"\nsushi_profile_flags "$@"\n' "$TESTS" > "$PROF"
-eq "profile exact on glm5 carries no MTP depth" "$(/bin/bash "$PROF" exact glm5)" "--metrics --log-level debug --max-concurrent 4 --prefix-cache-entries 0 --prefix-cache-mem off --prefix-cache-disk off"
+eq "profile exact on glm5 carries no MTP depth" "$(/bin/bash "$PROF" exact glm5)" "--metrics --log-level debug --max-concurrent 4 --prefix-cache-mem off --prefix-cache-disk off"
 eq "profile exact accepts an arch name" "$(/bin/bash "$PROF" exact mimo_v2)" "$(/bin/bash "$PROF" exact mimo2)"
-eq "SUSHI_TEST_DSV41_BUDGET sets the streamed budget" "$(SUSHI_TEST_DSV41_BUDGET=64 /bin/bash "$PROF" ram dsv41)" "--metrics --log-level debug --ssd-budget-gb 64 --max-concurrent 1 --prefix-cache-entries 4 --prefix-cache-mem 2GB --prefix-cache-disk off"
+eq "SUSHI_TEST_DSV41_BUDGET sets the streamed budget" "$(SUSHI_TEST_DSV41_BUDGET=64 /bin/bash "$PROF" ram dsv41)" "--metrics --log-level debug --ssd-budget-gb 64 --max-concurrent 1 --prefix-cache-mem 2GB --prefix-cache-disk off"
+eq "profile api on hy4 takes the shared slots" "$(/bin/bash "$PROF" api hy4)" "--metrics --log-level debug --max-concurrent 4"
+eq "profile exact on hy4 carries no MTP depth" "$(/bin/bash "$PROF" exact hy4)" "--metrics --log-level debug --max-concurrent 4 --prefix-cache-mem off --prefix-cache-disk off"
+eq "profile exact accepts hy4's arch name" "$(/bin/bash "$PROF" exact hy_v4_flash)" "$(/bin/bash "$PROF" exact hy4)"
 /bin/bash "$PROF" api nope > /dev/null 2>&1
 eq "an unknown model is an error" "$?" "1"
-printf '. "%s/lib/profiles.sh"\nsushi_profile_settings "$@"\n' "$TESTS" > "$WORK/settings.sh"
-eq "profile knobs writes a settings file keyed by the pack and naming the bias file" \
-    "$(/bin/bash "$WORK/settings.sh" knobs /pack/q "$WORK/knobs.json" > /dev/null; python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(list(d), d["/pack/q"]["logit_bias_file"].endswith("/lib/knobs-bias.json"))' "$WORK/knobs.json")" \
-    "['/pack/q'] True"
-eq "a profile without settings writes nothing" "$(/bin/bash "$WORK/settings.sh" api /pack/q "$WORK/api.json"; ls "$WORK/api.json" 2> /dev/null)" ""
 
 echo "[4/4] a run"
 RFX="$WORK/rfx"
@@ -581,6 +614,38 @@ RUN_MODELS="$WORK/nopacks" runrun "$WORK/out5" --tier live --model qwen4
 eq "a pass whose pack is missing SKIPs every boot script and exits 0" "$?" "0"
 has "  naming the pack" "$(cat "$WORK/out5.stdout")" "SKIP: pack 'qwen4' missing"
 check "  without booting anything" "$([ ! -e "$WORK/out5/qwen4-api.END" ] && echo 1 || echo 0)"
+
+check "no boot waited for memory to settle" "$([ ! -e "$WORK/mem_reads.log" ] && echo 1 || echo 0)"
+
+# M-80: interrupting a pack-tier run (SIGTERM) must release its GPU lock promptly and leave no orphan lock.
+PACKFX="$WORK/packfx"
+mkdir -p "$PACKFX"
+mk "$PACKFX" test_pack_slow.sh tier=pack
+cat >> "$PACKFX/test_pack_slow.sh" <<SH
+touch "$WORK/pack_started"
+sleep 30
+SH
+matrix "$PACKFX"
+SUSHI_TESTS_DIR="$PACKFX" SUSHI_BIN="$STUB" SUSHI_MODELS_DIR="$WORK/models" \
+  "$RUN" --no-build --tier pack --model shared --only test_pack_slow.sh --out "$WORK/out-pack-term" \
+  > "$WORK/out-pack-term.stdout" 2>&1 &
+PACK_RUN_PID=$!
+for i in $(seq 100); do [ -e "$WORK/pack_started" ] && break; sleep 0.05; done
+check "pack-tier script started under the GPU lock" "$([ -e "$WORK/pack_started" ] && [ "$(lock_free)" = 0 ] && echo 1 || echo 0)"
+kill -TERM "$PACK_RUN_PID" 2>/dev/null || true
+PACK_EXITED=0
+for i in $(seq 100); do
+    if ! kill -0 "$PACK_RUN_PID" 2>/dev/null; then PACK_EXITED=1; break; fi
+    sleep 0.05
+done
+wait "$PACK_RUN_PID" 2>/dev/null || true
+if [ "$PACK_EXITED" = 0 ]; then kill -9 "$PACK_RUN_PID" 2>/dev/null || true; wait "$PACK_RUN_PID" 2>/dev/null || true; fi
+eq "SIGTERM stops a pack-tier run promptly" "$PACK_EXITED" "1"
+eq "SIGTERM on a pack-tier run releases the GPU lock" "$(lock_free)" "1"
+if [ "$(lock_free)" = 0 ]; then
+    holder=$("$LOCK" status | head -1 | cut -d' ' -f1)
+    "$LOCK" break "$holder" 2>/dev/null || true
+fi
 
 echo
 echo "  passed: $PASS   failed: $FAIL"

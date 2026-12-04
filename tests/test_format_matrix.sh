@@ -4,9 +4,9 @@
 #
 # Live layer of the format test suite (the hermetic layer is
 # src/format_corpus_test.zig — run `zig build test -Dtest-filter="format corpus"`).
-# Attaches to the api boot of one model pass (qwen4_exp, mimo_v2, glm5_next or deepseek_v41) and asserts:
+# Attaches to the api boot of one model pass (qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl) and asserts:
 #
-#   1. Thinking OFF baseline: answer in content, no control-tag leak (GLM has no off mode: a 400)
+#   1. Thinking OFF baseline: answer in content, no control-tag leak (archs with no off mode: a 400)
 #   2. Thinking ON truncated: reasoning_content only, content empty/clean
 #      (pins the Qwen template-opened-thinking leak at the HTTP level)
 #   3. Thinking ON full round: answer in content, reasoning separated,
@@ -19,7 +19,7 @@
 #   8. /v1/messages stream + tools + thinking: tool_use block, no leak
 #   9-11. Truncated thinking on /v1/messages, /v1/responses and the chat stream
 #   12-14. Thinking streams: split in live chunks, with tools, and after a tool result
-#   15-17. Thinking x tools x stream grid, and stream == non-stream split
+#   15-17. Thinking x tools x stream grid (a tool turn is a call or a text answer, the model's choice), and stream == non-stream split
 #   18. Three tool chats over a three-tool catalog parse to structured calls
 #   19. Multi-line code round trip: a writeFile call and a multi-line tool result
 #   20. /v1/messages stream with thinking + tools (Claude Code's shape): block lifecycle, no tag leak
@@ -30,7 +30,7 @@
 # On any FAIL the slice's raw-output dump lines ("raw generated text before tool parse") are echoed for harvesting
 # into src/format_corpus_test.zig.
 #
-# Usage: tests/run.sh --tier live --only test_format_matrix.sh --model <qwen4|mimo2|glm5|dsv41>
+# Usage: tests/run.sh --tier live --only test_format_matrix.sh --model <qwen4|mimo2|glm5|dsv41|hy4|step5>
 
 set -u
 
@@ -45,9 +45,13 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-# Only GLM-5.3 refuses thinking off (checkThinkingSupport in src/request_policy.zig): its thinking-off row is the 400.
-GLM=0
-[ "${SUSHI_ARCH:-}" = glm5_next ] && GLM=1
+# Archs whose original template refuses thinking off (checkThinkingSupport in src/request_policy.zig):
+# their thinking-off rows expect a 400 naming the efforts the arch serves.
+NO_THINK_OFF_EFFORTS=""
+case "${SUSHI_ARCH:-}" in
+    glm5_next) NO_THINK_OFF_EFFORTS="low, high, max" ;;
+    step5_vl)  NO_THINK_OFF_EFFORTS="low, medium, high" ;;
+esac
 
 THINKS=$(curl -sf "$SUSHI_URL/v1/models" | python3 -I -c 'import json,sys
 d = json.load(sys.stdin)
@@ -72,7 +76,8 @@ chk() {
 }
 
 # One request, normalized: ask <chat|messages|responses> <0|1 stream> <json body>. Prints one JSON object with
-# http, finish, content, reasoning, calls[{name,args}], usage (chat) or text/thinking (messages; responses: text and reasoned).
+# http, finish, content, reasoning, calls[{name,args}], usage (chat) or text/thinking (messages; responses: text, reasoning
+# (the reasoning items' summary text) and reasoned).
 HELPER=$(cat <<'PY'
 import json, sys, urllib.error, urllib.request
 
@@ -110,6 +115,7 @@ elif mode == "responses":
     d = json.load(resp)
     out.update(finish=d.get("status"), usage=d.get("usage") or {},
                reasoned=any(it.get("type") == "reasoning" for it in d.get("output", [])),
+               reasoning="".join(p.get("text", "") for it in d.get("output", []) if it.get("type") == "reasoning" for p in it.get("summary") or []),
                text="".join(c.get("text", "") for it in d.get("output", []) if it.get("type") == "message" for c in it.get("content", [])))
 elif mode == "chat" and not stream:
     d = json.load(resp)
@@ -225,6 +231,11 @@ chk_clean() {
     check "$1" "$(no_leak "$(jget "$R" "r['$2']")" && echo 1 || echo 0)"
 }
 
+# A reply the cap cut may hold answer text after a thought that closed, so "no text" is not the claim; the claim is
+# that none of the thought rides in the text: no think tag, and no line of 20 or more characters of the reasoning.
+# Use as: chk "..." "r['finish']!='incomplete' or $NO_REASONING_IN_TEXT(r['reasoning'], r['text'])"
+NO_REASONING_IN_TEXT="(lambda reasoning, text: 'think>' not in text and not any(len(l.strip())>=20 and l.strip() in text for l in reasoning.splitlines()))"
+
 # ntok <text>: the token count of the server's own tokenizer
 ntok() {
     python3 -I -c 'import json, sys, urllib.request
@@ -251,8 +262,8 @@ echo -e "${YELLOW}=== [${SUSHI_ARCH:-?}] format matrix ===${NC}"
 
 # ── 1. Thinking OFF baseline ──
 R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$PROMPT],\"max_tokens\":200,\"temperature\":0,\"enable_thinking\":false}")
-if [ "$GLM" = 1 ]; then
-    chk "1. thinking-off: refused with a 400 naming the efforts GLM serves" "r['http']==400 and 'low, high, max' in r.get('error','')"
+if [ -n "$NO_THINK_OFF_EFFORTS" ]; then
+    chk "1. thinking-off: refused with a 400 naming the efforts $SUSHI_ARCH serves" "r['http']==400 and '$NO_THINK_OFF_EFFORTS' in r.get('error','')"
 else
     chk "1. thinking-off: answer (391) in content" "'391' in r['content']"
     chk_clean "1. thinking-off: no control-tag leak" content
@@ -320,13 +331,13 @@ chk_clean "8. /v1/messages stream: no control-tag leak in deltas" text
 
 if [ "$THINKS" = 1 ]; then
     # ── 9. /v1/messages: truncated thinking lands in the thinking block ──
-    R=$(ask messages 0 "{\"model\":\"x\",\"max_tokens\":120,\"messages\":[$PROMPT],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4000}}")
-    chk "9. /v1/messages: truncated thinking not in the text block" "r['finish']!='max_tokens' or not r['text']"
+    R=$(ask messages 0 "{\"model\":\"x\",\"max_tokens\":120,\"temperature\":0,\"messages\":[$PROMPT],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4000}}")
+    chk "9. /v1/messages: truncated thinking not in the text block" "r['finish']!='max_tokens' or $NO_REASONING_IN_TEXT(r['thinking'], r['text'])"
     chk "9. /v1/messages: thinking block non-empty" "r['thinking']"
 
     # ── 10. /v1/responses: truncated thinking is no message text, and usage reports the reasoning ──
-    R=$(ask responses 0 "{\"model\":\"x\",\"input\":\"$SUSHI_NONCE What is 17*23? Be brief.\",\"max_output_tokens\":120,\"reasoning\":{\"effort\":\"low\"}}")
-    chk "10. /v1/responses: truncated thinking not in message text" "r['finish']!='incomplete' or not r['text']"
+    R=$(ask responses 0 "{\"model\":\"x\",\"input\":\"$SUSHI_NONCE What is 17*23? Be brief.\",\"max_output_tokens\":120,\"temperature\":0,\"reasoning\":{\"effort\":\"low\"}}")
+    chk "10. /v1/responses: truncated thinking not in message text" "r['finish']!='incomplete' or $NO_REASONING_IN_TEXT(r['reasoning'], r['text'])"
     chk "10. /v1/responses: usage reasoning_tokens > 0 exactly when the output holds a reasoning item" "(r['usage'].get('output_tokens_details',{}).get('reasoning_tokens',0)>0)==r['reasoned']"
 
     # ── 11. Stream + thinking, truncated: deltas split, nothing in content ──
@@ -367,19 +378,22 @@ if [ "$THINKS" = 1 ]; then
 fi
 
 # ── 15. The thinking x tools x stream grid. The no-thinking half: a plain answer carries no reasoning, a
-#      tool turn carries a call and no reasoning. GLM has no thinking-off mode, so it skips the half. ──
+#      tool turn carries a well-formed call or a text answer, and no reasoning. Archs with no thinking-off mode skip the half. ──
 CMD_PROMPT=$(user 'Run the command: echo hello')
-if [ "$GLM" = 1 ]; then
-    echo -e "  ${YELLOW}SKIP${NC} 15. no-thinking permutations: GLM has no thinking-off mode"
+if [ -n "$NO_THINK_OFF_EFFORTS" ]; then
+    echo -e "  ${YELLOW}SKIP${NC} 15. no-thinking permutations: $SUSHI_ARCH has no thinking-off mode"
 else
     R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$(user 'What is 2+2? Answer in one word.')],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
     chk "15. no thinking, no tools, non-stream: content, no reasoning_content" "r['content'] and not r['reasoning']"
+    # Whether the model calls the tool is its choice: a call is well formed, an answer is text with a fitting finish.
+    SHELL_CALL_OR_TEXT="(r['finish']=='tool_calls' and r['calls'][0]['name']=='shell' and isinstance(json.loads(r['calls'][0]['args']),dict) and isinstance(json.loads(r['calls'][0]['args']).get('command'),str)) if r['calls'] else (r['finish'] in ('stop','length') and r['content'].strip()!='')"
     R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
-    chk "15. no thinking, tools, non-stream: finish tool_calls, call shell, no reasoning_content" "r['finish']=='tool_calls' and r['calls'] and r['calls'][0]['name']=='shell' and not r['reasoning']"
+    chk "15. no thinking, tools, non-stream: a well-formed shell call (finish tool_calls) or a text answer (finish stop|length), no reasoning_content" "not r['reasoning'] and ($SHELL_CALL_OR_TEXT)"
+    chk_clean "15. no thinking, tools, non-stream: no tag or tool-call leak in content" content
     R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$(user 'What is 2+2? One word.')],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
     chk "15. no thinking, no tools, stream: content deltas, no reasoning deltas, [DONE]" "r['content_chunks']>0 and r['reasoning_chunks']==0 and r['done']"
     R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
-    chk "15. no thinking, tools, stream: tool_calls delta, finish tool_calls, no reasoning deltas" "r['calls'] and r['finish']=='tool_calls' and r['reasoning_chunks']==0"
+    chk "15. no thinking, tools, stream: a well-formed shell call (finish tool_calls) or content deltas (finish stop|length), no reasoning deltas" "r['reasoning_chunks']==0 and ($SHELL_CALL_OR_TEXT)"
     chk_clean "15. no thinking, tools, stream: no tag leak in content" content
 fi
 
@@ -412,9 +426,9 @@ fi
 
 # ── 18. Three tool chats with a three-tool catalog: the parser's output is a structured call, never tool-call XML
 #      in content, and a direct answer is not an empty reply. Thinking is off where the arch has an off mode;
-#      GLM asks effort low instead. ──
+#      archs without one ask effort low instead. ──
 NOTHINK='"enable_thinking":false'
-[ "$GLM" = 1 ] && NOTHINK='"reasoning_effort":"low"'
+[ -n "$NO_THINK_OFF_EFFORTS" ] && NOTHINK='"reasoning_effort":"low"'
 TOOLS3='[{"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},{"type":"function","function":{"name":"webSearch","description":"Search the web with DuckDuckGo","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"writeFile","description":"Write a small file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]'
 
 tool_parse() { # tool_parse <desc> <system prompt> <user prompt>
@@ -469,12 +483,12 @@ print(json.dumps(s))' "$R" "$(ask messages 0 "$BODY20")")
 fi
 
 # A thought that opens after visible text, thinking off: the thought opens while the text block is still open.
-# GLM has no thinking-off mode, so its row is the 400. Elsewhere a run that wrote no thought after text is
+# Archs with no thinking-off mode expect the 400. Elsewhere a run that wrote no thought after text is
 # reported, not failed.
 READ_TOOLS='[{"name":"Read","description":"Read a file","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}]'
 R=$(ask messages 1 "{\"model\":\"m\",\"max_tokens\":400,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"},\"tools\":$READ_TOOLS,\"messages\":[$(user 'Reply with the word Done, then a new line containing exactly <think>plan</think> and then a new line with the answer to 2+2. Do not use tools.')]}")
-if [ "$GLM" = 1 ]; then
-    chk "20. thought after visible text, thinking disabled: refused with a 400 naming the efforts GLM serves" "r['http']==400 and 'low, high, max' in r.get('error','')"
+if [ -n "$NO_THINK_OFF_EFFORTS" ]; then
+    chk "20. thought after visible text, thinking disabled: refused with a 400 naming the efforts $SUSHI_ARCH serves" "r['http']==400 and '$NO_THINK_OFF_EFFORTS' in r.get('error','')"
 else
     chk "20. thought after visible text, thinking disabled: protocol-valid block lifecycle, each block owns its index" "r['err'] is None"
     [ "$(jget "$R" "r['thought_after_text']")" -ge 1 ] 2>/dev/null || echo "    note: the model wrote no thought after text; this run did not exercise the shape"

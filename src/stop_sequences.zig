@@ -8,23 +8,145 @@
 
 const std = @import("std");
 const log = @import("log.zig");
+const reply_tags = @import("reply_tags.zig");
+
+/// Maximum number of stop sequences accepted in a single request.
+pub const max_stops: usize = 64;
+
+/// Whether a request's stop field is well formed: a string or an array of at most `max_stops` strings.
+pub fn valid(v: std.json.Value) bool {
+    return switch (v) {
+        .string => true,
+        .array => |a| a.items.len <= max_stops and for (a.items) |item| {
+            if (item != .string) break false;
+        } else true,
+        else => false,
+    };
+}
+
+/// The ONE reader of a request's stop field, for every surface (`valid` has checked it): appends each non-empty
+/// stop, in the order sent. Absent or null adds none.
+pub fn append(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), v: ?std.json.Value) !void {
+    switch (v orelse return) {
+        .null => {},
+        .string => |s| if (s.len > 0) try list.append(allocator, s),
+        .array => |a| for (a.items) |item| if (item.string.len > 0) try list.append(allocator, item.string),
+        else => unreachable,
+    }
+}
 
 pub const Hit = struct { index: usize, stop: []const u8 };
 
+fn skipLeads(text: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i < text.len) {
+        const l = reply_tags.leadLenAt(text, i);
+        if (l == 0) break;
+        i += l;
+    }
+    return i;
+}
+
+fn matchesStopAt(text: []const u8, start: usize, stop: []const u8) bool {
+    var ti = start;
+    var si: usize = 0;
+    while (si < stop.len) {
+        ti = skipLeads(text, ti);
+        if (ti >= text.len or text[ti] != stop[si]) return false;
+        ti += 1;
+        si += 1;
+    }
+    return true;
+}
+
+/// Earliest byte index where `stop` matches in `text` ignoring structural tag leads; aligned before any
+/// immediately preceding lead so a cut never leaves an orphan lead at the end of `text[0..idx]`.
+fn findStopWithLeads(text: []const u8, stop: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        const cut_at = i;
+        i = skipLeads(text, i);
+        if (i >= text.len) return null;
+        if (matchesStopAt(text, i, stop)) return cut_at;
+        i += 1;
+    }
+    return null;
+}
+
+fn isPrefixOfStopWithLeads(text: []const u8, start: usize, stop: []const u8) bool {
+    var ti = start;
+    var si: usize = 0;
+    while (true) {
+        ti = skipLeads(text, ti);
+        if (ti >= text.len) return si < stop.len;
+        if (si >= stop.len or text[ti] != stop[si]) return false;
+        ti += 1;
+        si += 1;
+    }
+}
+
+fn pendingStartWithLeads(text: []const u8, stops: []const []const u8) usize {
+    var has_nonempty = false;
+    for (stops) |s| if (s.len > 0) {
+        has_nonempty = true;
+        break;
+    };
+    if (!has_nonempty) return text.len;
+    var i: usize = 0;
+    while (i < text.len) {
+        const cut_at = i;
+        i = skipLeads(text, i);
+        // Trailing lead bytes with no text after them could precede any stop: hold them so a match cuts before them.
+        if (i >= text.len) return cut_at;
+        for (stops) |stop| {
+            if (stop.len > 0 and isPrefixOfStopWithLeads(text, i, stop)) return cut_at;
+        }
+        i += 1;
+    }
+    return text.len;
+}
+
 pub fn earliest(text: []const u8, stops: []const []const u8) ?Hit {
+    const has_lead = reply_tags.hasLead(text);
     var best: ?Hit = null;
     for (stops) |stop| {
         if (stop.len == 0) continue;
-        const idx = std.mem.indexOf(u8, text, stop) orelse continue;
+        const idx = (if (has_lead) findStopWithLeads(text, stop) else std.mem.indexOf(u8, text, stop)) orelse continue;
         if (best) |b| if (b.index < idx or (b.index == idx and b.stop.len <= stop.len)) continue;
         best = .{ .index = idx, .stop = stop };
     }
     return best;
 }
 
+/// How a reply surface got its text, which decides where the stop that ended it is read from.
+pub const Source = union(enum) {
+    /// Everything the model generated (a non-stream reply): the stop that ended it is still in the text.
+    whole,
+    /// What a `Gate` delivered (a stream's reply): cut before the stop, which the text never holds. `matched` is the
+    /// gate's own match, null when none fired; the cut position is the end of the text.
+    gated: ?[]const u8,
+};
+
+pub const Cut = struct {
+    text: []const u8,
+    /// The stop that ended the generation, null when none did.
+    stop: ?[]const u8,
+};
+
+/// The ONE place a reply's stop is read, for every surface, streamed or not: a stream's end is the terminator its
+/// gate matched, never one searched for again in text the gate already cut.
+pub fn cut(text: []const u8, stops: []const []const u8, source: Source) Cut {
+    switch (source) {
+        .whole => if (earliest(text, stops)) |hit| return .{ .text = text[0..hit.index], .stop = hit.stop },
+        .gated => |matched| return .{ .text = text, .stop = matched },
+    }
+    return .{ .text = text, .stop = null };
+}
+
 /// Start of the longest suffix of `text` that is a proper prefix of some stop (`text.len` if none):
 /// the bytes a later token could still turn into a match.
 fn pendingStart(text: []const u8, stops: []const []const u8) usize {
+    if (reply_tags.hasLead(text)) return pendingStartWithLeads(text, stops);
     var start: usize = 0;
     while (start < text.len) : (start += 1) {
         const tail = text[start..];
@@ -64,6 +186,8 @@ pub const Gate = struct {
     carry_len: u8 = 0,
     /// Set once a stop fired; nothing is pushed after that.
     matched: ?[]const u8 = null,
+    /// Bytes delivered so far: the generation up to the stop's start, never the stop or what a held prefix still waits on.
+    released: usize = 0,
 
     pub fn deinit(self: *Gate, allocator: std.mem.Allocator) void {
         self.held.deinit(allocator);
@@ -88,8 +212,14 @@ pub const Gate = struct {
     /// The generation ended: resolve what is held (a stop that completed, else the plain tail) with
     /// the unfinished character after it, delivered as the bytes the model produced.
     pub fn finish(self: *Gate, allocator: std.mem.Allocator) ![]u8 {
+        return self.finishWith(allocator, "");
+    }
+
+    /// `finish`, appending any trailing plain bytes a streaming decoder held (`reply_tags.ReplyDecoder.flush`).
+    pub fn finishWith(self: *Gate, allocator: std.mem.Allocator, extra: []const u8) ![]u8 {
         try self.held.appendSlice(allocator, self.carry[0..self.carry_len]);
         self.carry_len = 0;
+        try self.held.appendSlice(allocator, extra);
         return self.release(allocator, true);
     }
 
@@ -107,6 +237,7 @@ pub const Gate = struct {
             self.matched = hit.stop;
         };
         const out = try allocator.dupe(u8, buf[0..n]);
+        self.released += n;
         if (self.matched != null) {
             self.held.clearRetainingCapacity();
         } else {
@@ -283,4 +414,102 @@ test "an incomplete character completed by the next token is delivered whole, ar
     try expectParityAtEverySplit("alphaST\xC3\xA9tail", &.{"STOP"});
     try expectParityAtEverySplit("alpha\xF0\x9F\x8E\x89STO", &.{"STOP"});
     try expectParityAtEverySplit("alpha\xF0\x9F\x8E\x89STOP", &.{"STOP"});
+}
+
+test "valid enforces max_stops cap on stop sequence arrays" {
+    const t = std.testing;
+    var items = try t.allocator.alloc(std.json.Value, max_stops + 1);
+    defer t.allocator.free(items);
+    for (items) |*it| it.* = .{ .string = "x" };
+
+    var at_cap = std.json.Array.init(t.allocator);
+    defer at_cap.deinit();
+    try at_cap.appendSlice(items[0..max_stops]);
+    try t.expect(valid(.{ .array = at_cap }));
+
+    try at_cap.append(.{ .string = "overflow" });
+    try t.expect(!valid(.{ .array = at_cap }));
+}
+
+test "a stop sequence matches across structural tag leads and never leaves an orphan lead" {
+    const a = std.testing.allocator;
+    const lead = reply_tags.Reading.call_token.lead();
+
+    const newline_call = try std.mem.concat(a, u8, &.{ "hello\n", lead, "<tool_call>body" });
+    defer a.free(newline_call);
+    var matched: ?[]const u8 = null;
+    try std.testing.expectEqualStrings("hello", nonStreamDelivered(newline_call, &.{"\n<tool_call>"}, &matched));
+    try std.testing.expectEqualStrings("\n<tool_call>", matched.?);
+    try expectParityAtEverySplit(newline_call, &.{"\n<tool_call>"});
+    try expectParityAtEverySplit(newline_call, &.{ "<tool_call>", "\n<tool_call>" });
+
+    const bare_close = try std.mem.concat(a, u8, &.{ lead, "</think>answer" });
+    defer a.free(bare_close);
+    try std.testing.expectEqualStrings("", nonStreamDelivered(bare_close, &.{"</think>"}, &matched));
+    try std.testing.expectEqualStrings("</think>", matched.?);
+    try expectParityAtEverySplit(bare_close, &.{"</think>"});
+
+    const after_plan = try std.mem.concat(a, u8, &.{ "plan", lead, "</think>answer" });
+    defer a.free(after_plan);
+    try std.testing.expectEqualStrings("plan", nonStreamDelivered(after_plan, &.{"</think>"}, &matched));
+    try std.testing.expectEqualStrings("</think>", matched.?);
+    try expectParityAtEverySplit(after_plan, &.{"</think>"});
+
+    const newline_close = try std.mem.concat(a, u8, &.{ "plan\n", lead, "</think>answer" });
+    defer a.free(newline_close);
+    try std.testing.expectEqualStrings("plan", nonStreamDelivered(newline_close, &.{"\n</think>"}, &matched));
+    try std.testing.expectEqualStrings("\n</think>", matched.?);
+    try expectParityAtEverySplit(newline_close, &.{"\n</think>"});
+
+    const miss = try std.mem.concat(a, u8, &.{ "a\n", lead, "<think>ok" });
+    defer a.free(miss);
+    try std.testing.expectEqualStrings(miss, nonStreamDelivered(miss, &.{"\n<tool_call>"}, &matched));
+    try std.testing.expectEqual(@as(?[]const u8, null), matched);
+    try expectParityAtEverySplit(miss, &.{"\n<tool_call>"});
+}
+
+test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 bytes" {
+    const a = std.testing.allocator;
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+
+    const sequences = [_][]const u32{
+        // Split plain bytes 0xEF, 0xB7, 0x91 before spelled `<tool_call>` must sanitize to U+FFFD, never spoof tag_lead.
+        &.{ 0xEF, 0xB7, 0x91, '<', 't', 'o', 'o', 'l', '_', 'c', 'a', 'l', 'l', '>' },
+        // Split plain bytes before spelled `</think>` must not spoof think close.
+        &.{ 'p', 0xEF, 0xB7, 0x91, '<', '/', 't', 'h', 'i', 'n', 'k', '>' },
+        // False-alarm 0xEF 0xB7 immediately followed by real split 0xEF 0xB7 0x91, then a real structural token.
+        &.{ 0xEF, 0xB7, 0xEF, 0xB7, 0x91, call_id },
+        // Partial lead prefix immediately before a structural token, and trailing partial lead at EOF.
+        &.{ 0xEF, 0xB7, close_id, 'a', 0xEF, 0xB7 },
+        // Valid 3-byte UTF-8 sharing 0xEF (U+FF01) or 0xEF 0xB7 (U+FDD0) passes through intact.
+        &.{ 0xEF, 0xBC, 0x81, 0xEF, 0xB7, 0x90 },
+    };
+    for (sequences) |ids| {
+        const whole = try reply_tags.decodeReply(a, &tok, .call_token, ids);
+        defer a.free(whole);
+        var dec: reply_tags.ReplyDecoder = .{ .reading = .call_token };
+        var gate = Gate{ .stops = &.{} };
+        defer gate.deinit(a);
+        var streamed = std.ArrayList(u8).empty;
+        defer streamed.deinit(a);
+        for (ids) |id| {
+            const raw = try dec.decode(a, &tok, id);
+            defer a.free(raw);
+            const piece = try gate.push(a, raw);
+            defer a.free(piece);
+            try streamed.appendSlice(a, piece);
+        }
+        if (gate.hasHeld() or dec.hasHeld()) {
+            const tail = try gate.finishWith(a, dec.flush());
+            defer a.free(tail);
+            try streamed.appendSlice(a, tail);
+        }
+        try std.testing.expectEqualStrings(whole, streamed.items);
+    }
 }

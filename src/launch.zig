@@ -11,11 +11,14 @@
 //! zsh so the user's PATH (nvm, Homebrew, ~/.local/bin) resolves.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
+const test_note = @import("test_note.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const fx = @import("launch_fixtures_test.zig");
 const flag_value = @import("flag_value.zig");
+const json_text = @import("text/json_text.zig");
 
 pub const Budget = struct { context: u64, output: u64 };
 
@@ -101,9 +104,9 @@ pub const AgentKind = enum {
     dsh,
     codex,
     hermes,
-    aider,
     zcode,
     grok,
+    agy,
 
     pub fn fromName(name: []const u8) ?AgentKind {
         // The codex rebrand: issue #188 asks for `sushi launch chatgpt`.
@@ -114,10 +117,59 @@ pub const AgentKind = enum {
         return null;
     }
 
-    pub const names = "claude, pi, omp, opencode, dsh, codex, hermes, aider, zcode, grok";
+    pub const names = "claude, pi, omp, opencode, dsh, codex, hermes, zcode, grok, agy";
 };
 
 pub const zcodeConfigJson = @import("zcode_launch.zig").configJson;
+
+/// Antigravity CLI (`agy`) session settings (`~/.sushi/agy/settings.json`), exposing every
+/// served Sushi model under `customModelsConfig.customModels` without touching the user's
+/// `~/.gemini/antigravity-cli/settings.json`.
+pub fn agySettingsJson(allocator: std.mem.Allocator, selected_model: []const u8, entries: []const Entry) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator,
+        \\{
+        \\  "modelProvider": "gemini",
+        \\  "customModelsConfig": {
+        \\    "customModels": {
+        \\
+    );
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var count: usize = 0;
+
+    for (entries) |e| {
+        if (e.id.len == 0) continue;
+        const gop = try seen.getOrPut(e.id);
+        if (gop.found_existing) continue;
+        if (count > 0) try out.appendSlice(allocator, ",\n");
+        try appendAgyModelEntry(allocator, &out, e.id);
+        count += 1;
+    }
+    if (selected_model.len > 0 and !seen.contains(selected_model)) {
+        if (count > 0) try out.appendSlice(allocator, ",\n");
+        try appendAgyModelEntry(allocator, &out, selected_model);
+    }
+    try out.appendSlice(allocator,
+        \\
+        \\    }
+        \\  }
+        \\}
+        \\
+    );
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendAgyModelEntry(allocator: std.mem.Allocator, out: *std.ArrayList(u8), id: []const u8) !void {
+    const model_name = try std.fmt.allocPrint(allocator, "gemini-api://{s}", .{id});
+    defer allocator.free(model_name);
+    try out.print(allocator, "      {f}: {{ \"modelName\": {f}, \"label\": {f} }}", .{
+        json_text.Str{ .s = id },
+        json_text.Str{ .s = model_name },
+        json_text.Str{ .s = id },
+    });
+}
 
 // ── Config builders (pure — unit-tested below) ──────────────────────────
 
@@ -340,17 +392,27 @@ pub fn opencodeJson(allocator: std.mem.Allocator, base_url: []const u8, model: [
     return opencodeJsonWithEffort(allocator, base_url, model, entries, null);
 }
 
+/// Verify an explicit `--think <word>` against the chosen model's advertised `/v1/models`
+/// `reasoning_efforts` list (omission is always accepted).
+pub fn validateRequestedEffort(chosen: Entry, requested_effort: ?[]const u8) error{UnsupportedReasoningEffort}!void {
+    const effort = requested_effort orelse return;
+    const words = chosen.efforts orelse return error.UnsupportedReasoningEffort;
+    if (!listed(words, effort)) return error.UnsupportedReasoningEffort;
+}
+
 /// An explicit launch preference applies only to the selected model.
 /// With no preference, retain the server/client default behavior.
 pub fn opencodeJsonWithEffort(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, entries: []const Entry, requested_effort: ?[]const u8) ![]u8 {
     if (requested_effort) |effort| {
-        var supported = false;
+        var found: ?Entry = null;
         for (entries) |e| {
-            if (!std.mem.eql(u8, e.id, model)) continue;
-            if (e.efforts) |words| supported = listed(words, effort);
-            break;
+            if (std.mem.eql(u8, e.id, model)) {
+                found = e;
+                break;
+            }
         }
-        if (!supported) return error.UnsupportedReasoningEffort;
+        const entry = found orelse return error.UnsupportedReasoningEffort;
+        try validateRequestedEffort(entry, effort);
     }
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -384,8 +446,8 @@ fn writeOpencodeReasoning(allocator: std.mem.Allocator, out: *std.ArrayList(u8),
     try out.appendSlice(allocator, ", \"reasoning\": true, \"interleaved\": {\"field\": \"reasoning_content\"}");
     var n: usize = 0;
     for (words) |w| {
-        if (std.mem.eql(u8, w, "on") or std.mem.eql(u8, w, "off")) continue;
-        try out.print(allocator, "{s}\"{s}\": {{\"reasoningEffort\": \"{s}\"}}", .{ if (n == 0) ", \"variants\": {" else ", ", w, w });
+        if (w.len == 0 or std.mem.eql(u8, w, "on") or std.mem.eql(u8, w, "off")) continue;
+        try out.print(allocator, "{s}\"{f}\": {{\"reasoningEffort\": \"{f}\"}}", .{ if (n == 0) ", \"variants\": {" else ", ", esc(w), esc(w) });
         n += 1;
     }
     if (n > 0) try out.append(allocator, '}');
@@ -428,7 +490,9 @@ fn appendOpencodeInvocation(out: *std.ArrayList(u8), allocator: std.mem.Allocato
 /// window used before it compacts, which leaves `compactionReserve` free.
 pub fn grokCompactPercent(ctx: u64) u64 {
     if (ctx == 0) return 90;
-    return @max(50, (ctx - compactionReserve(ctx)) * 100 / ctx);
+    const reserve = compactionReserve(ctx);
+    if (ctx <= reserve) return 50;
+    return @max(50, @as(u64, @intCast(@as(u128, ctx - reserve) * 100 / ctx)));
 }
 
 fn appendTomlString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
@@ -498,13 +562,9 @@ pub fn grokConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model:
 pub fn mergePiSettingsJson(allocator: std.mem.Allocator, existing: []const u8, ctx: u64) ![]u8 {
     const trimmed = std.mem.trim(u8, existing, " \t\r\n");
     const body = if (trimmed.len == 0) "{}" else existing;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch
-        try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
-    if (parsed.value != .object) {
-        parsed.deinit();
-        parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
-    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPiSettings;
     const a = parsed.arena.allocator();
 
     var compaction: std.json.ObjectMap = .empty;
@@ -527,7 +587,8 @@ pub const codex_instructions = @embedFile("assets/codex_model_instructions.md");
 /// codex `config.toml` — Responses wire API only (codex-rs `WireApi` has one
 /// variant), pointing at our /v1/responses. Keyless: no `env_key` and
 /// `requires_openai_auth` unset means codex skips login; the loopback server
-/// ignores keys anyway.
+/// ignores keys anyway. `web_search = "disabled"` keeps the hosted web_search tool out of its
+/// requests, which the server refuses.
 pub fn codexConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8, budget: Budget, instructions_path: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
         \\# written by sushi — dedicated CODEX_HOME, regenerated at each launch.
@@ -535,6 +596,7 @@ pub fn codexConfigToml(allocator: std.mem.Allocator, base_url: []const u8, model
         \\model_provider = "sushi"
         \\model_context_window = {d}
         \\model_instructions_file = "{f}"
+        \\web_search = "disabled"
         \\
         \\[model_providers.sushi]
         \\name = "sushi (local)"
@@ -586,29 +648,6 @@ pub fn hermesEnvFile(allocator: std.mem.Allocator, base_url: []const u8) ![]u8 {
     , .{base_url});
 }
 
-/// aider model metadata (litellm's registry format) — the real context
-/// window for every openai/<id> model.
-pub fn aiderMetadataJson(allocator: std.mem.Allocator, entries: []const Entry) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "{\n");
-    for (entries, 0..) |e, i| {
-        try out.print(allocator,
-            \\{s}  "openai/{f}": {{
-            \\    "max_input_tokens": {d},
-            \\    "max_output_tokens": {d},
-            \\    "max_tokens": {d},
-            \\    "input_cost_per_token": 0,
-            \\    "output_cost_per_token": 0,
-            \\    "litellm_provider": "openai",
-            \\    "mode": "chat"
-            \\  }}
-        , .{ if (i == 0) "" else ",\n", esc(e.id), e.budget.context, e.budget.output, e.budget.output });
-    }
-    try out.appendSlice(allocator, "\n}\n");
-    return out.toOwnedSlice(allocator);
-}
-
 // ── Launch script assembly ──────────────────────────────────────────────
 
 /// Shell-quote one extra passthrough arg (single quotes, '\'' escape).
@@ -652,6 +691,10 @@ pub fn contextFloor(kind: AgentKind) u64 {
 }
 
 pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, extras: []const []const u8) ![]u8 {
+    return scriptForWithThink(allocator, kind, base_url, model, budget, opencode_config, null, extras);
+}
+
+pub fn scriptForWithThink(allocator: std.mem.Allocator, kind: AgentKind, base_url: []const u8, model: []const u8, budget: Budget, opencode_config: ?[]const u8, think: ?[]const u8, extras: []const []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     if (budget.context > 0 and budget.context < contextFloor(kind)) {
@@ -663,10 +706,6 @@ pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []cons
     defer allocator.free(q_model);
     const q_sushi_model = try quotedAlloc(allocator, "sushi/", model, "");
     defer allocator.free(q_sushi_model);
-    const q_openai_model = try quotedAlloc(allocator, "openai/", model, "");
-    defer allocator.free(q_openai_model);
-    const q_api_base = try quotedAlloc(allocator, "", base_url, "/v1");
-    defer allocator.free(q_api_base);
     const q_config = try quotedAlloc(allocator, "", opencode_config orelse "", "");
     defer allocator.free(q_config);
     switch (kind) {
@@ -768,12 +807,18 @@ pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []cons
                 \\zcode
             );
         },
-        .aider => {
+        .agy => {
             try out.print(allocator,
-                \\export OPENAI_API_BASE={s}
-                \\export OPENAI_API_KEY=sushi
-                \\aider --model {s} --weak-model {s} --model-metadata-file ~/.sushi/aider/model-metadata.json
-            , .{ q_api_base, q_openai_model, q_openai_model });
+                \\export GEMINI_API_KEY="${{SUSHI_API_KEY:-sushi}}"
+                \\export GOOGLE_GEMINI_BASE_URL={s}
+                \\if ! command -v agy >/dev/null 2>&1; then echo "agy is not installed: install Antigravity CLI" >&2; exit 127; fi
+                \\agy --settings "$HOME/.sushi/agy/settings.json" --model {s}
+            , .{ q_base, q_model });
+            if (think) |effort| {
+                const q_effort = try quotedAlloc(allocator, "", effort, "");
+                defer allocator.free(q_effort);
+                try out.print(allocator, " --effort {s}", .{q_effort});
+            }
         },
     }
     try appendExtras(&out, allocator, extras);
@@ -782,10 +827,6 @@ pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []cons
 }
 
 // ── Server discovery / model pick ───────────────────────────────────────
-
-fn homeDir() []const u8 {
-    return std.mem.span(std.c.getenv("HOME") orelse return "/tmp");
-}
 
 fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
     // Plain fetch, no HF token header — this talks to OUR server, never HF.
@@ -896,15 +937,17 @@ fn parseChatEntries(allocator: std.mem.Allocator, body: []const u8) !Models {
             .default_effort = if (obj.get("default_reasoning_effort")) |v| (if (v == .string) try a.dupe(u8, v.string) else null) else null,
         });
     }
-    return .{ .arena = arena, .entries = try list.toOwnedSlice(a) };
+    const entries = try list.toOwnedSlice(a);
+    return .{ .arena = arena, .entries = entries };
 }
 
 // ── Config writes ───────────────────────────────────────────────────────
 
 fn writeAgentFile(allocator: std.mem.Allocator, io: std.Io, subdir: []const u8, name: []const u8, content: []const u8) !void {
-    const dir_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/{s}", .{ homeDir(), subdir });
+    const home = try io_util.requireHomeDir();
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/{s}", .{ home, subdir });
     defer allocator.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    try io_util.makeDirPath(io, dir_path);
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
     try dir.writeFile(io, .{ .sub_path = name, .data = content });
@@ -929,10 +972,13 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             const json = try piModelsJson(allocator, base_url, entries);
             defer allocator.free(json);
             try writeAgentFile(allocator, io, "pi", "models.json", json);
-            const settings_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/pi/settings.json", .{homeDir()});
+            const home = try io_util.requireHomeDir();
+            const settings_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/pi/settings.json", .{home});
             defer allocator.free(settings_path);
-            const existing = std.Io.Dir.cwd().readFileAlloc(io, settings_path, allocator, .limited(1 << 20)) catch
-                try allocator.dupe(u8, "{}");
+            const existing = std.Io.Dir.cwd().readFileAlloc(io, settings_path, allocator, .limited(1 << 20)) catch |err| switch (err) {
+                error.FileNotFound => try allocator.dupe(u8, "{}"),
+                else => return err,
+            };
             defer allocator.free(existing);
             const settings = try mergePiSettingsJson(allocator, existing, budget.context);
             defer allocator.free(settings);
@@ -944,7 +990,8 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             try writeAgentFile(allocator, io, "omp", "models.yml", yml);
         },
         .codex => {
-            const instr_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/codex/model-instructions.md", .{homeDir()});
+            const home = try io_util.requireHomeDir();
+            const instr_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/codex/model-instructions.md", .{home});
             defer allocator.free(instr_path);
             const toml = try codexConfigToml(allocator, base_url, model, budget, instr_path);
             defer allocator.free(toml);
@@ -964,10 +1011,10 @@ fn writeConfigs(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, base_
             defer allocator.free(json);
             try writeAgentFile(allocator, io, "zcode", "provider_config.json", json);
         },
-        .aider => {
-            const json = try aiderMetadataJson(allocator, entries);
+        .agy => {
+            const json = try agySettingsJson(allocator, model, entries);
             defer allocator.free(json);
-            try writeAgentFile(allocator, io, "aider", "model-metadata.json", json);
+            try writeAgentFile(allocator, io, "agy", "settings.json", json);
         },
     }
 }
@@ -1023,7 +1070,8 @@ fn parseLaunchArgs(args: []const []const u8) !LaunchArgs {
             return error.Usage;
         }
     }
-    if ((out.think != null or out.persist) and out.kind != .opencode) return error.Usage;
+    if (out.persist and out.kind != .opencode) return error.Usage;
+    if (out.think != null and out.kind != .opencode and out.kind != .agy) return error.Usage;
     return out;
 }
 
@@ -1037,8 +1085,8 @@ const launch_usage = std.fmt.comptimePrint(
         \\  --url <base>   Server base URL (default: http://127.0.0.1:<port>)
         \\  --port <n>     Server port for the default URL (default: 12345, or
         \\                 `server.port` in ~/.sushi/model-settings.json)
-        \\  --think <word> OpenCode only: explicitly request a server-advertised
-        \\                 reasoning effort (including off when supported)
+        \\  --think <word> OpenCode / agy: explicitly request a reasoning effort
+        \\                 (OpenCode: server-advertised word; agy: --effort <word>)
         \\  --persist      OpenCode only: back up and merge into the user config
         \\  --print        Write the config files and print the launch script
         \\                 instead of running the agent
@@ -1117,6 +1165,19 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     }
     const chosen = pick.?;
 
+    if (parsed.kind == .agy) {
+        validateRequestedEffort(chosen, parsed.think) catch |err| {
+            if (err != error.UnsupportedReasoningEffort) return err;
+            var accepted: std.ArrayList(u8) = .empty;
+            defer accepted.deinit(allocator);
+            if (chosen.efforts) |words| {
+                for (words) |word| try accepted.print(allocator, " {s}", .{word});
+            }
+            log.err("reasoning effort '{s}' is not supported by {s}; accepted:{s}\n", .{ parsed.think orelse "", chosen.id, accepted.items });
+            std.process.exit(1);
+        };
+    }
+
     writeConfigs(allocator, io, parsed.kind, base_url, chosen.id, chosen.budget, models.entries) catch |err| {
         log.err("could not write the {s} config: {s}\n", .{ @tagName(parsed.kind), @errorName(err) });
         std.process.exit(1);
@@ -1125,11 +1186,11 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     const oc_config: ?[]u8 = if (parsed.kind == .opencode)
         opencodeJsonWithEffort(allocator, base_url, chosen.id, models.entries, parsed.think) catch |err| {
             if (err != error.UnsupportedReasoningEffort) return err;
-            log.err("reasoning effort '{s}' is not supported by {s}; accepted:", .{ parsed.think orelse "", chosen.id });
+            var accepted: std.ArrayList(u8) = .empty;
             if (chosen.efforts) |words| {
-                for (words) |word| log.err(" {s}", .{word});
+                for (words) |word| try accepted.print(allocator, " {s}", .{word});
             }
-            log.err("\n", .{});
+            log.err("reasoning effort '{s}' is not supported by {s}; accepted:{s}\n", .{ parsed.think orelse "", chosen.id, accepted.items });
             std.process.exit(1);
         }
     else
@@ -1144,7 +1205,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         const dir_path = if (config_root) |root|
             try std.fmt.allocPrint(allocator, "{s}/opencode", .{root})
         else
-            try std.fmt.allocPrint(allocator, "{s}/.config/opencode", .{homeDir()});
+            try std.fmt.allocPrint(allocator, "{s}/.config/opencode", .{try io_util.requireHomeDir()});
         defer allocator.free(dir_path);
         const backup_path = @import("opencode_persist.zig").save(allocator, io, dir_path, oc_config.?, models.entries) catch |err| {
             log.err("could not persist OpenCode config: {s}\n", .{@errorName(err)});
@@ -1157,7 +1218,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         log.info("saved OpenCode settings in {s}\n", .{dir_path});
     }
 
-    const script = try scriptFor(allocator, parsed.kind, base_url, chosen.id, chosen.budget, oc_config, parsed.extras);
+    const script = try scriptForWithThink(allocator, parsed.kind, base_url, chosen.id, chosen.budget, oc_config, parsed.think, parsed.extras);
     defer allocator.free(script);
 
     if (parsed.print_only) {
@@ -1237,6 +1298,13 @@ test "codex config: responses wire API, keyless, context at the root" {
     try t.expect(std.mem.indexOf(u8, toml, "\nmodel_instructions_file = \"/h/o\\\"me/.sushi/codex/model-instructions.md\"\n") != null);
 }
 
+test "codex config turns its hosted web search off, at the root where codex reads it" {
+    const toml = try codexConfigToml(t.allocator, "http://127.0.0.1:12345", "m1", .{ .context = 90112, .output = 22528 }, "/x");
+    defer t.allocator.free(toml);
+    const key = std.mem.indexOf(u8, toml, "\nweb_search = \"disabled\"\n") orelse return error.WebSearchNotDisabled;
+    try t.expect(key < std.mem.indexOf(u8, toml, "\n[model_providers.sushi]").?);
+}
+
 test "codex instructions file is the embedded asset and names no undeclared tool" {
     try t.expectEqualStrings(@embedFile("assets/codex_model_instructions.md"), codex_instructions);
     try t.expect(std.mem.indexOf(u8, codex_instructions, "apply_patch") == null);
@@ -1277,6 +1345,8 @@ test "piEffortFor: every pi level lands on a word the model accepts" {
 }
 
 test "pi models.json sends each thinking level as reasoning_effort the model accepts" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // thinkingFormat "qwen" made pi send only enable_thinking, so low/medium never reached the server.
     const entries = [_]Entry{
         .{ .id = "qwen", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true, .efforts = &fx.qwen4_efforts },
@@ -1302,6 +1372,8 @@ test "pi models.json sends each thinking level as reasoning_effort the model acc
 }
 
 test "omp models.yml: off rides enable_thinking, every other level an accepted reasoning_effort" {
+
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // The shape verified against omp 18.3.0: the qwen dialect sends off as enable_thinking false,
     // `whenThinking` switches a thinking request to reasoning_effort, remapped per model.
     const entries = [_]Entry{
@@ -1370,6 +1442,29 @@ test "pi settings.json merge scales compaction to the window and keeps the rest"
     const bc = bp.value.object.get("compaction").?.object;
     try t.expectEqual(@as(i64, 16384), bc.get("reserveTokens").?.integer);
     try t.expectEqual(@as(i64, 20000), bc.get("keepRecentTokens").?.integer);
+
+    // L-31: malformed or non-object settings.json must propagate an error instead of wiping user settings.
+    try t.expectError(error.SyntaxError, mergePiSettingsJson(t.allocator, "{bad json", 24576));
+    try t.expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "[1, 2, 3]", 24576));
+    try t.expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "42", 24576));
+}
+
+test "H-04: opencode config escapes special characters in reasoning_efforts" {
+    const efforts = [_][]const u8{ "low", "high\",\"injected\":true,\"x\":\"y", "med\\slash\nline", "" };
+    const entries = [_]Entry{
+        .{ .id = "m1", .budget = budgetForContext(24576), .vision = false, .loaded = true, .efforts = &efforts },
+    };
+    const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", "m1", &entries);
+    defer t.allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+    defer parsed.deinit();
+    const m1 = parsed.value.object.get("provider").?.object.get("sushi").?.object.get("models").?.object.get("m1").?.object;
+    const variants = m1.get("variants").?.object;
+    try t.expect(variants.get("injected") == null);
+    try t.expectEqualStrings("low", variants.get("low").?.object.get("reasoningEffort").?.string);
+    try t.expectEqualStrings("high\",\"injected\":true,\"x\":\"y", variants.get("high\",\"injected\":true,\"x\":\"y").?.object.get("reasoningEffort").?.string);
+    try t.expectEqualStrings("med\\slash\nline", variants.get("med\\slash\nline").?.object.get("reasoningEffort").?.string);
+    try t.expect(variants.get("") == null);
 }
 
 test "opencode config: limit.output is the compaction reserve" {
@@ -1386,19 +1481,6 @@ test "opencode config: limit.output is the compaction reserve" {
     try t.expectEqual(@as(i64, 6144), limit.get("output").?.integer);
     try t.expect(p1.value.object.get("compaction") == null);
     try t.expectEqualStrings("sushi/m1", p1.value.object.get("model").?.string);
-}
-
-test "aider metadata: litellm keys per openai/<id> entry" {
-    const entries = [_]Entry{
-        .{ .id = "m1", .budget = .{ .context = 4096, .output = 1024 }, .vision = false, .loaded = true },
-    };
-    const json = try aiderMetadataJson(t.allocator, &entries);
-    defer t.allocator.free(json);
-    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
-    defer parsed.deinit();
-    const row = parsed.value.object.get("openai/m1").?.object;
-    try t.expectEqual(@as(i64, 4096), row.get("max_input_tokens").?.integer);
-    try t.expectEqual(@as(i64, 1024), row.get("max_output_tokens").?.integer);
 }
 
 test "launch args: passthrough after --, unknown agent named, url trailing slash trimmed" {
@@ -1492,6 +1574,8 @@ test "zcode config escapes arbitrary model ids and declares server budgets and w
 }
 
 test "zcode starts MiMo thinking, its own default" {
+
+    try test_note.needArchs(&.{"mimo2"});
     const entries = [_]Entry{.{ .id = "mimo", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.mimo_efforts }};
     const json = try zcodeConfigJson(t.allocator, "http://localhost:12345", entries[0].id, &entries);
     defer t.allocator.free(json);
@@ -1515,6 +1599,8 @@ test "zcode exposes only a model's advertised reasoning efforts" {
 }
 
 test "opencode config for GLM: tool calls on, reasoning_content round-trips, variants are only the words GLM accepts" {
+
+    try test_note.needArchs(&.{"glm5"});
     const entries = [_]Entry{fx.glmEntry()};
     const json = try opencodeJson(t.allocator, "http://127.0.0.1:12345", entries[0].id, &entries);
     defer t.allocator.free(json);
@@ -1636,6 +1722,12 @@ test "grok names" {
     try t.expect(std.mem.indexOf(u8, AgentKind.names, "grok") != null);
 }
 
+test "aider is not a supported agent: launch refuses it by name and never lists it" {
+    try t.expect(AgentKind.fromName("aider") == null);
+    try t.expect(std.mem.indexOf(u8, AgentKind.names, "aider") == null);
+    try t.expectError(error.UnknownAgent, parseLaunchArgs(&.{"aider"}));
+}
+
 test "grok compaction threshold leaves the compaction reserve free" {
     try t.expectEqual(@as(u64, 98), grokCompactPercent(1048576));
     try t.expectEqual(@as(u64, 75), grokCompactPercent(24576));
@@ -1643,6 +1735,8 @@ test "grok compaction threshold leaves the compaction reserve free" {
 }
 
 test "grok config.toml for GLM: chat completions at the server, advertised budgets, only accepted efforts" {
+
+    try test_note.needArchs(&.{"glm5"});
     const entries = [_]Entry{fx.glmEntry()};
     const toml = try grokConfigToml(t.allocator, "http://127.0.0.1:12345", entries[0].id, entries[0].budget, &entries);
     defer t.allocator.free(toml);
@@ -1718,14 +1812,6 @@ test "script: a model id with spaces, quotes, ; and $() stays one shell word in 
     defer t.allocator.free(omp);
     try t.expect(std.mem.indexOf(u8, omp, "\nomp --model 'sushi/x'\\''; touch PWNED #$(id)\"\\'\n") != null);
 
-    const aider = try scriptFor(t.allocator, .aider, "http://x:1", hostile_id, b, null, &.{});
-    defer t.allocator.free(aider);
-    const oai = "'openai/x'\\''; touch PWNED #$(id)\"\\'";
-    try t.expect(std.mem.indexOf(u8, aider, "\naider --model " ++ oai ++ " --weak-model " ++ oai ++ " --model-metadata-file") != null);
-
-    const hostile_url = try scriptFor(t.allocator, .aider, "http://h'; touch PWNED #", "m1", b, null, &.{});
-    defer t.allocator.free(hostile_url);
-    try t.expect(std.mem.indexOf(u8, hostile_url, "export OPENAI_API_BASE='http://h'\\''; touch PWNED #/v1'\n") != null);
     const claude_url = try scriptFor(t.allocator, .claude, "http://h'; touch PWNED #", "m1", b, null, &.{});
     defer t.allocator.free(claude_url);
     try t.expect(std.mem.indexOf(u8, claude_url, "export ANTHROPIC_BASE_URL='http://h'\\''; touch PWNED #'\n") != null);
@@ -1754,12 +1840,6 @@ test "config writers escape ids and urls so hostile ones stay data" {
     const pi_models = pi_parsed.value.object.get("providers").?.object.get("sushi").?.object.get("models").?.array.items;
     try t.expectEqualStrings(id, pi_models[0].object.get("id").?.string);
 
-    const aider = try aiderMetadataJson(t.allocator, &entries);
-    defer t.allocator.free(aider);
-    const aider_parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, aider, .{});
-    defer aider_parsed.deinit();
-    try t.expect(aider_parsed.value.object.get("openai/" ++ id) != null);
-
     const codex = try codexConfigToml(t.allocator, "http://h:1", id, FALLBACK_BUDGET, "/x");
     defer t.allocator.free(codex);
     try t.expect(std.mem.indexOf(u8, codex, "\nmodel = \"a\\\"b\\\\c'd\"\n") != null);
@@ -1775,6 +1855,8 @@ test "config writers escape ids and urls so hostile ones stay data" {
 }
 
 test "opencode --think applies only to selected model and uses SDK spelling" {
+
+    try test_note.needArchs(&.{"qwen4"});
     const entries = [_]Entry{
         .{ .id = "qwen", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true, .efforts = &fx.qwen4_efforts },
         .{ .id = "glm", .budget = FALLBACK_BUDGET, .vision = false, .loaded = false, .efforts = &fx.glm5_efforts },
@@ -1905,4 +1987,117 @@ test "launch args: -h anywhere before -- asks for usage, and a port is 1..65535"
     try t.expectEqual(@as(usize, 2), (try parseLaunchArgs(&.{ "codex", "--", "-h", "--help" })).extras.len);
     try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "0" }));
     try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "70000" }));
+}
+
+test "launch args: agy is a named agent, accepts --think, and refuses --persist" {
+    try t.expectEqual(AgentKind.agy, AgentKind.fromName("agy").?);
+    try t.expect(std.mem.indexOf(u8, AgentKind.names, "agy") != null);
+    const parsed = try parseLaunchArgs(&.{ "agy", "--model", "org/local-model", "--think", "low", "--print", "--", "--output-format", "json" });
+    try t.expectEqual(AgentKind.agy, parsed.kind);
+    try t.expectEqualStrings("org/local-model", parsed.model.?);
+    try t.expectEqualStrings("low", parsed.think.?);
+    try t.expect(parsed.print_only);
+    try t.expectEqual(@as(usize, 2), parsed.extras.len);
+    try t.expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--persist" }));
+    try t.expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--think" }));
+}
+
+test "agy settings: writes gemini provider customModels for every entry, ensures selected model, and escapes special chars" {
+    const rows = [_]Entry{
+        .{ .id = "org/local-flash-stq-2.7bpw", .budget = FALLBACK_BUDGET, .vision = true, .loaded = true },
+        .{ .id = "model\"with\\quote", .budget = FALLBACK_BUDGET, .vision = false, .loaded = false },
+    };
+    const json = try agySettingsJson(t.allocator, "org/local-flash-stq-2.7bpw", &rows);
+    defer t.allocator.free(json);
+
+    var doc = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+    defer doc.deinit();
+    const root = doc.value.object;
+    try t.expectEqualStrings("gemini", root.get("modelProvider").?.string);
+    const models = root.get("customModelsConfig").?.object.get("customModels").?.object;
+    try t.expectEqual(@as(usize, 2), models.count());
+    const m1 = models.get("org/local-flash-stq-2.7bpw").?.object;
+    try t.expectEqualStrings("gemini-api://org/local-flash-stq-2.7bpw", m1.get("modelName").?.string);
+    try t.expectEqualStrings("org/local-flash-stq-2.7bpw", m1.get("label").?.string);
+    const m2 = models.get("model\"with\\quote").?.object;
+    try t.expectEqualStrings("gemini-api://model\"with\\quote", m2.get("modelName").?.string);
+
+    // Fallback when entries is empty or omits the selected model.
+    const solo = try agySettingsJson(t.allocator, "selected-only", &.{});
+    defer t.allocator.free(solo);
+    var solo_doc = try std.json.parseFromSlice(std.json.Value, t.allocator, solo, .{});
+    defer solo_doc.deinit();
+    const solo_models = solo_doc.value.object.get("customModelsConfig").?.object.get("customModels").?.object;
+    try t.expectEqual(@as(usize, 1), solo_models.count());
+    try t.expectEqualStrings("gemini-api://selected-only", solo_models.get("selected-only").?.object.get("modelName").?.string);
+}
+
+test "agy script: exports GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL without /v1, supports --think and extras" {
+    const script = try scriptForWithThink(
+        t.allocator,
+        .agy,
+        "http://127.0.0.1:12345",
+        "org/local-flash",
+        FALLBACK_BUDGET,
+        null,
+        "low",
+        &.{ "--output-format", "json" },
+    );
+    defer t.allocator.free(script);
+    try t.expect(std.mem.indexOf(u8, script, "export GEMINI_API_KEY=\"${SUSHI_API_KEY:-sushi}\"\n") != null);
+    try t.expect(std.mem.indexOf(u8, script, "export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:12345'\n") != null);
+    try t.expect(std.mem.indexOf(u8, script, "/v1") == null);
+    try t.expect(std.mem.indexOf(u8, script, "command -v agy") != null);
+    try t.expect(std.mem.indexOf(u8, script, "exit 127") != null);
+    try t.expect(std.mem.indexOf(u8, script, "agy --settings \"$HOME/.sushi/agy/settings.json\" --model 'org/local-flash' --effort 'low' '--output-format' 'json'\n") != null);
+
+    // Without --think, no --effort flag is emitted; shell metacharacters in model id are safely quoted.
+    const plain = try scriptFor(t.allocator, .agy, "http://127.0.0.1:8080", "bad'$(id)", FALLBACK_BUDGET, null, &.{});
+    defer t.allocator.free(plain);
+    try t.expect(std.mem.indexOf(u8, plain, "--effort") == null);
+    try t.expect(std.mem.indexOf(u8, plain, "--model 'bad'\\''$(id)'\n") != null);
+}
+
+test "agy --think validates requested effort against model advertised efforts" {
+    const with_efforts = Entry{
+        .id = "qwen",
+        .budget = FALLBACK_BUDGET,
+        .vision = false,
+        .loaded = true,
+        .efforts = &.{ "off", "low", "medium", "xhigh" },
+    };
+    try validateRequestedEffort(with_efforts, null);
+    try validateRequestedEffort(with_efforts, "off");
+    try validateRequestedEffort(with_efforts, "low");
+    try validateRequestedEffort(with_efforts, "xhigh");
+    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "high"));
+    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "bogus"));
+
+    const without_efforts = Entry{
+        .id = "plain",
+        .budget = FALLBACK_BUDGET,
+        .vision = false,
+        .loaded = true,
+    };
+    try validateRequestedEffort(without_efforts, null);
+    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(without_efforts, "low"));
+}
+
+test "R3A-03: grokCompactPercent clamps small ctx below compactionReserve and avoids u64 overflow" {
+    try t.expectEqual(@as(u64, 50), grokCompactPercent(512));
+    try t.expectEqual(@as(u64, 50), grokCompactPercent(1024));
+    try t.expectEqual(@as(u64, 90), grokCompactPercent(0));
+    try t.expect(grokCompactPercent(std.math.maxInt(u64)) <= 100);
+
+    const a = t.allocator;
+    const entries = [_]Entry{.{
+        .id = "tiny-ctx",
+        .budget = budgetForContext(512),
+        .vision = false,
+        .loaded = true,
+    }};
+    const toml = try grokConfigToml(a, "http://127.0.0.1:8080/v1", "tiny-ctx", budgetForContext(512), &entries);
+    defer a.free(toml);
+    try t.expect(std.mem.indexOf(u8, toml, "auto_compact_threshold_percent = 50") != null);
+    try t.expect(std.mem.indexOf(u8, toml, "tiny-ctx") != null);
 }

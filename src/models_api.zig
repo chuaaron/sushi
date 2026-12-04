@@ -1,15 +1,18 @@
 const std = @import("std");
+const cache_stats = @import("cache_stats.zig");
+const test_note = @import("test_note.zig");
 const sched_policy = @import("sched_policy.zig");
-const settings_resolve = @import("settings_resolve.zig");
 const request_parse = @import("request_parse.zig");
 const http = @import("http.zig");
-const mlx = @import("mlx.zig");
+const gpu_mem = @import("gpu_mem.zig");
 const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
-const mtp_acceptance_mod = @import("mtp_acceptance.zig");
+const spec_types = @import("spec_types.zig");
 const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
 const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const expert_quant = @import("expert_quant.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
@@ -18,44 +21,53 @@ const slot_admission = @import("slot_admission.zig");
 const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
+const bills_ledger = @import("bills_ledger.zig");
+const bills_machine = @import("bills_machine.zig");
+const bills_mlx = @import("bills_mlx.zig");
+const bills_policy = @import("bills_policy.zig");
+const bills_refusal = @import("bills_refusal.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
+const loop_spec = @import("loop_spec.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
-const arch_serve = @import("arch/serve.zig");
+const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
+const arch_serve = @import("arch/serve.zig");
+const cooler_side = @import("cooler_side.zig");
+const residency_policy = @import("residency_policy.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("io_util.zig");
-const build_options = @import("build_options");
+const version_mod = @import("version.zig");
 const nowSecs = io_util.nowSecs;
 const testing = std.testing;
-const server = @import("server.zig");
 const server_state = @import("server_state.zig");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
+const request_admission = @import("request_admission.zig");
 const Conn = http_conn.Conn;
-const batchVerdictFor = server.batchVerdictFor;
-const chatTemplateSupportsThinking = request_policy.chatTemplateSupportsThinking;
-const computeMemoryContext = server.computeMemoryContext;
-const defaultEnableMtpForStreaming = server.defaultEnableMtpForStreaming;
-const forceMtpFor = server.forceMtpFor;
-const getEffectiveContextLength = server.getEffectiveContextLength;
-const jsonEscape = http.jsonEscape;
-const kvCacheFor = server.kvCacheFor;
-const modelQuantizationLabel = server.modelQuantizationLabel;
-const mtpCapable = server.mtpCapable;
-const mtpChoiceFor = server.mtpChoiceFor;
-const nativeMeasuredMoeHead = server.nativeMeasuredMoeHead;
-const optSamplingRecJson = request_policy.optSamplingRecJson;
-const queryModel = request_parse.queryModel;
-const reasoningEffortsJson = request_policy.reasoningEffortsJson;
-const resolvedPrefixCacheMem = server.resolvedPrefixCacheMem;
-const rowSsdBudgetGb = server.rowSsdBudgetGb;
-const sendErrorResponse = http.sendErrorResponse;
-const sendResponse = http.sendResponse;
+
+pub fn modelQuantizationLabel(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) ![]u8 {
+    if (config.expert_layout == .exl3_k4) {
+        var rate_buf: [8]u8 = undefined;
+        var trunk_buf: [40]u8 = undefined;
+        const k = config.expert_quant_rate.kText(&rate_buf);
+        const dense = if (config.fp8_block128_trunk)
+            "raw FP8 E4M3FN block128 trunk"
+        else if (config.trunk_quant_rate) |r| blk: {
+            var k_buf: [8]u8 = undefined;
+            break :blk try std.fmt.bufPrint(&trunk_buf, "{s}-bit STQ trunk", .{r.kText(&k_buf)});
+        } else try std.fmt.bufPrint(&trunk_buf, "{d}-bit dense", .{config.quant_bits});
+        // An STQ pack's config `k` is the highest rate its rate-grouped layers hold, not their mean.
+        if (config.expert_quant_codebook.hasTable()) return std.fmt.allocPrint(allocator, "STQ experts up to {s}bpw, {s}", .{ k, dense });
+        return std.fmt.allocPrint(allocator, "EXL3 {s}bpw experts, {s}", .{ k, dense });
+    }
+    return std.fmt.allocPrint(allocator, "{d}-bit", .{config.quant_bits});
+}
 
 pub fn streamingStubMarker(architecture: []const u8, geometry_ok: bool, index_complete: bool) bool {
     return expert_quant.isExpertStreamingArch(architecture) and geometry_ok and index_complete;
@@ -76,10 +88,22 @@ fn bytesTotalPart(allocator: std.mem.Allocator, total: ?u64) ![]u8 {
 }
 
 pub fn streamingRowPart(buf: []u8, candidate: bool, required: bool, ssd_budget_gb: u32) []const u8 {
+    return streamingRowPartWith(buf, candidate, required, 0, ssd_budget_gb);
+}
+
+pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_budget_tenths: u32, ssd_budget_gb: u32) []const u8 {
     if (!candidate) return "";
     const head = if (required) ",\"streaming\":true,\"streaming_required\":true" else ",\"streaming\":true";
-    if (ssd_budget_gb == 0) return head;
-    return std.fmt.bufPrint(buf, "{s},\"ssd_budget_gb\":{d}", .{ head, ssd_budget_gb }) catch head;
+    var w = std.Io.Writer.fixed(buf);
+    w.writeAll(head) catch return head;
+    if (memory_budget_tenths > 0) {
+        var mbuf: [16]u8 = undefined;
+        w.print(",\"memory_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&mbuf, memory_budget_tenths)}) catch return head;
+    }
+    if (ssd_budget_gb > 0) {
+        w.print(",\"ssd_budget_gb\":{d}", .{ssd_budget_gb}) catch return head;
+    }
+    return w.buffered();
 }
 
 /// Compute the maximum safe context length based on the GPU working-set
@@ -92,12 +116,13 @@ pub fn streamingRowPart(buf: []u8, candidate: bool, required: bool, ssd_budget_g
 /// `/props` for diagnostics. The context we actually SERVE is `autoContextFor`,
 /// which reserves headroom below it.
 fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
-    const memory_ctx = computeMemoryContext(config);
+    const memory_ctx = bills_mlx.computeMemoryContext(config);
     const max_pos = config.contextCap();
     return if (max_pos > 0) @min(memory_ctx, max_pos) else memory_ctx;
 }
 
 test "bf16 streaming marker is a property of the checkpoint, not of the launch flags" {
+    try test_note.needArchs(&.{"qwen4"});
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
     try std.testing.expect(!streamingStubMarker("qwen4_exp", false, true));
@@ -106,6 +131,7 @@ test "bf16 streaming marker is a property of the checkpoint, not of the launch f
 }
 
 test "a quantized pack is streaming capable and only the dense one is streaming required" {
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
     try std.testing.expect(streamingRequiredMarker("qwen4_exp", 0, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 4, false, true, true));
@@ -118,6 +144,7 @@ test "a quantized pack is streaming capable and only the dense one is streaming 
 }
 
 test "the streaming markers read the ONE arch gate: no other arch carries them" {
+    try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     var buf: [96]u8 = undefined;
     for ([_][]const u8{ "qwen4_exp_text", "not_a_served_arch", "gguf", "" }) |arch| {
@@ -130,6 +157,7 @@ test "the streaming markers read the ONE arch gate: no other arch carries them" 
 }
 
 test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" {
+    try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -149,7 +177,7 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
         .id = "stub",
         .path = path,
         .bytes_on_disk = 0,
-        .arch_hint = "qwen4_exp",
+        .arch_hint = .static("qwen4_exp"),
         .config = null,
         .weights = null,
         .handle = null,
@@ -201,7 +229,7 @@ test "a model row carries bytes_linked and bytes_total beside bytes_on_disk, loa
         .bytes_on_disk = 100,
         .bytes_linked = 40,
         .bytes_total = 150,
-        .arch_hint = "qwen4_exp",
+        .arch_hint = .static("qwen4_exp"),
         .config = null,
         .weights = null,
         .handle = null,
@@ -259,7 +287,7 @@ test "a quantized pack loaded resident advertises no streaming, the same pack st
         .id = "resident",
         .path = path_buf[0..path_len],
         .bytes_on_disk = 0,
-        .arch_hint = "example_arch",
+        .arch_hint = .static("example_arch"),
         .config = &cfg,
         .weights = null,
         .handle = null,
@@ -292,7 +320,7 @@ test "a quantized pack loaded resident advertises no streaming, the same pack st
     const default_row = try renderModelEntry(t.allocator, io, &entry);
     defer t.allocator.free(default_row);
     try t.expect(std.mem.indexOf(u8, default_row, "\"kv_quant\":\"8\",\"kv_cache\":{\"scheme\":\"kv8\",\"source\":\"default\"}") != null);
-    cfg.kv_quant_override = trunk.KVQuantConfig.dense;
+    cfg.overrides.kv_quant = trunk.KVQuantConfig.dense;
     const setting_row = try renderModelEntry(t.allocator, io, &entry);
     defer t.allocator.free(setting_row);
     try t.expect(std.mem.indexOf(u8, setting_row, "\"kv_quant\":\"off\",\"kv_cache\":{\"scheme\":\"off\",\"source\":\"model-settings.json\"}") != null);
@@ -346,301 +374,391 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
 }
 
 /// pulls full capabilities/dimensions off the resident config/chat_config;
-/// for non-ready entries renders a lightweight stub with state +
-/// bytes_on_disk only. Returns an allocator-owned string; caller frees.
-/// Called from `handleModels` per registry entry. Registry mutex must be
-/// held by the caller (entry fields are read directly).
+/// Pure in-memory snapshot of a `LoadedModel` captured under `registry.mutex` (no `std.Io`, so disk I/O is
+/// structurally impossible while the registry lock is held). Rendered outside the lock by `renderModelSnapshot`.
+const ModelRowSnapshot = union(enum) {
+    ready: Ready,
+    stub: Stub,
+
+    const Ready = struct {
+        path: []const u8,
+        model_id: []const u8,
+        model_type: []const u8,
+        engine: []const u8,
+        quantization: []const u8,
+        ctx_str: []const u8,
+        caps: []const u8,
+        efforts_part: []const u8,
+        mods: []const u8,
+        drafter_loaded: bool,
+        drafter_path_json: []const u8,
+        mtp_loaded: bool,
+        bytes_resident: u64,
+        bytes_on_disk_str: []const u8,
+        linked_part: []const u8,
+        streaming_part: []const u8,
+        batched_decode: bool,
+        vocab_size: usize,
+        hidden_size: usize,
+        num_hidden_layers: usize,
+        max_position_embeddings: usize,
+        is_moe: bool,
+        kv_wire: []const u8,
+        kv_label: []const u8,
+        kv_source: []const u8,
+        gen_temp_str: []const u8,
+        gen_top_p_str: []const u8,
+        gen_top_k_str: []const u8,
+        defaults_str: []const u8,
+        pack_revision_str: []const u8,
+        loop_props: LoopProps = .{},
+    };
+
+    const Stub = struct {
+        id: []const u8,
+        path: []const u8,
+        arch_hint: []const u8,
+        error_name: ?[]const u8,
+        state: model_registry_mod.LoadState,
+        bytes_on_disk: ?u64,
+        bytes_total: ?u64,
+        bytes_linked: u64,
+        streaming_index_complete: bool,
+    };
+
+    /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
+    /// Caller holds `registry.mutex`.
+    fn capture(arena: std.mem.Allocator, entry: *LoadedModel) !ModelRowSnapshot {
+        if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
+            const config = entry.config.?;
+            const chat_config = entry.chat_config.?;
+            const quantization = try modelQuantizationLabel(arena, config);
+            const ctx_len = bills_mlx.getEffectiveContextLength(config);
+            const ctx_str = if (ctx_len > 0)
+                try std.fmt.allocPrint(arena, "{d}", .{ctx_len})
+            else
+                try arena.dupe(u8, "null");
+
+            const has_chat = chat_config.chat_template.len > 0;
+            const has_vision = entry.vision_encoder != null;
+            var caps = try readyCapsJson(arena, .{
+                .has_chat = has_chat,
+                .has_vision = has_vision,
+                .has_reasoning = has_chat and chat_mod.templateSupportsThinking(chat_config),
+            });
+
+            var mods = std.ArrayList(u8).empty;
+            try mods.appendSlice(arena, "[\"text\"");
+            if (has_vision) try mods.appendSlice(arena, ",\"image\"");
+            if (has_vision and config.video_token_id != 0) try mods.appendSlice(arena, ",\"video\"");
+            try mods.append(arena, ']');
+
+            const model_id = try arena.dupe(u8, if (entry.id.len > 0) entry.id else config.model_type);
+            const efforts_part = try request_policy.reasoningEffortsJson(arena, config);
+            const drafter_loaded = entry.dflash != null;
+            const mtp_loaded = entry.mtp != null;
+            const drafter_path_json = if (drafter_loaded)
+                try json_text.jsonEscape(arena, entry.drafter_path)
+            else
+                try arena.dupe(u8, "null");
+            const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
+                try std.fmt.allocPrint(arena, "{d}", .{b})
+            else
+                try arena.dupe(u8, "null");
+            const total_part = try bytesTotalPart(arena, entry.bytes_total);
+            const linked_part = try std.fmt.allocPrint(arena, "{d}{s}", .{ entry.bytes_linked, total_part });
+
+            const gen_temp_str = try request_policy.optSamplingRecJson(arena, f32, config.gen_temperature);
+            const gen_top_p_str = try request_policy.optSamplingRecJson(arena, f32, config.gen_top_p);
+            const gen_top_k_str = try request_policy.optSamplingRecJson(arena, u32, config.gen_top_k);
+            const defaults_str = try std.fmt.allocPrint(arena, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d}", .{
+                request_policy.filledMaxTokens(config),
+                request_policy.samplingTemperature(config, null),
+                request_policy.samplingTopP(config, null),
+                request_policy.samplingTopK(config, null),
+            });
+            const pack_revision_str = try packRevisionJson(arena, config);
+
+            var streaming_buf: [128]u8 = undefined;
+            const row_memory_tenths: u32 = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths;
+            const streaming_part = try arena.dupe(u8, streamingRowPartWith(
+                &streaming_buf,
+                config.expert_streaming or config.expertStreamingRequired(),
+                config.expertStreamingRequired(),
+                row_memory_tenths,
+                if (row_memory_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
+            ));
+            const kv_info = bills_policy.kvCacheFor(config);
+            return .{ .ready = .{
+                .path = try arena.dupe(u8, entry.path),
+                .model_id = model_id,
+                .model_type = try arena.dupe(u8, config.model_type),
+                .engine = if (@import("arch/handle.zig").onEngine(entry.handle, config)) "cooler" else "mlx",
+                .quantization = quantization,
+                .ctx_str = ctx_str,
+                .caps = try caps.toOwnedSlice(arena),
+                .efforts_part = efforts_part,
+                .mods = try mods.toOwnedSlice(arena),
+                .drafter_loaded = drafter_loaded,
+                .drafter_path_json = drafter_path_json,
+                .mtp_loaded = mtp_loaded,
+                .bytes_resident = entry.bytes_resident,
+                .bytes_on_disk_str = bytes_on_disk_str,
+                .linked_part = linked_part,
+                .streaming_part = streaming_part,
+                .batched_decode = request_admission.batchVerdictFor(entry) == .ok,
+                .vocab_size = config.vocab_size,
+                .hidden_size = config.hidden_size,
+                .num_hidden_layers = config.num_hidden_layers,
+                .max_position_embeddings = config.max_position_embeddings,
+                .is_moe = config.isMoe(),
+                .kv_wire = kv_info.config.wireName(),
+                .kv_label = kv_info.label(),
+                .kv_source = kv_info.sourceName(),
+                .gen_temp_str = gen_temp_str,
+                .gen_top_p_str = gen_top_p_str,
+                .gen_top_k_str = gen_top_k_str,
+                .defaults_str = defaults_str,
+                .pack_revision_str = pack_revision_str,
+                .loop_props = loopPropsFor(config),
+            } };
+        }
+        return .{ .stub = .{
+            .id = try arena.dupe(u8, entry.id),
+            .path = try arena.dupe(u8, entry.path),
+            .arch_hint = try arena.dupe(u8, entry.archHint()),
+            .error_name = if (entry.error_name) |n| try arena.dupe(u8, n) else null,
+            .state = entry.state,
+            .bytes_on_disk = entry.bytes_on_disk,
+            .bytes_total = entry.bytes_total,
+            .bytes_linked = entry.bytes_linked,
+            .streaming_index_complete = entry.streaming_index_complete,
+        } };
+    }
+};
+
+/// Renders a captured `ModelRowSnapshot` OUTSIDE `registry.mutex` (performs all disk I/O:
+/// `readStubMeta`, `pack_update.rowFragment`, and `model-settings.json` lookup).
+fn renderModelSnapshot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    snap: *const ModelRowSnapshot,
+    shared_settings: ?*const model_settings.Settings,
+) ![]u8 {
+    switch (snap.*) {
+        .ready => |s| {
+            const pack_update_part = try pack_update.rowFragment(io, allocator, s.path);
+            defer allocator.free(pack_update_part);
+            const loop_json = try loopPropsJson(allocator, s.loop_props);
+            defer allocator.free(loop_json);
+            const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
+            defer allocator.free(pack_tail);
+            return std.fmt.allocPrint(allocator,
+                \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
+            , .{
+                json_text.Str{ .s = s.model_id },
+                nowSecs(io),
+                s.bytes_resident,
+                s.bytes_on_disk_str,
+                s.linked_part,
+                s.ctx_str,
+                s.ctx_str,
+                s.streaming_part,
+                if (s.batched_decode) "true" else "false",
+                s.caps,
+                s.efforts_part,
+                s.mods,
+                json_text.Str{ .s = s.model_type },
+                s.engine,
+                s.vocab_size,
+                s.hidden_size,
+                s.num_hidden_layers,
+                json_text.Str{ .s = s.quantization },
+                s.ctx_str,
+                s.max_position_embeddings,
+                if (s.is_moe) "true" else "false",
+                if (s.drafter_loaded) "true" else "false",
+                s.drafter_path_json,
+                if (s.mtp_loaded) "true" else "false",
+                if (s.mtp_loaded or model_discovery.readStubMeta(io, allocator, s.path).has_mtp) "true" else "false",
+                s.kv_wire,
+                s.kv_label,
+                s.kv_source,
+                s.gen_temp_str,
+                s.gen_top_p_str,
+                s.gen_top_k_str,
+                pack_tail,
+            });
+        },
+        .stub => |s| {
+            const state_str = switch (s.state) {
+                .unloaded => "unloaded",
+                .loading => "loading",
+                .ready => "ready",
+                .error_state => "error",
+                .evicting => "evicting",
+            };
+            const bytes_on_disk_str = if (s.bytes_on_disk) |b|
+                try std.fmt.allocPrint(allocator, "{d}", .{b})
+            else
+                try allocator.dupe(u8, "null");
+            defer allocator.free(bytes_on_disk_str);
+            const bytes_total_part = try bytesTotalPart(allocator, s.bytes_total);
+            defer allocator.free(bytes_total_part);
+            const err_part: []const u8 = if (s.error_name) |name| blk: {
+                break :blk try std.fmt.allocPrint(allocator, ",\"error\":{f}", .{json_text.Str{ .s = name }});
+            } else &[_]u8{};
+            defer if (err_part.len > 0) allocator.free(err_part);
+
+            const sm = model_discovery.readStubMeta(io, allocator, s.path);
+            const streaming_geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and
+                sm.num_experts > 0 and sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
+            const streaming_precheck = expert_quant.isExpertStreamingArch(s.arch_hint) and streaming_geometry;
+            const streaming_candidate = streamingStubMarker(
+                s.arch_hint,
+                streaming_geometry,
+                streaming_precheck and s.streaming_index_complete,
+            );
+            const streaming_required = streamingRequiredMarker(
+                s.arch_hint,
+                sm.quant_bits,
+                sm.quantized_experts,
+                streaming_geometry,
+                streaming_precheck and s.streaming_index_complete,
+            );
+            var streaming_buf: [128]u8 = undefined;
+            const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate) blk: {
+                if (shared_settings) |settings| {
+                    const o = settings.lookup(s.path);
+                    break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
+                }
+                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
+                defer settings.deinit();
+                const o = settings.lookup(s.path);
+                break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
+            } else .{};
+            const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
+
+            const strip_vision = streaming_required and !(arch_config.factsOfType(s.arch_hint) orelse arch_config.Facts{}).vision_on_streamed;
+            const caps_part: []const u8 = blk: {
+                if (!sm.found or !(sm.has_chat or (sm.has_vision and !strip_vision))) break :blk try allocator.dupe(u8, "");
+                var b = std.ArrayList(u8).empty;
+                errdefer b.deinit(allocator);
+                try b.appendSlice(allocator, ",\"capabilities\":[");
+                var n: usize = 0;
+                const add = struct {
+                    fn call(a: std.mem.Allocator, list: *std.ArrayList(u8), cnt: *usize, name: []const u8) !void {
+                        if (cnt.* > 0) try list.append(a, ',');
+                        try list.append(a, '"');
+                        try list.appendSlice(a, name);
+                        try list.append(a, '"');
+                        cnt.* += 1;
+                    }
+                }.call;
+                if (sm.has_chat) {
+                    try add(allocator, &b, &n, "chat");
+                    try add(allocator, &b, &n, "tool_use");
+                    try add(allocator, &b, &n, "streaming");
+                    try add(allocator, &b, &n, "json_schema");
+                }
+                if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
+                try b.append(allocator, ']');
+                break :blk try b.toOwnedSlice(allocator);
+            };
+            defer allocator.free(caps_part);
+            const efforts_part = try request_policy.reasoningEffortsJson(allocator, &.{ .model_type = s.arch_hint, .gen_enable_thinking = sm.enable_thinking });
+            defer allocator.free(efforts_part);
+
+            const mods_part: []const u8 = if (strip_vision)
+                ",\"input_modalities\":[\"text\"]"
+            else if (sm.found and sm.has_vision and sm.has_video)
+                ",\"input_modalities\":[\"text\",\"image\",\"video\"]"
+            else if (sm.found and sm.has_vision)
+                ",\"input_modalities\":[\"text\",\"image\"]"
+            else if (sm.found and sm.has_chat)
+                ",\"input_modalities\":[\"text\"]"
+            else
+                "";
+
+            const arch_part: []const u8 = if (s.arch_hint.len > 0) blk: {
+                break :blk try std.fmt.allocPrint(allocator, "\"architecture\":{f},", .{json_text.Str{ .s = s.arch_hint }});
+            } else &[_]u8{};
+            defer if (arch_part.len > 0) allocator.free(arch_part);
+
+            const engine_part = "";
+
+            const top_ctx_part: []const u8 = if (sm.found) blk: {
+                break :blk try std.fmt.allocPrint(allocator, ",\"context_length\":{d},\"max_model_len\":{d}", .{
+                    sm.max_position_embeddings,
+                    sm.max_position_embeddings,
+                });
+            } else &[_]u8{};
+            defer if (top_ctx_part.len > 0) allocator.free(top_ctx_part);
+
+            const dims_part: []const u8 = if (sm.found) blk: {
+                const quantization = try modelQuantizationLabel(allocator, &.{
+                    .quant_bits = sm.quant_bits,
+                    .expert_layout = if (sm.expert_quant_rate != null) .exl3_k4 else .bf16_fused,
+                    .expert_quant_rate = sm.expert_quant_rate orelse .{ .n = 64 },
+                    .expert_quant_codebook = sm.expert_quant_codebook,
+                    .trunk_quant_rate = sm.trunk_quant_rate,
+                });
+                defer allocator.free(quantization);
+                break :blk try std.fmt.allocPrint(allocator, "\"vocab_size\":{d},\"hidden_size\":{d},\"num_layers\":{d},\"quantization\":{f},\"context_length\":{d},\"model_max_tokens\":{d},\"is_moe\":{s},\"mtp_available\":{s},", .{
+                    sm.vocab_size,
+                    sm.hidden_size,
+                    sm.num_hidden_layers,
+                    json_text.Str{ .s = quantization },
+                    sm.max_position_embeddings,
+                    sm.max_position_embeddings,
+                    if (sm.is_moe) "true" else "false",
+                    if (sm.has_mtp) "true" else "false",
+                });
+            } else &[_]u8{};
+            defer if (dims_part.len > 0) allocator.free(dims_part);
+
+            const stub_loop_json = try loopPropsJson(allocator, stubLoopProps(io, if (s.arch_hint.len > 0) s.arch_hint else sm.modelType(), s.path));
+            defer allocator.free(stub_loop_json);
+
+            return std.fmt.allocPrint(allocator,
+                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s},"loop":{s}}}}}
+            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str, stub_loop_json });
+        },
+    }
+}
+
+/// Renders one `/v1/models` row for `entry` (used by unit tests calling directly with a single entry).
 pub fn renderModelEntry(
     allocator: std.mem.Allocator,
     io: std.Io,
     entry: *LoadedModel,
 ) ![]u8 {
-    if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
-        const config = entry.config.?;
-        const chat_config = entry.chat_config.?;
-        const quantization = try modelQuantizationLabel(allocator, config);
-        defer allocator.free(quantization);
-        const ctx_len = getEffectiveContextLength(config);
-        const ctx_str = if (ctx_len > 0)
-            try std.fmt.allocPrint(allocator, "{d}", .{ctx_len})
-        else
-            try std.fmt.allocPrint(allocator, "null", .{});
-        defer allocator.free(ctx_str);
-
-        const has_chat = chat_config.chat_template.len > 0;
-        const has_vision = entry.vision_encoder != null;
-        var caps = try readyCapsJson(allocator, .{
-            .has_chat = has_chat,
-            .has_vision = has_vision,
-            .has_reasoning = has_chat and chatTemplateSupportsThinking(chat_config.chat_template),
-        });
-        defer caps.deinit(allocator);
-
-        var mods = std.ArrayList(u8).empty;
-        defer mods.deinit(allocator);
-        try mods.appendSlice(allocator, "[\"text\"");
-        if (has_vision) try mods.appendSlice(allocator, ",\"image\"");
-        if (has_vision and config.video_token_id != 0) try mods.appendSlice(allocator, ",\"video\"");
-        try mods.append(allocator, ']');
-
-        const model_id: []const u8 = if (entry.id.len > 0) entry.id else config.model_type;
-        const efforts_part = try reasoningEffortsJson(allocator, config);
-        defer allocator.free(efforts_part);
-        const drafter_loaded = entry.dflash != null;
-        const mtp_loaded = entry.mtp != null;
-        const drafter_path_json = if (drafter_loaded)
-            try jsonEscape(allocator, entry.drafter_path)
-        else
-            try allocator.dupe(u8, "null");
-        defer allocator.free(drafter_path_json);
-        const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
-            try std.fmt.allocPrint(allocator, "{d}", .{b})
-        else
-            try allocator.dupe(u8, "null");
-        defer allocator.free(bytes_on_disk_str);
-        const total_part = try bytesTotalPart(allocator, entry.bytes_total);
-        defer allocator.free(total_part);
-        // The format call takes 32 arguments at most: the linked count and the total ride one.
-        const linked_part = try std.fmt.allocPrint(allocator, "{d}{s}", .{ entry.bytes_linked, total_part });
-        defer allocator.free(linked_part);
-
-        // Model-author sampling recommendations from generation_config.json,
-        // surfaced so the Swift Settings UI can show "model recommends" pills
-        // next to the per-request sampling sliders. `null` when the model
-        // ships no value for that field.
-        const gen_temp_str = try optSamplingRecJson(allocator, f32, config.gen_temperature);
-        defer allocator.free(gen_temp_str);
-        const gen_top_p_str = try optSamplingRecJson(allocator, f32, config.gen_top_p);
-        defer allocator.free(gen_top_p_str);
-        const gen_top_k_str = try optSamplingRecJson(allocator, u32, config.gen_top_k);
-        defer allocator.free(gen_top_k_str);
-        const defaults_str = try std.fmt.allocPrint(allocator, "\"default_max_tokens\":{d},\"default_temperature\":{d},\"default_top_p\":{d},\"default_top_k\":{d}", .{
-            request_policy.filledMaxTokens(config),
-            request_policy.samplingTemperature(config, null),
-            request_policy.samplingTopP(config, null),
-            request_policy.samplingTopK(config, null),
-        });
-        defer allocator.free(defaults_str);
-        const pack_revision_str = try packRevisionJson(allocator, config);
-        defer allocator.free(pack_revision_str);
-
-        const pack_update_part = try pack_update.rowFragment(allocator, entry.path);
-        defer allocator.free(pack_update_part);
-        const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s}", .{ pack_revision_str, defaults_str, pack_update_part });
-        defer allocator.free(pack_tail);
-
-        var streaming_buf: [96]u8 = undefined;
-        const streaming_part = streamingRowPart(
-            &streaming_buf,
-            config.expert_streaming or config.expertStreamingRequired(),
-            config.expertStreamingRequired(),
-            rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.ssd_budget_gb_override),
-        );
-
-        return std.fmt.allocPrint(allocator,
-            \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
-        , .{
-            json_text.Str{ .s = model_id },
-            nowSecs(io),
-            entry.bytes_resident,
-            bytes_on_disk_str,
-            linked_part,
-            // Top-level twins of meta.context_length: openai-models-list
-            // discovery clients (oh-my-pi, vLLM-shaped readers) look for
-            // row-level max_model_len/context_length and substitute their own
-            // defaults when absent (issue #188).
-            ctx_str,
-            ctx_str,
-            streaming_part,
-            if (batchVerdictFor(entry) == .ok) "true" else "false",
-            caps.items,
-            efforts_part,
-            mods.items,
-            json_text.Str{ .s = config.model_type },
-            "mlx",
-            config.vocab_size,
-            config.hidden_size,
-            config.num_hidden_layers,
-            json_text.Str{ .s = quantization },
-            ctx_str,
-            config.max_position_embeddings,
-            if (config.isMoe()) "true" else "false",
-            if (drafter_loaded) "true" else "false",
-            drafter_path_json,
-            if (mtp_loaded) "true" else "false",
-            if (mtp_loaded or model_discovery.readStubMeta(io, allocator, entry.path).has_mtp) "true" else "false",
-            kvCacheFor(config).config.wireName(),
-            kvCacheFor(config).label(),
-            kvCacheFor(config).sourceName(),
-            gen_temp_str,
-            gen_top_p_str,
-            gen_top_k_str,
-            pack_tail,
-        });
-    }
-
-    // Non-ready entry: stub form with state + bytes_on_disk.
-    const state_str = switch (entry.state) {
-        .unloaded => "unloaded",
-        .loading => "loading",
-        .ready => "ready",
-        .error_state => "error",
-        .evicting => "evicting",
-    };
-    const bytes_on_disk_str = if (entry.bytes_on_disk) |b|
-        try std.fmt.allocPrint(allocator, "{d}", .{b})
-    else
-        try allocator.dupe(u8, "null");
-    defer allocator.free(bytes_on_disk_str);
-    const bytes_total_part = try bytesTotalPart(allocator, entry.bytes_total);
-    defer allocator.free(bytes_total_part);
-    const err_part: []const u8 = if (entry.error_name) |name| blk: {
-        break :blk try std.fmt.allocPrint(
-            allocator,
-            ",\"error\":{f}",
-            .{json_text.Str{ .s = name }},
-        );
-    } else &[_]u8{};
-    defer if (err_part.len > 0) allocator.free(err_part);
-    // Stub metadata sourced from config.json (+ chat-template presence) WITHOUT
-    // faulting in weights: dims, context window, MoE-ness, and capabilities.
-    // `/v1/models` isn't hot, so reading a small JSON per unloaded entry is fine.
-    const sm = model_discovery.readStubMeta(io, allocator, entry.path);
-    const streaming_geometry = sm.found and sm.hidden_size > 0 and sm.num_hidden_layers > 0 and
-        sm.num_experts > 0 and sm.num_experts_per_tok > 0 and sm.moe_intermediate_size > 0;
-    const streaming_precheck = expert_quant.isExpertStreamingArch(entry.arch_hint) and streaming_geometry;
-    const streaming_candidate = streamingStubMarker(
-        entry.arch_hint,
-        streaming_geometry,
-        streaming_precheck and entry.streaming_index_complete,
-    );
-    const streaming_required = streamingRequiredMarker(
-        entry.arch_hint,
-        sm.quant_bits,
-        sm.quantized_experts,
-        streaming_geometry,
-        streaming_precheck and entry.streaming_index_complete,
-    );
-    var streaming_buf: [96]u8 = undefined;
-    const streaming_part = streamingRowPart(&streaming_buf, streaming_candidate, streaming_required, if (streaming_candidate) blk: {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
-        defer settings.deinit();
-        break :blk settings.lookup(entry.path).ssd_budget_gb orelse 0;
-    } else 0);
-
-    // Capabilities: chat/tool_use/streaming/json_schema (gated on chat-template
-    // presence, the same rule the loaded path uses) plus "vision" when a vision
-    // config is present. Reasoning/audio stay load-gated (they need the live
-    // template / encoder), so an unloaded stub may under-report those two.
-    const caps_part: []const u8 = blk: {
-        if (!sm.found or !(sm.has_chat or sm.has_vision)) break :blk try allocator.dupe(u8, "");
-        var b = std.ArrayList(u8).empty;
-        errdefer b.deinit(allocator);
-        try b.appendSlice(allocator, ",\"capabilities\":[");
-        var n: usize = 0;
-        const add = struct {
-            fn call(a: std.mem.Allocator, list: *std.ArrayList(u8), cnt: *usize, name: []const u8) !void {
-                if (cnt.* > 0) try list.append(a, ',');
-                try list.append(a, '"');
-                try list.appendSlice(a, name);
-                try list.append(a, '"');
-                cnt.* += 1;
-            }
-        }.call;
-        if (sm.has_chat) {
-            try add(allocator, &b, &n, "chat");
-            try add(allocator, &b, &n, "tool_use");
-            try add(allocator, &b, &n, "streaming");
-            try add(allocator, &b, &n, "json_schema");
-        }
-        if (sm.has_vision and !streaming_required) try add(allocator, &b, &n, "vision");
-        try b.append(allocator, ']');
-        break :blk try b.toOwnedSlice(allocator);
-    };
-    defer allocator.free(caps_part);
-    const efforts_part = try reasoningEffortsJson(allocator, &.{ .model_type = entry.arch_hint, .gen_enable_thinking = sm.enable_thinking });
-    defer allocator.free(efforts_part);
-
-    const mods_part: []const u8 = if (streaming_required)
-        ",\"input_modalities\":[\"text\"]"
-    else if (sm.found and sm.has_vision and sm.has_video)
-        ",\"input_modalities\":[\"text\",\"image\",\"video\"]"
-    else if (sm.found and sm.has_vision)
-        ",\"input_modalities\":[\"text\",\"image\"]"
-    else if (sm.found and sm.has_chat)
-        ",\"input_modalities\":[\"text\"]"
-    else
-        "";
-
-    const arch_part: []const u8 = if (entry.arch_hint.len > 0) blk: {
-        break :blk try std.fmt.allocPrint(allocator, "\"architecture\":{f},", .{json_text.Str{ .s = entry.arch_hint }});
-    } else &[_]u8{};
-    defer if (arch_part.len > 0) allocator.free(arch_part);
-
-    const engine_part = "\"engine\":\"mlx\",";
-
-    // Top-level twins of meta.context_length (issue #188): openai-models-list
-    // discovery clients read row-level max_model_len/context_length. Unloaded
-    // stubs advertise the architectural max — the same number meta carries here.
-    const top_ctx_part: []const u8 = if (sm.found) blk: {
-        break :blk try std.fmt.allocPrint(allocator, ",\"context_length\":{d},\"max_model_len\":{d}", .{
-            sm.max_position_embeddings,
-            sm.max_position_embeddings,
-        });
-    } else &[_]u8{};
-    defer if (top_ctx_part.len > 0) allocator.free(top_ctx_part);
-
-    // Dimensions/context/quant/MoE — emitted only when config.json was readable.
-    const dims_part: []const u8 = if (sm.found) blk: {
-        const quantization = try modelQuantizationLabel(allocator, &.{
-            .quant_bits = sm.quant_bits,
-            .expert_layout = if (sm.expert_quant_rate != null) .exl3_k4 else .bf16_fused,
-            .expert_quant_rate = sm.expert_quant_rate orelse .{ .n = 64 },
-        });
-        defer allocator.free(quantization);
-        break :blk try std.fmt.allocPrint(allocator, "\"vocab_size\":{d},\"hidden_size\":{d},\"num_layers\":{d},\"quantization\":{f},\"context_length\":{d},\"model_max_tokens\":{d},\"is_moe\":{s},\"mtp_available\":{s},", .{
-            sm.vocab_size,
-            sm.hidden_size,
-            sm.num_hidden_layers,
-            json_text.Str{ .s = quantization },
-            sm.max_position_embeddings,
-            sm.max_position_embeddings,
-            if (sm.is_moe) "true" else "false",
-            if (sm.has_mtp) "true" else "false",
-        });
-    } else &[_]u8{};
-    defer if (dims_part.len > 0) allocator.free(dims_part);
-
-    return std.fmt.allocPrint(allocator,
-        \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ json_text.Str{ .s = entry.id }, state_str, bytes_on_disk_str, entry.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str });
+    var snap_arena = std.heap.ArenaAllocator.init(allocator);
+    defer snap_arena.deinit();
+    const snap = try ModelRowSnapshot.capture(snap_arena.allocator(), entry);
+    return renderModelSnapshot(allocator, io, &snap, null);
 }
 
 pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
-    // Plan 05 Phase E: emit every registry entry (loaded + unloaded), not
-    // just the default model + flat discovery list. Default model is sorted
-    // first so single-model clients reading `data[0]` continue to work.
-    // The mutex is held for the whole render so eviction can't fire under
-    // us; each rendered entry is at most a few hundred bytes. This handler
-    // does NOT route through `scheduler.ensureLoaded` — listing metadata
-    // shouldn't trigger a cold load of the default model.
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Registry not ready", 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
 
-    var entries_buf = std.ArrayList(u8).empty;
-    defer entries_buf.deinit(allocator);
+    var snap_arena = std.heap.ArenaAllocator.init(allocator);
+    defer snap_arena.deinit();
+    const arena = snap_arena.allocator();
 
-    // Collect entries while holding the mutex so iteration is safe.
-    // Sort: default first, then by last_used_ns desc.
-    var ordered = std.ArrayList(*LoadedModel).empty;
-    defer ordered.deinit(allocator);
+    // Snapshot entry metadata in memory under the registry lock, then release before any disk I/O
+    // (`readStubMeta`, `pack_update.rowFragment`, `model-settings.json`) so polls never stall the registry.
+    var snaps = std.ArrayList(ModelRowSnapshot).empty;
+    var has_stub = false;
     {
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
-        try ordered.ensureTotalCapacity(allocator, registry.entries.count());
+        var ordered = std.ArrayList(*LoadedModel).empty;
+        try ordered.ensureTotalCapacity(arena, registry.entries.count());
         var it = registry.entries.valueIterator();
         while (it.next()) |entry_ptr| ordered.appendAssumeCapacity(entry_ptr.*);
         const default_id = registry.default_id;
@@ -654,25 +772,42 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
         };
         std.sort.pdq(*LoadedModel, ordered.items, default_id, Cmp.lt);
 
+        try snaps.ensureTotalCapacity(arena, ordered.items.len);
         for (ordered.items) |entry| {
-            if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
-            const json = try renderModelEntry(allocator, stream.io, entry);
-            defer allocator.free(json);
-            try entries_buf.appendSlice(allocator, json);
+            const snap = try ModelRowSnapshot.capture(arena, entry);
+            if (snap == .stub) has_stub = true;
+            snaps.appendAssumeCapacity(snap);
         }
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var loaded_settings: ?model_settings.Settings = if (has_stub)
+        model_settings.load(allocator, stream.io, model_settings.defaultPath(&path_buf))
+    else
+        null;
+    defer if (loaded_settings) |*s| s.deinit();
+    const settings_ptr: ?*const model_settings.Settings = if (loaded_settings) |*s| s else null;
+
+    var entries_buf = std.ArrayList(u8).empty;
+    defer entries_buf.deinit(allocator);
+    for (snaps.items) |*snap| {
+        if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
+        const json = try renderModelSnapshot(allocator, stream.io, snap, settings_ptr);
+        defer allocator.free(json);
+        try entries_buf.appendSlice(allocator, json);
     }
 
     const body = try std.fmt.allocPrint(allocator,
         \\{{"object":"list","data":[{s}]}}
     , .{entries_buf.items});
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// `GET /v1/models/{id}` (OpenAI's retrieve): the one registry row `handleModels` lists, or a 404.
 pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []const u8) !void {
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Registry not ready", 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
     var id_buf: [512]u8 = undefined;
@@ -680,36 +815,390 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
         @memcpy(id_buf[0..raw_id.len], raw_id);
         break :blk std.Uri.percentDecodeInPlace(id_buf[0..raw_id.len]);
     } else raw_id;
-    var json: ?[]const u8 = null;
+
+    var snap_arena = std.heap.ArenaAllocator.init(allocator);
+    defer snap_arena.deinit();
+    var snap_opt: ?ModelRowSnapshot = null;
     {
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
-        if (registry.peekLocked(id)) |entry| json = try renderModelEntry(allocator, stream.io, entry);
+        if (registry.peekLocked(id)) |entry| snap_opt = try ModelRowSnapshot.capture(snap_arena.allocator(), entry);
     }
-    if (json) |row| {
+    if (snap_opt) |*snap| {
+        const row = try renderModelSnapshot(allocator, stream.io, snap, null);
         defer allocator.free(row);
-        try sendResponse(stream, "200 OK", "application/json", row);
+        try http_conn.sendResponse(stream, "200 OK", "application/json", row);
         return;
     }
-    try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+    try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
 }
 
-/// `POST /v1/models/rescan`: re-walk the boot roots and register stubs for
-/// new dirs and clear failed loads (`ModelRegistry.rescan`). Answers `{"added":N}`.
+/// `POST /v1/models/rescan`: re-walk the boot roots, register stubs for new dirs, drop entries whose folder is gone and
+/// clear failed loads (`ModelRegistry.rescan`). Answers `{"added":N,"removed":M}`.
 pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
     const registry = server_state.global_registry orelse {
-        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Registry not ready", 503);
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
-    const added = registry.rescan() catch |err| {
+    const r = registry.rescan() catch |err| {
         log.warn("/v1/models/rescan failed: {s}\n", .{@errorName(err)});
-        try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
+        try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
         return;
     };
-    if (added > 0) log.info("[registry] rescan added {d} model(s)\n", .{added});
-    const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d}}}", .{added});
+    if (r.added > 0) log.info("[registry] rescan added {d} model(s)\n", .{r.added});
+    const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d},\"removed\":{d}}}", .{ r.added, r.removed });
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
+}
+
+const PreviewEstimate = struct {
+    estimate_bytes: u64,
+    on_ledger: bool,
+};
+
+/// Lightweight pre-load estimate for dry-run preview (`GET /v1/models/load-preview`): reads only the tiny
+/// `config.json` stub metadata (and, when needed on opt-out unquantized packs, `model.safetensors.index.json`)
+/// plus saved `model-settings.json` overrides outside `registry.mutex`, never mapping weights or touching GPU state.
+fn estimateForPreview(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    settings: *const model_settings.Settings,
+    path: []const u8,
+    bytes_on_disk: ?u64,
+    arch_hint: []const u8,
+    streaming_index_complete: bool,
+) PreviewEstimate {
+    const sm = model_discovery.readStubMeta(io, allocator, path);
+    const effective_arch = if (arch_hint.len > 0) arch_hint else sm.modelType();
+    const o = settings.lookup(path);
+    var probe_cfg = model_mod.ModelConfig{
+        .model_type = effective_arch,
+        .quant_bits = sm.quant_bits,
+    };
+    if (sm.quantized_experts) {
+        probe_cfg.expert_layout = .exl3_k4;
+        probe_cfg.expert_quant_codebook = sm.expert_quant_codebook;
+    }
+    if (sm.trunk_quant_codebook) |cb| {
+        probe_cfg.trunk_quant = .{ .codebook = cb };
+        probe_cfg.trunk_quant_rate = sm.trunk_quant_rate;
+    }
+    const arch_tag = arch_config.tagOf(&probe_cfg);
+    probe_cfg.cooler.flag = if (arch_tag) |t| (if (model_mod.cooler_off.contains(t)) false else null) else null;
+    const has_cooler_opt_out = if (arch_tag) |tag| switch (tag) {
+        inline else => |t| arch_config.coolerOptOut(t) != null,
+    } else false;
+    if (has_cooler_opt_out and !sm.quantized_experts and sm.quant_bits == 0 and sm.trunk_quant_rate == null) {
+        // `ModelConfig.expert_layout` defaults to `.bf16_fused`; probe `model.safetensors.index.json`
+        // so non-BF16/missing-index opt-out packs do not inherit `.bf16_fused` by default.
+        const probed: ?expert_quant.Layout = if (std.math.cast(u16, sm.num_hidden_layers)) |layers| blk: {
+            if (layers == 0) break :blk null;
+            const first_moe: u16 = std.math.cast(u16, sm.first_moe_layer) orelse 0;
+            break :blk expert_quant.layoutOfDirWithFirstMoe(allocator, io, effective_arch, path, layers, first_moe);
+        } else null;
+        probe_cfg.expert_layout = probed orelse .quantized_split;
+    }
+    if (comptime @import("builtin").is_test) {
+        const test_on_cooler: ?bool = if (server_state.global_scheduler) |sch| sch.test_on_cooler else server_state.server_config.test_on_cooler;
+        if (test_on_cooler) |on| cooler_side.forTest(&probe_cfg, on);
+    }
+    probe_cfg.overrides.cooler = arch_flags.coolerSettingOf(&probe_cfg, o);
+    probe_cfg.stampCooler();
+    const on_ledger = bills_ledger.ledgerArch(&probe_cfg);
+
+    const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
+    const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
+    const supports_streaming = expert_quant.isExpertStreamingArch(effective_arch) and streaming_index_complete;
+    const budget = streaming_budget.resolveBudget(
+        sch_mem_tenths,
+        sch_ssd_bytes,
+        o.memory_budget_gb orelse 0,
+        o.ssd_budget_gb orelse 0,
+        supports_streaming,
+    );
+    const estimate_bytes: u64 = if (budget.bytes > 0 and supports_streaming)
+        budget.bytes
+    else
+        model_load.gateEstimateBytes(bytes_on_disk, sm.num_hidden_layers, sm.hidden_size);
+    return .{ .estimate_bytes = estimate_bytes, .on_ledger = on_ledger };
+}
+
+fn writePreviewCapsJson(w: *std.Io.Writer, policy: residency_policy.Policy) !void {
+    try w.print(
+        "{{\"max_resident_models\":{d},\"max_resident_mem\":{d},\"static_ceiling_bytes\":{d},\"mem_cap_binds_alone\":{}}}",
+        .{
+            policy.effectiveMaxModels(),
+            policy.max_resident_mem,
+            policy.effectiveStaticCeiling(),
+            policy.mem_cap_binds_alone,
+        },
+    );
+}
+
+fn renderLoadPreviewEntry(
+    allocator: std.mem.Allocator,
+    entry: *const LoadedModel,
+    est: PreviewEstimate,
+    preview: model_registry_mod.ModelRegistry.LoadPreview,
+    unloads: []const *LoadedModel,
+    cedes: []const model_registry_mod.ModelRegistry.PreviewDonor,
+    pinned: []const *LoadedModel,
+    include_caps: bool,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print(
+        "{{\"model\":{f},\"state\":\"{s}\",\"already_loaded\":{},\"in_transition\":{},\"other_loading\":{},\"fits\":{},\"loads_alone\":{},\"reason\":",
+        .{
+            json_text.Str{ .s = entry.id },
+            model_registry_mod.ModelStatus.stateName(entry.state),
+            preview.already_loaded,
+            preview.in_transition,
+            preview.other_loading,
+            preview.fits,
+            preview.loads_alone,
+        },
+    );
+    if (preview.refusal_reason) |reason| {
+        try w.print("\"{s}\"", .{@tagName(reason)});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.print(",\"estimated_bytes\":{d},\"on_ledger\":{},\"unload\":[", .{ est.estimate_bytes, est.on_ledger });
+    for (unloads, 0..) |v, i| {
+        if (i > 0) try w.writeByte(',');
+        const v_ledger = if (v.config) |c| c.static_ledger != null else false;
+        try w.print(
+            "{{\"id\":{f},\"bytes_resident\":{d},\"is_ledger\":{}}}",
+            .{ json_text.Str{ .s = v.id }, v.bytes_resident, v_ledger },
+        );
+    }
+    try w.writeAll("],\"cede\":[");
+    for (cedes, 0..) |c, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print(
+            "{{\"id\":{f},\"bytes\":{d},\"idle_bytes\":{d},\"parked_bytes\":{d},\"flushes_parked\":{},\"budget_before\":{d},\"budget_after\":{d},\"floor_bytes\":{d}}}",
+            .{
+                json_text.Str{ .s = c.entry.id },
+                c.total_bytes,
+                c.idle_bytes,
+                c.parked_bytes,
+                c.parked_bytes > 0,
+                c.budget_before,
+                c.budget_after,
+                c.floor_bytes,
+            },
+        );
+    }
+    try w.writeAll("],\"pinned\":[");
+    for (pinned, 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{f}", .{json_text.Str{ .s = p.id }});
+    }
+    try w.writeByte(']');
+    if (!preview.fits and preview.refusal_reason != null) {
+        try w.print(",\"bounds\":{{\"cap\":{d},\"held\":{d}}}", .{ preview.bounds.cap, preview.bounds.held });
+    }
+    if (include_caps) {
+        try w.writeAll(",\"caps\":");
+        try writePreviewCapsJson(w, preview.policy);
+    }
+    try w.writeByte('}');
+    return out.toOwnedSlice();
+}
+
+/// `GET /v1/models/load-preview[?model=<id>]`: read-only dry-run showing which idle resident models would be
+/// unloaded or would cede static-ledger headroom (idle vs D86 parked flush) before loading a target model, or which
+/// pinned active models prevent admission. Never mutates registry state, refcounts, reservations, or donor ledgers.
+pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_path: []const u8) !void {
+    const registry = server_state.global_registry orelse {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        return;
+    };
+
+    const TargetSnap = struct {
+        id: []u8,
+        path: []u8,
+        bytes_on_disk: ?u64,
+        arch_hint: []const u8,
+        streaming_index_complete: bool,
+        state: model_registry_mod.LoadState,
+        last_used_ns: i64,
+        is_default: bool,
+        est: PreviewEstimate = .{ .estimate_bytes = 0, .on_ledger = false },
+    };
+
+    var qbuf: [512]u8 = undefined;
+    const single_query: ?[]const u8 = switch (request_parse.queryModel(&qbuf, raw_path)) {
+        .absent => null,
+        .ok => |m| m,
+        .too_long => {
+            log.warn("GET /v1/models/load-preview -> 400 (query model parameter too long)\n", .{});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_parse.QUERY_MODEL_TOO_LONG, 400);
+            return;
+        },
+    };
+
+    var targets: std.ArrayList(TargetSnap) = .empty;
+    defer {
+        for (targets.items) |t| {
+            allocator.free(t.id);
+            allocator.free(t.path);
+        }
+        targets.deinit(allocator);
+    }
+
+    // Lock #1: copy lightweight target metadata (never perform disk I/O while holding registry.mutex).
+    var not_found = false;
+    {
+        registry.mutex.lockUncancelable(stream.io);
+        defer registry.mutex.unlock(stream.io);
+        const default_id = registry.default_id;
+        if (single_query) |raw_id| {
+            const resolved_id = if (std.mem.eql(u8, raw_id, "sushi")) default_id else raw_id;
+            if (resolved_id.len == 0) {
+                not_found = true;
+            } else if (registry.peekLocked(resolved_id)) |entry| {
+                const id_copy = try allocator.dupe(u8, entry.id);
+                errdefer allocator.free(id_copy);
+                const path_copy = try allocator.dupe(u8, entry.path);
+                errdefer allocator.free(path_copy);
+                try targets.append(allocator, .{
+                    .id = id_copy,
+                    .path = path_copy,
+                    .bytes_on_disk = entry.bytes_on_disk,
+                    .arch_hint = entry.archHint(),
+                    .streaming_index_complete = entry.streaming_index_complete,
+                    .state = entry.state,
+                    .last_used_ns = entry.last_used_ns,
+                    .is_default = std.mem.eql(u8, entry.id, default_id),
+                });
+            } else {
+                not_found = true;
+            }
+        } else {
+            try targets.ensureTotalCapacity(allocator, registry.entries.count());
+            var it = registry.entries.valueIterator();
+            while (it.next()) |entry_ptr| {
+                const entry = entry_ptr.*;
+                const id_copy = try allocator.dupe(u8, entry.id);
+                errdefer allocator.free(id_copy);
+                const path_copy = try allocator.dupe(u8, entry.path);
+                errdefer allocator.free(path_copy);
+                targets.appendAssumeCapacity(.{
+                    .id = id_copy,
+                    .path = path_copy,
+                    .bytes_on_disk = entry.bytes_on_disk,
+                    .arch_hint = entry.archHint(),
+                    .streaming_index_complete = entry.streaming_index_complete,
+                    .state = entry.state,
+                    .last_used_ns = entry.last_used_ns,
+                    .is_default = std.mem.eql(u8, entry.id, default_id),
+                });
+            }
+        }
+    }
+
+    if (not_found) {
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+        return;
+    }
+
+    // Sort batch targets deterministically (default first, then last_used_ns desc, then id asc).
+    if (single_query == null and targets.items.len > 1) {
+        std.sort.pdq(TargetSnap, targets.items, {}, struct {
+            fn lt(_: void, a: TargetSnap, b: TargetSnap) bool {
+                if (a.is_default != b.is_default) return a.is_default;
+                if (a.last_used_ns != b.last_used_ns) return a.last_used_ns > b.last_used_ns;
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.lt);
+    }
+
+    // Outside lock: read settings ONCE and compute stub estimates for all targets (including `.ready`
+    // entries so a concurrent `.ready -> .unloaded` transition between Lock #1 and Lock #2 never sees 0 bytes).
+    var settings_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = registry.settings_path orelse model_settings.defaultPath(&settings_path_buf);
+    var settings = model_settings.load(allocator, stream.io, settings_path);
+    defer settings.deinit();
+    for (targets.items) |*t| {
+        t.est = estimateForPreview(allocator, stream.io, &settings, t.path, t.bytes_on_disk, t.arch_hint, t.streaming_index_complete);
+    }
+    const fallback_ceiling = bills_machine.ceilingNowStatic().planning();
+
+    // Lock #2: evaluate live residency plan atomically without mutating anything, and serialize JSON.
+    var body: ?[]u8 = null;
+    defer if (body) |b| allocator.free(b);
+    {
+        registry.mutex.lockUncancelable(stream.io);
+        defer registry.mutex.unlock(stream.io);
+
+        var unload_buf: [16]*LoadedModel = undefined;
+        var cede_buf: [16]model_registry_mod.ModelRegistry.PreviewDonor = undefined;
+        var pinned_buf: [16]*LoadedModel = undefined;
+
+        if (single_query != null) {
+            const t = targets.items[0];
+            if (registry.peekLocked(t.id)) |entry| {
+                const est: PreviewEstimate = if (entry.state == .ready)
+                    .{ .estimate_bytes = entry.bytes_resident, .on_ledger = if (entry.config) |c| c.static_ledger != null else false }
+                else
+                    t.est;
+                const preview = registry.previewLoadLocked(entry, est.estimate_bytes, est.on_ledger, fallback_ceiling, &unload_buf, &cede_buf, &pinned_buf);
+                body = try renderLoadPreviewEntry(
+                    allocator,
+                    entry,
+                    est,
+                    preview,
+                    unload_buf[0..preview.unload_len],
+                    cede_buf[0..preview.cede_len],
+                    pinned_buf[0..preview.pinned_len],
+                    true,
+                );
+            } else {
+                not_found = true;
+            }
+        } else {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out.deinit();
+            const w = &out.writer;
+            try w.writeAll("{\"object\":\"list\",\"caps\":");
+            try writePreviewCapsJson(w, registry.residencyPolicyLocked());
+            try w.writeAll(",\"data\":[");
+            var emitted: usize = 0;
+            for (targets.items) |t| {
+                const entry = registry.peekLocked(t.id) orelse continue;
+                const est: PreviewEstimate = if (entry.state == .ready)
+                    .{ .estimate_bytes = entry.bytes_resident, .on_ledger = if (entry.config) |c| c.static_ledger != null else false }
+                else
+                    t.est;
+                const preview = registry.previewLoadLocked(entry, est.estimate_bytes, est.on_ledger, fallback_ceiling, &unload_buf, &cede_buf, &pinned_buf);
+                const row = try renderLoadPreviewEntry(
+                    allocator,
+                    entry,
+                    est,
+                    preview,
+                    unload_buf[0..preview.unload_len],
+                    cede_buf[0..preview.cede_len],
+                    pinned_buf[0..preview.pinned_len],
+                    false,
+                );
+                defer allocator.free(row);
+                if (emitted > 0) try w.writeByte(',');
+                try w.writeAll(row);
+                emitted += 1;
+            }
+            try w.writeAll("]}");
+            body = try out.toOwnedSlice();
+        }
+    }
+
+    if (not_found or body == null) {
+        try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+        return;
+    }
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body.?);
 }
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
@@ -723,6 +1212,17 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
 /// clients that genuinely need the template can still get it from the
 /// model's `config.json` / `chat_template.jinja` on disk, or by rendering
 /// through `/v1/chat/completions` server-side.
+fn resolvedTotalSlots(config: ?*const model_mod.ModelConfig) u32 {
+    if (config) |c| return @max(c.max_concurrent, 1);
+    return @max(server_state.max_concurrent_flag orelse server_state.maxConcurrentFile() orelse server_state.max_concurrent, 1);
+}
+
+const ProcessMemory = struct {
+    active: usize = 0,
+    peak: usize = 0,
+    metal: u64 = 0,
+};
+
 fn renderPropsBody(
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
@@ -734,33 +1234,57 @@ fn renderPropsBody(
     cache_mem: usize,
     /// KV of the hot prefix caches + live slots.
     kv_cache_mem: u64,
+    process: ProcessMemory,
+    /// Leading-comma JSON fragments spliced before the `memory` object's close (`ledger`).
+    memory_json: []const u8,
     /// Leading-comma JSON fragments spliced before the root close (the
     /// qwen4 n-gram warm object, ...). Concatenated by the handler.
     extra_json: []const u8,
 ) ![]u8 {
-    // `available_bytes` is free SYSTEM RAM, computed with the SAME formula the
-    // model-load pre-flight uses (`metrics.getAvailableMemBytes`), so the tray's
-    // "Free RAM" line can never drift from the number that gates a load. Distinct
-    // axis from `active_bytes` (the MLX GPU-allocator footprint).
-    //
-    // `cache_bytes` is MLX's reclaimable buffer pool — memory the process HOLDS
-    // but is not using. It is a third axis again, and its absence is why #110
-    // was invisible: the panel read 19.6 GB of `active_bytes` while the process
-    // sat at 81.4 GB, and nothing we served named the other 61.
+    const memory = try renderMemoryObject(allocator, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, kv_cache_mem, process, memory_json);
+    defer allocator.free(memory);
     return std.fmt.allocPrint(allocator,
-        \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":1,"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"total_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"kv_cache_bytes":{d},"owned_bytes":{d}}}{s}}}
+        \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":{d},"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{s}{s}}}
     , .{
         json_text.Str{ .s = config.model_type }, ctx_str,
-        config.vocab_size,              config.hidden_size,
-        config.num_hidden_layers,       config.num_attention_heads,
-        config.num_key_value_heads,     config.head_dim,
-        config.quant_bits,              config.quant_group_size,
-        config.max_position_embeddings, active_mem,
-        peak_mem,                       available_mem,
-        metrics.getTotalMemBytes(),     safe_ctx,                       cache_mem,
-        kv_cache_mem,                   model_mod.ownedBytesTotal(),
-        extra_json,
+        resolvedTotalSlots(config),              config.vocab_size,
+        config.hidden_size,                      config.num_hidden_layers,
+        config.num_attention_heads,              config.num_key_value_heads,
+        config.head_dim,                         config.quant_bits,
+        config.quant_group_size,                 config.max_position_embeddings,
+        memory,                                  extra_json,
     });
+}
+
+/// The `/props` `memory` object, built here for the body with a model and the one without so their keys cannot drift.
+///
+/// `available_bytes` is free SYSTEM RAM, computed with the SAME formula the model-load pre-flight uses
+/// (`metrics.getAvailableMemBytes`), so the tray's "Free RAM" line can never drift from the number that gates a load.
+/// `cache_bytes` is the allocator's reclaimable pool: memory the process HOLDS but is not using, a third axis beside
+/// `active_bytes` (the allocators' footprint) and the process's resident size.
+/// `process_*_bytes` are always process-wide readings across all loaded models, even when `active_bytes`/`peak_bytes`
+/// reflect a single model's static ledger.
+fn renderMemoryObject(
+    allocator: std.mem.Allocator,
+    active_mem: usize,
+    peak_mem: usize,
+    available_mem: u64,
+    safe_ctx: u32,
+    cache_mem: usize,
+    kv_cache_mem: u64,
+    process: ProcessMemory,
+    /// Leading-comma JSON fragments spliced before the object's close (`ledger`).
+    memory_json: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"total_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"kv_cache_bytes":{d},"owned_bytes":{d},"process_active_bytes":{d},"process_peak_bytes":{d},"process_metal_bytes":{d}{s}}}
+    , .{ active_mem, peak_mem, available_mem, metrics.getTotalMemBytes(), safe_ctx, cache_mem, kv_cache_mem, model_weights.ownedBytesTotal(), process.active, process.peak, process.metal, memory_json });
+}
+
+/// KV of the hot prefix caches and the live slots; 0 before a scheduler exists.
+fn processKvCacheBytes() u64 {
+    const sch = server_state.global_scheduler orelse return 0;
+    return cache_stats.process.hot_bytes.load(.monotonic) + sch.resident_live_kv_bytes.load(.monotonic);
 }
 
 /// The /props "batching" object: whether the loaded model rides the batched
@@ -785,6 +1309,53 @@ fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u
     return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d}}}", .{ bytes, total });
 }
 
+/// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
+pub const LoopProps = struct {
+    supported: bool = false,
+    baked_available: bool = false,
+    active: bool = false,
+    depth: u32 = 1,
+    trained_passes: u32 = 1,
+    cd_omega: f32 = 0,
+    cd_ref: loop_spec.CdRef = .prev,
+    source: model_mod.LoopConfig.Source = .default,
+};
+
+pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
+    return .{
+        .supported = arch_flags.supportsLoop(config),
+        .baked_available = config.loop.baked_available,
+        .active = config.loop.active,
+        .depth = config.loop.depth,
+        .trained_passes = config.loop.trained_passes,
+        .cd_omega = config.loop.cd_omega,
+        .cd_ref = config.loop.cd_ref,
+        .source = config.loop.source,
+    };
+}
+
+pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopProps {
+    const supported = arch_flags.supportsLoop(&.{ .model_type = arch });
+    return .{
+        .supported = supported,
+        .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
+    };
+}
+
+pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
+    try w.print(
+        "{{\"supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"source\":\"{s}\"}}",
+        .{ lp.supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), @tagName(lp.source) },
+    );
+}
+
+pub fn loopPropsJson(allocator: std.mem.Allocator, lp: LoopProps) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeLoopPropsJson(&out.writer, lp);
+    return out.toOwnedSlice();
+}
+
 /// Effective per-model serving settings, resolved the way a request that sends no overrides sees them.
 const PropsSettings = struct {
     engine: []const u8,
@@ -795,11 +1366,6 @@ const PropsSettings = struct {
     mtp_loaded: bool,
     mtp_default_on: bool,
     mtp_choice: model_settings.MtpChoice = .{ .on = true, .source = .default },
-    mtp_acceptance: mtp_acceptance_mod.Mode,
-    mtp_acceptance_source: []const u8 = "default",
-    mtp_greedy_tail: settings_resolve.Setting(bool) = .{ .value = false, .source = .default },
-    /// False on an arch whose drafts the file's acceptance and greedy-tail keys do not reach (DSpark).
-    mtp_acceptance_applies: bool = true,
     /// 0 = auto.
     mtp_depth: u32,
     /// The launch flags when they bound the depth.
@@ -810,6 +1376,10 @@ const PropsSettings = struct {
     max_mtp_ctx: u32,
     drafter: []const u8,
     max_concurrent: u32,
+    /// The model's KV token cap; 0 = no cap.
+    max_kv_tokens: u64 = 0,
+    /// Live reservations plus retained prefix entries' tokens.
+    reserved_tokens: u64 = 0,
     prefix_cache_mem_bytes: u64,
     prefix_cache_disk_bytes: u64,
     /// The SSD tier's bytes in use and entry count, as the inference thread last published them.
@@ -821,57 +1391,39 @@ const PropsSettings = struct {
     prefix_cache_ram_enabled: bool = true,
     /// The byte figures are a streamed load's (0 resident or off).
     vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0 } = .{},
+    loop: LoopProps = .{},
 };
 
-fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
+pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
     return mlxPropsSettings(lm);
-}
-
-const MtpAcceptanceReport = struct {
-    acceptance: settings_resolve.Setting(mtp_acceptance_mod.Mode),
-    greedy_tail: settings_resolve.Setting(bool),
-    applies: bool,
-};
-
-/// What /props says about acceptance and the greedy tail: on an arch the file's keys do not reach, the file's values are not reported.
-fn mtpAcceptanceReport(config: *const model_mod.ModelConfig) MtpAcceptanceReport {
-    const applies = model_settings.applies("mtp_acceptance", arch_flags.settingsFit(config));
-    return .{
-        .acceptance = settings_resolve.acceptanceFor(if (applies) config.mtp_acceptance_override else null),
-        .greedy_tail = settings_resolve.greedyTailFor(if (applies) config.mtp_greedy_tail_override else null),
-        .applies = applies,
-    };
 }
 
 fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     const config = lm.config.?;
-    const kv_cache = kvCacheFor(config);
+    const kv_cache = bills_policy.kvCacheFor(config);
     const kv = kv_cache.config;
-    const report = mtpAcceptanceReport(config);
-    const acceptance = report.acceptance;
     // This model's own tier, the four numbers from one publish.
     const disk = lm.disk_stats.snapshot();
     return .{
-        .engine = "mlx",
+        .engine = if (@import("arch/handle.zig").onEngine(lm.handle, config)) "sushi-cooler" else "mlx",
         .kv_quant = kv.wireName(),
         .kv_cache = kv_cache,
-        .prefill_chunk = settings_resolve.prefill_chunk.value,
+        // A static-bill load runs the chunk it fixed (D4).
+        .prefill_chunk = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else @as(usize, bills_ledger.checkpointStrideBase(config)),
         .prefill_decode_share = scheduler_mod.prefillDecodeShare(),
-        .mtp_loaded = mtpCapable(lm),
-        .mtp_default_on = defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), forceMtpFor(config), nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
-        .mtp_choice = mtpChoiceFor(config),
-        .mtp_acceptance = acceptance.value,
-        .mtp_acceptance_source = settings_resolve.sourceLabel(acceptance.source, model_settings.acceptanceFlagName(acceptance.value)),
-        .mtp_greedy_tail = report.greedy_tail,
-        .mtp_acceptance_applies = report.applies,
+        .mtp_loaded = request_admission.mtpCapable(lm),
+        .mtp_default_on = request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
+        .mtp_choice = bills_policy.mtpChoiceFor(config),
         .mtp_depth = lm.mtp_depth,
         .mtp_depth_source = if (mtp_depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
-        .mtp_adaptive = mtp_depth_bounds.active.adaptive(generate_mod.Generator.mtpAdaptiveEnabled()),
+        .mtp_adaptive = mtp_depth_bounds.active.adaptive(spec_types.mtpAdaptiveEnabled()),
         .max_mtp_ctx = generate_mod.max_mtp_ctx,
-        .drafter = if (lm.dflash != null) "dflash" else "none",
-        .max_concurrent = server_state.max_concurrent,
-        .prefix_cache_mem_bytes = resolvedPrefixCacheMem(),
-        .prefix_cache_ram_enabled = server_state.prefix_cache_capacity > 0 and server_state.prefix_cache_ram_enabled,
+        .drafter = drafterPropsName(if (lm.mtp) |head| head.kind() else null, lm.dflash != null),
+        .max_concurrent = config.max_concurrent,
+        .max_kv_tokens = config.max_kv_tokens,
+        .reserved_tokens = lm.reserved_tokens.load(.monotonic),
+        .prefix_cache_mem_bytes = bills_policy.resolvedPrefixCacheMemFor(config),
+        .prefix_cache_ram_enabled = config.prefix_cache.isRamActive(),
         .prefix_cache_disk_bytes = disk.budget,
         .prefix_cache_disk_used_bytes = disk.used,
         .prefix_cache_disk_entries = disk.entries,
@@ -882,7 +1434,23 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
             .tower_bytes = config.expert_vision_tower_bytes,
             .encode_bytes = config.expert_vision_encode_bytes,
         },
+        .loop = loopPropsFor(config),
     };
+}
+
+/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`, `dfly2`, `dflash2`),
+/// `dflash` for a loaded DFlash drafter, else `none`. An MTP head is `settings.mtp`'s to describe.
+fn drafterPropsName(head: ?@import("spec_types.zig").Kind, dflash: bool) []const u8 {
+    if (head) |kind| if (kind != .mtp) return @tagName(kind);
+    return if (dflash) "dflash" else "none";
+}
+
+test "/props names the drafter a load drafts with: the arch's own for a DSpark or DFly2 head, none for an MTP head" {
+    try testing.expectEqualStrings("dfly2", drafterPropsName(.dfly2, false));
+    try testing.expectEqualStrings("dspark", drafterPropsName(.dspark, false));
+    try testing.expectEqualStrings("none", drafterPropsName(.mtp, false));
+    try testing.expectEqualStrings("dflash", drafterPropsName(null, true));
+    try testing.expectEqualStrings("none", drafterPropsName(null, false));
 }
 
 fn js(s: []const u8) json_text.Str {
@@ -891,33 +1459,25 @@ fn js(s: []const u8) json_text.Str {
 
 /// The /props "settings" object: leading-comma fragment spliced before the props root close.
 pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
-    var param_buf: [32]u8 = undefined;
-    const param: []const u8 = switch (st.mtp_acceptance) {
-        .exact => "null",
-        .typical => |t| try std.fmt.bufPrint(&param_buf, "{d}", .{t.delta}),
-        .tokenv3 => |a| try std.fmt.bufPrint(&param_buf, "{d}", .{a}),
-    };
     const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d}}}", .{ st.vision.loaded, json_text.Str{ .s = st.vision.source }, st.vision.tower_bytes, st.vision.encode_bytes });
     defer allocator.free(vision);
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"acceptance_source\":{f},\"acceptance\":{f},\"acceptance_param\":{s},\"acceptance_applies\":{},\"greedy_tail\":{},\"greedy_tail_source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s}}}", .{
-        js(build_options.version),                          js(st.engine),
-        js(st.kv_quant),                                    js(st.kv_cache.label()),
-        js(st.kv_cache.sourceName()),
-        st.prefill_chunk,
-        st.mtp_loaded,                                      st.mtp_default_on,
-        js(st.mtp_choice.sourceName()),                     js(st.mtp_acceptance_source),
-        js(mtp_acceptance_mod.name(st.mtp_acceptance)),     param,
-        st.mtp_acceptance_applies,
-        st.mtp_greedy_tail.value,                           js(settings_resolve.sourceLabel(st.mtp_greedy_tail.source, "--mtp-greedy-tail")),
-        st.mtp_depth,                                       js(st.mtp_depth_source),
-        st.mtp_adaptive,
-        st.max_mtp_ctx,                                     js(st.drafter),
-        st.max_concurrent,                                  st.prefill_decode_share,
-        st.prefix_cache_ram_enabled,                        st.prefix_cache_mem_bytes,
-        st.prefix_cache_disk_bytes,                         st.prefix_cache_disk_used_bytes,
-        st.prefix_cache_disk_written_bytes,                 st.prefix_cache_disk_entries,
-        st.prefix_cache_volume_json,
-        vision,
+    const loop_json = try loopPropsJson(allocator, st.loop);
+    defer allocator.free(loop_json);
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}}}", .{
+        js(version_mod.current),            js(st.engine),
+        js(st.kv_quant),                    js(st.kv_cache.label()),
+        js(st.kv_cache.sourceName()),       st.prefill_chunk,
+        st.mtp_loaded,                      st.mtp_default_on,
+        js(st.mtp_choice.sourceName()),     st.mtp_depth,
+        js(st.mtp_depth_source),            st.mtp_adaptive,
+        st.max_mtp_ctx,                     js(st.drafter),
+        st.max_concurrent,                  st.max_kv_tokens,
+        st.reserved_tokens,                 st.prefill_decode_share,
+        st.prefix_cache_ram_enabled,        st.prefix_cache_mem_bytes,
+        st.prefix_cache_disk_bytes,         st.prefix_cache_disk_used_bytes,
+        st.prefix_cache_disk_written_bytes, st.prefix_cache_disk_entries,
+        st.prefix_cache_volume_json,        vision,
+        loop_json,
     });
 }
 
@@ -932,7 +1492,7 @@ test "packRevisionJson is the id, or null for a legacy pack" {
     if (!@hasDecl(fx, "yarn")) return error.SkipZigTest;
     const stamped_json = try std.mem.concat(testing.allocator, u8, &.{ "{\"pack_revision\":{\"id\":\"2.0\"},", fx.yarn[1..] });
     defer testing.allocator.free(stamped_json);
-    var cfg = try model_mod.parseConfigFromJson(testing.allocator, stamped_json);
+    var cfg = try model_parse.parseConfigFromJson(testing.allocator, stamped_json);
     defer cfg.deinit(testing.allocator);
     const stamped = try packRevisionJson(testing.allocator, &cfg);
     defer testing.allocator.free(stamped);
@@ -957,7 +1517,7 @@ fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVol
 
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
-    const ctx_len = getEffectiveContextLength(config);
+    const ctx_len = bills_mlx.getEffectiveContextLength(config);
     const ctx_str = if (ctx_len > 0) blk: {
         break :blk try std.fmt.allocPrint(allocator, "{d}", .{ctx_len});
     } else try std.fmt.allocPrint(allocator, "0", .{});
@@ -965,14 +1525,17 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
 
     const safe_ctx = computeMaxSafeContext(config);
 
-    // Query memory usage from mlx's allocator counters, plus its reclaimable
-    // buffer pool.
-    var active_mem: usize = 0;
-    var peak_mem: usize = 0;
-    var cache_mem: usize = 0;
-    _ = mlx.mlx_get_cache_memory(&cache_mem);
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    _ = mlx.mlx_get_peak_memory(&peak_mem);
+    // The allocators' counters (MLX's and the engine's), their reclaimable pools and their peaks.
+    const cache_mem = gpu_mem.cacheBytes();
+    const memory = try memoryLedger(allocator, config);
+    defer allocator.free(memory.json);
+    const process: ProcessMemory = .{
+        .active = gpu_mem.activeBytes(),
+        .peak = gpu_mem.peakBytes(),
+        .metal = gpu_mem.metalAllocatedBytes(),
+    };
+    const active_mem = memory.active orelse process.active;
+    const peak_mem = memory.peak orelse process.peak;
 
     // Free system RAM — same calc as the model-load pre-flight, so the app's
     // "Free RAM" line stays in lockstep with what gates a load.
@@ -982,7 +1545,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     // whenever no table is warming, so the object is absent off qwen4_exp.
     const ngram_json = try ngramWarmPropsJson(allocator, arch_serve.warmBytes(.acquire), arch_serve.warmTotal(.acquire));
     defer allocator.free(ngram_json);
-    const batching_json = try batchingPropsJson(allocator, batchVerdictFor(lm), if (lm.config) |c| slot_admission.batchGroupCap(c) else sched_policy.MAX_BATCH_GROUP);
+    const batching_json = try batchingPropsJson(allocator, request_admission.batchVerdictFor(lm), if (lm.config) |c| slot_admission.batchGroupCap(c) else sched_policy.MAX_BATCH_GROUP);
     defer allocator.free(batching_json);
     const volume = try disk_placement.cacheVolume(allocator);
     defer volume.deinit(allocator);
@@ -1001,13 +1564,81 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
     defer allocator.free(extra_json);
 
-    const kv_cache_mem: u64 = if (server_state.global_scheduler) |sch|
-        sch.resident_hot_cache_bytes.load(.monotonic) + sch.resident_live_kv_bytes.load(.monotonic)
-    else
-        0;
-    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, kv_cache_mem, extra_json);
+    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
+}
+
+/// A load on the ledger's `memory.ledger` fragment, its `active_bytes` (the ledger's sum) and its `peak_bytes` (the
+/// most that sum has been): one quantity. Empty and null for any other load, whose two are the allocators' readings.
+fn memoryLedger(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) !struct { json: []u8, active: ?u64, peak: ?u64 } {
+    const l = config.static_ledger orelse return .{ .json = try allocator.dupe(u8, ""), .active = null, .peak = null };
+    const s = l.snapshot();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll(",\"ledger\":");
+    try @import("ledger.zig").writeJson(s, &out.writer);
+    // Read after the snapshot, so never under its sum.
+    return .{ .json = try out.toOwnedSlice(), .active = s.committed, .peak = l.peak() };
+}
+
+test "a load on the ledger's /props shows each line, the budget and what is committed, and its active_bytes is their sum" {
+    const ledger = @import("ledger.zig");
+    var l: ledger.Ledger = .{};
+    l.setBudget(10_000);
+    try (ledger.ModelBill{ .weights = 6000, .static = 300, .arena = 700, .margin = 256 }).reserveOn(&l, null);
+    try l.reserve(.parked, 900, null);
+    var config = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
+    config.static_ledger = &l;
+    const memory = try memoryLedger(testing.allocator, &config);
+    defer testing.allocator.free(memory.json);
+    try testing.expectEqual(@as(?u64, 8156), memory.active);
+    try testing.expectEqual(@as(?u64, 8156), memory.peak);
+    // A request's state came and went: the peak is the most the lines summed to, never the allocators' reading
+    // beside the ledger's sum.
+    try l.reserve(.state, 1500, null);
+    l.release(.state, 1500);
+    const after = try memoryLedger(testing.allocator, &config);
+    defer testing.allocator.free(after.json);
+    try testing.expectEqual(@as(?u64, 8156), after.active);
+    try testing.expectEqual(@as(?u64, 9656), after.peak);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", memory.active.?, after.peak.?, 0, 0, 0, 0, .{ .active = 99_000, .peak = 120_000, .metal = 105_000 }, memory.json, "");
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const mem = parsed.value.object.get("memory").?.object;
+    try testing.expectEqual(@as(i64, 8156), mem.get("active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 9656), mem.get("peak_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 99_000), mem.get("process_active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 120_000), mem.get("process_peak_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 105_000), mem.get("process_metal_bytes").?.integer);
+    const led = mem.get("ledger").?.object;
+    try testing.expectEqual(@as(i64, 10_000), led.get("budget").?.integer);
+    try testing.expectEqual(@as(i64, 8156), led.get("committed").?.integer);
+    const lines = led.get("lines").?.object;
+    try testing.expectEqual(@as(i64, 6000), lines.get("weights").?.integer);
+    try testing.expectEqual(@as(i64, 700), lines.get("arena").?.integer);
+    try testing.expectEqual(@as(i64, 900), lines.get("parked").?.integer);
+    try testing.expectEqual(@as(i64, 256), lines.get("margin").?.integer);
+    // Any other load shows no ledger and reads its allocators.
+    config.static_ledger = null;
+    const none = try memoryLedger(testing.allocator, &config);
+    defer testing.allocator.free(none.json);
+    try testing.expectEqualStrings("", none.json);
+    try testing.expectEqual(@as(?u64, null), none.active);
+    try testing.expectEqual(@as(?u64, null), none.peak);
+}
+
+test "/props total_slots is the rows the load serves at once" {
+    var config = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
+    for ([_]u32{ 1, 4 }) |rows| {
+        config.max_concurrent = rows;
+        const body = try renderPropsBody(testing.allocator, &config, "4096", 0, 0, 0, 0, 0, 0, .{}, "", "");
+        defer testing.allocator.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, rows), parsed.value.object.get("total_slots").?.integer);
+    }
 }
 
 /// Memory-only `/props` for a boot with no default chat model (headless
@@ -1015,18 +1646,21 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
 /// `MemoryInfo.parse` client-side reads only that key — with the model
 /// fields omitted (there is no model config to describe).
 pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
-    var active_mem: usize = 0;
-    var peak_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    _ = mlx.mlx_get_peak_memory(&peak_mem);
+    const process: ProcessMemory = .{
+        .active = gpu_mem.activeBytes(),
+        .peak = gpu_mem.peakBytes(),
+        .metal = gpu_mem.metalAllocatedBytes(),
+    };
     const available_mem = metrics.getAvailableMemBytes();
+    const memory = try renderMemoryObject(allocator, process.active, process.peak, available_mem, 0, gpu_mem.cacheBytes(), processKvCacheBytes(), process, "");
+    defer allocator.free(memory);
     const update_json = try update_mod.propsJson(allocator);
     defer allocator.free(update_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"total_bytes":{d},"max_safe_context":0}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
-    , .{ active_mem, peak_mem, available_mem, metrics.getTotalMemBytes(), sched_policy.MAX_BATCH_GROUP, update_json });
+        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
+    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json });
     defer allocator.free(body);
-    try sendResponse(stream, "200 OK", "application/json", body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
 
 test "a video-capable vision model advertises video beside image, loaded or not" {
@@ -1037,6 +1671,8 @@ test "a video-capable vision model advertises video beside image, loaded or not"
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "{{ messages }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
     const Case = struct { config_json: []const u8, video_token_id: u32, want: []const u8 };
     for ([_]Case{
         .{ .config_json = "{\"model_type\":\"qwen4_exp\",\"vision_config\":{},\"video_token_id\":151656}", .video_token_id = 151656, .want = "\"input_modalities\":[\"text\",\"image\",\"video\"]" },
@@ -1049,7 +1685,7 @@ test "a video-capable vision model advertises video beside image, loaded or not"
             .id = "m",
             .path = path,
             .bytes_on_disk = 0,
-            .arch_hint = "qwen4_exp",
+            .arch_hint = .static("qwen4_exp"),
             .config = &cfg,
             .weights = null,
             .handle = null,
@@ -1100,7 +1736,7 @@ test "renderPropsBody omits chat_template" {
     config.max_position_embeddings = 8192;
     config.model_type = "not_a_served_arch";
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 0, "");
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 0, .{}, "", "");
     defer testing.allocator.free(body);
 
     try testing.expect(std.mem.indexOf(u8, body, "\"chat_template\"") == null);
@@ -1108,18 +1744,22 @@ test "renderPropsBody omits chat_template" {
     parsed.deinit();
 }
 
-test "queryModel: GET /props?model=<id> routes to that model, percent-decoded" {
+test "queryModel: GET /props?model=<id> routes to that model, percent-decoded, and flags oversized" {
     var buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").?);
-    try testing.expect(queryModel(&buf, "/props") == null);
-    try testing.expect(queryModel(&buf, "/props?models=a") == null);
+    try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", request_parse.queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").ok);
+    try testing.expect(request_parse.queryModel(&buf, "/props") == .absent);
+    try testing.expect(request_parse.queryModel(&buf, "/props?models=a") == .absent);
+    var long_path: [13 + 513]u8 = undefined;
+    @memcpy(long_path[0..13], "/props?model=");
+    @memset(long_path[13..], 'x');
+    try testing.expect(request_parse.queryModel(&buf, &long_path) == .too_long);
 }
 
 test "settingsPropsJson: /props names the vision choice and a streamed tower's bill" {
-    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
+    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1128,32 +1768,6 @@ test "settingsPropsJson: /props names the vision choice and a streamed tower's b
     try testing.expectEqualStrings("--vision", vision.get("source").?.string);
     try testing.expectEqual(@as(i64, 493_389_824), vision.get("streamed_tower_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5_000_000_000), vision.get("streamed_encode_bytes").?.integer);
-}
-
-test "/props reports acceptance and greedy tail as not applying on an arch that ignores them" {
-    if (@import("arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
-    var dsv = model_mod.ModelConfig{};
-    dsv.model_type = "deepseek_v41";
-    dsv.mtp_acceptance_override = .{ .typical = .{ .delta = 0.2 } };
-    dsv.mtp_greedy_tail_override = true;
-    const ds = mtpAcceptanceReport(&dsv);
-    try testing.expect(!ds.applies);
-    try testing.expectEqualStrings("exact", mtp_acceptance_mod.name(ds.acceptance.value));
-    try testing.expect(!ds.greedy_tail.value);
-    try testing.expect(ds.greedy_tail.source == .default);
-
-    var qwen = dsv;
-    qwen.model_type = "qwen4_exp";
-    const q = mtpAcceptanceReport(&qwen);
-    try testing.expect(q.applies);
-    try testing.expectEqualStrings("typical", mtp_acceptance_mod.name(q.acceptance.value));
-    try testing.expect(q.greedy_tail.value);
-
-    const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 1, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_acceptance_applies = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0 });
-    defer testing.allocator.free(frag);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frag[",\"settings\":".len..], .{});
-    defer parsed.deinit();
-    try testing.expect(!parsed.value.object.get("mtp").?.object.get("acceptance_applies").?.bool);
 }
 
 test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls when it is unavailable" {
@@ -1168,7 +1782,7 @@ test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls wh
     }) |c| {
         const vol = try volumePropsJson(a, c.volume);
         defer a.free(vol);
-        const frag = try settingsPropsJson(a, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 1, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 1, .prefix_cache_volume_json = vol });
+        const frag = try settingsPropsJson(a, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 1, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 1, .prefix_cache_volume_json = vol });
         defer a.free(frag);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, frag[",\"settings\":".len..], .{});
         defer parsed.deinit();
@@ -1193,8 +1807,6 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
         .mtp_loaded = true,
         .mtp_default_on = true,
         .mtp_choice = model_settings.MtpChoice.resolve(true, false, true),
-        .mtp_acceptance = .{ .tokenv3 = 0.95 },
-        .mtp_acceptance_source = "--mtp-tokenv3",
         .mtp_depth = 3,
         .mtp_depth_source = "--mtp-min-depth/--mtp-max-depth",
         .mtp_adaptive = false,
@@ -1207,12 +1819,12 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
     config.model_type = "not_a_served_arch";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const st = (parsed.value.object.get("settings") orelse return error.MissingSettings).object;
-    try testing.expectEqualStrings(build_options.version, st.get("version").?.string);
+    try testing.expectEqualStrings(version_mod.current, st.get("version").?.string);
     try testing.expectEqualStrings("4", st.get("kv_quant").?.string);
     const kv_cache = st.get("kv_cache").?.object;
     try testing.expectEqualStrings("kv4", kv_cache.get("scheme").?.string);
@@ -1222,9 +1834,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     const mtp = st.get("mtp").?.object;
     try testing.expect(mtp.get("default_on").?.bool);
     try testing.expectEqualStrings("--mtp", mtp.get("source").?.string);
-    try testing.expectEqualStrings("--mtp-tokenv3", mtp.get("acceptance_source").?.string);
-    try testing.expectEqualStrings("tokenv3", mtp.get("acceptance").?.string);
-    try testing.expectApproxEqAbs(@as(f64, 0.95), mtp.get("acceptance_param").?.float, 1e-6);
+    try testing.expect(mtp.get("acceptance") == null);
     try testing.expectEqual(@as(i64, 32768), mtp.get("max_ctx").?.integer);
     try testing.expectEqual(@as(i64, 3), mtp.get("depth").?.integer);
     try testing.expectEqualStrings("--mtp-min-depth/--mtp-max-depth", mtp.get("depth_source").?.string);
@@ -1233,7 +1843,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqual(@as(i64, 4), st.get("max_concurrent").?.integer);
     try testing.expect(st.get("prefix_cache").?.object.get("ram_enabled").?.bool);
 
-    const used = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 20 << 30, .prefix_cache_disk_used_bytes = 3 << 30, .prefix_cache_disk_written_bytes = 7 << 30, .prefix_cache_disk_entries = 5, .prefix_cache_ram_enabled = false });
+    const used = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 20 << 30, .prefix_cache_disk_used_bytes = 3 << 30, .prefix_cache_disk_written_bytes = 7 << 30, .prefix_cache_disk_entries = 5, .prefix_cache_ram_enabled = false });
     defer testing.allocator.free(used);
     var up = try std.json.parseFromSlice(std.json.Value, testing.allocator, used[",\"settings\":".len..], .{});
     defer up.deinit();
@@ -1243,11 +1853,10 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqual(@as(i64, 7 << 30), pc.get("disk_written_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5), pc.get("disk_entries").?.integer);
 
-    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dflash", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
+    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dflash", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
     defer testing.allocator.free(exact);
     var ep = try std.json.parseFromSlice(std.json.Value, testing.allocator, exact[",\"settings\":".len..], .{});
     defer ep.deinit();
-    try testing.expect(ep.value.object.get("mtp").?.object.get("acceptance_param").? == .null);
     try testing.expect(!ep.value.object.get("prefix_cache").?.object.get("ram_enabled").?.bool);
     try testing.expectEqual(@as(i64, 0), ep.value.object.get("prefix_cache").?.object.get("mem_bytes").?.integer);
 }
@@ -1256,7 +1865,7 @@ test "templateFallbacksPropsJson: /props counts renders that fell back to the ge
     const frag = try templateFallbacksPropsJson(testing.allocator, 3);
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1274,14 +1883,13 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
 
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const w = (parsed.value.object.get("ngram_warm") orelse return error.MissingNgramWarm).object;
     try testing.expectEqual(@as(i64, 17_179_869_184), w.get("bytes").?.integer);
     try testing.expectEqual(@as(i64, 54_975_581_388), w.get("total").?.integer);
-
 }
 
 test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
@@ -1297,7 +1905,8 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     config.quant_group_size = 64;
     config.max_position_embeddings = 8192;
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, "");
+    const proc: ProcessMemory = .{ .active = 77_000, .peak = 88_000, .metal = 99_000 };
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body);
 
     // Hit every field a known consumer reads.
@@ -1316,9 +1925,52 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     try testing.expect(std.mem.indexOf(u8, body, "\"cache_bytes\":4321") != null); // Swift fetchProps
     try testing.expect(std.mem.indexOf(u8, body, "\"kv_cache_bytes\":8888") != null); // llmtop
     try testing.expect(std.mem.indexOf(u8, body, "\"owned_bytes\":") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"process_active_bytes\":77000") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"process_peak_bytes\":88000") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"process_metal_bytes\":99000") != null);
+
+    // Headless renderMemoryObject carries the exact same process-wide keys.
+    const headless = try renderMemoryObject(testing.allocator, 77_000, 88_000, 9_000_000_000, 0, 4321, 8888, proc, "");
+    defer testing.allocator.free(headless);
+    var parsed_headless = try std.json.parseFromSlice(std.json.Value, testing.allocator, headless, .{});
+    defer parsed_headless.deinit();
+    const hm = parsed_headless.value.object;
+    try testing.expectEqual(@as(i64, 77_000), hm.get("active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 77_000), hm.get("process_active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 88_000), hm.get("process_peak_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 99_000), hm.get("process_metal_bytes").?.integer);
+
+    // total_slots reflects resolved config.max_concurrent (clamped >= 1), and no-model falls back to server max_concurrent/1.
+    config.max_concurrent = 4;
+    const body4 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
+    defer testing.allocator.free(body4);
+    try testing.expect(std.mem.indexOf(u8, body4, "\"total_slots\":4") != null);
+
+    config.max_concurrent = 0;
+    const body0 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
+    defer testing.allocator.free(body0);
+    try testing.expect(std.mem.indexOf(u8, body0, "\"total_slots\":1") != null);
+
+    const saved_flag = server_state.max_concurrent_flag;
+    const saved_file = server_state.maxConcurrentFile();
+    const saved_val = server_state.max_concurrent;
+    defer {
+        server_state.max_concurrent_flag = saved_flag;
+        server_state.setMaxConcurrentFile(saved_file);
+        server_state.max_concurrent = saved_val;
+    }
+    server_state.max_concurrent_flag = null;
+    server_state.setMaxConcurrentFile(null);
+    server_state.max_concurrent = 1;
+    try testing.expectEqual(@as(u32, 1), resolvedTotalSlots(null));
+    server_state.setMaxConcurrentFile(3);
+    try testing.expectEqual(@as(u32, 3), resolvedTotalSlots(null));
+    server_state.max_concurrent_flag = 6;
+    try testing.expectEqual(@as(u32, 6), resolvedTotalSlots(null));
 }
 
 test "/v1/models rows, loaded or not, name each model's effort words and the one a silent request runs at" {
+    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
     const t = std.testing;
     const io = t.io;
     const saved = effort_mod.think_effort_flag;
@@ -1330,8 +1982,10 @@ test "/v1/models rows, loaded or not, name each model's effort words and the one
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "{{ messages }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
     const Case = struct { arch: []const u8, gen: []const u8, want: []const u8 };
-    for ([_]Case{
+    inline for ([_]Case{
         .{ .arch = "qwen4_exp", .gen = "{}", .want = ",\"reasoning_efforts\":[\"off\",\"low\",\"medium\",\"xhigh\"],\"reasoning_effort_budgets\":{\"low\":2048,\"medium\":8192},\"reasoning_effort_values\":{\"low\":\"low\",\"medium\":\"medium\",\"xhigh\":\"xhigh\"},\"default_reasoning_effort\":\"medium\"" },
         .{ .arch = "qwen4_exp", .gen = "{\"default_chat_template_kwargs\":{\"enable_thinking\":true}}", .want = ",\"default_reasoning_effort\":\"medium\"" },
         .{ .arch = "qwen4_exp", .gen = "{\"default_chat_template_kwargs\":{\"enable_thinking\":false}}", .want = ",\"default_reasoning_effort\":\"off\"" },
@@ -1343,20 +1997,20 @@ test "/v1/models rows, loaded or not, name each model's effort words and the one
         defer t.allocator.free(config_json);
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
         try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = c.gen });
-        var cfg = model_mod.ModelConfig{ .model_type = c.arch, .gen_enable_thinking = model_mod.parseGenerationDefaultsFromJson(c.gen).enable_thinking };
+        var cfg = model_mod.ModelConfig{ .model_type = c.arch, .gen_enable_thinking = (try model_parse.parseGenerationDefaultsFromJson(c.gen)).enable_thinking };
         var entry = model_registry_mod.LoadedModel{
             .allocator = t.allocator,
             .id = "m",
             .path = path,
             .bytes_on_disk = 0,
-            .arch_hint = c.arch,
+            .arch_hint = .static(c.arch),
             .config = &cfg,
             .weights = null,
             .handle = null,
             .tokenizer = null,
             .chat_config = &chat_cfg,
             .vision_encoder = null,
-                .drafter_path = "",
+            .drafter_path = "",
             .drafter_block_size = 0,
             .prefix_cache = null,
             .refcount = std.atomic.Value(u32).init(0),
@@ -1385,6 +2039,8 @@ test "/v1/models rows stay valid JSON for a model id and error name with a quote
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "{{ messages }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
     const hostile = "q\"b\\c\x01d";
     var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     var entry = model_registry_mod.LoadedModel{
@@ -1392,7 +2048,7 @@ test "/v1/models rows stay valid JSON for a model id and error name with a quote
         .id = hostile,
         .path = path,
         .bytes_on_disk = 0,
-        .arch_hint = "example_arch",
+        .arch_hint = .static("example_arch"),
         .config = &cfg,
         .weights = null,
         .handle = null,
@@ -1435,9 +2091,8 @@ test "/props stays valid JSON when a settings label carries a quote, a backslash
         .prefill_chunk = 1,
         .mtp_loaded = false,
         .mtp_default_on = false,
-        .mtp_acceptance = .exact,
-        .mtp_acceptance_source = hostile,
         .mtp_depth = 0,
+        .mtp_depth_source = hostile,
         .mtp_adaptive = false,
         .max_mtp_ctx = 0,
         .drafter = "none",
@@ -1452,11 +2107,11 @@ test "/props stays valid JSON when a settings label carries a quote, a backslash
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, doc, .{});
     defer parsed.deinit();
     const settings = parsed.value.object.get("settings").?.object;
-    try t.expectEqualStrings(hostile, settings.get("mtp").?.object.get("acceptance_source").?.string);
+    try t.expectEqualStrings(hostile, settings.get("mtp").?.object.get("depth_source").?.string);
     try t.expectEqualStrings(hostile, settings.get("vision").?.object.get("source").?.string);
 }
 
-fn testQuantizationModelRow(model_type: []const u8, k: ?u8, expected: []const u8, loaded: bool) !void {
+fn testQuantizationModelRow(comptime model_type: []const u8, k: ?u8, expected: []const u8, loaded: bool) !void {
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -1466,7 +2121,7 @@ fn testQuantizationModelRow(model_type: []const u8, k: ?u8, expected: []const u8
     const path = path_buf[0..path_len];
     const expert = if (k) |rate| try std.fmt.allocPrint(t.allocator, ",\"expert_quant\":{{\"format\":\"exl3\",\"codebook\":\"mcg\",\"k\":{d}}}", .{rate}) else try t.allocator.dupe(u8, "");
     defer t.allocator.free(expert);
-    const raw = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":8,\"group_size\":64}}{s}}}", .{ model_type, expert});
+    const raw = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":8,\"group_size\":64}}{s}}}", .{ model_type, expert });
     defer t.allocator.free(raw);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = raw });
     const cfg = model_mod.ModelConfig{ .model_type = model_type, .quant_bits = 8, .expert_layout = if (k != null) .exl3_k4 else .quantized_split, .expert_quant_rate = .{ .n = if (k) |rate| rate * 16 else 64 } };
@@ -1481,7 +2136,7 @@ fn testQuantizationModelRow(model_type: []const u8, k: ?u8, expected: []const u8
         .id = "test-pack",
         .path = path,
         .bytes_on_disk = 0,
-        .arch_hint = model_type,
+        .arch_hint = .static(model_type),
         .config = null,
         .weights = null,
         .handle = null,
@@ -1514,6 +2169,63 @@ test "model quantization label K4 loaded and unloaded" {
     try testQuantizationModelRow("qwen4_exp", 4, "EXL3 4bpw experts, 8-bit dense", false);
 }
 
+fn testStqLabel(trunk_k: ?u8, expected: []const u8) !void {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const block = "{{\"format\":\"stq\",\"k\":{d},\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}}";
+    const trunk_part = if (trunk_k) |k| try std.fmt.allocPrint(t.allocator, ",\"trunk_quant\":" ++ block, .{k}) else try t.allocator.dupe(u8, "");
+    defer t.allocator.free(trunk_part);
+    const raw = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"quantization\":{{\"bits\":8,\"group_size\":64}},\"expert_quant\":" ++ block ++ "{s}}}", .{ @as(u8, 5), trunk_part });
+    defer t.allocator.free(raw);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = raw });
+    const cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .quant_bits = 8,
+        .expert_layout = .exl3_k4,
+        .expert_quant_rate = .{ .n = 80 },
+        .expert_quant_codebook = .spec1,
+        .trunk_quant_rate = if (trunk_k) |k| .{ .n = @as(u32, k) * 16 } else null,
+    };
+    const label = try modelQuantizationLabel(t.allocator, &cfg);
+    defer t.allocator.free(label);
+    try t.expectEqualStrings(expected, label);
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "test-pack",
+        .path = path,
+        .bytes_on_disk = 0,
+        .arch_hint = .static("qwen4_exp"),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    const row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(row);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, row, .{});
+    defer parsed.deinit();
+    try t.expectEqualStrings(expected, parsed.value.object.get("meta").?.object.get("quantization").?.string);
+}
+
+test "model quantization label: an STQ pack names its format, its highest expert rate and its trellis trunk, loaded and unloaded" {
+    try testStqLabel(6, "STQ experts up to 5bpw, 6-bit STQ trunk");
+    try testStqLabel(null, "STQ experts up to 5bpw, 8-bit dense");
+}
+
 test "model quantization label affine unchanged" {
     try testQuantizationModelRow("qwen4_exp", null, "8-bit", true);
     try testQuantizationModelRow("qwen4_exp", null, "8-bit", false);
@@ -1528,7 +2240,7 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
         .id = "test-pack",
         .path = "/pack-update-test/ready-row",
         .bytes_on_disk = 0,
-        .arch_hint = "example_arch",
+        .arch_hint = .static("example_arch"),
         .config = &cfg,
         .weights = null,
         .handle = null,
@@ -1548,7 +2260,7 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     defer t.allocator.free(bare);
     try t.expect(std.mem.indexOf(u8, bare, "pack_update") == null);
 
-    pack_update.record(entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
+    pack_update.record(t.io, entry.path, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull example-pack" } });
     const row = try renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(row);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, row, .{});
@@ -1558,8 +2270,600 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     try t.expectEqualStrings("2.0", up.get("latest").?.string);
     try t.expectEqualStrings("sushi pull example-pack", up.get("command").?.string);
 
-    pack_update.record(entry.path, .current);
+    pack_update.record(t.io, entry.path, .current);
     const after = try renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(after);
     try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
+}
+
+test "models_api: streamingRowPartWith emits memory_budget_gb with 1 decimal digit when set" {
+    const t = std.testing;
+    var buf: [160]u8 = undefined;
+    try t.expectEqualStrings(
+        ",\"streaming\":true,\"memory_budget_gb\":45.5,\"ssd_budget_gb\":40",
+        streamingRowPartWith(&buf, true, false, 455, 40),
+    );
+    try t.expectEqualStrings(
+        ",\"streaming\":true,\"streaming_required\":true,\"memory_budget_gb\":46",
+        streamingRowPartWith(&buf, true, true, 460, 0),
+    );
+    try t.expectEqualStrings(
+        ",\"streaming\":true,\"ssd_budget_gb\":41",
+        streamingRowPartWith(&buf, true, false, 0, 41),
+    );
+}
+
+test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload, and pinned refusal" {
+    const t = std.testing;
+    var donor_entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "donor\"a",
+        .path = "/preview/donor",
+        .bytes_on_disk = 55,
+        .arch_hint = .static("example_arch"),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 1,
+        .bytes_resident = 55,
+        .state = .ready,
+        .error_name = null,
+    };
+    var target_entry = donor_entry;
+    target_entry.id = "target-b";
+    target_entry.state = .unloaded;
+    target_entry.bytes_resident = 0;
+
+    const pol: residency_policy.Policy = .{
+        .max_resident_models = 3,
+        .max_resident_mem = 180,
+        .mem_cap_binds_alone = false,
+        .static_ceiling_bytes = 220,
+    };
+    const cede = [_]model_registry_mod.ModelRegistry.PreviewDonor{.{
+        .entry = &donor_entry,
+        .idle_bytes = 140,
+        .parked_bytes = 5,
+        .total_bytes = 145,
+        .budget_before = 215,
+        .budget_after = 70,
+        .floor_bytes = 65,
+    }};
+    const cede_json = try renderLoadPreviewEntry(
+        t.allocator,
+        &target_entry,
+        .{ .estimate_bytes = 150, .on_ledger = true },
+        .{ .policy = pol, .fits = true, .cede_len = 1, .total_cede_bytes = 145, .idle_cede_bytes = 140, .parked_cede_bytes = 5 },
+        &.{},
+        &cede,
+        &.{},
+        true,
+    );
+    defer t.allocator.free(cede_json);
+    var parsed_cede = try std.json.parseFromSlice(std.json.Value, t.allocator, cede_json, .{});
+    defer parsed_cede.deinit();
+    const co = parsed_cede.value.object;
+    try t.expectEqualStrings("target-b", co.get("model").?.string);
+    try t.expect(co.get("fits").?.bool);
+    try t.expect(co.get("reason").? == .null);
+    try t.expectEqual(@as(usize, 0), co.get("unload").?.array.items.len);
+    try t.expectEqual(@as(usize, 1), co.get("cede").?.array.items.len);
+    const c0 = co.get("cede").?.array.items[0].object;
+    try t.expectEqualStrings("donor\"a", c0.get("id").?.string);
+    try t.expectEqual(@as(i64, 145), c0.get("bytes").?.integer);
+    try t.expectEqual(@as(i64, 140), c0.get("idle_bytes").?.integer);
+    try t.expectEqual(@as(i64, 5), c0.get("parked_bytes").?.integer);
+    try t.expect(c0.get("flushes_parked").?.bool);
+    try t.expectEqual(@as(i64, 220), co.get("caps").?.object.get("static_ceiling_bytes").?.integer);
+
+    // Pinned refusal renders reason, pinned list, and bounds.
+    const pinned = [_]*LoadedModel{&donor_entry};
+    const refuse_json = try renderLoadPreviewEntry(
+        t.allocator,
+        &target_entry,
+        .{ .estimate_bytes = 160, .on_ledger = true },
+        .{ .policy = pol, .fits = false, .refusal_reason = .memory_cap, .bounds = .{ .cap = 220, .held = 65 }, .pinned_len = 1 },
+        &.{},
+        &.{},
+        &pinned,
+        false,
+    );
+    defer t.allocator.free(refuse_json);
+    var parsed_ref = try std.json.parseFromSlice(std.json.Value, t.allocator, refuse_json, .{});
+    defer parsed_ref.deinit();
+    const ro = parsed_ref.value.object;
+    try t.expect(!ro.get("fits").?.bool);
+    try t.expectEqualStrings("memory_cap", ro.get("reason").?.string);
+    try t.expectEqualStrings("donor\"a", ro.get("pinned").?.array.items[0].string);
+    try t.expectEqual(@as(i64, 220), ro.get("bounds").?.object.get("cap").?.integer);
+    try t.expect(ro.get("caps") == null);
+}
+
+test "models_api: estimateForPreview classifies ledger eligibility across quantized, unquantized, cooler opt-out, and empty arch_hint stubs" {
+    const t = std.testing;
+    const io = t.io;
+    const arch_reg = @import("arch/registry.zig");
+
+    const saved_test_cooler = server_state.server_config.test_on_cooler;
+    const saved_global_sch = server_state.global_scheduler;
+    const saved_cooler_off = model_mod.cooler_off;
+    defer {
+        server_state.server_config.test_on_cooler = saved_test_cooler;
+        server_state.global_scheduler = saved_global_sch;
+        model_mod.cooler_off = saved_cooler_off;
+    }
+    server_state.global_scheduler = null;
+    server_state.server_config.test_on_cooler = true;
+    model_mod.cooler_off = .empty;
+
+    var empty_settings = try model_settings.parse(t.allocator, "{}");
+    defer empty_settings.deinit();
+
+    const spec1_eq = "{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}";
+    const spec1_tq = "{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}";
+    const mcg_eq = "{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\"}";
+    const mcg_tq = "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}";
+
+    const Helper = struct {
+        fn makePack(
+            dir_name: []const u8,
+            parent: std.Io.Dir,
+            cfg_json: []const u8,
+            index_json: ?[]const u8,
+            path_buf: *[std.fs.max_path_bytes]u8,
+        ) ![]const u8 {
+            try parent.createDir(io, dir_name, .default_dir);
+            var sub = try parent.openDir(io, dir_name, .{});
+            defer sub.close(io);
+            try sub.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+            if (index_json) |idx| {
+                try sub.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+            }
+            const len = try sub.realPath(io, path_buf);
+            return path_buf[0..len];
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var case_name: []const u8 = "init";
+    errdefer std.debug.print("estimateForPreview failed at case={s}\n", .{case_name});
+
+    if (comptime @hasField(arch_reg.Tag, "qwen4")) {
+        // 1. qwen4_exp STQ spec1 (with and without trunk_quant spec1) -> on_ledger = true.
+        case_name = "q-stq-full";
+        const stq_full = try Helper.makePack("q-stq-full", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ spec1_tq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_full, 1 << 30, "qwen4_exp", true).on_ledger);
+        // Empty arch_hint (as from registerLaunchFolder / --model) falls back to sm.modelType().
+        case_name = "q-stq-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_full, 1 << 30, "", true).on_ledger);
+
+        case_name = "q-stq-notq";
+        const stq_notq = try Helper.makePack("q-stq-notq", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":8,\"group_size\":64},\"expert_quant\":" ++ spec1_eq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_notq, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 2. qwen4_exp EXL3 mcg experts or mcg trunk -> on_ledger = false.
+        case_name = "q-mcg-exp";
+        const mcg_exp = try Helper.makePack("q-mcg-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ mcg_eq ++ "}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-mcg-trunk";
+        const mcg_trunk = try Helper.makePack("q-mcg-trunk", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ mcg_tq ++ "}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_trunk, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 3. qwen4_exp affine 4-bit -> on_ledger = false.
+        case_name = "q-aff4";
+        const affine4 = try Helper.makePack("q-aff4", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":4,\"group_size\":64}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, affine4, 1 << 30, "qwen4_exp", false).on_ledger);
+
+        // 4. qwen4_exp unquantized BF16 fused index -> on_ledger = true; without BF16 keys -> on_ledger = false.
+        case_name = "q-bf16";
+        const bf16_idx =
+            \\{"weight_map":{
+            \\  "model.language_model.layers.0.mlp.experts.gate_up_proj":"s0.safetensors",
+            \\  "model.language_model.layers.0.mlp.experts.down_proj":"s0.safetensors",
+            \\  "model.language_model.layers.1.mlp.experts.gate_up_proj":"s0.safetensors",
+            \\  "model.language_model.layers.1.mlp.experts.down_proj":"s0.safetensors"
+            \\}}
+        ;
+        const bf16_pack = try Helper.makePack("q-bf16", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256}", bf16_idx, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, bf16_pack, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-nobf16";
+        const no_bf16_pack = try Helper.makePack("q-nobf16", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256}", "{\"weight_map\":{}}", &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, no_bf16_pack, 1 << 30, "qwen4_exp", false).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "dsv41")) {
+        // 5. deepseek_v41: on_ledger = true by default, false when CLI cooler_off flag or model-settings opt-out is set.
+        case_name = "ds-default";
+        const ds_pack = try Helper.makePack("ds-pack", tmp.dir, "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+
+        case_name = "ds-flag-off";
+        model_mod.cooler_off.insert(.dsv41);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+        model_mod.cooler_off = .empty;
+
+        case_name = "ds-setting-off";
+        const ds_settings_json = try std.fmt.allocPrint(t.allocator, "{{{f}:{{\"ds41_cooler\":false}}}}", .{json_text.Str{ .s = ds_pack }});
+        defer t.allocator.free(ds_settings_json);
+        var ds_settings = try model_settings.parse(t.allocator, ds_settings_json);
+        defer ds_settings.deinit();
+        try t.expect(!estimateForPreview(t.allocator, io, &ds_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "hy4flash")) {
+        // 6. hy_v4_flash: always on_ledger = true, including with empty arch_hint fallback.
+        case_name = "hy-default";
+        const hy_pack = try Helper.makePack("hy-pack", tmp.dir, "{\"model_type\":\"hy_v4_flash\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "hy_v4_flash", true).on_ledger);
+        case_name = "hy-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "", true).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "step5")) {
+        // 7. step5_vl: always on_ledger = true, including with empty arch_hint fallback.
+        case_name = "step5-default";
+        const s5_pack = try Helper.makePack("s5-pack", tmp.dir, "{\"model_type\":\"step5_vl\",\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":256}}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "step5_vl", true).on_ledger);
+        case_name = "step5-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, s5_pack, 1 << 30, "", true).on_ledger);
+    }
+}
+
+test "models_api: unloaded streaming stub preserves vision when vision_on_streamed is set" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "step5")) {
+        test_note.notePartSkipped("step5: not in this build (-Darchs)");
+        return error.SkipZigTest;
+    }
+    try test_note.needArchs(&.{"qwen4"});
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(t.io, "step5");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "step5/config.json",
+        .data =
+        \\{"model_type":"step5_vl","vision_config":{},"text_config":{
+        \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
+        \\  "max_position_embeddings":2048,"moe_num_experts":8,"moe_top_k":2,"moe_intermediate_size":128
+        \\}}
+        ,
+    });
+    try tmp.dir.createDirPath(t.io, "qwen4");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "qwen4/config.json",
+        .data =
+        \\{"model_type":"qwen4_exp","vision_config":{},
+        \\  "vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
+        \\  "max_position_embeddings":2048,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128
+        \\}
+        ,
+    });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root_abs);
+    const step5_path = try std.fmt.allocPrint(t.allocator, "{s}/step5", .{root_abs});
+    defer t.allocator.free(step5_path);
+    const qwen4_path = try std.fmt.allocPrint(t.allocator, "{s}/qwen4", .{root_abs});
+    defer t.allocator.free(qwen4_path);
+
+    var step5_entry: LoadedModel = .{
+        .allocator = t.allocator,
+        .id = "step5-bf16",
+        .path = step5_path,
+        .bytes_on_disk = 1 << 30,
+        .arch_hint = .static("step5_vl"),
+        .streaming_index_complete = true,
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    const step5_row = try renderModelEntry(t.allocator, t.io, &step5_entry);
+    defer t.allocator.free(step5_row);
+    try t.expect(std.mem.indexOf(u8, step5_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, step5_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, step5_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+
+    var qwen4_entry = step5_entry;
+    qwen4_entry.id = "qwen4-bf16";
+    qwen4_entry.path = qwen4_path;
+    qwen4_entry.arch_hint = .static("qwen4_exp");
+    const qwen4_row = try renderModelEntry(t.allocator, t.io, &qwen4_entry);
+    defer t.allocator.free(qwen4_row);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") == null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\"]") != null);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "models_api: GET /v1/models and /v1/models/{id} release registry mutex before disk I/O (M-19)" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "slow-model");
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const model_path = try std.fmt.allocPrint(a, "{s}/slow-model", .{root_abs});
+    defer a.free(model_path);
+    const fifo_z = try std.fmt.allocPrintSentinel(a, "{s}/slow-model/config.json", .{root_abs}, 0);
+    defer a.free(fifo_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o600));
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, 0);
+    defer reg.deinit();
+    const entry = try a.create(LoadedModel);
+    entry.* = .{
+        .allocator = a,
+        .id = try a.dupe(u8, "slow-model"),
+        .path = try a.dupe(u8, model_path),
+        .bytes_on_disk = 1 << 30,
+        .arch_hint = .static("qwen4_exp"),
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    try reg.entries.put(entry.id, entry);
+
+    const prev_reg = server_state.global_registry;
+    server_state.global_registry = reg;
+    defer server_state.global_registry = prev_reg;
+
+    const Mode = enum { list, single };
+    inline for ([_]Mode{ .list, .single }) |mode| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(1, 1, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        const Worker = struct {
+            alloc: std.mem.Allocator,
+            io: std.Io,
+            fd: std.posix.fd_t,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                var conn: Conn = undefined;
+                Conn.init(&conn, .{ .socket = .{ .handle = self.fd, .address = .{ .ip4 = .loopback(0) } } }, self.io);
+                const r = switch (mode) {
+                    .list => handleModels(self.alloc, &conn),
+                    .single => handleModelGet(self.alloc, &conn, "slow-model"),
+                };
+                if (r) |_| {} else |e| self.err = e;
+                _ = std.c.close(self.fd);
+            }
+        };
+        var worker: Worker = .{ .alloc = a, .io = io, .fd = sv[0] };
+        const th = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+
+        // Open FIFO write-end non-blocking: succeeds only once `readStubMeta` has entered open(config.json, O_RDONLY).
+        var wfd: c_int = -1;
+        var spins: usize = 0;
+        while (spins < 500) : (spins += 1) {
+            wfd = std.c.open(fifo_z.ptr, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+            if (wfd >= 0) break;
+            std.Io.sleep(io, .fromMilliseconds(5), .real) catch {};
+        }
+        try testing.expect(wfd >= 0);
+
+        // Deterministically while the handler is blocked inside `config.json` disk I/O, the registry mutex MUST be free.
+        const mutex_free_during_io = reg.mutex.tryLock();
+        if (mutex_free_during_io) reg.mutex.unlock(io);
+
+        // Unblock the handler by feeding config.json and closing the FIFO write-end before joining.
+        const cfg = "{\"model_type\":\"qwen4_exp\",\"vocab_size\":100,\"hidden_size\":64,\"num_hidden_layers\":2,\"max_position_embeddings\":4096}";
+        _ = std.c.write(wfd, cfg.ptr, cfg.len);
+        _ = std.c.close(wfd);
+
+        var resp = std.ArrayList(u8).empty;
+        defer resp.deinit(a);
+        var rbuf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &rbuf, rbuf.len);
+            if (n <= 0) break;
+            try resp.appendSlice(a, rbuf[0..@intCast(n)]);
+        }
+        th.join();
+        try testing.expect(worker.err == null);
+        try testing.expect(std.mem.indexOf(u8, resp.items, "200 OK") != null);
+        try testing.expect(std.mem.indexOf(u8, resp.items, "slow-model") != null);
+        try testing.expect(mutex_free_during_io);
+    }
+}
+
+test "models_api: /props settings.loop and /v1/models meta.loop expose loop status for supported and unsupported arches" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\",\"vocab_size\":100,\"hidden_size\":64,\"num_hidden_layers\":2,\"max_position_embeddings\":4096}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // 1. `/props` settings.loop carries all 8 required fields.
+    const frag = try settingsPropsJson(a, .{
+        .engine = "sushi-cooler",
+        .kv_quant = "8",
+        .prefill_chunk = 2048,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = 0,
+        .drafter = "none",
+        .max_concurrent = 1,
+        .prefix_cache_mem_bytes = 0,
+        .prefix_cache_disk_bytes = 0,
+        .loop = .{
+            .supported = true,
+            .baked_available = true,
+            .active = true,
+            .depth = 3,
+            .trained_passes = 4,
+            .cd_omega = 0.25,
+            .cd_ref = .first,
+            .source = .model,
+        },
+    });
+    defer a.free(frag);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, frag[",\"settings\":".len..], .{});
+    defer parsed.deinit();
+    const lp = parsed.value.object.get("loop").?.object;
+    try testing.expect(lp.get("supported").?.bool);
+    try testing.expect(lp.get("baked_available").?.bool);
+    try testing.expect(lp.get("active").?.bool);
+    try testing.expectEqual(@as(i64, 3), lp.get("depth").?.integer);
+    try testing.expectEqual(@as(i64, 4), lp.get("trained_passes").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.25), lp.get("cd_omega").?.float, 1e-6);
+    try testing.expectEqualStrings("first", lp.get("cd_ref").?.string);
+    try testing.expectEqualStrings("model", lp.get("source").?.string);
+
+    // 2. `/v1/models` stub and ready rows expose `meta.loop` cleanly without colliding with `/v1/settings`.
+    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
+        var entry = model_registry_mod.LoadedModel{
+            .allocator = a,
+            .id = "ds-loop",
+            .path = path,
+            .bytes_on_disk = 0,
+            .arch_hint = .static("deepseek_v41"),
+            .config = null,
+            .weights = null,
+            .handle = null,
+            .tokenizer = null,
+            .chat_config = null,
+            .vision_encoder = null,
+            .drafter_path = "",
+            .drafter_block_size = 0,
+            .prefix_cache = null,
+            .refcount = std.atomic.Value(u32).init(0),
+            .last_used_ns = 0,
+            .bytes_resident = 0,
+            .state = .unloaded,
+            .error_name = null,
+        };
+        const stub_row = try renderModelEntry(a, io, &entry);
+        defer a.free(stub_row);
+        var sp = try std.json.parseFromSlice(std.json.Value, a, stub_row, .{});
+        defer sp.deinit();
+        const sl = sp.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(sl.get("supported").?.bool);
+        try testing.expect(sl.get("baked_available").?.bool);
+        try testing.expect(!sl.get("active").?.bool);
+        try testing.expectEqualStrings("default", sl.get("source").?.string);
+
+        var cfg = model_mod.ModelConfig{
+            .model_type = "deepseek_v41",
+            .loop = .{
+                .baked_available = true,
+                .active = true,
+                .depth = 4,
+                .trained_passes = 4,
+                .cd_omega = 0.5,
+                .cd_ref = .prev,
+                .source = .flag,
+            },
+        };
+        var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        entry.config = &cfg;
+        entry.chat_config = &chat_cfg;
+        entry.state = .ready;
+        const ready_row = try renderModelEntry(a, io, &entry);
+        defer a.free(ready_row);
+        var rp = try std.json.parseFromSlice(std.json.Value, a, ready_row, .{});
+        defer rp.deinit();
+        const rl = rp.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(rl.get("supported").?.bool);
+        try testing.expect(rl.get("baked_available").?.bool);
+        try testing.expect(rl.get("active").?.bool);
+        try testing.expectEqual(@as(i64, 4), rl.get("depth").?.integer);
+        try testing.expectEqual(@as(i64, 4), rl.get("trained_passes").?.integer);
+        try testing.expectEqualStrings("prev", rl.get("cd_ref").?.string);
+        try testing.expectEqualStrings("flag", rl.get("source").?.string);
+    }
+
+    // 3. Non-loop arch never claims `baked_available` even when a `loop/loop.json` folder sits in its dir.
+    const unsup = stubLoopProps(io, "glm5_next", path);
+    try testing.expect(!unsup.supported and !unsup.baked_available and !unsup.active);
+}
+
+test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and mlx otherwise" {
+    const a = testing.allocator;
+    const io = testing.io;
+    if (@import("arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "ds-engine",
+        .path = path,
+        .bytes_on_disk = 0,
+        .arch_hint = .static("deepseek_v41"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = &chat_cfg,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+
+    cooler_side.forTest(&cfg, true);
+    const cooler_row = try renderModelEntry(a, io, &entry);
+    defer a.free(cooler_row);
+    var p_cooler = try std.json.parseFromSlice(std.json.Value, a, cooler_row, .{});
+    defer p_cooler.deinit();
+    try testing.expectEqualStrings("cooler", p_cooler.value.object.get("meta").?.object.get("engine").?.string);
+
+    cooler_side.forTest(&cfg, false);
+    const mlx_row = try renderModelEntry(a, io, &entry);
+    defer a.free(mlx_row);
+    var p_mlx = try std.json.parseFromSlice(std.json.Value, a, mlx_row, .{});
+    defer p_mlx.deinit();
+    try testing.expectEqualStrings("mlx", p_mlx.value.object.get("meta").?.object.get("engine").?.string);
 }

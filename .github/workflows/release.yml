@@ -1,23 +1,24 @@
 name: Release
 
+# A release is cut only by ./release.sh's dispatch, which names the commit the local gate passed on; a pushed tag
+# starts nothing.
 on:
-  push:
-    tags:
-      - 'v*'
-      # A -dev tag names a pre-release packaged by hand; build.zig.zon then carries -devN, which this workflow refuses.
-      - '!v*-dev*'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build + test + package only — skip tag, notarize, and release. Use to verify the workflow on a branch before cutting a real release."
+        description: "Build + package only — skip tag, notarize, and release; needs no gate_sha. Use to verify the workflow on a branch before cutting a real release."
         type: boolean
         default: false
       pre_release:
-        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-pre-release.<n> instead of v<MAJOR.MINOR.PATCH>"
+        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-dev[N] when build.zig.zon names one, else v<MAJOR.MINOR.PATCH>-pre-release.<n>"
         type: boolean
         default: false
+      gate_sha:
+        description: "The commit tests/gate.sh passed on (./release.sh fills it); a release run that builds another commit refuses"
+        type: string
+        default: ""
 
-# Pull requests run ci.yml only. Release runs (tag push / dispatch) are never cancelled.
+# No pull request starts this workflow; the tests are the local gate's (tests/gate.sh). Release runs are never cancelled.
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
@@ -30,6 +31,16 @@ jobs:
       contents: write
 
     steps:
+      # The suite ran locally on one commit; a release run that builds any other would ship it untested.
+      # A dry run tags and releases nothing, so it needs no gate.
+      - name: Local gate passed on this commit
+        env:
+          GATE_SHA: ${{ inputs.gate_sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          [ "$DRY_RUN" = true ] || [ "$GATE_SHA" = "$GITHUB_SHA" ] \
+            || { echo "::error::the local gate passed on '$GATE_SHA', but this run builds $GITHUB_SHA: run tests/gate.sh on $GITHUB_SHA, then ./release.sh"; exit 1; }
+
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -38,6 +49,7 @@ jobs:
         run: bash tests/test_no_local_paths.sh
 
       - name: Set up the build
+        id: setup
         uses: ./.github/actions/setup-build
 
       # Without a Developer ID in the repo secrets the binary ships ad-hoc signed and not notarized.
@@ -73,14 +85,16 @@ jobs:
 
       - name: Extract version
         id: version
-        # SemVer MAJOR.MINOR.PATCH from build.zig.zon, checked by the same
-        # release.sh functions a local dispatch runs.
+        # SemVer MAJOR.MINOR.PATCH (or MAJOR.MINOR.PATCH-dev[N] for a pre-release) from build.zig.zon,
+        # checked by the same release.sh functions a local dispatch runs.
         run: |
           source ./release.sh
           BASE="$(zon_version build.zig.zon)"
-          is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH"; exit 1; }
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${{ inputs.pre_release }}" = "true" ]; then
+          if [ "${{ inputs.pre_release }}" = "true" ]; then
+            if is_dev_semver "$BASE"; then
+              VERSION="$BASE"
+            else
+              is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev[N]"; exit 1; }
               # A pre-release does NOT consume the version: it tags
               # v<BASE>-pre-release.<P>, P counting this version's pre-releases
               # from 1 off the existing tags, so a sequence reads
@@ -89,21 +103,28 @@ jobs:
                 | sed -n "s#.*refs/tags/v${BASE}-pre-release\\.\\([0-9][0-9]*\\)\$#\\1#p" \
                 | sort -n | tail -1)
               VERSION="${BASE}-pre-release.$(( ${LAST_P:-0} + 1 ))"
-            else
-              VERSION="$(release_version CHANGELOG.md build.zig.zon)"
             fi
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-            echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           else
-            VERSION="${GITHUB_REF_NAME#v}"
-            tag_version_ok "$VERSION" "$BASE" \
-              || { echo "::error::tag $GITHUB_REF_NAME is neither v$BASE nor v$BASE-pre-release.<n>"; exit 1; }
-            if [ "$VERSION" = "$BASE" ]; then
-              release_version CHANGELOG.md build.zig.zon >/dev/null
-            fi
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH"; exit 1; }
+            VERSION="$(release_version CHANGELOG.md build.zig.zon)"
           fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      # Bounded: build.zig.zon is omitted while `.dependencies = .{}` so release
+      # version bumps hit the warm cache instead of forcing a cold rebuild. The
+      # toolchain, submodules and Xcode prefix isolates configure-time SDK paths
+      # and serves as the restore-keys fallback so build.zig or metallib edits
+      # reuse warm .zig-cache and unchanged metallib shards incrementally.
+      - name: Cache Zig build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}-${{ hashFiles('build.zig', 'src/metallib_*.zig', 'src/tensor/metallib_*.zig', 'src/**/*.metal', 'src/*/metallib.zig') }}
+          restore-keys: |
+            zig-cache-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.setup.outputs.submodules }}-${{ steps.setup.outputs.xcode }}-
 
       - name: Build sushi (Zig)
         run: zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
@@ -114,21 +135,10 @@ jobs:
           ./zig-out/bin/sushi --help > /dev/null
 
       # Static guard: the staged metallib contains the *_nax kernels, minos
-      # >= 26.2, and the built binary links no leftover brew mlx/mlx-c. ci.yml
-      # runs the same check, but a cache-miss rebuild on THIS runner is the
-      # stage that actually ships in the tarball — guard it here too.
+      # >= 26.2, and the built binary links no leftover brew mlx/mlx-c. A
+      # cache-miss rebuild on this runner is the stage that ships in the tarball.
       - name: Verify staged mlx (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
-
-      - name: Test tier
-        uses: ./.github/actions/test-host
-
-      # Tagged only once the suite is green, so a failed test leaves no tag behind.
-      - name: Create tag (manual dispatch)
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
-        run: |
-          git tag v${{ steps.version.outputs.version }}
-          git push origin v${{ steps.version.outputs.version }}
 
       # ── CLI tarball (standalone binary + libs) ──
       - name: Package CLI binary
@@ -141,7 +151,7 @@ jobs:
           cp zig-out/bin/sushi zig-out/bin/sushibar "$STAGING/"
 
           # License + third-party attributions. The tarball links Apache-2.0
-          # code (MTPLX/dflash/oMLX kernels, jinja.cpp) whose section 4 wants
+          # code (MTPLX/dflash/oMLX kernels, a port of jinja.cpp) whose section 4 wants
           # the license text and the NOTICE attributions to reach whoever
           # receives the binary — a NOTICE that only lives in the git repo
           # reaches nobody who downloads a release.
@@ -149,14 +159,18 @@ jobs:
 
           # Self-built mlx + mlx-c (scripts/build-mlx.sh): libmlxc + libmlx +
           # sibling deps like libjaccl (@rpath-referenced — missing them causes
-          # a "no such file" dyld error at startup) + the NAX-enabled metallib.
+          # a "no such file" dyld error at startup) + the NAX-enabled metallib,
+          # plus Sushi Cooler's own compiled metallib (`zig-out/lib/sushi.metallib`).
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
+          cp zig-out/lib/sushi.metallib "$STAGING/lib/"
 
           # WebP libraries for vision pipeline
           WEBP_LIB="$(brew --prefix webp)/lib"
           [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
           [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
+          # Homebrew Cellar dylibs are often 0444; ensure write permission before install_name_tool/codesign.
+          chmod u+w "$STAGING/lib/"*.dylib
 
           install_name_tool -change \
             @rpath/libmlxc.dylib \
@@ -172,16 +186,26 @@ jobs:
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
 
-          # Fix webp rpaths
+          # Fix webp install names and rpaths
           if [ -f "$STAGING/lib/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$STAGING/sushi" | grep libwebp | awk '{print $1}')" \
-              @executable_path/lib/libwebp.dylib \
-              "$STAGING/sushi" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$STAGING/lib/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              @loader_path/libsharpyuv.dylib \
-              "$STAGING/lib/libwebp.dylib" 2>/dev/null || true
+            WEBP_DEP="$(otool -L "$STAGING/sushi" | awk '/libwebp/ && !seen {print $1; seen=1}')"
+            if [ -n "$WEBP_DEP" ]; then
+              install_name_tool -change \
+                "$WEBP_DEP" \
+                @executable_path/lib/libwebp.dylib \
+                "$STAGING/sushi"
+            fi
+            install_name_tool -id @loader_path/libwebp.dylib "$STAGING/lib/libwebp.dylib"
+            SHARPYUV_DEP="$(otool -L "$STAGING/lib/libwebp.dylib" | awk '/libsharpyuv/ && !seen {print $1; seen=1}')"
+            if [ -n "$SHARPYUV_DEP" ]; then
+              install_name_tool -change \
+                "$SHARPYUV_DEP" \
+                @loader_path/libsharpyuv.dylib \
+                "$STAGING/lib/libwebp.dylib"
+            fi
+          fi
+          if [ -f "$STAGING/lib/libsharpyuv.dylib" ]; then
+            install_name_tool -id @loader_path/libsharpyuv.dylib "$STAGING/lib/libsharpyuv.dylib"
           fi
 
           # The hardened runtime rejects libraries without a Team ID, so an ad-hoc build must go without it.
@@ -193,6 +217,9 @@ jobs:
           codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/sushi"
           codesign --force "${RUNTIME_FLAG[@]}" --sign "$SIGNING_IDENTITY" "$STAGING/sushibar"
 
+          for lib in "$STAGING/lib/"*.dylib; do
+            [ -f "$lib" ] && codesign --verify --deep --strict --verbose=2 "$lib"
+          done
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
           codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
 
@@ -208,6 +235,47 @@ jobs:
 
           ditto -c -k --keepParent "$STAGING" "sushi-cli.zip"
 
+      # Every staged Mach-O binary and .dylib must reference only macOS system
+      # libraries or relocatable @executable_path/@loader_path/@rpath paths —
+      # never /opt/homebrew/, /usr/local/, /Users/, or other host-local paths.
+      - name: Verify staged dylib hygiene
+        run: |
+          set -euo pipefail
+          STAGING="sushi-macos-arm64"
+          TARGETS=("$STAGING/sushi" "$STAGING/sushibar")
+          shopt -s nullglob
+          DYLIBS=("$STAGING/lib/"*.dylib)
+          if [ "${#DYLIBS[@]}" -eq 0 ]; then
+            echo "::error::no staged .dylib files found in $STAGING/lib/" >&2
+            exit 1
+          fi
+          TARGETS+=("${DYLIBS[@]}")
+
+          FAIL=0
+          for bin in "${TARGETS[@]}"; do
+            if [ ! -f "$bin" ]; then
+              echo "::error::expected staged Mach-O binary missing: $bin" >&2
+              FAIL=1
+              continue
+            fi
+            DEPS="$(otool -L "$bin" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')"
+            while IFS= read -r dep; do
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
+                  ;;
+                /opt/homebrew/*|/usr/local/*|/Users/*|*)
+                  echo "::error::disallowed dylib reference in $bin: $dep" >&2
+                  FAIL=1
+                  ;;
+              esac
+            done <<< "$DEPS"
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::staged dylib hygiene check failed — only /System/Library/*, /usr/lib/*, @executable_path/*, @loader_path/*, and @rpath/* are allowed" >&2
+            exit 1
+          fi
+
       - name: Notarize CLI
         if: ${{ !inputs.dry_run && steps.signing.outputs.enabled == 'true' }}
         env:
@@ -215,11 +283,53 @@ jobs:
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
+          NOTARY_OUT="$(mktemp)"
+          trap 'rm -f "$NOTARY_OUT"' EXIT
+
+          SUBMIT_RC=0
           xcrun notarytool submit "sushi-cli.zip" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_ID_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
-            --wait
+            --wait \
+            --output-format json > "$NOTARY_OUT" || SUBMIT_RC=$?
+
+          cat "$NOTARY_OUT"
+          if [ "$SUBMIT_RC" -ne 0 ]; then
+            echo "::error::xcrun notarytool submit exited with status $SUBMIT_RC" >&2
+            exit "$SUBMIT_RC"
+          fi
+
+          STATUS="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$NOTARY_OUT")"
+          SUBMISSION_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$NOTARY_OUT")"
+
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Apple notarization failed for submission ${SUBMISSION_ID:-unknown} (status='${STATUS:-empty}')" >&2
+            if [ -n "$SUBMISSION_ID" ]; then
+              xcrun notarytool log "$SUBMISSION_ID" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_ID_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" >&2 || true
+            fi
+            exit 1
+          fi
+
+          # CLI Mach-O binaries shipped inside a tarball cannot be stapled via
+          # stapler; verify all staged code signatures strictly alongside the
+          # Accepted notarization status.
+          STAGING="sushi-macos-arm64"
+          shopt -s nullglob
+          DYLIBS=("$STAGING/lib/"*.dylib)
+          if [ "${#DYLIBS[@]}" -eq 0 ]; then
+            echo "::error::no staged .dylib files found in $STAGING/lib/ to verify" >&2
+            exit 1
+          fi
+          for lib in "${DYLIBS[@]}"; do
+            codesign --verify --deep --strict --verbose=2 "$lib"
+          done
+          codesign --verify --deep --strict --verbose=2 "$STAGING/sushi"
+          codesign --verify --deep --strict --verbose=2 "$STAGING/sushibar"
 
       # ── Package final artifacts ──
       - name: Package CLI tarball
@@ -230,6 +340,14 @@ jobs:
       - name: Cleanup keychain
         if: always()
         run: security delete-keychain $RUNNER_TEMP/signing.keychain-db || true
+
+      # Tagged only after packaging, dylib hygiene checks, notarization, and
+      # tarball creation succeed, so a failed release never leaves an orphan tag behind.
+      - name: Create tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git tag v${{ steps.version.outputs.version }}
+          git push origin v${{ steps.version.outputs.version }}
 
       # Pulls the top entry out of CHANGELOG.md (from its "## v..." heading
       # down to, but not including, the "---" separator) so the release body

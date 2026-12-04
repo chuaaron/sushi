@@ -2,10 +2,12 @@
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const model = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const fixture_mod = @import("../kld_fixture.zig");
 const util = @import("../kld_capture_util.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const mlx = @import("../mlx.zig");
 const native = @import("glm5_diagnostic.zig");
 const forward = @import("glm5_forward.zig");
@@ -17,6 +19,10 @@ const glm5_state = @import("glm5_state.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Arr = mlx.mlx_array;
 const testing = std.testing;
+fn captureBudgetBytes(opts: kld.Options) u64 {
+    return if (opts.memory_budget_bytes > 0) opts.memory_budget_bytes else opts.ssd_budget_bytes;
+}
+
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     if (!arch_config.isOf(cfg, "glm5") or opts.command != .capture) return false;
     // GLM's recurrent state is KDA and always f32; the Qwen GDN arm's flag has
@@ -30,9 +36,9 @@ pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
         return false;
     }
     if (cfg.quant_bits != 0 or
-        opts.tokens == 0 or opts.ssd_budget_bytes == 0 or opts.pick_tolerance != 0 or
+        opts.tokens == 0 or captureBudgetBytes(opts) == 0 or opts.pick_tolerance != 0 or
         !opts.no_template or (opts.mtp orelse false) or
-        opts.kv_quant_config.scheme != .off or opts.wired_margin_bytes != 0)
+        opts.kv_quant_config.scheme != .off or (opts.wired_margin_bytes orelse 0) != 0)
         return error.NativeGlmTeacherRequiresLosslessStreaming;
     // A layer-major window ends with its prefill: no layer's cache outlives that layer.
     if (opts.layer_major and opts.tokens != 1) return error.GlmLayerMajorNeedsOneRow;
@@ -41,7 +47,7 @@ pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
 }
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture) return false;
-    var cfg = try model.parseConfig(io, a, opts.model_dir);
+    var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
     try run(a, io, &cfg, opts, out);
@@ -237,7 +243,7 @@ fn normalizeTeacherTf32() !void {
 
 fn teacherEnvironment() !void {
     try normalizeTeacherTf32();
-    if (model.getConfigOverrides() != null) return error.NativeGlmTeacherOverrides;
+    if (model_parse.getConfigOverrides() != null) return error.NativeGlmTeacherOverrides;
     @import("glm5_model.zig").enterTeacher();
 }
 
@@ -524,13 +530,14 @@ const Ledger = struct {
             const nll: f64 = @bitCast(r.nll_bits);
             const id = try a.dupe(u8, r.id);
             errdefer a.free(id);
-            try records.append(a, .{ .id = id, .dir = try a.dupe(u8, r.dir), .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll) });
+            try records.ensureUnusedCapacity(a, 1);
+            records.appendAssumeCapacity(.{ .id = id, .dir = try a.dupe(u8, r.dir), .prompt_tokens = r.tokens, .generated_tokens = 1, .strict_nll_mean = nll, .strict_perplexity = @exp(nll) });
         }
         if (b.hidden) |w| try w.truncateTo(self.committed_tokens);
         if (b.imatrix) |c| try self.restoreImatrix(b.io, c, covered(b, self.records.len));
         var next = self.records.len;
         var offset = self.committed_tokens;
-        const run_clock = @import("../expert_stream.zig").Clock.init();
+        const run_clock = @import("../expert_stream/metrics.zig").Clock.init();
         var run_tokens: u64 = 0;
         var remaining: u64 = 0;
         for (b.inputs[next..]) |ids| remaining += ids.len;
@@ -670,7 +677,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     var prompts = try fixture_mod.loadPrompts(a, io, opts.prompts, opts.limit);
     defer prompts.deinit();
     if (prompts.items.len == 0) return error.NoPromptsFound;
-    var tok = try @import("../tokenizer.zig").loadTokenizer(io, a, opts.model_dir);
+    var tok = try @import("../text/tokenizer.zig").loadTokenizer(io, a, opts.model_dir);
     defer tok.deinit();
     const inputs = try a.alloc([]u32, prompts.items.len);
     defer a.free(inputs);
@@ -693,9 +700,10 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     const index_sha = try util.metadataHash(a, io, opts.model_dir, "model.safetensors.index.json");
     const tokenizer_sha = try util.metadataHash(a, io, opts.model_dir, "tokenizer.json");
     const headers = try auditHeaders(a, io, opts.model_dir, cfg, true);
-    const batch: u32 = if (!opts.layer_major) 0 else if (opts.batch_windows != 0) opts.batch_windows else try streaming.layerMajorWindows(cfg, opts.ssd_budget_bytes, headers.trunk_bytes, reserve, max_tokens, chunk, 32);
-    const planned = if (opts.layer_major) try streaming.layerMajorBudget(cfg, opts.ssd_budget_bytes, headers.trunk_bytes, reserve, max_tokens, chunk, batch) else null;
-    const trunk_limit = try streaming.trunkLimit(cfg, opts.ssd_budget_bytes, reserve + if (planned) |p| p.carried else 0);
+    const capture_budget = captureBudgetBytes(opts);
+    const batch: u32 = if (!opts.layer_major) 0 else if (opts.batch_windows != 0) opts.batch_windows else try streaming.layerMajorWindows(cfg, capture_budget, headers.trunk_bytes, reserve, max_tokens, chunk, 32);
+    const planned = if (opts.layer_major) try streaming.layerMajorBudget(cfg, capture_budget, headers.trunk_bytes, reserve, max_tokens, chunk, batch) else null;
+    const trunk_limit = try streaming.trunkLimit(cfg, capture_budget, reserve + if (planned) |p| p.carried else 0);
     if (headers.trunk_bytes > trunk_limit) return error.GlmResidentBudgetExceeded;
     const inputs_sha = util.inputsSha(prompts.items, inputs);
     const engine_sha: [64]u8 = if (opts.layer_major) try util.engineSha(a, io) else @splat('0');
@@ -721,7 +729,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     if (ledger) |*l| try l.verify(io, prompts.items, inputs);
     try util.json(a, io, staging, "source-header-audit.json", headers);
     try util.json(a, io, staging, "progress.json", .{ .complete = false, .phase = "validated", .prompts = prompts.items.len, .tokens_per_prompt = opts.tokens });
-    const limit: usize = std.math.cast(usize, opts.ssd_budget_bytes) orelse return error.InvalidGlmStreamBudget;
+    const limit: usize = std.math.cast(usize, capture_budget) orelse return error.InvalidGlmStreamBudget;
     const recommended = mlx.maxRecommendedWorkingSet();
     if (recommended == 0 or limit > recommended) return error.InvalidGlmWiredLimit;
     var old_memory: usize = 0;
@@ -743,7 +751,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     defer weights.deinit();
     const payload = native.storedBytes(&weights);
     if (payload != headers.trunk_bytes) return error.NativeGlmTeacherStoredBytesChanged;
-    const budget = planned orelse try streaming.captureBudget(cfg, opts.ssd_budget_bytes, payload, reserve, max_tokens, chunk);
+    const budget = planned orelse try streaming.captureBudget(cfg, capture_budget, payload, reserve, max_tokens, chunk);
     var engine = try @import("../expert_stream.zig").Engine.initWithOptions(a, opts.model_dir, cfg.expertGeometry(), budget.cache, s, .{ .layout = .bf16_individual });
     defer engine.deinit();
     var net = try forward.Model.loadStreamed(a, cfg.*, &weights, s, .{ .engine = &engine, .max_tokens = max_tokens, .max_chunk = chunk });
@@ -770,7 +778,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     if (imatrix) |c| _ = try c.flush();
     if (ledger) |*l| l.dropImatrixStatesExcept(io, std.math.maxInt(usize));
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(cfg), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy-native-glm-streamed", .prompt_set = opts.prompts, .ssd_budget_gb = opts.ssd_budget_bytes >> 30, .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
+    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(cfg), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy-native-glm-streamed", .prompt_set = opts.prompts, .ssd_budget_gb = capture_budget >> 30, .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     var peak: usize = 0;
     var cached: usize = 0;
     try mlx.check(mlx.mlx_get_peak_memory(&peak));
@@ -867,6 +875,12 @@ test "GLM native KLD capture rejects lossy options" {
     opts.pick_tolerance = 0.3;
     try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.pick_tolerance = 0;
+    // A wired margin is refused where one is given and is not zero; an omitted flag gives none.
+    opts.wired_margin_bytes = 0;
+    try std.testing.expect(try accepts(&cfg, opts));
+    opts.wired_margin_bytes = 1 << 30;
+    try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
+    opts.wired_margin_bytes = null;
     opts.kv_quant_config = @import("../trunk.zig").KVQuantConfig.affine(8);
     try std.testing.expectError(error.NativeGlmTeacherRequiresLosslessStreaming, accepts(&cfg, opts));
     opts.command = .compare;
@@ -924,19 +938,17 @@ test "GLM native KLD capture CPU rejects zero norm logits" {
 test "GLM teacher capture takes the NAX arms on a NAX GPU and the reference arms without one" {
     const a = std.testing.allocator;
     const base = @import("glm5_model.zig");
-    const nax_gate = @import("../nax_gate.zig");
     const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |value| try a.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    const gate = nax_gate.vqmm_nax_probe_override;
     defer {
-        nax_gate.vqmm_nax_probe_override = gate;
         if (saved) |value| {
             _ = setenv("MLX_ENABLE_TF32", value, 1);
             a.free(value);
         } else _ = unsetenv("MLX_ENABLE_TF32");
         base.leaveTeacher();
     }
-    for ([_]?bool{ gate, false }) |nax| {
-        nax_gate.vqmm_nax_probe_override = nax;
+    for ([_]?bool{ null, false }) |nax| {
+        const forced = @import("sushi_exl3").device.forceMatrix(nax);
+        defer forced.end();
         _ = unsetenv("MLX_ENABLE_TF32");
         try std.testing.expect(!base.teacher);
         try teacherEnvironment();
@@ -1177,7 +1189,7 @@ test "GLM capture writes an imatrix whose counts reconcile, that batches leave a
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     const arena = tiny.arena.allocator();
-    var cfg = try model.parseConfig(std.testing.io, a, tiny.model);
+    var cfg = try model_parse.parseConfig(std.testing.io, a, tiny.model);
     defer cfg.deinit(a);
     const names = [_][]const u8{ "plain", "wm", "b2", "b3" };
     const batches = [_]u32{ 2, 0, 2, 3 };
@@ -1199,7 +1211,7 @@ test "GLM layer-major resume carries the imatrix across an interruption and a ne
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     const arena = tiny.arena.allocator();
-    var cfg = try model.parseConfig(std.testing.io, a, tiny.model);
+    var cfg = try model_parse.parseConfig(std.testing.io, a, tiny.model);
     defer cfg.deinit(a);
     var whole = try tiny.opts("whole", 3);
     whole.imatrix_out = try std.fmt.allocPrint(arena, "{s}/whole.imatrix.safetensors", .{tiny.root});
@@ -1222,7 +1234,7 @@ test "GLM layer-major imatrix covers only the first N windows, across batches an
     var tiny = try TinyCapture.init(a);
     defer tiny.deinit();
     const arena = tiny.arena.allocator();
-    var cfg = try model.parseConfig(std.testing.io, a, tiny.model);
+    var cfg = try model_parse.parseConfig(std.testing.io, a, tiny.model);
     defer cfg.deinit(a);
     // Windows 0..3 hold 9 + 13 + 5 + 12 = 39 tokens; the batch of three must stop at the cutoff.
     var all = try tiny.opts("all-wm", 0);
@@ -1408,7 +1420,7 @@ test "kld: a GLM pack captures its BF16-latent reference in prompt chunks and co
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
 
-    var weights = model.Weights.init(allocator);
+    var weights = model_weights.Weights.init(allocator);
     defer weights.deinit();
     var cfg = try glm.completeFixture(&weights);
     cfg.max_position_embeddings = 64;
@@ -1475,7 +1487,7 @@ test "kld: GLM full-stream hidden capture retains chunked boundaries and native 
     const arena = arena_state.allocator();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, path_buf[0..try tmp.dir.realPath(io, &path_buf)]);
-    var weights = model.Weights.init(a);
+    var weights = model_weights.Weights.init(a);
     defer weights.deinit();
     const cfg = try glm.routedFixture(&weights, 4);
     var loaded = kld.Loaded{ .allocator = a, .io = io, .config = cfg, .tok = undefined, .chat_config = undefined, .weights = undefined, .xfm = undefined };

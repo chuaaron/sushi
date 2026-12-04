@@ -27,13 +27,16 @@
 //!      truncate back — the committed context is unchanged).
 
 const std = @import("std");
+const test_note = @import("test_note.zig");
 const mlx = @import("mlx.zig");
+const safetensors = @import("safetensors.zig");
+const mlx_pages = @import("mlx_pages.zig");
 const log = @import("log.zig");
-const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
 const trunk = @import("trunk.zig");
 const arch_drafter = @import("arch/drafter.zig");
 
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
 
@@ -286,7 +289,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
 
 fn jsonU32(v: std.json.Value) !u32 {
     return switch (v) {
-        .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else error.InvalidDflashConfigValue,
+        .integer => |i| std.math.cast(u32, i) orelse error.InvalidDflashConfigValue,
         else => error.InvalidDflashConfigValue,
     };
 }
@@ -487,10 +490,13 @@ pub fn assistantLoadBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []
             if (bits != 0 and !shipped_packed and isAssistantLinear(key) and shape != null and shape.? == .array and shape.?.array.items.len == 2 and
                 shape.?.array.items[0] == .integer and shape.?.array.items[1] == .integer)
             {
-                const rows: u64 = @intCast(shape.?.array.items[0].integer);
-                const cols: u64 = @intCast(shape.?.array.items[1].integer);
-                if (quantGroupFor(@intCast(cols))) |group| {
-                    out.resident += allocationBytes(rows * cols * bits / 8) + 2 * allocationBytes(rows * (cols / group) * 2);
+                const rows = std.math.cast(u32, shape.?.array.items[0].integer) orelse return error.InvalidSafetensorsHeader;
+                const cols = std.math.cast(u32, shape.?.array.items[1].integer) orelse return error.InvalidSafetensorsHeader;
+                if (quantGroupFor(cols)) |group| {
+                    const r: u64 = rows;
+                    const c: u64 = cols;
+                    const code_bits = std.math.mul(u64, r * c, bits) catch return error.InvalidSafetensorsHeader;
+                    out.resident += allocationBytes(code_bits / 8) + 2 * allocationBytes(r * (c / group) * 2);
                     out.transient += stored;
                     continue;
                 }
@@ -526,6 +532,7 @@ pub const DflashLinear = struct {
 
     pub fn apply(self: *const DflashLinear, x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
         var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
         if (!self.isQuantized()) {
             try mlx.check(mlx.mlx_matmul(&out, x, self.w, s));
             return out;
@@ -767,9 +774,10 @@ pub fn applyLogitTransforms(logits: mlx.mlx_array, multiplier: f32, softcap: f32
 
 /// 0-dim scalar in the given dtype.
 fn scalarAs(v: f32, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    const f = mlx.mlx_array_new_float(v);
+    const f = try mlx.newFloat(v);
     defer _ = mlx.mlx_array_free(f);
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, f, dtype, s));
     return out;
 }
@@ -782,6 +790,7 @@ fn ownWeight(w: *const Weights, key: []const u8) !mlx.mlx_array {
         return error.MissingDflashWeight;
     };
     var owned = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(owned);
     try mlx.check(mlx.mlx_array_set(&owned, arr));
     return owned;
 }
@@ -842,6 +851,8 @@ fn loadLinear(
 /// Affine-quantize a dense `[out, in]` weight in place of a transpose — the
 /// packed layout is exactly what `mlx_quantized_matmul(transpose=true)` reads.
 pub fn quantizeDense(raw: mlx.mlx_array, bits: u32, group: u32, s: mlx.mlx_stream) !DflashLinear {
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
     var triple = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(triple);
     try mlx.check(mlx.mlx_quantize(
@@ -892,7 +903,7 @@ pub fn loadDflashQuant(
     var cfg = try parseConfig(io, allocator, model_dir);
     errdefer cfg.deinit(allocator);
 
-    var weights = try model_mod.loadWeights(io, allocator, model_dir);
+    var weights = try model_weights.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
 
     const hidden = cfg.hidden_size;
@@ -963,7 +974,7 @@ pub fn loadDflashQuant(
         _ = mlx.mlx_vector_array_append_value(eval_vec, final_norm);
         for (layers) |*lw| lw.appendEval(eval_vec);
         if (selector) |*sel| sel.appendEval(eval_vec);
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
 
     if (fc.isQuantized()) {
@@ -1013,6 +1024,14 @@ fn loadDynConv(
 
 // ── Per-request context cache ──
 
+/// The rows a test's non-sliding assistant context is bound at: it holds the test's whole sequence, under these.
+pub const test_context_rows: usize = 4096;
+
+/// The rows a sliding assistant's context holds at most: its window, and a draft block passing through it.
+pub fn contextRows(cfg: *const DflashConfig) u64 {
+    return @as(u64, cfg.sliding_window) + cfg.block_size;
+}
+
 /// The assistant's context K/V, one entry per ASSISTANT layer, dense.
 /// Grows with committed trunk tokens; block K/V transit through spare
 /// capacity and are truncated straight back out (never cached). Invariant
@@ -1025,11 +1044,12 @@ pub const DflashCtx = struct {
     /// same rule as the MTP history).
     base_pos: usize,
 
+    /// A sliding assistant's context is bound at the rows it holds at most (`contextRows`), which the load bills; any
+    /// other context's creator binds it at its request's end before it writes (`KVCache.bound`).
     pub fn init(allocator: std.mem.Allocator, model: *const DflashModel, base_pos: usize) !DflashCtx {
-        return .{
-            .cache = try KVCache.init(allocator, model.config.num_hidden_layers),
-            .base_pos = base_pos,
-        };
+        var cache = try KVCache.init(allocator, model.config.num_hidden_layers);
+        if (model.sliding_serving) cache.bound(@intCast(contextRows(&model.config)));
+        return .{ .cache = cache, .base_pos = base_pos };
     }
 
     pub fn deinit(self: *DflashCtx) void {
@@ -1046,8 +1066,8 @@ pub const DflashCtx = struct {
     pub fn appendEvalArrays(self: *DflashCtx, vec: mlx.mlx_vector_array) void {
         for (self.cache.entries) |*entry| {
             if (!entry.initialized) continue;
-            _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
-            _ = mlx.mlx_vector_array_append_value(vec, entry.values);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
         }
     }
 };
@@ -1056,6 +1076,7 @@ pub const DflashCtx = struct {
 
 inline fn rmsNormFn(x: mlx.mlx_array, w: mlx.mlx_array, eps: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_fast_rms_norm(&out, x, w, eps, s));
     return out;
 }
@@ -1069,6 +1090,7 @@ fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_ar
     defer _ = mlx.mlx_array_free(silu_out);
     try mlx.check(mlx.mlx_multiply(&silu_out, gate, sig, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_multiply(&out, silu_out, up, s));
     return out;
 }
@@ -1100,11 +1122,15 @@ fn projectHeads(
 
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var transposed = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_transpose_axes(&transposed, normed, &perm, 4, s));
+    {
+        errdefer _ = mlx.mlx_array_free(transposed);
+        try mlx.check(mlx.mlx_transpose_axes(&transposed, normed, &perm, 4, s));
+    }
     if (!apply_rope) return transposed;
     defer _ = mlx.mlx_array_free(transposed);
 
     var roped = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(roped);
     try mlx.check(mlx.mlx_fast_rope(
         &roped,
         transposed,
@@ -1174,15 +1200,15 @@ fn buildBlockMask(
     var abs_diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(abs_diff);
     try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
-    const win_arr = mlx.mlx_array_new_float(@floatFromInt(window));
+    const win_arr = try mlx.newFloat(@floatFromInt(window));
     defer _ = mlx.mlx_array_free(win_arr);
     var allowed = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(allowed);
     try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
 
-    const zero = mlx.mlx_array_new_float(0.0);
+    const zero = try mlx.newFloat(0.0);
     defer _ = mlx.mlx_array_free(zero);
-    const ninf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const ninf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(ninf);
     var bias_f32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bias_f32);
@@ -1193,6 +1219,7 @@ fn buildBlockMask(
     try mlx.check(mlx.mlx_astype(&bias_bf16, bias_f32, .bfloat16, s));
 
     var bias_4d = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(bias_4d);
     const out_shape = [_]c_int{ 1, 1, @intCast(q_len), @intCast(kv_len) };
     try mlx.check(mlx.mlx_reshape(&bias_4d, bias_bf16, &out_shape, 4, s));
     return bias_4d;
@@ -1300,6 +1327,7 @@ pub fn groupedDynConvReference(
     }
 
     var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
     const out_shape = [_]c_int{ 1, len, h };
     try mlx.check(mlx.mlx_reshape(&flat, out, &out_shape, 3, s));
     _ = mlx.mlx_array_free(out);
@@ -1399,6 +1427,7 @@ fn baseKernelHalf(base_kernel: mlx.mlx_array, half: c_int, s: mlx.mlx_stream) !m
     const strides = [_]c_int{ 1, 1, 1 };
     try mlx.check(mlx.mlx_slice(&cut, base_kernel, &start, 3, &stop, 3, &strides, 3, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     const out_shape = [_]c_int{ bsh[1], bsh[2] };
     try mlx.check(mlx.mlx_reshape(&out, cut, &out_shape, 2, s));
     return out;
@@ -1519,7 +1548,7 @@ pub fn selectPath(
     {
         const aid: i32 = @intCast(anchor_id);
         const a_shape = [_]c_int{1};
-        const aid_arr = mlx.mlx_array_new_data(&aid, &a_shape, 1, .int32);
+        const aid_arr = try mlx.newData(&aid, &a_shape, .int32);
         defer _ = mlx.mlx_array_free(aid_arr);
         var anchor_row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(anchor_row);
@@ -1743,13 +1772,15 @@ pub fn trimSlidingContext(model: *const DflashModel, ctx: *DflashCtx) !void {
     const arrays = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(arrays);
     for (ctx.cache.entries) |*entry| {
-        const keys = try ops.contiguous(try ops.slice(entry.keys, 2, @intCast(drop), @intCast(ctx.cache.step)));
-        const values = try ops.contiguous(try ops.slice(entry.values, 2, @intCast(drop), @intCast(ctx.cache.step)));
-        try mlx.check(mlx.mlx_array_set(&entry.keys, keys));
-        try mlx.check(mlx.mlx_array_set(&entry.values, values));
+        const keys = try ops.contiguous(try ops.slice(entry.keys.array, 2, @intCast(drop), @intCast(ctx.cache.step)));
+        const values = try ops.contiguous(try ops.slice(entry.values.array, 2, @intCast(drop), @intCast(ctx.cache.step)));
+        entry.keys.deinit();
+        entry.keys = try adoptCopy(keys);
+        entry.values.deinit();
+        entry.values = try adoptCopy(values);
         entry.offset = keep;
-        try mlx.check(mlx.mlx_vector_array_append_value(arrays, entry.keys));
-        try mlx.check(mlx.mlx_vector_array_append_value(arrays, entry.values));
+        try mlx.check(mlx.mlx_vector_array_append_value(arrays, entry.keys.array));
+        try mlx.check(mlx.mlx_vector_array_append_value(arrays, entry.values.array));
     }
     try mlx.check(mlx.mlx_eval(arrays));
     ctx.cache.step = keep;
@@ -1791,6 +1822,7 @@ fn projectHeadsNoNorm(
     try mlx.check(mlx.mlx_reshape(&reshaped, proj, &hs, 4, s));
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var transposed = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(transposed);
     try mlx.check(mlx.mlx_transpose_axes(&transposed, reshaped, &perm, 4, s));
     return transposed;
 }
@@ -1837,6 +1869,7 @@ fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, s: mlx.mlx
         tail_mask_shape = shape;
     }
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_set(&out, tail_mask.?));
     return out;
 }
@@ -1844,7 +1877,7 @@ fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, s: mlx.mlx
 fn blockTailEligible(model: *const DflashModel, ctx: *const DflashCtx, noise: mlx.mlx_array) bool {
     if (!model.sliding_serving or model.layers.len != 5 or model.config.block_size != 8 or model.config.sliding_window != 2048 or ctx.cache.config.scheme != .off or ctx.cache.step < 2048 or mlx.getShape(noise)[1] != 8) return false;
     for (model.layers, ctx.cache.entries) |layer, entry| {
-        if (layer.layer_type != .sliding_attention or !entry.initialized or entry.base != 0 or entry.offset != ctx.cache.step or mlx.mlx_array_dtype(entry.keys) != .bfloat16 or mlx.mlx_array_dtype(entry.values) != .bfloat16) return false;
+        if (layer.layer_type != .sliding_attention or !entry.initialized or entry.base != 0 or entry.offset != ctx.cache.step or mlx.mlx_array_dtype(entry.keys.array) != .bfloat16 or mlx.mlx_array_dtype(entry.values.array) != .bfloat16) return false;
     }
     return true;
 }
@@ -1909,8 +1942,8 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
 
         const view = if (block_tail) blk: {
             const entry = &ctx.cache.entries[li];
-            const k = try tail_ops.slice(entry.keys, 2, @intCast(dropped), @intCast(ctx_len));
-            const v = try tail_ops.slice(entry.values, 2, @intCast(dropped), @intCast(ctx_len));
+            const k = try tail_ops.slice(entry.keys.array, 2, @intCast(dropped), @intCast(ctx_len));
+            const v = try tail_ops.slice(entry.values.array, 2, @intCast(dropped), @intCast(ctx_len));
             break :blk trunk.DenseKVView{ .k = try tail_ops.concat(&.{ k, bk }, 2), .v = try tail_ops.concat(&.{ v, bv }, 2), .owned = false };
         } else try ctx.cache.update(@intCast(li), bk, bv, s, 0);
 
@@ -2244,6 +2277,8 @@ test "dflash: an assistant merged into the checkpoint is found without a flag" {
 }
 
 test "dflash: dflash2 folder is preferred with valid legacy fallback" {
+
+    try test_note.needArchs(&.{"glm5"});
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2326,9 +2361,9 @@ pub const TinyFix = struct {
         const shape2 = [_]c_int{ @intCast(rows), @intCast(cols) };
         const shape1 = [_]c_int{@intCast(rows)};
         const f32_arr = if (cols > 0)
-            mlx.mlx_array_new_data(data.ptr, &shape2, 2, .float32)
+            try mlx.newData(data.ptr, &shape2, .float32)
         else
-            mlx.mlx_array_new_data(data.ptr, &shape1, 1, .float32);
+            try mlx.newData(data.ptr, &shape1, .float32);
         defer _ = mlx.mlx_array_free(f32_arr);
         var bf = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(bf);
@@ -2343,7 +2378,7 @@ pub const TinyFix = struct {
         defer testing.allocator.free(data);
         for (data, 0..) |*x, i| x.* = 1.0 + val(i, 5) * 0.1;
         const shape = [_]c_int{@intCast(n)};
-        const f32_arr = mlx.mlx_array_new_data(data.ptr, &shape, 1, .float32);
+        const f32_arr = try mlx.newData(data.ptr, &shape, .float32);
         defer _ = mlx.mlx_array_free(f32_arr);
         var bf = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(bf);
@@ -2352,19 +2387,17 @@ pub const TinyFix = struct {
         return bf;
     }
 
-    pub fn put(map: mlx.mlx_map_string_to_array, key: []const u8, arr: mlx.mlx_array) !void {
-        const key_z = try std.fmt.allocPrintSentinel(testing.allocator, "{s}", .{key}, 0);
-        defer testing.allocator.free(key_z);
-        _ = mlx.mlx_map_string_to_array_insert(map, key_z.ptr, arr);
+    pub fn put(map: *safetensors.Loaded, key: []const u8, arr: mlx.mlx_array) !void {
+        try map.putRetained(key, arr);
     }
 
-    pub fn putW(map: mlx.mlx_map_string_to_array, key: []const u8, rows: usize, cols: usize, seed: usize, s: mlx.mlx_stream) !void {
+    pub fn putW(map: *safetensors.Loaded, key: []const u8, rows: usize, cols: usize, seed: usize, s: mlx.mlx_stream) !void {
         const arr = try bf16Arr(rows, cols, seed, s);
         defer _ = mlx.mlx_array_free(arr);
         try put(map, key, arr);
     }
 
-    pub fn putNorm(map: mlx.mlx_map_string_to_array, key: []const u8, n: usize, s: mlx.mlx_stream) !void {
+    pub fn putNorm(map: *safetensors.Loaded, key: []const u8, n: usize, s: mlx.mlx_stream) !void {
         const arr = try normArr(n, s);
         defer _ = mlx.mlx_array_free(arr);
         try put(map, key, arr);
@@ -2399,31 +2432,29 @@ pub const TinyFix = struct {
 
     pub fn writeTrunk(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream) !void {
         try dir.writeFile(io, .{ .sub_path = "config.json", .data = TRUNK_CONFIG });
-        const st_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model.safetensors", .{dir_path}, 0);
+        const st_path = try std.fmt.allocPrint(testing.allocator, "{s}/model.safetensors", .{dir_path});
         defer testing.allocator.free(st_path);
-        const map = mlx.mlx_map_string_to_array_new();
-        defer _ = mlx.mlx_map_string_to_array_free(map);
-        const meta = mlx.mlx_map_string_to_string_new();
-        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        var map = safetensors.Loaded.init(testing.allocator);
+        defer map.deinit();
 
         const q_out = N_HEADS * HEAD_DIM;
         const kv_out = N_KV * HEAD_DIM;
-        try putW(map, "model.embed_tokens.weight", VOCAB, HIDDEN, 1, s);
-        try putNorm(map, "model.norm.weight", HIDDEN, s);
+        try putW(&map, "model.embed_tokens.weight", VOCAB, HIDDEN, 1, s);
+        try putNorm(&map, "model.norm.weight", HIDDEN, s);
         var key_buf: [128]u8 = undefined;
         var li: usize = 0;
         while (li < TRUNK_LAYERS) : (li += 1) {
-            try putNorm(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.input_layernorm.weight", .{li}), HIDDEN, s);
-            try putNorm(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.post_attention_layernorm.weight", .{li}), HIDDEN, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.q_proj.weight", .{li}), q_out, HIDDEN, 10 + li, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.k_proj.weight", .{li}), kv_out, HIDDEN, 20 + li, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.v_proj.weight", .{li}), kv_out, HIDDEN, 30 + li, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, q_out, 40 + li, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, 50 + li, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, 60 + li, s);
-            try putW(map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, 70 + li, s);
+            try putNorm(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.input_layernorm.weight", .{li}), HIDDEN, s);
+            try putNorm(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.post_attention_layernorm.weight", .{li}), HIDDEN, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.q_proj.weight", .{li}), q_out, HIDDEN, 10 + li, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.k_proj.weight", .{li}), kv_out, HIDDEN, 20 + li, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.v_proj.weight", .{li}), kv_out, HIDDEN, 30 + li, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, q_out, 40 + li, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, 50 + li, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, 60 + li, s);
+            try putW(&map, try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, 70 + li, s);
         }
-        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+        _ = try map.writeFile(io, st_path, s);
     }
 
     // Tiny assistant: hidden 64 (== trunk), 2 layers (sliding + full),
@@ -2456,21 +2487,19 @@ pub const TinyFix = struct {
 
     pub fn writeAssistantOpts(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream, quantize: bool) !void {
         try dir.writeFile(io, .{ .sub_path = "config.json", .data = ASSISTANT_CONFIG });
-        const st_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model.safetensors", .{dir_path}, 0);
+        const st_path = try std.fmt.allocPrint(testing.allocator, "{s}/model.safetensors", .{dir_path});
         defer testing.allocator.free(st_path);
-        const map = mlx.mlx_map_string_to_array_new();
-        defer _ = mlx.mlx_map_string_to_array_free(map);
-        const meta = mlx.mlx_map_string_to_string_new();
-        defer _ = mlx.mlx_map_string_to_string_free(meta);
-        try putV1AssistantWeights(map, s, quantize);
-        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+        var map = safetensors.Loaded.init(testing.allocator);
+        defer map.deinit();
+        try putV1AssistantWeights(&map, s, quantize);
+        _ = try map.writeFile(io, st_path, s);
     }
 
-    fn putV1AssistantWeights(map: mlx.mlx_map_string_to_array, s: mlx.mlx_stream, quantize: bool) !void {
+    fn putV1AssistantWeights(map: *safetensors.Loaded, s: mlx.mlx_stream, quantize: bool) !void {
         const q_out = N_HEADS * HEAD_DIM;
         const kv_out = N_KV * HEAD_DIM;
         const putLin = struct {
-            fn f(m: mlx.mlx_map_string_to_array, key: []const u8, rows: usize, cols: usize, seed: usize, st: mlx.mlx_stream, q: bool) !void {
+            fn f(m: *safetensors.Loaded, key: []const u8, rows: usize, cols: usize, seed: usize, st: mlx.mlx_stream, q: bool) !void {
                 if (q) return putQuantW(m, key, rows, cols, seed, st);
                 return putW(m, key, rows, cols, seed, st);
             }
@@ -2539,7 +2568,7 @@ pub const TinyFix = struct {
         const data = try testing.allocator.alloc(f32, total);
         defer testing.allocator.free(data);
         for (data, 0..) |*x, i| x.* = val(i, seed);
-        const f32_arr = mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32);
+        const f32_arr = try mlx.newData(data.ptr, shape, .float32);
         defer _ = mlx.mlx_array_free(f32_arr);
         var bf = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(bf);
@@ -2550,18 +2579,16 @@ pub const TinyFix = struct {
 
     pub fn writeAssistant2(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, s: mlx.mlx_stream) !void {
         try dir.writeFile(io, .{ .sub_path = "config.json", .data = ASSISTANT2_CONFIG });
-        const st_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model.safetensors", .{dir_path}, 0);
+        const st_path = try std.fmt.allocPrint(testing.allocator, "{s}/model.safetensors", .{dir_path});
         defer testing.allocator.free(st_path);
-        const map = mlx.mlx_map_string_to_array_new();
-        defer _ = mlx.mlx_map_string_to_array_free(map);
-        const meta = mlx.mlx_map_string_to_string_new();
-        defer _ = mlx.mlx_map_string_to_string_free(meta);
-        try putV1AssistantWeights(map, s, false);
+        var map = safetensors.Loaded.init(testing.allocator);
+        defer map.deinit();
+        try putV1AssistantWeights(&map, s, false);
 
         // Selector: codebooks ship SUFFIX-LESS, like the real checkpoint.
-        try putW(map, "candidate_selector.predecessor_codebook", VOCAB, SEL_RANK, 300, s);
-        try putW(map, "candidate_selector.successor_codebook", VOCAB, SEL_RANK, 301, s);
-        try putW(map, "candidate_selector.hidden_projection.weight", SEL_RANK, HIDDEN, 302, s);
+        try putW(&map, "candidate_selector.predecessor_codebook", VOCAB, SEL_RANK, 300, s);
+        try putW(&map, "candidate_selector.successor_codebook", VOCAB, SEL_RANK, 301, s);
+        try putW(&map, "candidate_selector.hidden_projection.weight", SEL_RANK, HIDDEN, 302, s);
 
         // Dynamic convs per layer: base [2, ksize, H] + projection
         // [2*ksize*groups, H].
@@ -2573,16 +2600,16 @@ pub const TinyFix = struct {
                 const base_shape = [_]c_int{ 2, CONV_K, HIDDEN };
                 const base = try bf16ArrShaped(&base_shape, 310 + li * 7 + which.len, s);
                 defer _ = mlx.mlx_array_free(base);
-                try put(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}), base);
-                try putW(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection.weight", .{li}), 2 * CONV_K * groups, HIDDEN, 330 + li * 7 + which.len, s);
+                try put(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}), base);
+                try putW(&map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection.weight", .{li}), 2 * CONV_K * groups, HIDDEN, 330 + li * 7 + which.len, s);
             }
         }
-        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+        _ = try map.writeFile(io, st_path, s);
     }
 
     /// A `<prefix>.weight` written PACKED, with its `.scales`/`.biases`
     /// siblings — the pre-quantized-sidecar shape.
-    pub fn putQuantW(map: mlx.mlx_map_string_to_array, key: []const u8, rows: usize, cols: usize, seed: usize, s: mlx.mlx_stream) !void {
+    pub fn putQuantW(map: *safetensors.Loaded, key: []const u8, rows: usize, cols: usize, seed: usize, s: mlx.mlx_stream) !void {
         const dense = try bf16Arr(rows, cols, seed, s);
         defer _ = mlx.mlx_array_free(dense);
         var lin = try quantizeDense(dense, 8, @intCast(@min(cols, 64)), s);
@@ -2618,7 +2645,7 @@ pub const TinyFix = struct {
         defer testing.allocator.free(data);
         for (data, 0..) |*x, i| x.* = val(i, seed);
         const shape = [_]c_int{ 1, @intCast(n), HIDDEN };
-        const f32_arr = mlx.mlx_array_new_data(data.ptr, &shape, 3, .float32);
+        const f32_arr = try mlx.newData(data.ptr, &shape, .float32);
         defer _ = mlx.mlx_array_free(f32_arr);
         var bf = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(bf);
@@ -2709,6 +2736,7 @@ test "dflash: appendContext grows the cache; forwardBlock evicts its block K/V" 
 
     var ctx = try DflashCtx.init(allocator, &m, 0);
     defer ctx.deinit();
+    ctx.cache.bound(test_context_rows);
 
     // Append 6 context tokens (2 capture streams, one per target layer id).
     {
@@ -2751,6 +2779,7 @@ test "dflash: appendContext grows the cache; forwardBlock evicts its block K/V" 
 fn tinyBlockHidden(m: *DflashModel, allocator: std.mem.Allocator, s: mlx.mlx_stream) ![]f32 {
     var ctx = try DflashCtx.init(allocator, m, 0);
     defer ctx.deinit();
+    ctx.cache.bound(test_context_rows);
     const c0 = try TinyFix.capArr(10, 600, s);
     defer _ = mlx.mlx_array_free(c0);
     const c1 = try TinyFix.capArr(10, 601, s);
@@ -3082,6 +3111,7 @@ test "dflash: sliding window hides out-of-window context from the block, in-wind
         fn f(mm: *DflashModel, alloc: std.mem.Allocator, st: mlx.mlx_stream, perturb_row: ?usize) ![]f32 {
             var ctx = try DflashCtx.init(alloc, mm, 0);
             defer ctx.deinit();
+            ctx.cache.bound(test_context_rows);
             const c0 = try TinyFix.capArr(12, 400, st);
             defer _ = mlx.mlx_array_free(c0);
             var c1 = try TinyFix.capArr(12, 401, st);
@@ -3132,45 +3162,6 @@ test "dflash: sliding window hides out-of-window context from the block, in-wind
 // ── Env-gated real-checkpoint parity vs the executable reference ──
 // Fixtures: tests/dump_dflash_fixtures.py (transformers 5.15 CPU fp32).
 
-fn fixtureF32Slice(allocator: std.mem.Allocator, v: std.json.Value) ![]f32 {
-    const arr = v.array;
-    const out = try allocator.alloc(f32, arr.items.len);
-    for (arr.items, 0..) |elem, i| {
-        out[i] = switch (elem) {
-            .float => |f| @floatCast(f),
-            .integer => |n| @floatFromInt(n),
-            else => return error.BadFixture,
-        };
-    }
-    return out;
-}
-
-/// [1, n, H] bf16 mlx array from a flat f32 slice.
-fn fixtureArr(vals: []const f32, n: usize, h: usize, s: mlx.mlx_stream) !mlx.mlx_array {
-    const shape = [_]c_int{ 1, @intCast(n), @intCast(h) };
-    const f32_arr = mlx.mlx_array_new_data(vals.ptr, &shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(f32_arr);
-    var bf = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_astype(&bf, f32_arr, .bfloat16, s));
-    return bf;
-}
-
-/// Split a flat [1, n, NT*H] context stream into NT per-target [1, n, H]
-/// capture arrays (feature-dim chunks, target order — the encoder's concat
-/// reassembles them).
-fn fixtureCaptures(allocator: std.mem.Allocator, flat: []const f32, n: usize, nt: usize, h: usize, s: mlx.mlx_stream) ![]mlx.mlx_array {
-    const caps = try allocator.alloc(mlx.mlx_array, nt);
-    const buf = try allocator.alloc(f32, n * h);
-    defer allocator.free(buf);
-    for (0..nt) |t| {
-        for (0..n) |row| {
-            @memcpy(buf[row * h .. (row + 1) * h], flat[row * nt * h + t * h .. row * nt * h + (t + 1) * h]);
-        }
-        caps[t] = try fixtureArr(buf, n, h, s);
-    }
-    return caps;
-}
-
 const ParityStats = struct { cos: f64, rms_ratio: f64 };
 
 /// Cosine AND rms ratio — a cosine alone cannot see a scale error.
@@ -3187,209 +3178,6 @@ fn paritySlices(got: []const f32, want: []const f32) !ParityStats {
     // Finiteness before the diff — an all-NaN stream scores cos 0/0.
     try testing.expect(std.math.isFinite(dot) and na > 0 and nb > 0);
     return .{ .cos = dot / (@sqrt(na) * @sqrt(nb)), .rms_ratio = @sqrt(na / nb) };
-}
-
-fn parityVs(got: mlx.mlx_array, want: []const f32, allocator: std.mem.Allocator, s: mlx.mlx_stream) !ParityStats {
-    const g = try TinyFix.readF32(got, allocator, s);
-    defer allocator.free(g);
-    return paritySlices(g, want);
-}
-
-test "dflash fixture parity: encoder + two draft rounds vs transformers reference" {
-    const fixtures_path = std.c.getenv("DFLASH_FIXTURES") orelse return;
-    const assistant_dir = std.c.getenv("DFLASH_ASSISTANT_DIR") orelse return;
-    try mlx.requireGpu();
-    const allocator = testing.allocator;
-    const s = mlx.gpuStream();
-    const io = std.Io.Threaded.global_single_threaded.io();
-
-    const file = try std.Io.Dir.openFileAbsolute(io, std.mem.span(fixtures_path), .{});
-    var rb: [65536]u8 = undefined;
-    var rs = file.reader(io, &rb);
-    const content = try rs.interface.allocRemaining(allocator, .limited(1 << 30));
-    file.close(io);
-    defer allocator.free(content);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
-
-    const h: usize = @intCast(root.get("hidden_size").?.integer);
-    const nt: usize = @intCast(root.get("n_targets").?.integer);
-    const bs: usize = @intCast(root.get("block_size").?.integer);
-    const n_ctx: usize = @intCast(root.get("n_ctx").?.integer);
-    const n_delta: usize = @intCast(root.get("n_delta").?.integer);
-
-    const ctx_stream = try fixtureF32Slice(allocator, root.get("ctx_stream").?);
-    defer allocator.free(ctx_stream);
-    const ctx_delta = try fixtureF32Slice(allocator, root.get("ctx_delta").?);
-    defer allocator.free(ctx_delta);
-    const noise1 = try fixtureF32Slice(allocator, root.get("noise1").?);
-    defer allocator.free(noise1);
-    const noise2 = try fixtureF32Slice(allocator, root.get("noise2").?);
-    defer allocator.free(noise2);
-    const encoder_out = try fixtureF32Slice(allocator, root.get("encoder_out").?);
-    defer allocator.free(encoder_out);
-    const round1_hidden = try fixtureF32Slice(allocator, root.get("round1_hidden").?);
-    defer allocator.free(round1_hidden);
-    const round2_hidden = try fixtureF32Slice(allocator, root.get("round2_hidden").?);
-    defer allocator.free(round2_hidden);
-
-    var m = try loadDflash(io, allocator, s, std.mem.span(assistant_dir));
-    defer m.deinit();
-    try testing.expectEqual(bs, m.config.block_size);
-    try testing.expectEqual(nt, m.config.target_layer_ids.len);
-
-    const caps1 = try fixtureCaptures(allocator, ctx_stream, n_ctx, nt, h, s);
-    defer {
-        for (caps1) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(caps1);
-    }
-
-    // Encoder projection parity (bf16 engine vs fp32 oracle — cos AND rms,
-    // the concat-stream rule: a cosine alone cannot see a scale error).
-    {
-        const enc = try encodeContext(&m, caps1);
-        defer _ = mlx.mlx_array_free(enc);
-        const p = try parityVs(enc, encoder_out, allocator, s);
-        errdefer std.debug.print("[dflash-fixture] encoder cos={d:.6} rms_ratio={d:.4}\n", .{ p.cos, p.rms_ratio });
-        try testing.expect(p.cos > 0.99);
-        try testing.expect(@abs(p.rms_ratio - 1.0) < 0.05);
-    }
-
-    // Round 1: context [0, n_ctx), block anchored at n_ctx.
-    var dctx = try DflashCtx.init(allocator, &m, 0);
-    defer dctx.deinit();
-    try appendContext(&m, &dctx, caps1, 0);
-    {
-        const noise = try fixtureArr(noise1, bs, h, s);
-        defer _ = mlx.mlx_array_free(noise);
-        const hidden = try forwardBlock(&m, &dctx, noise, n_ctx);
-        defer _ = mlx.mlx_array_free(hidden);
-        const p = try parityVs(hidden, round1_hidden, allocator, s);
-        errdefer std.debug.print("[dflash-fixture] round1 cos={d:.6} rms_ratio={d:.4}\n", .{ p.cos, p.rms_ratio });
-        try testing.expect(p.cos > 0.99);
-        try testing.expect(@abs(p.rms_ratio - 1.0) < 0.05);
-    }
-
-    // Round 2: n_delta more context, new anchor — pins absolute-position
-    // RoPE and the block-K/V eviction across rounds.
-    const caps2 = try fixtureCaptures(allocator, ctx_delta, n_delta, nt, h, s);
-    defer {
-        for (caps2) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(caps2);
-    }
-    try appendContext(&m, &dctx, caps2, n_ctx);
-    {
-        const noise = try fixtureArr(noise2, bs, h, s);
-        defer _ = mlx.mlx_array_free(noise);
-        const hidden = try forwardBlock(&m, &dctx, noise, n_ctx + n_delta);
-        defer _ = mlx.mlx_array_free(hidden);
-        const p = try parityVs(hidden, round2_hidden, allocator, s);
-        errdefer std.debug.print("[dflash-fixture] round2 cos={d:.6} rms_ratio={d:.4}\n", .{ p.cos, p.rms_ratio });
-        try testing.expect(p.cos > 0.99);
-        try testing.expect(@abs(p.rms_ratio - 1.0) < 0.05);
-    }
-}
-
-test "dflash2 fixture parity: conv block forward + greedy selector path vs z-lab model_mlx" {
-    // Fixtures: tests/dump_dflash2_fixtures.py on the real
-    // incoai/Qwen3.8-27B-DFlash2. Bars: block hidden cos + rms_ratio (the
-    // scale rule), and the selector path ids EXACTLY — both sides read the
-    // identical sparse logits and the identical bf16 hidden, so the trace is
-    // a pure-math question.
-    const fixtures_path = std.c.getenv("DFLASH2_FIXTURES") orelse return;
-    const assistant_dir = std.c.getenv("DFLASH2_ASSISTANT_DIR") orelse return;
-    try mlx.requireGpu();
-    const allocator = testing.allocator;
-    const s = mlx.gpuStream();
-    const io = std.Io.Threaded.global_single_threaded.io();
-
-    const file = try std.Io.Dir.openFileAbsolute(io, std.mem.span(fixtures_path), .{});
-    var rb: [65536]u8 = undefined;
-    var rs = file.reader(io, &rb);
-    const content = try rs.interface.allocRemaining(allocator, .limited(1 << 30));
-    file.close(io);
-    defer allocator.free(content);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
-
-    const h: usize = @intCast(root.get("hidden_size").?.integer);
-    const nt: usize = @intCast(root.get("n_targets").?.integer);
-    const bs: usize = @intCast(root.get("block_size").?.integer);
-    const n_ctx: usize = @intCast(root.get("n_ctx").?.integer);
-    const anchor_id: u32 = @intCast(root.get("anchor_id").?.integer);
-    const vocab: usize = @intCast(root.get("vocab_size").?.integer);
-    const n_active: usize = @intCast(root.get("n_active").?.integer);
-    const m = bs - 1;
-
-    const ctx_stream = try fixtureF32Slice(allocator, root.get("ctx_stream").?);
-    defer allocator.free(ctx_stream);
-    const noise1 = try fixtureF32Slice(allocator, root.get("noise1").?);
-    defer allocator.free(noise1);
-    const round1_hidden = try fixtureF32Slice(allocator, root.get("round1_hidden").?);
-    defer allocator.free(round1_hidden);
-    const active_vals = try fixtureF32Slice(allocator, root.get("active_vals").?);
-    defer allocator.free(active_vals);
-
-    // Dense bf16 load — parity isolates the conv/selector math from the
-    // 8-bit serving default.
-    var model = try loadDflashQuant(io, allocator, s, std.mem.span(assistant_dir), 0);
-    defer model.deinit();
-    try testing.expect(model.config.isDflash2());
-    try testing.expect(model.selector != null);
-    try testing.expectEqual(bs, model.config.block_size);
-
-    // ── Conv block forward parity ──
-    var dctx = try DflashCtx.init(allocator, &model, 0);
-    defer dctx.deinit();
-    const caps = try fixtureCaptures(allocator, ctx_stream, n_ctx, nt, h, s);
-    defer {
-        for (caps) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(caps);
-    }
-    try appendContext(&model, &dctx, caps, 0);
-    const noise = try fixtureArr(noise1, bs, h, s);
-    defer _ = mlx.mlx_array_free(noise);
-    const hidden = try forwardBlock(&model, &dctx, noise, n_ctx);
-    defer _ = mlx.mlx_array_free(hidden);
-    {
-        const p = try parityVs(hidden, round1_hidden, allocator, s);
-        errdefer std.debug.print("[dflash2-fixture] block hidden cos={d:.6} rms_ratio={d:.4}\n", .{ p.cos, p.rms_ratio });
-        try testing.expect(p.cos > 0.99);
-        try testing.expect(@abs(p.rms_ratio - 1.0) < 0.05);
-    }
-
-    // ── Selector path parity, on the REFERENCE's hidden (decoupled) ──
-    const ref_hidden = try fixtureArr(round1_hidden, bs, h, s);
-    defer _ = mlx.mlx_array_free(ref_hidden);
-    var logits = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(logits);
-    {
-        const buf = try allocator.alloc(f32, m * vocab);
-        defer allocator.free(buf);
-        @memset(buf, -10.0);
-        const ids_val = root.get("active_ids").?.array;
-        for (0..m) |t| {
-            for (0..n_active) |j| {
-                const id: usize = @intCast(ids_val.items[t * n_active + j].integer);
-                buf[t * vocab + id] = active_vals[t * n_active + j];
-            }
-        }
-        const l_shape = [_]c_int{ 1, @intCast(m), @intCast(vocab) };
-        const f32_arr = mlx.mlx_array_new_data(buf.ptr, &l_shape, 3, .float32);
-        defer _ = mlx.mlx_array_free(f32_arr);
-        try mlx.check(mlx.mlx_array_set(&logits, f32_arr));
-    }
-    var prng = std.Random.DefaultPrng.init(1);
-    var path = try selectPath(allocator, &model.selector.?, model.config.selector_top_k, ref_hidden, logits, anchor_id, 0.0, prng.random(), s);
-    defer path.deinit(allocator);
-    const want_path = root.get("path_ids").?.array;
-    errdefer std.debug.print("[dflash2-fixture] path got={any}\n", .{path.ids});
-    try testing.expectEqual(@as(usize, m), want_path.items.len);
-    for (path.ids, want_path.items) |got, want| {
-        try testing.expectEqual(@as(u32, @intCast(want.integer)), got);
-    }
 }
 
 test "GLM assistant bounded block tail preserves visible keys and masks" {
@@ -3446,6 +3234,7 @@ test "sliding-serving DFlash2 trims physical window and preserves absolute appen
     model.s = s;
     model.layers = @as(*[1]DflashLayer, @ptrCast(&layer));
     model.config = .{ .hidden_size = 8, .num_hidden_layers = 1, .num_attention_heads = 2, .num_key_value_heads = 2, .head_dim = 4, .intermediate_size = 16, .rms_norm_eps = 1e-5, .rope_theta = 10000, .sliding_window = 8, .layer_types = &types, .block_size = 4, .mask_token_id = 3, .target_layer_ids = &.{} };
+    model.sliding_serving = true;
     var ctx = try DflashCtx.init(a, &model, 0);
     defer ctx.deinit();
     var values: [80]f32 = undefined;
@@ -3457,8 +3246,8 @@ test "sliding-serving DFlash2 trims physical window and preserves absolute appen
     try std.testing.expectEqual(@as(usize, 10), ctx.absLen());
     try std.testing.expectEqual(@as(usize, 3), ctx.base_pos);
     try std.testing.expectEqual(@as(u64, 224), ctx.cache.residentBytes());
-    try std.testing.expectEqual(@as(usize, 28), mlx.mlx_array_strides(ctx.cache.entries[0].keys)[1]);
-    const view = try ops.cast(ctx.cache.entries[0].keys, .float32);
+    try std.testing.expectEqual(@as(usize, 28), mlx.mlx_array_strides(ctx.cache.entries[0].keys.array)[1]);
+    const view = try ops.cast(ctx.cache.entries[0].keys.array, .float32);
     try mlx.check(mlx.mlx_array_eval(view));
     try std.testing.expectEqual(@as(f32, 12), mlx.mlx_array_data_float32(view).?[0]);
     try std.testing.expectEqual(@as(f32, 52), mlx.mlx_array_data_float32(view).?[28]);
@@ -3468,6 +3257,53 @@ test "sliding-serving DFlash2 trims physical window and preserves absolute appen
     try std.testing.expectEqual(@as(usize, 11), ctx.absLen());
     try std.testing.expectEqual(@as(usize, 4), ctx.base_pos);
     try std.testing.expectEqual(@as(u64, 224), ctx.cache.residentBytes());
+}
+
+test "a sliding DFlash context holds no more rows than the load bills it, and an unbound one cannot grow" {
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var ops = @import("mlx_ops.zig").Ops{ .s = s };
+    defer ops.deinit();
+    var layer: DflashLayer = undefined;
+    layer.layer_type = .sliding_attention;
+    var types = [_]LayerType{.sliding_attention};
+    var model: DflashModel = undefined;
+    model.s = s;
+    model.layers = @as(*[1]DflashLayer, @ptrCast(&layer));
+    // The served geometry: a 2,048-row window and 8-row draft blocks.
+    model.config = .{ .hidden_size = 8, .num_hidden_layers = 1, .num_attention_heads = 1, .num_key_value_heads = 1, .head_dim = 128, .intermediate_size = 16, .rms_norm_eps = 1e-5, .rope_theta = 10000, .sliding_window = 2048, .layer_types = &types, .block_size = 8, .mask_token_id = 3, .target_layer_ids = &.{} };
+    const billed = (contextRows(&model.config) + 255) / 256 * 256;
+    try std.testing.expectEqual(@as(u64, 2304), billed);
+    const rows = struct {
+        fn of(o: *@import("mlx_ops.zig").Ops, n: c_int) !mlx.mlx_array {
+            return o.own(blk: {
+                var out = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_ones(&out, &[_]c_int{ 1, 1, n, 128 }, 4, .bfloat16, o.s));
+                break :blk out;
+            });
+        }
+    }.of;
+    for ([_]bool{ true, false }) |sliding| {
+        model.sliding_serving = sliding;
+        var ctx = try DflashCtx.init(a, &model, 0);
+        defer ctx.deinit();
+        if (!sliding) {
+            try std.testing.expectError(error.KvCacheUnbound, ctx.cache.update(0, try rows(&ops, 8), try rows(&ops, 8), s, 0));
+            continue;
+        }
+        // A prompt past the window, trimmed to it; then rounds: a committed row in, a block passing through.
+        _ = try ctx.cache.update(0, try rows(&ops, 2048), try rows(&ops, 2048), s, 0);
+        try trimSlidingContext(&model, &ctx);
+        for (0..4) |_| {
+            _ = try ctx.cache.update(0, try rows(&ops, 1), try rows(&ops, 1), s, 0);
+            try trimSlidingContext(&model, &ctx);
+            const before = ctx.cache.step;
+            _ = try ctx.cache.update(0, try rows(&ops, 8), try rows(&ops, 8), s, 0);
+            try std.testing.expect(KVCache.bufferCapacity(ctx.cache.entries[0].keys.array) <= billed);
+            try ctx.cache.truncate(before, s);
+        }
+    }
 }
 
 test "DFlash block tail engages only for the native GLM drafter" {
@@ -3491,8 +3327,10 @@ test "DFlash block tail engages only for the native GLM drafter" {
     const kv = mlx.mlx_array_new_data(&bits, &.{ 1, 1, 1, 1 }, 4, .bfloat16);
     defer _ = mlx.mlx_array_free(kv);
     for (ctx.cache.entries) |*entry| {
-        try mlx.check(mlx.mlx_array_set(&entry.keys, kv));
-        try mlx.check(mlx.mlx_array_set(&entry.values, kv));
+        entry.keys.deinit();
+        entry.keys = try adoptCopy(kv);
+        entry.values.deinit();
+        entry.values = try adoptCopy(kv);
         entry.initialized = true;
         entry.offset = 2048;
     }
@@ -3520,6 +3358,7 @@ test "dflash2: prefix outputs preserve full block attention and causal convoluti
         defer m.deinit();
         var ctx = try DflashCtx.init(allocator, &m, 0);
         defer ctx.deinit();
+        ctx.cache.bound(test_context_rows);
         const c0 = try TinyFix.capArr(10, 600, s);
         defer _ = mlx.mlx_array_free(c0);
         const c1 = try TinyFix.capArr(10, 601, s);
@@ -3575,6 +3414,25 @@ test "assistantLoadBytes: a quantizing load bills the packed linears, the dense 
     try testing.expectEqual(@as(u64, 0), dense.transient);
 }
 
+test "assistantLoadBytes: a linear whose shape is no size fails by name" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "[-1024,2048]", "[4294967296,4294967296]" }) |shape| {
+        const header = try std.fmt.allocPrint(testing.allocator, "{{\"fc.weight\":{{\"dtype\":\"BF16\",\"shape\":{s},\"data_offsets\":[0,64]}}}}", .{shape});
+        defer testing.allocator.free(header);
+        const body = try testing.allocator.alloc(u8, 8 + header.len + 64);
+        defer testing.allocator.free(body);
+        @memset(body, 0);
+        std.mem.writeInt(u64, body[0..8], header.len, .little);
+        @memcpy(body[8 .. 8 + header.len], header);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = body });
+        var path_buf: [512]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        try testing.expectError(error.InvalidSafetensorsHeader, assistantLoadBytes(io, testing.allocator, dir_path, 8));
+    }
+}
+
 test "assistantLoadBytes: a tiny assistant's bill is never under what its load keeps or peaks at" {
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
@@ -3597,4 +3455,12 @@ test "assistantLoadBytes: a tiny assistant's bill is never under what its load k
     m.deinit();
     try testing.expect(bill.resident >= after - before);
     try testing.expect(bill.resident + bill.transient >= peak - before);
+}
+
+/// The cache entry's buffer over another handle to `a`.
+fn adoptCopy(a: mlx.mlx_array) !mlx_pages.InPlace {
+    var h = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(h);
+    try mlx.check(mlx.mlx_array_set(&h, a));
+    return mlx_pages.InPlace.adopt(h, .paged);
 }

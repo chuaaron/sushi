@@ -2,9 +2,11 @@
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const st = @import("safetensors.zig");
 const vt = @import("prefix_vfs_tensors.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
+const kv_disk_fs = @import("kv_disk_fs.zig");
 const kv_quant = @import("kv_quant.zig");
 const trunk = @import("trunk.zig");
 
@@ -14,6 +16,13 @@ const tio = testing.io;
 const DiskTier = kv_disk_cache.DiskTier;
 const Vfs = prefix_vfs.Vfs;
 const RowMap = vt.RowMap;
+
+/// The file's tensors as MLX's arrays, on its CPU stream as the tier reads them.
+fn loadMlx(vfs: *Vfs, path: []const u8) !vt.Loaded {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    return vt.loadTensors(vfs, path, cpu);
+}
 
 const TSpec = struct { key: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype, rows: ?RowMap = null };
 const KindSpec = struct { name: []const u8, kind: prefix_vfs.Kind, tensors: []const TSpec, meta: []const vt.MetaPair = &.{} };
@@ -118,51 +127,18 @@ const Env = struct {
     }
 };
 
-fn cstr(text: []const u8) ![:0]u8 {
-    return std.fmt.allocPrintSentinel(ta, "{s}", .{text}, 0);
-}
-
 fn cpuLoad(path: []const u8) !vt.Loaded {
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    const path_z = try cstr(path);
-    defer ta.free(path_z);
-    var tensors = mlx.mlx_map_string_to_array_new();
-    var meta = mlx.mlx_map_string_to_string_new();
-    errdefer {
-        _ = mlx.mlx_map_string_to_array_free(tensors);
-        _ = mlx.mlx_map_string_to_string_free(meta);
-    }
-    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, path_z.ptr, cpu));
-    return .{ .tensors = tensors, .meta = meta };
+    return st.loadFile(ta, tio, path, cpu);
 }
 
-fn mapCount(map: mlx.mlx_map_string_to_array) !usize {
-    const it = mlx.mlx_map_string_to_array_iterator_new(map);
-    defer _ = mlx.mlx_map_string_to_array_iterator_free(it);
-    var n: usize = 0;
-    while (true) {
-        var key: ?[*:0]const u8 = null;
-        var val = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(val);
-        if (mlx.mlx_map_string_to_array_iterator_next(&key, &val, it) != 0 or key == null) break;
-        n += 1;
-    }
-    return n;
-}
-
-fn expectSameLoads(spec: KindSpec, want: vt.Loaded, got: vt.Loaded) !void {
-    try testing.expectEqual(spec.tensors.len, try mapCount(want.tensors));
-    try testing.expectEqual(spec.tensors.len, try mapCount(got.tensors));
+fn expectSameLoads(spec: KindSpec, want: *const vt.Loaded, got: *const vt.Loaded) !void {
+    try testing.expectEqual(spec.tensors.len, want.count());
+    try testing.expectEqual(spec.tensors.len, got.count());
     for (spec.tensors) |t| {
-        const key_z = try cstr(t.key);
-        defer ta.free(key_z);
-        var a = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(a);
-        var b = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b);
-        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&a, want.tensors, key_z.ptr));
-        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&b, got.tensors, key_z.ptr));
+        const a = want.get(t.key) orelse return error.TestExpectedEqual;
+        const b = got.get(t.key) orelse return error.TestExpectedEqual;
         try testing.expectEqual(mlx.mlx_array_dtype(a), mlx.mlx_array_dtype(b));
         try testing.expectEqualSlices(c_int, mlx.getShape(a), mlx.getShape(b));
         try mlx.check(mlx.mlx_array_eval(a));
@@ -172,14 +148,10 @@ fn expectSameLoads(spec: KindSpec, want: vt.Loaded, got: vt.Loaded) !void {
         try testing.expectEqualSlices(u8, ba, bb);
     }
     for (spec.meta) |m| {
-        const key_z = try cstr(m.key);
-        defer ta.free(key_z);
-        var a: [*:0]const u8 = undefined;
-        var b: [*:0]const u8 = undefined;
-        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_string_get(&a, want.meta, key_z.ptr));
-        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_string_get(&b, got.meta, key_z.ptr));
-        try testing.expectEqualStrings(std.mem.span(a), std.mem.span(b));
-        try testing.expectEqualStrings(m.value, std.mem.span(b));
+        const a = want.getMeta(m.key) orelse return error.TestExpectedEqual;
+        const b = got.getMeta(m.key) orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(a, b);
+        try testing.expectEqualStrings(m.value, b);
     }
 }
 
@@ -187,9 +159,8 @@ fn readWhole(path: []const u8) ![]u8 {
     return kv_disk_cache.readFileAlloc(ta, tio, path, 1 << 30) orelse error.FileNotFound;
 }
 
-/// One kind of file written by the plain-file tier's two arms (the writer's staged encoder and the synchronous save)
-/// and by the VFS: the loads agree on every name, dtype, shape, byte and metadata value, and the VFS size is the writer
-/// arm's.
+/// One kind of file written by `safetensors.saveFile` and by the VFS: the loads agree on every name, dtype, shape,
+/// byte and metadata value, and the regenerated image matches byte for byte.
 fn expectKindMatchesTier(spec: KindSpec, sliced: bool) !void {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -197,30 +168,15 @@ fn expectKindMatchesTier(spec: KindSpec, sliced: bool) !void {
     try env.init();
     defer env.deinit();
 
-    const sync_path = try env.path("sync.safetensors", .{});
-    defer ta.free(sync_path);
-    const staged_path = try env.path("staged.safetensors", .{});
-    defer ta.free(staged_path);
-
+    const plain_path = try env.path("plain.safetensors", .{});
+    defer ta.free(plain_path);
+    var plain_size: u64 = 0;
     {
-        var tier = try DiskTier.initBackend(ta, tio, env.root(), "fp-sync", 0, 128, .real);
-        defer tier.deinit();
         var b = try Built.init(spec, sliced);
         defer b.deinit();
-        _ = try tier.saveNamed(try ta.dupe(u8, sync_path), b.named.items, spec.meta, spec.kind, s);
+        plain_size = try st.saveFile(ta, tio, plain_path, b.views, spec.meta, s);
     }
-    var staged_size: u64 = 0;
-    {
-        var tier = try DiskTier.initBackend(ta, tio, env.root(), "fp-staged", 0, 128, .real);
-        defer tier.deinit();
-        tier.enableBackgroundWriter();
-        var b = try Built.init(spec, sliced);
-        defer b.deinit();
-        staged_size = try tier.saveNamed(try ta.dupe(u8, staged_path), b.named.items, spec.meta, spec.kind, s);
-        tier.drainWriter();
-        try testing.expectEqual(@as(u64, 0), tier.writeErrors());
-    }
-    try testing.expectEqual(staged_size, kv_disk_cache.fileSize(tio, staged_path).?);
+    try testing.expectEqual(plain_size, kv_disk_cache.fileSize(tio, plain_path).?);
 
     const vroot = try env.path("vfs", .{});
     defer ta.free(vroot);
@@ -230,23 +186,30 @@ fn expectKindMatchesTier(spec: KindSpec, sliced: bool) !void {
     var b = try Built.init(spec, sliced);
     defer b.deinit();
     const size = try vt.saveTensors(vfs, "e1/file.safetensors", b.views, spec.meta, b.maps, spec.kind, s);
-    try testing.expectEqual(staged_size, size);
-    try testing.expectEqual(staged_size, vfs.stat("e1/file.safetensors").?.size);
+    try testing.expectEqual(plain_size, size);
+    try testing.expectEqual(plain_size, vfs.stat("e1/file.safetensors").?.size);
 
-    const want_bytes = try readWhole(staged_path);
+    const want_bytes = try readWhole(plain_path);
     defer ta.free(want_bytes);
     const regen = try vt.regenerate(vfs, ta, "e1/file.safetensors");
     defer ta.free(regen);
     try testing.expectEqualSlices(u8, want_bytes, regen);
 
-    const loaded = try vt.loadTensors(vfs, "e1/file.safetensors");
+    var loaded = try loadMlx(vfs, "e1/file.safetensors");
     defer loaded.deinit();
-    const from_staged = try cpuLoad(staged_path);
-    defer from_staged.deinit();
-    const from_sync = try cpuLoad(sync_path);
-    defer from_sync.deinit();
-    try expectSameLoads(spec, from_staged, loaded);
-    try expectSameLoads(spec, from_sync, loaded);
+    var from_plain = try cpuLoad(plain_path);
+    defer from_plain.deinit();
+    try expectSameLoads(spec, &from_plain, &loaded);
+
+    // The engine's own load of the file: the same again, with nothing asked of MLX.
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    const calls_before = mlx.engine.mlxCalls();
+    var own = try vt.loadTensors(vfs, "e1/file.safetensors", mlx.engine.stream());
+    defer own.deinit();
+    try testing.expectEqual(calls_before, mlx.engine.mlxCalls());
+    try expectSameLoads(spec, &from_plain, &own);
 }
 
 const kv_rows_map = RowMap{ .axis = 2, .pos0 = 3 * 1024 };
@@ -375,25 +338,25 @@ const other_kinds = [_]KindSpec{
 
 test "tensor files on the vfs: every chunk kind equals what the tier's safetensors path writes and loads" {
     for (chunk_kinds) |spec| expectKindMatchesTier(spec, false) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
         return e;
     };
 }
 
 test "tensor files on the vfs: points, segments, rings, histories and sidecars equal what the tier writes and loads" {
     for (other_kinds) |spec| expectKindMatchesTier(spec, false) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
         return e;
     };
 }
 
 test "tensor files on the vfs: lazy strided slices, as the tier stages them, equal what the tier writes" {
     for (chunk_kinds[0..6]) |spec| expectKindMatchesTier(spec, true) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ spec.name, @errorName(e) });
         return e;
     };
     for ([_]usize{ 3, 5 }) |i| expectKindMatchesTier(other_kinds[i], true) catch |e| {
-        std.debug.print("kind: {s}: {s}\n", .{ other_kinds[i].name, @errorName(e) });
+        if (e != error.SkipZigTest) std.debug.print("kind: {s}: {s}\n", .{ other_kinds[i].name, @errorName(e) });
         return e;
     };
 }
@@ -549,7 +512,7 @@ test "tensor files on the vfs: every row-mapped kind rewritten with more rows st
         } else false;
         if (!mapped) continue;
         for ([_]u64{ 1, 200, 256, 300 }) |drop| expectKindGrowth(spec, drop) catch |e| {
-            std.debug.print("kind: {s}, drop {d}: {s}\n", .{ spec.name, drop, @errorName(e) });
+            if (e != error.SkipZigTest) std.debug.print("kind: {s}, drop {d}: {s}\n", .{ spec.name, drop, @errorName(e) });
             return e;
         };
     }
@@ -620,8 +583,46 @@ test "tensor files on the vfs: a refused input stages nothing" {
     try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "y", &good, &.{}, &.{.{ .axis = 0, .per_row = 0 }}, .kv, s));
     try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "z", &good, &.{}, &.{ null, null }, .kv, s));
     try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "m", &good, &.{.{ .key = "k", .value = "a\"b" }}, &.{}, .kv, s));
-    for ([_][]const u8{ "w", "x", "y", "z", "m" }) |p| try testing.expect(vfs.stat(p) == null);
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dm", &good, &.{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } }, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadTensorName, vt.saveTensors(vfs, "bk", &.{.{ .key = "w\xff", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "rk", &.{.{ .key = "__metadata__", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dk", &.{ .{ .key = "k", .arr = good[0].arr }, .{ .key = "k", .arr = good[0].arr } }, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "ov", &good, &.{}, &.{.{ .axis = 0, .pos0 = std.math.maxInt(u64) }}, .kv, s));
+    for ([_][]const u8{ "w", "x", "y", "z", "m", "dm", "bk", "rk", "dk", "ov" }) |p| try testing.expect(vfs.stat(p) == null);
     try testing.expectEqual(phys, vfs.physicalBytes());
+}
+
+test "tensor files on the vfs: a row-tagged block on a zero-trailing-dim tensor is refused as corrupt, never divide-by-zero" {
+    try mlx.requireGpu();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+
+    const json = "{\"__metadata__\":{},\"z\":{\"dtype\":\"F32\",\"shape\":[1,2,4,0],\"data_offsets\":[0,0]}}";
+    var head: [8 + json.len]u8 = undefined;
+    std.mem.writeInt(u64, head[0..8], json.len, .little);
+    @memcpy(head[8..], json);
+    const segs = try ta.alloc(prefix_vfs.Segment, 2);
+    segs[0] = .{ .bytes = try ta.dupe(u8, "abcd"), .tensor = (2 + 1) << 24, .group = 0 };
+    segs[1] = .{ .bytes = try ta.dupe(u8, &head) };
+    const t = try vfs.hold("bad_row", .replace, .{ .kind = .kv, .segments = segs });
+    _ = try vfs.publish(t);
+
+    try testing.expectError(error.MlxError, loadMlx(vfs, "bad_row"));
+    try testing.expectError(error.VfsCorrupt, vt.regenerate(vfs, ta, "bad_row"));
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    const EmptySink = struct {
+        fn dest(_: *anyopaque, _: vt.Named) anyerror!?[]u8 {
+            return &.{};
+        }
+    };
+    var dummy: u8 = 0;
+    try testing.expectError(error.MlxError, vt.readInto(vfs, "bad_row", arena.allocator(), .{ .ctx = &dummy, .dest = EmptySink.dest }));
 }
 
 test "tensor files on the vfs: a flipped pack byte refuses that file with the tier's MLX error and no other" {
@@ -655,11 +656,11 @@ test "tensor files on the vfs: a flipped pack byte refuses that file with the ti
     }
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
-    try testing.expectError(error.MlxError, vt.loadTensors(vfs, "a"));
-    try testing.expectError(error.MlxError, vt.loadTensors(vfs, "a"));
-    const ok = try vt.loadTensors(vfs, "b");
+    try testing.expectError(error.MlxError, loadMlx(vfs, "a"));
+    try testing.expectError(error.MlxError, loadMlx(vfs, "a"));
+    var ok = try loadMlx(vfs, "b");
     defer ok.deinit();
-    try testing.expectError(error.FileNotFound, vt.loadTensors(vfs, "missing"));
+    try testing.expectError(error.FileNotFound, loadMlx(vfs, "missing"));
 }
 
 test "tensor files on the vfs: a staged file lands from another thread after its arrays are gone" {
@@ -746,7 +747,7 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tier = try DiskTier.initBackend(ta, tio, env.root(), "fp-prod", 0, 0, .real);
+    var tier = try DiskTier.init(ta, tio, env.root(), "fp-prod", 0, 0);
     defer tier.deinit();
     tier.enableBackgroundWriter();
     var cache = try trunk.KVCache.initWithConfig(ta, 3, config);
@@ -763,13 +764,15 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
 
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
     for (0..2) |idx| {
         const file = try std.fmt.allocPrint(ta, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, tier.entries.items[0].id, idx });
         defer ta.free(file);
-        const want = try readWhole(file);
+        const want = kv_disk_fs.testRead(tio, file, 1 << 30) orelse return error.FileNotFound;
         defer ta.free(want);
         const keys = try headerKeys(want, arena);
-        const from_tier = try cpuLoad(file);
+        var from_tier = try st.loadBytes(ta, want, cpu);
         defer from_tier.deinit();
 
         const views = try ta.alloc(vt.Tensor, keys.len);
@@ -778,14 +781,8 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
         defer ta.free(specs);
         const maps = try ta.alloc(?RowMap, keys.len);
         defer ta.free(maps);
-        defer for (views) |v| {
-            _ = mlx.mlx_array_free(v.arr);
-        };
         for (keys, views, specs, maps) |k, *v, *sp, *m| {
-            const kz = try cstr(k);
-            defer ta.free(kz);
-            var arr = mlx.mlx_array_new();
-            try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&arr, from_tier.tensors, kz.ptr));
+            const arr = from_tier.get(k) orelse return error.TestExpectedEqual;
             v.* = .{ .key = k, .arr = arr };
             sp.* = .{ .key = k, .shape = &.{}, .dtype = .float32 };
             m.* = .{ .axis = 2, .pos0 = idx * 1024 };
@@ -795,9 +792,9 @@ fn expectProductionChunks(config: kv_quant.KVQuantConfig, dtype: mlx.mlx_dtype) 
         const regen = try vt.regenerate(vfs, ta, "chunk");
         defer ta.free(regen);
         try testing.expectEqualSlices(u8, want, regen);
-        const loaded = try vt.loadTensors(vfs, "chunk");
+        var loaded = try loadMlx(vfs, "chunk");
         defer loaded.deinit();
-        try expectSameLoads(.{ .name = "", .kind = .kv, .tensors = specs }, from_tier, loaded);
+        try expectSameLoads(.{ .name = "", .kind = .kv, .tensors = specs }, &from_tier, &loaded);
     }
 }
 
@@ -859,9 +856,9 @@ test "tensor files on the vfs: a load reads its blocks with no layer lock held" 
     };
     var writer: Writer = .{};
     const w = try std.Thread.spawn(.{}, Writer.watch, .{ &writer, vfs, &gate });
-    const loaded = vt.loadTensors(vfs, "a");
+    const loaded = loadMlx(vfs, "a");
     w.join();
-    const got = try loaded;
+    var got = try loaded;
     defer got.deinit();
     try testing.expect(gate.entered.load(.acquire));
     try testing.expect(writer.free);
@@ -908,28 +905,380 @@ test "tensor files on the vfs: a flipped byte in any block of a file, header, fi
         const pf = try vfs.pinFile(ta, "a");
         const pl = pf.placed[i];
         vfs.unpinFile(ta, pf, &.{});
-        var one: [1]u8 = undefined;
-        const at = pl.off + pl.len / 2;
-        _ = try pl.file.readPositionalAll(tio, &one, at);
-        one[0] ^= 0x5a;
-        try pl.file.writePositionalAll(tio, &one, at);
-        try testing.expectError(error.MlxError, vt.loadTensors(vfs, "a"));
-        one[0] ^= 0x5a;
-        try pl.file.writePositionalAll(tio, &one, at);
+        try vfs.testFlipPlacedByte(pl);
+        try testing.expectError(error.MlxError, loadMlx(vfs, "a"));
+        try vfs.testFlipPlacedByte(pl);
     }
 
     var vfs = try Vfs.open(ta, tio, vroot, .{});
     defer vfs.close();
-    const got = try vt.loadTensors(vfs, "a");
+    var got = try loadMlx(vfs, "a");
     defer got.deinit();
     for ([_]struct { []const u8, mlx.mlx_array }{ .{ "f", f }, .{ "k", k } }) |want| {
-        const key_z = try cstr(want[0]);
-        defer ta.free(key_z);
-        var arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(arr);
-        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&arr, got.tensors, key_z.ptr));
+        const arr = got.get(want[0]) orelse return error.TestExpectedEqual;
         try mlx.check(mlx.mlx_array_eval(arr));
         try mlx.check(mlx.mlx_array_eval(want[1]));
         try testing.expectEqualSlices(u8, vt.bytesOf(want[1]) orelse return error.NoBytes, vt.bytesOf(arr) orelse return error.NoBytes);
     }
+}
+
+/// A sink that takes every tensor into bytes of its own, by key.
+const Taken = struct {
+    arena: std.heap.ArenaAllocator = .init(ta),
+    map: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    fn deinit(self: *Taken) void {
+        self.arena.deinit();
+    }
+
+    fn sink(self: *Taken) vt.Sink {
+        return .{ .ctx = self, .dest = dest };
+    }
+
+    fn dest(ctx: *anyopaque, t: vt.Named) anyerror!?[]u8 {
+        const self: *Taken = @ptrCast(@alignCast(ctx));
+        const aa = self.arena.allocator();
+        var n: usize = itemSize(t.dtype);
+        for (t.shape) |d| n *= @intCast(d);
+        const out = try aa.alloc(u8, n);
+        try self.map.put(aa, try aa.dupe(u8, t.key), out);
+        return out;
+    }
+
+    fn expect(self: *const Taken, key: []const u8, arr: mlx.mlx_array) !void {
+        try mlx.check(mlx.mlx_array_eval(arr));
+        try testing.expectEqualSlices(u8, vt.bytesOf(arr) orelse return error.NoBytes, self.map.get(key) orelse return error.TestExpectedEqual);
+    }
+};
+
+/// Rows `[0, rows)` on axis 2 of a `[1, 2, n, 16]` bfloat16 array, as an array of its own.
+fn firstRows(whole: mlx.mlx_array, n: usize, rows: usize) !mlx.mlx_array {
+    try mlx.check(mlx.mlx_array_eval(whole));
+    const src = vt.bytesOf(whole) orelse return error.NoBytes;
+    const inner = 16 * 2;
+    const buf = try ta.alloc(u8, 2 * rows * inner);
+    defer ta.free(buf);
+    for (0..2) |o| @memcpy(buf[o * rows * inner ..][0 .. rows * inner], src[o * n * inner ..][0 .. rows * inner]);
+    const shape = [_]c_int{ 1, 2, @intCast(rows), 16 };
+    return mlx.mlx_array_new_data(buf.ptr, &shape, shape.len, .bfloat16);
+}
+
+test "tensor files on the vfs: a file's blocks are read in pack order, one read for each run of neighbours, into the bytes the sink names" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    const f = makeArray(&.{ 3, 4000 }, .float32, 5);
+    defer _ = mlx.mlx_array_free(f);
+    const k = makeArray(&.{ 1, 2, 1100, 16 }, .bfloat16, 6);
+    defer _ = mlx.mlx_array_free(k);
+    const k600 = try firstRows(k, 1100, 600);
+    defer _ = mlx.mlx_array_free(k600);
+    const maps = [_]?RowMap{ null, .{ .axis = 2 } };
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        _ = try vt.saveTensors(vfs, "a", &.{ .{ .key = "f", .arr = f }, .{ .key = "k", .arr = k600 } }, &.{}, &maps, .kv, s);
+        try vfs.writeBytes("other", .meta, "between the two files");
+        // The same conversation grown: its first two groups of rows are the blocks `a` wrote, the rest are new.
+        _ = try vt.saveTensors(vfs, "b", &.{ .{ .key = "f", .arr = f }, .{ .key = "k", .arr = k } }, &.{}, &maps, .kv, s);
+    }
+    // A fresh open: every block is hashed on this first read.
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    {
+        // `a`: its header, then three groups of two heads and one fixed block written one after another.
+        var got: Taken = .{};
+        defer got.deinit();
+        const before = vfs.pinned_reads.load(.monotonic);
+        _ = try vt.readInto(vfs, "a", arena.allocator(), got.sink());
+        try testing.expectEqual(@as(u64, 2), vfs.pinned_reads.load(.monotonic) - before);
+        try got.expect("f", f);
+        try got.expect("k", k600);
+    }
+    {
+        // `b`: its header, the two groups and the fixed block it shares with `a` (the group `a` ends on lies between
+        // them), and its own groups past `other`.
+        var got: Taken = .{};
+        defer got.deinit();
+        const before = vfs.pinned_reads.load(.monotonic);
+        _ = try vt.readInto(vfs, "b", arena.allocator(), got.sink());
+        try testing.expectEqual(@as(u64, 4), vfs.pinned_reads.load(.monotonic) - before);
+        try got.expect("f", f);
+        try got.expect("k", k);
+    }
+    // The arrays a load makes are filled the same way, a tensor at a time.
+    const before = vfs.pinned_reads.load(.monotonic);
+    var loaded = try loadMlx(vfs, "b");
+    defer loaded.deinit();
+    try testing.expectEqual(@as(u64, 4), vfs.pinned_reads.load(.monotonic) - before);
+}
+
+test "tensor files on the vfs: a planned read of two files takes its blocks a bounded step at a time, in pack order across both, and a flipped byte fails the step that reads it" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    const f = makeArray(&.{ 3, 4000 }, .float32, 5);
+    defer _ = mlx.mlx_array_free(f);
+    const k = makeArray(&.{ 1, 2, 1100, 16 }, .bfloat16, 6);
+    defer _ = mlx.mlx_array_free(k);
+    const maps = [_]?RowMap{.{ .axis = 2 }};
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        _ = try vt.saveTensors(vfs, "rows", &.{.{ .key = "k", .arr = k }}, &.{}, &maps, .kv, s);
+        _ = try vt.saveTensors(vfs, "fixed", &.{.{ .key = "f", .arr = f }}, &.{}, &.{}, .kv, s);
+    }
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    const group_bytes: u64 = 2 * 256 * 16 * 2;
+    {
+        // A budget under one block: each step is one group, however many sit right behind it.
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        _ = try r.add("rows", arena.allocator(), got.sink());
+        const whole = r.left;
+        for (1..5) |n| {
+            try testing.expect(try r.step(1000));
+            try testing.expectEqual(whole - n * group_bytes, r.left);
+        }
+        try testing.expect(!try r.step(1000));
+        try testing.expectEqual(@as(u64, 5), r.runs);
+        try got.expect("k", k);
+    }
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        // Planned in the other order than written: the read follows the pack.
+        _ = try r.add("fixed", arena.allocator(), got.sink());
+        _ = try r.add("rows", arena.allocator(), got.sink());
+        const whole = r.left;
+        try testing.expectEqual(@as(u64, 3 * 4000 * 4 + 2 * 1100 * 16 * 2), whole);
+        const before = vfs.pinned_reads.load(.monotonic);
+        // A budget of one group and a half: a step takes one group whole, never a part of the next.
+        try testing.expect(try r.step(group_bytes * 3 / 2));
+        try testing.expectEqual(whole - group_bytes, r.left);
+        var steps: usize = 2;
+        while (try r.step(group_bytes * 3 / 2)) steps += 1;
+        try testing.expectEqual(@as(u64, 0), r.left);
+        // Three whole groups, the fourth with the short fifth behind it, then the fixed tensor past the other file's
+        // header.
+        try testing.expectEqual(@as(usize, 5), steps);
+        try testing.expectEqual(@as(u64, 5), vfs.pinned_reads.load(.monotonic) - before);
+        try got.expect("f", f);
+        try got.expect("k", k);
+    }
+    // The third group's block, rotted: the steps before it land, the one that reads it fails as a load does.
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    const pf = try vfs.pinFile(ta, "rows");
+    const pl = pf.placed[2];
+    vfs.unpinFile(ta, pf, &.{});
+    try vfs.testFlipPlacedByte(pl);
+    var got: Taken = .{};
+    defer got.deinit();
+    var r = vt.Reader.init(vfs);
+    defer r.deinit();
+    _ = try r.add("rows", arena.allocator(), got.sink());
+    try testing.expect(try r.step(group_bytes));
+    try testing.expect(try r.step(group_bytes));
+    try testing.expectError(error.MlxError, r.step(group_bytes));
+}
+
+test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and rejects malformed headers/offsets" {
+    const disk_format = @import("disk_format.zig");
+
+    const Src = struct {
+        list: []const disk_format.TensorDesc,
+        pub fn len(self: @This()) usize {
+            return self.list.len;
+        }
+        pub fn desc(self: @This(), i: usize) !disk_format.TensorDesc {
+            return self.list[i];
+        }
+    };
+    const descs = [_]disk_format.TensorDesc{
+        .{ .key = "l0.conv", .dtype = "U8", .shape = &.{ 2, 4 }, .nbytes = 8 },
+        .{ .key = "l0.ssm", .dtype = "F32", .shape = &.{ 1, 2 }, .nbytes = 8 },
+    };
+    const meta = [_]vt.MetaPair{ .{ .key = "layers", .value = "1" }, .{ .key = "init", .value = "0" } };
+    const head = try disk_format.encodeHeader(ta, Src{ .list = &descs }, &meta);
+    defer ta.free(head);
+    const body = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const image = try ta.alloc(u8, head.len + body.len);
+    defer ta.free(image);
+    @memcpy(image[0..head.len], head);
+    @memcpy(image[head.len..], &body);
+
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    const vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    const ticket = try vt.stageSafetensorsBytes(vfs, "s0000128.safetensors", .replace, image, .ssm);
+    const landed = try vfs.publish(ticket);
+    try testing.expectEqual(@as(u64, image.len), landed.size);
+    const regen = try vt.regenerate(vfs, ta, "s0000128.safetensors");
+    defer ta.free(regen);
+    try testing.expectEqualSlices(u8, image, regen);
+
+    // Malformed images must return SafetensorsCorrupt without panicking.
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, "short"));
+    var huge_hdr: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, huge_hdr[0..8], st.MAX_HEADER_BYTES + 1, .little);
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &huge_hdr));
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, image[0 .. image.len - 4]));
+    var past_end: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, past_end[0..8], 100, .little);
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &past_end));
+}
+
+test "Vfs.readRun: splits >1024 iovecs, skips middle zero-length slices, rejects off_t overflow and truncated-pack EOF" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    const payload_len: usize = 1500 * 4;
+    const payload = try ta.alloc(u8, payload_len);
+    defer ta.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+
+    var pl: Vfs.Placed = undefined;
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        try vfs.writeBytes("blob", .kv, payload);
+        const pf = try vfs.pinFile(ta, "blob");
+        defer vfs.unpinFile(ta, pf, &.{});
+        try testing.expectEqual(@as(usize, 1), pf.placed.len);
+        pl = pf.placed[0];
+
+        // 1) >1024 iovecs (1500 slices of 4 bytes) with zero-length slices at start, middle, and end.
+        const out = try ta.alloc(u8, payload_len);
+        defer ta.free(out);
+        @memset(out, 0);
+        var dsts: std.ArrayList([]u8) = .empty;
+        defer dsts.deinit(ta);
+        try dsts.append(ta, out[0..0]);
+        for (0..1500) |i| {
+            if (i == 500 or i == 1024) try dsts.append(ta, out[0..0]);
+            try dsts.append(ta, out[i * 4 ..][0..4]);
+        }
+        try dsts.append(ta, out[0..0]);
+
+        const reads_before = vfs.pinned_reads.load(.monotonic);
+        try vfs.readRun(pl.pack, pl.off, dsts.items);
+        try testing.expect(vfs.pinned_reads.load(.monotonic) - reads_before >= 2);
+        try testing.expectEqualSlices(u8, payload, out);
+
+        // 2) at + bytes overflowing off_t must return error.VfsCorrupt BEFORE issuing preadv (never EINVAL).
+        var ov_buf: [8]u8 = undefined;
+        const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+        const reads_ov = vfs.pinned_reads.load(.monotonic);
+        try testing.expectError(error.VfsCorrupt, vfs.readRun(pl.pack, max_off - 4, &.{ov_buf[0..8]}));
+        try testing.expectEqual(reads_ov, vfs.pinned_reads.load(.monotonic));
+    }
+
+    // 3) Truncated pack EOF (rc == 0) must return error.VfsCorrupt.
+    const pack_path = try env.path("vfs/v/packs/{d}.pack", .{pl.pack});
+    defer ta.free(pack_path);
+    {
+        const f = try std.Io.Dir.openFileAbsolute(tio, pack_path, .{ .mode = .read_write });
+        defer f.close(tio);
+        try f.setLength(tio, pl.off + payload_len / 2);
+    }
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    const trunc_out = try ta.alloc(u8, payload_len);
+    defer ta.free(trunc_out);
+    try testing.expectError(error.VfsCorrupt, vfs.readRun(pl.pack, pl.off, &.{trunc_out}));
+}
+
+test "tensor files on the vfs: Reader handles deduped shared extents into two distinct destinations and cleans up atomically on add failure" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    const a = makeArray(&.{ 3, 256 }, .float32, 17);
+    defer _ = mlx.mlx_array_free(a);
+    const b = makeArray(&.{ 2, 128 }, .float32, 29);
+    defer _ = mlx.mlx_array_free(b);
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        _ = try vt.saveTensors(vfs, "dup_a", &.{.{ .key = "t", .arr = a }}, &.{}, &.{}, .kv, s);
+        _ = try vt.saveTensors(vfs, "dup_b", &.{.{ .key = "t", .arr = a }}, &.{}, &.{}, .kv, s);
+        _ = try vt.saveTensors(vfs, "two", &.{ .{ .key = "t0", .arr = a }, .{ .key = "t1", .arr = b } }, &.{}, &.{}, .kv, s);
+    }
+
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    // Verify dup_a and dup_b actually deduplicated to the same pack extent.
+    {
+        const pfa = try vfs.pinFile(ta, "dup_a");
+        defer vfs.unpinFile(ta, pfa, &.{});
+        const pfb = try vfs.pinFile(ta, "dup_b");
+        defer vfs.unpinFile(ta, pfb, &.{});
+        try testing.expectEqual(pfa.placed[0].pack, pfb.placed[0].pack);
+        try testing.expectEqual(pfa.placed[0].off, pfb.placed[0].off);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    var got_a: Taken = .{};
+    defer got_a.deinit();
+    var got_b: Taken = .{};
+    defer got_b.deinit();
+    var r = vt.Reader.init(vfs);
+    defer r.deinit();
+    _ = try r.add("dup_a", arena.allocator(), got_a.sink());
+    _ = try r.add("dup_b", arena.allocator(), got_b.sink());
+    const items_before_fail = r.items.items.len;
+    const left_before_fail = r.left;
+
+    // A failing sink on `add` must roll back BOTH queued items and pinned sources atomically.
+    const FailOnSecond = struct {
+        calls: usize = 0,
+        buf: [3 * 256 * 4]u8 = undefined,
+        fn dest(ctx: *anyopaque, _: vt.Named) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) return &self.buf;
+            return error.InjectedSinkFailure;
+        }
+    };
+    var failing: FailOnSecond = .{};
+    try testing.expectError(error.InjectedSinkFailure, r.add("two", arena.allocator(), .{ .ctx = &failing, .dest = FailOnSecond.dest }));
+    try testing.expectEqual(@as(usize, 2), r.sources.items.len);
+    try testing.expectEqual(items_before_fail, r.items.items.len);
+    try testing.expectEqual(left_before_fail, r.left);
+
+    while (try r.step(std.math.maxInt(u64))) {}
+    try got_a.expect("t", a);
+    try got_b.expect("t", a);
 }

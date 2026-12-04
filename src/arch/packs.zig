@@ -46,6 +46,26 @@ pub const aliases = blk: {
     break :blk final;
 };
 
+/// Whether a published pack of the model in `dir` is smaller than it; null when `dir`, by its folder name, is no
+/// published pack (a pack of one's own may have smaller siblings this build does not list).
+pub fn smallerPack(dir: []const u8) ?bool {
+    const base = std.fs.path.basename(std.mem.trimEnd(u8, dir, "/"));
+    const own = for (aliases) |a| {
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(a.repo), base)) break a;
+    } else return null;
+    for (aliases) |a| if (std.mem.eql(u8, a.name, own.name) and bitsPerWeight(a) < bitsPerWeight(own)) return true;
+    return false;
+}
+
+/// The bits per weight a pack's tag names ("2.7bpw"): its size, which its RAM tier is not once its experts stream.
+fn bitsPerWeight(a: Alias) f64 {
+    return std.fmt.parseFloat(f64, a.tag[0 .. std.mem.indexOf(u8, a.tag, "bpw") orelse a.tag.len]) catch std.math.inf(f64);
+}
+
+test "every published pack's tag names its bits per weight" {
+    for (aliases) |a| try std.testing.expect(std.math.isFinite(bitsPerWeight(a)));
+}
+
 /// "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), and ...": what a build loads, for the load refusal.
 pub const served_list = blk: {
     var text: []const u8 = "";
@@ -88,17 +108,20 @@ pub const dflash_targets_and = dflashTargets("and");
 pub const dflash_targets_or = dflashTargets("or");
 
 test "the alias table lists every arch's packs, in the arch gate's order, with their tiers and serve flags" {
-    if (registry.served_model_types.len != 4) return error.SkipZigTest;
+    if (registry.served_model_types.len != 6) return error.SkipZigTest;
     const Row = struct { name: []const u8, tag: []const u8, repo: []const u8, is_default: bool, tier_gb: u32, recommend_gb: u32, streams: bool, flags: []const u8 };
     const qwen_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size ";
     const rows = [_]Row{
-        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 32, .streams = false, .flags = qwen_flags ++ "131072 --max-tokens 32000 --prefix-cache-disk 20GB --prefix-cache-entries 1 --temp 1" },
-        .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = false, .flags = qwen_flags ++ "250000 --max-tokens 32000 --prefix-cache-disk 20GB --prefix-cache-entries 1 --temp 1" },
-        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk 2048 --max-tokens 64000 --prefix-cache-disk 20GB --prefix-cache-entries 1 --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 32, .streams = false, .flags = qwen_flags ++ "131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = false, .flags = qwen_flags ++ "250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "mimo-v2.6-flash", .tag = "2.3bpw", .repo = "beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", .is_default = true, .tier_gb = 128, .recommend_gb = 128, .streams = false, .flags = "--ctx-size 1048576" },
         .{ .name = "glm-5.3-flash", .tag = "2bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
         .{ .name = "glm-5.3-flash", .tag = "2.4bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2.4bpw", .is_default = true, .tier_gb = 128, .recommend_gb = 128, .streams = false, .flags = "" },
         .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = true, .flags = "" },
+        .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 256, .streams = true, .flags = "" },
+        .{ .name = "hy4-flash", .tag = "4bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
+        .{ .name = "hy4-flash", .tag = "2.25bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 48, .streams = false, .flags = "" },
     };
     try std.testing.expectEqual(rows.len, aliases.len);
     for (rows, aliases) |want, got| {
@@ -113,9 +136,32 @@ test "the alias table lists every arch's packs, in the arch gate's order, with t
     }
 }
 
-test "every arch declares a product name and at least one pack" {
+/// Whether `t` declares published packs (default `true` unless its `packs` slot sets `pub const published: bool = false;`).
+pub fn isPublished(comptime t: registry.Tag) bool {
+    const p = registry.Mod(t).packs;
+    return if (@hasDecl(p, "published")) p.published else true;
+}
+
+test "every arch declares a product name and published archs declare at least one pack" {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        try std.testing.expect(registry.Mod(t).packs.product.len > 0);
-        try std.testing.expect(registry.Mod(t).packs.aliases.len > 0);
+        const p = registry.Mod(t).packs;
+        try std.testing.expect(p.product.len > 0);
+        if (isPublished(t)) {
+            try std.testing.expect(p.aliases.len > 0);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), p.aliases.len);
+        }
     }
+}
+
+test "a published pack knows whether a smaller pack of its model exists, and a pack it does not list is unknown" {
+    if (comptime @hasField(registry.Tag, "dsv41")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw/"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"));
+    }
+    if (comptime @hasField(registry.Tag, "hy4flash")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Hy4-Flash-Sushi-STQ-2.25bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Hy4-Flash-Sushi-STQ-4bpw"));
+    }
+    try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
 }

@@ -58,10 +58,39 @@ pub fn nextCompletionId(counter: *std.atomic.Value(i64), now_ms: i64) i64 {
     }
 }
 
+var call_id_seq = std.atomic.Value(u64).init(0);
+
+/// A tool call's id, `<prefix>_<16 random hex digits>_<per-process count>`: unique across the requests running
+/// together, and across restarts, where a clock tick (the id's old part) repeats. The one maker of every surface's call id.
+pub fn callId(io: std.Io, allocator: std.mem.Allocator, prefix: []const u8) std.mem.Allocator.Error![]u8 {
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const seq = call_id_seq.fetchAdd(1, .monotonic);
+    return std.fmt.allocPrint(allocator, "{s}_{x:0>16}_{x}", .{ prefix, std.mem.readInt(u64, &random, .little), seq });
+}
+
 /// Diagnostic switches are off for empty values and values beginning with `0`.
 pub fn diagEnvValueOn(raw: ?[*:0]const u8) bool {
     const v = raw orelse return false;
     return v[0] != 0 and v[0] != '0';
+}
+
+/// Pure core of `homeDir`: returns the non-empty slice from `raw`, or null when unset/empty.
+/// Never falls back to a shared world-writable directory such as `/tmp`.
+pub fn homeDirFrom(raw: ?[*:0]const u8) ?[]const u8 {
+    const ptr = raw orelse return null;
+    const s = std.mem.span(ptr);
+    return if (s.len > 0) s else null;
+}
+
+/// Returns `$HOME` when set and non-empty, or null when unset/empty.
+pub fn homeDir() ?[]const u8 {
+    return homeDirFrom(std.c.getenv("HOME"));
+}
+
+/// Returns `$HOME` or `error.HomeNotSet`.
+pub fn requireHomeDir() error{HomeNotSet}![]const u8 {
+    return homeDir() orelse error.HomeNotSet;
 }
 
 pub fn diagEnvOn(name: [*:0]const u8) bool {
@@ -75,11 +104,20 @@ pub fn diagEnvOnCached(cache: *?bool, name: [*:0]const u8) bool {
     return v;
 }
 
+/// Computes `base + delta` as a POSIX `off_t`, returning null on `u64` or `off_t` overflow.
+pub fn checkedOffT(base: u64, delta: u64) ?std.c.off_t {
+    const sum = std.math.add(u64, base, delta) catch return null;
+    return std.math.cast(std.c.off_t, sum);
+}
+
 /// Reads exactly `dst.len` bytes at `offset`, retrying an interrupted read.
 pub fn readExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+    if (dst.len == 0) return;
+    _ = checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
     var done: usize = 0;
     while (done < dst.len) {
-        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
+        const off = checkedOffT(offset, done) orelse return error.FillReadFailed;
+        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.FillReadFailed;
@@ -87,4 +125,106 @@ pub fn readExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
         if (got == 0) return error.FillShortRead;
         done += @intCast(got);
     }
+}
+
+const IdBatch = struct {
+    ids: [2000][]u8 = undefined,
+    made: usize = 0,
+
+    fn run(self: *IdBatch, prefix: []const u8) void {
+        for (&self.ids) |*slot| {
+            slot.* = callId(std.testing.io, std.testing.allocator, prefix) catch return;
+            self.made += 1;
+        }
+    }
+};
+
+/// Makes the directory `path` and its missing parents. Unlike `std.Io.Dir.createDirPath`, which refuses a path whose last
+/// component is a symlink (`NotDir`), it takes one that leads to a directory as made: a user's `~/.sushi` or cache
+/// folder linked to another volume. A dangling link or a file there is still `NotDir`.
+pub fn makeDirPath(io: std.Io, path: []const u8) !void {
+    std.Io.Dir.cwd().createDirPath(io, path) catch |e| switch (e) {
+        error.NotDir => {
+            // Opening follows the link: only a folder at its end makes the path.
+            var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return e;
+            dir.close(io);
+        },
+        else => return e,
+    };
+}
+
+test "tool call ids made by concurrent requests, in the same millisecond or not, never repeat" {
+    var a: IdBatch = .{};
+    var b: IdBatch = .{};
+    const ta = try std.Thread.spawn(.{}, IdBatch.run, .{ &a, "call" });
+    const tb = try std.Thread.spawn(.{}, IdBatch.run, .{ &b, "call" });
+    ta.join();
+    tb.join();
+    defer for ([_]*IdBatch{ &a, &b }) |batch| for (batch.ids[0..batch.made]) |id| std.testing.allocator.free(id);
+    try std.testing.expectEqual(a.ids.len, a.made);
+    try std.testing.expectEqual(b.ids.len, b.made);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    for ([_]*IdBatch{ &a, &b }) |batch| for (batch.ids) |id| {
+        try std.testing.expect(std.mem.startsWith(u8, id, "call_"));
+        const entry = try seen.getOrPut(std.testing.allocator, id);
+        if (entry.found_existing) {
+            std.debug.print("tool call id made twice: {s}\n", .{id});
+            return error.ToolCallIdRepeated;
+        }
+    };
+}
+
+test "makeDirPath takes a path whose last component links to a directory as made, and refuses a dangling link or a file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "volume/cache");
+    try tmp.dir.symLink(io, "volume/cache", "linked", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "volume/gone", "dangling", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    try makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/linked", .{root}));
+    try makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/linked/fp/e1", .{root}));
+    var made = try tmp.dir.openDir(io, "volume/cache/fp/e1", .{});
+    made.close(io);
+    try std.testing.expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/dangling", .{root})));
+    try std.testing.expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/file", .{root})));
+}
+
+test "checkedOffT and readExact reject u64 and off_t overflows without panicking" {
+    const t = std.testing;
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    try t.expectEqual(@as(?std.c.off_t, 12), checkedOffT(4, 8));
+    try t.expectEqual(@as(?std.c.off_t, std.math.maxInt(std.c.off_t)), checkedOffT(max_off, 0));
+    try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(max_off, 1));
+    try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(max_off - 1, 2));
+    try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(std.math.maxInt(u64) - 4, 8));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "small.bin", .data = "abcdefgh" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(t.io, &pbuf)];
+    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/small.bin", .{root}, 0);
+    defer t.allocator.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+
+    var dst: [16]u8 = undefined;
+    try readExact(fd, dst[0..0], max_off);
+    try t.expectError(error.FillReadFailed, readExact(fd, dst[0..2], max_off - 1));
+    try t.expectError(error.FillReadFailed, readExact(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off));
+    try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off - 4));
+    try t.expectError(error.FillShortRead, readExact(fd, &dst, 0));
+}
+
+test "M-09: homeDirFrom returns null on unset or empty HOME instead of /tmp" {
+    try std.testing.expectEqual(@as(?[]const u8, null), homeDirFrom(null));
+    try std.testing.expectEqual(@as(?[]const u8, null), homeDirFrom(""));
+    try std.testing.expectEqualStrings("/var/empty", homeDirFrom("/var/empty").?);
 }

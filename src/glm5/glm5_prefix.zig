@@ -4,6 +4,7 @@
 //! `MlaRows`, which serve every checkpoint of the entry.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 const forward = @import("glm5_forward.zig");
 const restore_dump = @import("../restore_dump.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -38,8 +39,8 @@ pub fn stateDigest(request: State, h: *std.crypto.hash.sha2.Sha256, s: mlx.mlx_s
         h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, a.processed)));
         try restore_dump.feedArray(h, layer.recurrent.conv_state, s);
         try restore_dump.feedArray(h, layer.recurrent.ssm_state, s);
-        for ([_]Arr{ a.latent, a.latent_scales, a.latent_biases }) |rows| try restore_dump.feedRows(h, rows, 0, a.processed, s);
-        try restore_dump.feedRows(h, a.pooled, 0, a.processed / pool_size, s);
+        for ([_]Arr{ a.latent.array, a.latent_scales.array, a.latent_biases.array }) |rows| try restore_dump.feedRows(h, rows, 0, a.processed, s);
+        try restore_dump.feedRows(h, a.pooled.array, 0, a.processed / pool_size, s);
         for ([_]Arr{ a.tail_keys, a.tail_gates, a.pool_tail }) |tail| try restore_dump.feedArray(h, tail, s);
     }
 }
@@ -99,7 +100,7 @@ pub fn rowBytesOf(request: *const forward.Request) u64 {
     for (request.layers) |*layer| {
         const st = &layer.attention;
         if (st.processed == 0) continue;
-        for ([_]Arr{ st.latent, st.latent_scales, st.latent_biases, st.pooled }, [_]*u64{ &per_row, &per_row, &per_row, &per_pool }) |a, acc| {
+        for ([_]Arr{ st.latent.array, st.latent_scales.array, st.latent_biases.array, st.pooled.array }, [_]*u64{ &per_row, &per_row, &per_row, &per_pool }) |a, acc| {
             if (a.ctx == null or mlx.mlx_array_size(a) == 0) continue;
             acc.* += @as(u64, mlx.mlx_array_size(a)) * mlx.mlx_array_itemsize(a) / @as(u64, @intCast(mlx.getShape(a)[0]));
         }
@@ -146,16 +147,16 @@ pub fn captureKda(allocator: std.mem.Allocator, request: *const forward.Request,
 }
 
 /// Installs a checkpoint's KDA state; its arrays are shared, never written.
-pub fn restoreKda(request: *forward.Request, cp: *const trunk_mod.SSMCheckpoint) !void {
+pub fn restoreKda(request: *forward.Request, cp: *const trunk_mod.SSMCheckpoint, s: mlx.mlx_stream) !void {
     if (cp.layers.len != request.layers.len) return error.SsmCheckpointLayerMismatch;
-    for (request.layers, cp.layers) |*dst, *src| try trunk_mod.ssmRestore(&dst.recurrent, src);
+    for (request.layers, cp.layers) |*dst, *src| try trunk_mod.ssmRestore(&dst.recurrent, src, s);
 }
 
 /// The request as it stood at `cp.pos`; a failure leaves it reset.
-pub fn restore(request: *forward.Request, rows: *const MlaRows, cp: *const trunk_mod.SSMCheckpoint) !void {
+pub fn restore(request: *forward.Request, rows: *const MlaRows, cp: *const trunk_mod.SSMCheckpoint, s: mlx.mlx_stream) !void {
     try rows.restore(request, cp.pos);
     errdefer request.reset();
-    try restoreKda(request, cp);
+    try restoreKda(request, cp, s);
 }
 
 /// MLA rows [0, len) of every layer: latent (BF16, or kv8/kv6 codes with scales and biases) and
@@ -192,7 +193,7 @@ pub const MlaRows = struct {
             const st = &src.attention;
             if (st.processed == 0) continue;
             if (st.processed != request.offset or st.tail_keys.ctx == null or st.tail_gates.ctx == null) return error.InvalidGlmAttentionShape;
-            const sources = [_]Arr{ st.latent, st.latent_scales, st.latent_biases, st.pooled };
+            const sources = [_]Arr{ st.latent.array, st.latent_scales.array, st.latent_biases.array, st.pooled.array };
             const rows = [_]usize{ len, len, len, len / pool_size };
             for (sources, rows, dst.arrays()[0..4]) |source, n, field| {
                 if (source.ctx == null or n == 0) continue;
@@ -217,7 +218,7 @@ pub const MlaRows = struct {
             const st = &src.attention;
             if (st.processed == 0) continue;
             if (st.processed != request.offset) return error.InvalidGlmAttentionShape;
-            const sources = [_]Arr{ st.latent, st.latent_scales, st.latent_biases, st.pooled };
+            const sources = [_]Arr{ st.latent.array, st.latent_scales.array, st.latent_biases.array, st.pooled.array };
             const rows = [_]usize{ len, len, len, len / pool_size };
             for (sources, rows, dst.arrays()[0..4]) |source, n, field| {
                 if (source.ctx == null or n == 0) continue;
@@ -306,8 +307,15 @@ pub const MlaRows = struct {
             if (src.latent.ctx == null) continue;
             var from = src.*;
             const st = &dst.attention;
-            const fields = [_]*Arr{ &st.latent, &st.latent_scales, &st.latent_biases, &st.pooled, &st.tail_keys, &st.tail_gates };
-            for (from.arrays(), fields) |a, b| if (a.ctx != null) {
+            const rows = [_]*mlx_pages.InPlace{ &st.latent, &st.latent_scales, &st.latent_biases, &st.pooled };
+            const tails = [_]*Arr{ &st.tail_keys, &st.tail_gates };
+            for (from.arrays()[0..4], rows) |a, b| if (a.ctx != null) {
+                var shared = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(shared);
+                try mlx.check(mlx.mlx_array_set(&shared, a.*));
+                b.* = mlx_pages.InPlace.adopt(shared, .paged);
+            };
+            for (from.arrays()[4..6], tails) |a, b| if (a.ctx != null) {
                 b.* = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_array_set(b, a.*));
             };
@@ -358,13 +366,13 @@ pub fn rowsFromDisk(allocator: std.mem.Allocator, cache: *trunk_mod.KVCache, bit
     for (out.layers, 0..) |*layer, i| {
         const main = &cache.entries[2 * i];
         if (!main.initialized) continue;
-        const width: c_int = mlx.getShape(main.values)[3] * @as(c_int, pool_size);
-        layer.latent = try reshaped(main.keys, &.{ @intCast(len), mlx.getShape(main.keys)[3] }, s);
-        layer.pooled = try reshaped(main.values, &.{ @intCast(len / pool_size), width }, s);
+        const width: c_int = mlx.getShape(main.values.array)[3] * @as(c_int, pool_size);
+        layer.latent = try restoredRows(main.keys.array, len, &.{ @intCast(len), mlx.getShape(main.keys.array)[3] }, s);
+        layer.pooled = try restoredRows(main.values.array, len, &.{ @intCast(len / pool_size), width }, s);
         const quant = &cache.entries[2 * i + 1];
         if (quant.initialized) {
-            layer.scales = try reshaped(quant.keys, &.{ @intCast(len), mlx.getShape(quant.keys)[3] }, s);
-            layer.biases = try reshaped(quant.values, &.{ @intCast(len), mlx.getShape(quant.values)[3] }, s);
+            layer.scales = try restoredRows(quant.keys.array, len, &.{ @intCast(len), mlx.getShape(quant.keys.array)[3] }, s);
+            layer.biases = try restoredRows(quant.values.array, len, &.{ @intCast(len), mlx.getShape(quant.values.array)[3] }, s);
         }
         for ([_]*Arr{ &layer.tail_keys, &layer.tail_gates }) |tail| {
             tail.* = mlx.mlx_array_new();
@@ -374,10 +382,25 @@ pub fn rowsFromDisk(allocator: std.mem.Allocator, cache: *trunk_mod.KVCache, bit
     return out;
 }
 
-fn asTokenRows(dst: *Arr, src: Arr, len: usize) !void {
+fn asTokenRows(dst: *mlx_pages.InPlace, src: Arr, len: usize) !void {
     const n: usize = @intCast(mlx.mlx_array_size(src));
-    _ = mlx.mlx_array_free(dst.*);
-    dst.* = try reshaped(src, &.{ 1, 1, @intCast(len), @intCast(n / len) }, mlx.gpuStream());
+    const rows = try reshaped(src, &.{ 1, 1, @intCast(len), @intCast(n / len) }, mlx.gpuStream());
+    dst.deinit();
+    dst.* = mlx_pages.InPlace.adopt(rows, .paged);
+}
+
+/// The first `len` rows of a restored `[1, 1, rows, w]` buffer as `shape`: an SSD restore holds its rows on MLX's page
+/// grid (`DiskTier.restoredRows`), past `len`.
+fn restoredRows(src: Arr, len: usize, shape: []const c_int, s: mlx.mlx_stream) !Arr {
+    const sh = mlx.getShape(src);
+    if (sh[2] == len) return reshaped(src, shape, s);
+    var head = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head);
+    try mlx.check(mlx.mlx_slice(&head, src, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ sh[0], sh[1], @intCast(len), sh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    const out = try reshaped(head, shape, s);
+    defer _ = mlx.mlx_array_free(out);
+    // An owned copy: a view would keep the restore's whole buffer alive.
+    return @import("../mlx_util.zig").materializedOwnedCopy(s, out);
 }
 
 fn reshaped(src: Arr, shape: []const c_int, s: mlx.mlx_stream) !Arr {
@@ -527,7 +550,7 @@ pub fn lookupAndRestoreGlm(
     slot_id: ?usize,
     skip: bool,
 ) !pc.LookupResult {
-    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("glm5", request), s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, null, slot_id, skip);
+    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("glm5", request), s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, null, slot_id, skip, &.{}, .whole);
 }
 
 /// GLM's SSD arm: the entry whose highest persisted KDA checkpoint under the match beats the RAM
@@ -561,9 +584,10 @@ pub fn restoreDisk(
         }
         self.allocator.free(kda);
     }
+    const refusals = mlx.memoryRefusals();
     const restored = d.restoreIntoKda(&pseudo, kda, hm.idx, hm.cp, s) catch |err| {
         log.warn("  [disk-cache] GLM restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-        pc.HotPrefixCache.poisonUnreadable(d, hm.idx, err);
+        pc.HotPrefixCache.poisonUnreadable(d, hm.idx, err, refusals);
         return null;
     };
     var rows = rowsFromDisk(self.allocator, &pseudo, bits) catch return null;
@@ -592,13 +616,12 @@ pub fn restoreDisk(
 
 /// Installs the entry's MLA rows and KDA state at the highest checkpoint under `restore_cap`; 0 when none serves.
 pub fn restoreEntry(self: *pc.HotPrefixCache, request: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
-    _ = self;
     _ = prompt_ids;
     if (comptime !prefix_arch.has("glm5")) unreachable;
     const rows = if (e.rows) |*r| r.asName("glm5") else return 0;
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(restore_cap, rows.len)) orelse return 0;
-    try restore(request, rows, cp);
+    try restore(request, rows, cp, self.arraysStream());
     return cp.pos;
 }
 
@@ -697,7 +720,7 @@ pub fn writeThroughGlm(
 }
 
 const testing = std.testing;
-const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 
 fn testIds(tokens: []const u32) Arr {
     return mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{ 1, @intCast(tokens.len) }, 2, .uint32);
@@ -743,10 +766,10 @@ pub fn expectSameLogicalState(a: *forward.Request, b: *forward.Request) !void {
         try testing.expectEqual(p, y.attention.processed);
         if (p == 0) continue;
         const pairs = [_][2]Arr{
-            .{ x.attention.latent, y.attention.latent },
-            .{ x.attention.latent_scales, y.attention.latent_scales },
-            .{ x.attention.latent_biases, y.attention.latent_biases },
-            .{ x.attention.pooled, y.attention.pooled },
+            .{ x.attention.latent.array, y.attention.latent.array },
+            .{ x.attention.latent_scales.array, y.attention.latent_scales.array },
+            .{ x.attention.latent_biases.array, y.attention.latent_biases.array },
+            .{ x.attention.pooled.array, y.attention.pooled.array },
         };
         for (pairs, [_]usize{ p, p, p, p / pool_size }) |pair, rows| {
             try testing.expectEqual(pair[0].ctx == null, pair[1].ctx == null);
@@ -764,7 +787,7 @@ pub fn expectSameLogicalState(a: *forward.Request, b: *forward.Request) !void {
 
 test "GLM prefix restore at a chunk-aligned checkpoint continues exactly like a cold prefill, BF16 and kv8" {
     try mlx.requireGpu();
-    var weights = model.Weights.init(testing.allocator);
+    var weights = model_weights.Weights.init(testing.allocator);
     defer weights.deinit();
     const cfg = try forward.nonzeroDecodeFixture(&weights);
     var net = try forward.Model.load(testing.allocator, cfg, &weights, mlx.gpuStream());
@@ -790,7 +813,7 @@ test "GLM prefix restore at a chunk-aligned checkpoint continues exactly like a 
 
         var warm = try servedRequest(bits);
         defer warm.deinit();
-        try restore(&warm, &rows, &cp8);
+        try restore(&warm, &rows, &cp8, mlx.gpuStream());
         try testing.expectEqual(@as(usize, 8), warm.offset);
         const got = try prefill(&net, &warm, next[8..], &.{ 8, 8 });
         defer _ = mlx.mlx_array_free(got);
@@ -801,7 +824,7 @@ test "GLM prefix restore at a chunk-aligned checkpoint continues exactly like a 
 
 test "GLM prefix rows bill exactly their rows and trim to a pool boundary" {
     try mlx.requireGpu();
-    var weights = model.Weights.init(testing.allocator);
+    var weights = model_weights.Weights.init(testing.allocator);
     defer weights.deinit();
     const cfg = try forward.nonzeroDecodeFixture(&weights);
     var net = try forward.Model.load(testing.allocator, cfg, &weights, mlx.gpuStream());
@@ -834,15 +857,15 @@ test "GLM prefix rows bill exactly their rows and trim to a pool boundary" {
         var target = try servedRequest(bits);
         defer target.deinit();
         try testing.expectError(error.GlmCheckpointOffPool, rows.restore(&target, 18));
-        try testing.expectError(error.GlmCheckpointOffPool, restore(&target, &short, &kda));
-        try restore(&target, &rows, &kda);
+        try testing.expectError(error.GlmCheckpointOffPool, restore(&target, &short, &kda, mlx.gpuStream()));
+        try restore(&target, &rows, &kda, mlx.gpuStream());
         try testing.expectEqual(@as(usize, 12), target.offset);
     }
 }
 
 test "GLM live rows for the SSD flush share the request's buffers and outlive its reset" {
     try mlx.requireGpu();
-    var weights = model.Weights.init(testing.allocator);
+    var weights = model_weights.Weights.init(testing.allocator);
     defer weights.deinit();
     const cfg = try forward.nonzeroDecodeFixture(&weights);
     var net = try forward.Model.load(testing.allocator, cfg, &weights, mlx.gpuStream());
@@ -883,7 +906,7 @@ test "GLM live rows for the SSD flush share the request's buffers and outlive it
 
 test "a commit sheds the checkpoints above the rows it keeps" {
     try mlx.requireGpu();
-    var weights = model.Weights.init(testing.allocator);
+    var weights = model_weights.Weights.init(testing.allocator);
     defer weights.deinit();
     const cfg = try forward.nonzeroDecodeFixture(&weights);
     var net = try forward.Model.load(testing.allocator, cfg, &weights, mlx.gpuStream());

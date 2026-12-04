@@ -1,5 +1,6 @@
 const trunk_mod = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
@@ -58,7 +59,7 @@ pub const Qwen4TestSlot = struct {
     ctx: ForwardCtx = undefined,
     /// The MTP head's per-request stash, so a committed-state bar can assert the trunk
     /// verify left it where the solo round did.
-    head: qwen4_forward.Qwen4MtpState,
+    head: qwen4_mtp.Qwen4MtpState,
 
     pub fn init(alloc: std.mem.Allocator, n_layers: u32) !*Qwen4TestSlot {
         return initWith(alloc, n_layers, KVQuantConfig.dense);
@@ -82,20 +83,32 @@ pub const Qwen4TestSlot = struct {
     pub fn deinit(sl: *Qwen4TestSlot, alloc: std.mem.Allocator) void {
         for (sl.entries) |*e| {
             ssmFreeSpecCapture(e);
+            trunk_mod.ssm_cache.ssmFreeFixed(e);
             _ = mlx.mlx_array_free(e.conv_state);
             _ = mlx.mlx_array_free(e.ssm_state);
             ssmFreeQsaState(e);
         }
         alloc.free(sl.entries);
+        trunk_mod.ssm_cache.ssmFreeFixed(&sl.head.entry);
         _ = mlx.mlx_array_free(sl.head.entry.conv_state);
         _ = mlx.mlx_array_free(sl.head.entry.ssm_state);
         sl.head.cache.deinit();
         sl.cache.deinit();
         alloc.destroy(sl);
     }
+    /// A pass of `rows` rows is a request whose last row is its own: it binds the slot there, past any earlier
+    /// request's end.
+    pub fn bindPass(sl: *Qwen4TestSlot, rows: usize) void {
+        const end = @max(sl.cache.end_tokens, sl.cache.step + rows);
+        sl.cache.bound(end);
+        sl.head.cache.bound(end);
+        qwen4_qsa_state.reserveQsaHistoryWithHead(sl.entries, &sl.head.entry, .{ .end = end });
+    }
+
     pub fn forward(sl: *Qwen4TestSlot, xfm: *Trunk, ids: []const i32) !mlx.mlx_array {
+        sl.bindPass(ids.len);
         const shape = [_]c_int{ 1, @intCast(ids.len) };
-        const arr = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &shape, 2, .int32);
+        const arr = try @import("../generate.zig").idsArray(xfm, @ptrCast(ids.ptr), &shape);
         defer _ = mlx.mlx_array_free(arr);
         return xfm.forwardWith(&sl.ctx, arr);
     }
@@ -207,7 +220,7 @@ pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.ml
         };
         var i: c_int = 1;
         while (i < rows) : (i += 1) {
-            const state = try gdn_decode.replayState(entry.spec_replay, entry.spec_conv_input, i, s);
+            const state = try entry.spec_replay.replayState(entry.spec_conv_input, i, s);
             defer _ = mlx.mlx_array_free(state);
             parts[built] = mlx.mlx_array_new();
             built += 1;
@@ -221,10 +234,18 @@ pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.ml
     const shape = mlx.getShape(entry.spec_state_seq);
     if (shape.len != 5 or shape[0] < 1) return error.SpecCaptureShape;
     var final = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(final);
-    try mlx.check(mlx.mlx_expand_dims(&final, entry.ssm_state, 0, s));
-    if (shape[0] == 1) return final;
     defer _ = mlx.mlx_array_free(final);
+    try mlx.check(mlx.mlx_expand_dims(&final, entry.ssm_state, 0, s));
+    // `stepFold` trims the unwritten tail row (`shape[0] == rows - 1`); legacy `getGdnKernelSeq` keeps `[rows, ...]`.
+    const tail_trimmed = entry.spec_conv_input.ctx != null and shape[0] < mlx.getShape(entry.spec_conv_input)[1] - 3;
+    if (tail_trimmed) {
+        return Trunk.concatAxis0(s, &.{ entry.spec_state_seq, final });
+    }
+    if (shape[0] == 1) {
+        const whole = final;
+        final = mlx.mlx_array_new();
+        return whole;
+    }
     var prefix = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prefix);
     var stop: [5]c_int = undefined;
@@ -276,4 +297,20 @@ pub fn expectSlotStateEqual(alloc: std.mem.Allocator, s: mlx.mlx_stream, a: *Qwe
     try testing.expectEqual(a.head.cache.entries[0].offset, b.head.cache.entries[0].offset);
     try testing.expectEqual(a.head.entry.initialized, b.head.entry.initialized);
     try testing.expectEqualSlices(u32, &a.head.entry.ple_prev, &b.head.entry.ple_prev);
+}
+
+/// Whether the pack's GDN projections are 8-bit group-64 affine: the one trunk layout the joined-row verify
+/// projections take (`verify_moe.verifyJoinedProjection`). A group-128 trunk, as every served pack has, verifies
+/// each row through its own projections.
+pub fn joinedRowsTrunk(xfm: *const Trunk) bool {
+    for (xfm.moe_layers orelse return false) |*layer| switch (layer.attn) {
+        .linear => |la| {
+            if (la.qkv_s.ctx == null or mlx.mlx_array_dtype(la.qkv_w) != .uint32) return false;
+            const ws = mlx.getShape(la.qkv_w);
+            const ss = mlx.getShape(la.qkv_s);
+            return ws.len == 2 and ss.len == 2 and ws[1] * 4 == ss[1] * 64;
+        },
+        .full => {},
+    };
+    return false;
 }

@@ -1,9 +1,60 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("mlx_host").mlx;
 const convert = @import("convert.zig");
 const source = @import("source.zig");
+const stages_mod = @import("stages.zig");
 
-pub const Error = error{ HessianBadShape, HessianExpertOutOfRange } || std.mem.Allocator.Error;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+var mlx_tf32_for_test: ?bool = null;
+
+pub fn cacheTf32ForTest(v: ?bool) void {
+    mlx_tf32_for_test = v;
+}
+
+/// Probes whether MLX executes F32 matmuls on NAX TF32 tiles (which keep 10 mantissa bits, so
+/// `1 + 2^-12` multiplies as `1`).
+fn mlxTf32Active() !bool {
+    if (builtin.is_test) if (mlx_tf32_for_test) |v| return v;
+    if (mlx.noGpuBackend()) return false;
+    const n = 64;
+    const values: [n * n]f32 = @splat(1.0 + 1.0 / 4096.0);
+    const x = mlx.mlx_array_new_data(&values, &[_]c_int{ n, n }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var squared = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(squared);
+    try mlx.check(mlx.mlx_matmul(&squared, x, x, s));
+    try mlx.check(mlx.mlx_array_eval(squared));
+    const got = mlx.mlx_array_data_float32(squared) orelse return error.HessianBadShape;
+    return got[0] == n;
+}
+
+/// Enforces `MLX_ENABLE_TF32=0` in the process environment before MLX reads it: refuses an explicit
+/// non-zero `MLX_ENABLE_TF32`, otherwise sets `"0"`.
+pub fn ensureTf32Env() !void {
+    if (std.c.getenv("MLX_ENABLE_TF32")) |v| {
+        if (!std.mem.eql(u8, std.mem.span(v), "0")) return error.EncoderNeedsTf32Off;
+    } else if (setenv("MLX_ENABLE_TF32", "0", 0) != 0) return error.EncoderEnvironmentFailed;
+}
+
+/// Enforces `MLX_ENABLE_TF32=0` and probes MLX F32 matmul precision so NAX TF32 truncation never
+/// silently corrupts F32 Gram matrices (`X^T X`) or down-projection activations during conversion.
+pub fn ensureTf32Off() !void {
+    try ensureTf32Env();
+    if (try mlxTf32Active()) return error.EncoderTf32AlreadyRead;
+}
+
+pub const Error = error{
+    HessianBadShape,
+    HessianExpertOutOfRange,
+    EncoderNeedsTf32Off,
+    EncoderEnvironmentFailed,
+    EncoderTf32AlreadyRead,
+} || std.mem.Allocator.Error;
 
 pub const RowsHessians = struct {
     allocator: std.mem.Allocator,
@@ -13,8 +64,17 @@ pub const RowsHessians = struct {
     mtp: bool,
     geom: convert.Geometry,
     x: mlx.mlx_array,
+    /// The same tokens' rows on the BF16 path, for the compensated target (`target.zig`); routing stays `x`'s.
+    xf: ?mlx.mlx_array = null,
+    /// The down projections' own rows and routing, when they differ from gate/up's.
+    down_rows: ?*RowsHessians = null,
     starts: []usize,
     order: []i32,
+    /// The checkpoint the source experts come from, and its SwiGLU clamp (0 = none): gate capped at the limit,
+    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41/Hy4).
+    arch: source.Arch = .qwen4_exp,
+    limit: f32 = 0,
+    post_silu_clamp: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -29,6 +89,11 @@ pub const RowsHessians = struct {
     ) !RowsHessians {
         const xs = mlx.getShape(x);
         if (xs.len != 2 or xs[1] != geom.hidden or topk == 0 or ids.len != @as(usize, @intCast(xs[0])) * topk) return error.HessianBadShape;
+        if (builtin.is_test) {
+            try ensureTf32Env();
+        } else {
+            try ensureTf32Off();
+        }
         const starts = try allocator.alloc(usize, geom.experts + 1);
         errdefer allocator.free(starts);
         @memset(starts, 0);
@@ -55,10 +120,15 @@ pub const RowsHessians = struct {
     }
 
     pub fn hessianSource(self: *RowsHessians) convert.HessianSource {
+        if (self.xf != null) return .{ .ctx = self, .gate_up = gateUp, .down = down, .gate_up_target = gateUpTarget, .down_target = downTarget };
         return .{ .ctx = self, .gate_up = gateUp, .down = down };
     }
 
     fn routedRows(self: *RowsHessians, expert: usize) !mlx.mlx_array {
+        return self.routedRowsOf(self.x, expert);
+    }
+
+    fn routedRowsOf(self: *RowsHessians, from: mlx.mlx_array, expert: usize) !mlx.mlx_array {
         if (expert >= self.geom.experts) return error.HessianExpertOutOfRange;
         const lo = self.starts[expert];
         const hi = self.starts[expert + 1];
@@ -66,8 +136,140 @@ pub const RowsHessians = struct {
         defer _ = mlx.mlx_array_free(idx);
         var rows = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(rows);
-        try mlx.check(mlx.mlx_take_axis(&rows, self.x, idx, 0, self.s));
-        return rows;
+        try mlx.check(mlx.mlx_take_axis(&rows, from, idx, 0, self.s));
+        if (mlx.mlx_array_dtype(rows) == .float32) return rows;
+        var wide = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(wide);
+        try mlx.check(mlx.mlx_astype(&wide, rows, .float32, self.s));
+        _ = mlx.mlx_array_free(rows);
+        return wide;
+    }
+
+    /// a' b into `out`.
+    fn crossInto(self: *RowsHessians, a: mlx.mlx_array, b: mlx.mlx_array, out: []f32) !void {
+        var at = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(at);
+        try mlx.check(mlx.mlx_transpose(&at, a, self.s));
+        var g = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(g);
+        try mlx.check(mlx.mlx_matmul(&g, at, b, self.s));
+        try evalWaited(g);
+        const data = mlx.mlx_array_data_float32(g) orelse return error.HessianBadShape;
+        @memcpy(out, data[0..out.len]);
+    }
+
+    fn matmulHost(self: *RowsHessians, rows: mlx.mlx_array, w: []const f32, in: usize, out: usize) !mlx.mlx_array {
+        const wa = mlx.mlx_array_new_data(w.ptr, &[_]c_int{ @intCast(in), @intCast(out) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wa);
+        var y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_matmul(&y, rows, wa, self.s));
+        return y;
+    }
+
+    fn swiglu(self: *RowsHessians, g_in: mlx.mlx_array, u_in: mlx.mlx_array) !mlx.mlx_array {
+        var g = g_in;
+        var u = u_in;
+        var capped = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(capped);
+        var clipped = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(clipped);
+        const hi = if (self.limit > 0) mlx.mlx_array_new_float(self.limit) else mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(hi);
+        if (self.limit > 0) {
+            const lo = mlx.mlx_array_new_float(-self.limit);
+            defer _ = mlx.mlx_array_free(lo);
+            try mlx.check(mlx.mlx_clip(&clipped, u, lo, hi, self.s));
+            u = clipped;
+            if (!self.post_silu_clamp) {
+                try mlx.check(mlx.mlx_minimum(&capped, g, hi, self.s));
+                g = capped;
+            }
+        }
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, g, self.s));
+        var silu = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(silu);
+        try mlx.check(mlx.mlx_multiply(&silu, g, sig, self.s));
+        var silu_use = silu;
+        var post_capped = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(post_capped);
+        if (self.limit > 0 and self.post_silu_clamp) {
+            try mlx.check(mlx.mlx_minimum(&post_capped, silu, hi, self.s));
+            silu_use = post_capped;
+        }
+        var act = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(act);
+        try mlx.check(mlx.mlx_multiply(&act, silu_use, u, self.s));
+        return act;
+    }
+
+    /// Gate/up: X~'X~ into `h`, and X~'X [Wg | Wu] into `cw` ([hidden, 2 inter], each row gate then up).
+    fn gateUpTarget(ctx: *anyopaque, expert: usize, h: []f32, cw: []f32) anyerror!u64 {
+        const self: *RowsHessians = @ptrCast(@alignCast(ctx));
+        const hid = self.geom.hidden;
+        const i = self.geom.inter;
+        if (h.len != hid * hid or cw.len != hid * 2 * i) return error.HessianBadShape;
+        const m = self.starts[expert + 1] - self.starts[expert];
+        if (m == 0) return 0;
+        const xq = try self.routedRows(expert);
+        defer _ = mlx.mlx_array_free(xq);
+        const xf = try self.routedRowsOf(self.xf.?, expert);
+        defer _ = mlx.mlx_array_free(xf);
+        try self.gram(xq, h);
+        const w = try self.allocator.alloc(f32, hid * 2 * i);
+        defer self.allocator.free(w);
+        const part = try self.allocator.alloc(f32, hid * i);
+        defer self.allocator.free(part);
+        for ([_]source.ProjRole{ .gate, .up }, 0..) |role, side| {
+            try self.src.readExpertPublic(self.allocator, self.arch, self.layer, self.mtp, role, expert, hid, i, part);
+            for (0..hid) |r| @memcpy(w[r * 2 * i + side * i ..][0..i], part[r * i ..][0..i]);
+        }
+        const p = try self.matmulHost(xf, w, hid, 2 * i);
+        defer _ = mlx.mlx_array_free(p);
+        try self.crossInto(xq, p, cw);
+        return m;
+    }
+
+    /// Down: over the SwiGLU activations, X~ through this expert's quantized gate/up (`gate_q`, `up_q`, public
+    /// [hidden, inter]) and X through the source's; X~'X~ into `h`, X~'X Wd into `cw` ([inter, hidden]).
+    fn downOf(ctx: *anyopaque) *RowsHessians {
+        const self: *RowsHessians = @ptrCast(@alignCast(ctx));
+        return self.down_rows orelse self;
+    }
+
+    fn downTarget(ctx: *anyopaque, expert: usize, gate_q: []const f32, up_q: []const f32, h: []f32, cw: []f32) anyerror!u64 {
+        const self = downOf(ctx);
+        const hid = self.geom.hidden;
+        const i = self.geom.inter;
+        if (h.len != i * i or cw.len != i * hid or gate_q.len != hid * i or up_q.len != hid * i) return error.HessianBadShape;
+        const m = self.starts[expert + 1] - self.starts[expert];
+        if (m == 0) return 0;
+        const xq = try self.routedRows(expert);
+        defer _ = mlx.mlx_array_free(xq);
+        const xf = try self.routedRowsOf(self.xf.?, expert);
+        defer _ = mlx.mlx_array_free(xf);
+        const gq = try self.matmulHost(xq, gate_q, hid, i);
+        defer _ = mlx.mlx_array_free(gq);
+        const uq = try self.matmulHost(xq, up_q, hid, i);
+        defer _ = mlx.mlx_array_free(uq);
+        const act_q = try self.swiglu(gq, uq);
+        defer _ = mlx.mlx_array_free(act_q);
+        const gf = try self.projected(xf, expert, .gate);
+        defer _ = mlx.mlx_array_free(gf);
+        const uf = try self.projected(xf, expert, .up);
+        defer _ = mlx.mlx_array_free(uf);
+        const act_f = try self.swiglu(gf, uf);
+        defer _ = mlx.mlx_array_free(act_f);
+        try self.gram(act_q, h);
+        const wd = try self.allocator.alloc(f32, i * hid);
+        defer self.allocator.free(wd);
+        try self.src.readExpertPublic(self.allocator, self.arch, self.layer, self.mtp, .down, expert, i, hid, wd);
+        const p = try self.matmulHost(act_f, wd, i, hid);
+        defer _ = mlx.mlx_array_free(p);
+        try self.crossInto(act_q, p, cw);
+        return m;
     }
 
     fn gram(self: *RowsHessians, a: mlx.mlx_array, out: []f32) !void {
@@ -77,7 +279,7 @@ pub const RowsHessians = struct {
         var g = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(g);
         try mlx.check(mlx.mlx_matmul(&g, at, a, self.s));
-        try mlx.check(mlx.mlx_array_eval(g));
+        try evalWaited(g);
         const data = mlx.mlx_array_data_float32(g) orelse return error.HessianBadShape;
         @memcpy(out, data[0..out.len]);
     }
@@ -98,18 +300,18 @@ pub const RowsHessians = struct {
         const i = self.geom.inter;
         const w = try self.allocator.alloc(f32, h * i);
         defer self.allocator.free(w);
-        try self.src.readExpertPublic(self.allocator, .qwen4_exp, self.layer, self.mtp, role, expert, h, i, w);
+        try self.src.readExpertPublic(self.allocator, self.arch, self.layer, self.mtp, role, expert, h, i, w);
         const wa = mlx.mlx_array_new_data(w.ptr, &[_]c_int{ @intCast(h), @intCast(i) }, 2, .float32);
         defer _ = mlx.mlx_array_free(wa);
         var y = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_matmul(&y, rows, wa, self.s));
-        try mlx.check(mlx.mlx_array_eval(y));
+        try evalWaited(y);
         return y;
     }
 
     fn down(ctx: *anyopaque, expert: usize, out: []f32) anyerror!u64 {
-        const self: *RowsHessians = @ptrCast(@alignCast(ctx));
+        const self = downOf(ctx);
         if (out.len != self.geom.inter * self.geom.inter) return error.HessianBadShape;
         const m = self.starts[expert + 1] - self.starts[expert];
         if (m == 0) return 0;
@@ -119,19 +321,18 @@ pub const RowsHessians = struct {
         defer _ = mlx.mlx_array_free(g);
         const u = try self.projected(rows, expert, .up);
         defer _ = mlx.mlx_array_free(u);
-        var sig = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sig);
-        try mlx.check(mlx.mlx_sigmoid(&sig, g, self.s));
-        var silu = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(silu);
-        try mlx.check(mlx.mlx_multiply(&silu, g, sig, self.s));
-        var act = mlx.mlx_array_new();
+        const act = try self.swiglu(g, u);
         defer _ = mlx.mlx_array_free(act);
-        try mlx.check(mlx.mlx_multiply(&act, silu, u, self.s));
         try self.gram(act, out);
         return m;
     }
 };
+
+fn evalWaited(a: mlx.mlx_array) !void {
+    const t0 = stages_mod.nowNs();
+    defer stages_mod.waitedSince(t0);
+    try mlx.check(mlx.mlx_array_eval(a));
+}
 
 fn expectGramClose(want: []const f64, got: []const f32, n: usize) !void {
     for (0..n) |i| for (0..n) |j| {
@@ -284,4 +485,79 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     try t.expectEqual(@as(u64, n_rows), try hs.down(hs.ctx, 0, got));
     for (got) |v| try t.expect(std.math.isFinite(v));
     try expectGramClose(want, got, I);
+}
+
+test "hessians: post-SiLU clamping differs from pre-SiLU clamping and matches Step-5 min(silu(g), limit) * clamp(u, -limit, limit)" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    // Choose g = [7.2, -2.0, 20.0, 0.5] and u = [10.0, -9.0, 2.0, 3.0] with limit = 7.0:
+    // At g = 7.2: pre-SiLU gives silu(7.0) = 6.9936; post-SiLU gives min(silu(7.2), 7.0) = 7.0!
+    const g_vals = [_]f32{ 7.2, -2.0, 20.0, 0.5 };
+    const u_vals = [_]f32{ 10.0, -9.0, 2.0, 3.0 };
+    const ga = mlx.mlx_array_new_data(&g_vals, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ga);
+    const ua = mlx.mlx_array_new_data(&u_vals, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ua);
+
+    var rh = RowsHessians{
+        .allocator = t.allocator,
+        .s = s,
+        .src = undefined,
+        .layer = 3,
+        .mtp = false,
+        .geom = .{ .experts = 1, .hidden = 4, .inter = 4 },
+        .x = ga,
+        .starts = &.{},
+        .order = &.{},
+        .arch = .step5_vl,
+        .limit = 7.0,
+        .post_silu_clamp = true,
+    };
+    const act_post = try rh.swiglu(ga, ua);
+    defer _ = mlx.mlx_array_free(act_post);
+    try mlx.check(mlx.mlx_array_eval(act_post));
+    const got_post = (mlx.mlx_array_data_float32(act_post) orelse return error.TestUnexpectedResult)[0..4];
+
+    rh.post_silu_clamp = false;
+    const act_pre = try rh.swiglu(ga, ua);
+    defer _ = mlx.mlx_array_free(act_pre);
+    try mlx.check(mlx.mlx_array_eval(act_pre));
+    const got_pre = (mlx.mlx_array_data_float32(act_pre) orelse return error.TestUnexpectedResult)[0..4];
+
+    for (g_vals, u_vals, got_post, got_pre) |gv, uv, pv, qv| {
+        const u_c = std.math.clamp(uv, -7.0, 7.0);
+        const want_post = @min(gv / (1.0 + @exp(-gv)), @as(f32, 7.0)) * u_c;
+        const g_c = @min(gv, @as(f32, 7.0));
+        const want_pre = (g_c / (1.0 + @exp(-g_c))) * u_c;
+        try t.expectApproxEqAbs(want_post, pv, 1e-4);
+        try t.expectApproxEqAbs(want_pre, qv, 1e-4);
+    }
+    // Index 0 (g=7.2, u=10.0) distinguishes post-SiLU (7.0 * 7.0 = 49.0) from pre-SiLU (silu(7.0) * 7.0 ~ 48.955).
+    try t.expect(@abs(got_post[0] - got_pre[0]) > 0.03);
+}
+
+test "hessians: ensureTf32Off enforces MLX_ENABLE_TF32=0 and refuses latched TF32" {
+    const t = std.testing;
+    const saved = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        cacheTf32ForTest(null);
+        if (saved) |v| {
+            _ = setenv("MLX_ENABLE_TF32", v, 1);
+            t.allocator.free(v);
+        } else _ = unsetenv("MLX_ENABLE_TF32");
+    }
+
+    // Explicit non-zero MLX_ENABLE_TF32 is refused before touching the GPU.
+    _ = setenv("MLX_ENABLE_TF32", "1", 1);
+    try t.expectError(error.EncoderNeedsTf32Off, ensureTf32Off());
+
+    // Unset MLX_ENABLE_TF32 is normalized to "0" and succeeds when MLX is not latched to TF32.
+    _ = unsetenv("MLX_ENABLE_TF32");
+    cacheTf32ForTest(false);
+    try ensureTf32Off();
+    try t.expectEqualStrings("0", std.mem.span(std.c.getenv("MLX_ENABLE_TF32").?));
+
+    // Process where MLX already read TF32=1 before env normalization is refused cleanly.
+    cacheTf32ForTest(true);
+    try t.expectError(error.EncoderTf32AlreadyRead, ensureTf32Off());
 }

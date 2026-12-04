@@ -53,7 +53,7 @@ pub const Ctx = struct {
     }
 
     /// The widest verify block whose rows keep their decode tick's arithmetic.
-    pub fn verifyRowsMax() usize {
+    pub fn verifyRowsMax(_: *const @import("../model.zig").ModelConfig) usize {
         return @intCast(@import("mimo_forward.zig").MIMO_VERIFY_ROWS_MAX);
     }
 };
@@ -85,7 +85,7 @@ test "MiMo state: a resident load's init makes the shortlist cell and starts no 
     var state: State = .{};
     var name_buf: [256]u8 = undefined;
     var owned: ?[]mlx.mlx_array = null;
-    var weights: @import("../model.zig").Weights = undefined;
+    var weights: @import("../model_weights.zig").Weights = undefined;
     const parts = try state.init(.{
         .allocator = std.testing.allocator,
         .config = &.{ .model_type = "mimo_v2" },
@@ -104,16 +104,17 @@ test "MiMo state: a resident load's init makes the shortlist cell and starts no 
 fn mimoFixture(fx: *mtp_mod.RerankFixture, cell: *shortlist_mod.Cell, bits: u32) !void {
     fx.xfm.config.model_type = "mimo_v2";
     fx.xfm.suppress_mask = null;
-    fx.xfm.bits_cache = null;
+    fx.xfm.cells = .{};
     fx.xfm.arch_state = .{};
     fx.xfm.arch_state.mimo2.shortlist = cell;
-    if (bits > 0) cell.coarse = mtp_mod.buildRerankCoarse(mlx.gpuStream(), &fx.xfm, bits) orelse return error.CoarseBuildDeclined;
+    if (bits > 0) cell.coarse = (try mtp_mod.buildRerankCoarse(mlx.gpuStream(), &fx.xfm, bits)) orelse return error.CoarseBuildDeclined;
 }
 
 fn bf16Row(s: mlx.mlx_stream, rows: c_int, buf: []const f32) !mlx.mlx_array {
     const xf = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, rows, 512 }, 3, .float32);
     defer _ = mlx.mlx_array_free(xf);
     var x = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_astype(&x, xf, .bfloat16, s));
     return x;
 }

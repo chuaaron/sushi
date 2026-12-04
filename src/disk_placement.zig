@@ -1,16 +1,10 @@
-const trunk = @import("trunk.zig");
-const KVCache = trunk.KVCache;
-const kv_quant = @import("kv_quant.zig");
-const log = @import("log.zig");
-const mlx = @import("mlx.zig");
-const model = @import("model.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
-const kv_disk_cache = @import("kv_disk_cache.zig");
+const io_util = @import("io_util.zig");
+const log = @import("log.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
-const kv_disk_fs = @import("kv_disk_fs.zig");
-const model_discovery = @import("model_discovery.zig");
+const setting_source = @import("setting_source.zig");
 
 /// One piece of a writer-armed commit: the bytes it stages before its manifest commits. The
 /// commit runs pieces until the entry is whole, so a crash keeps every finished piece.
@@ -231,12 +225,109 @@ pub var test_qsa_overlay_mismatch = false;
 pub var test_ssm_write_qsa_aux = false;
 
 /// How many free-space probes the test hook answered.
-var test_space_probes: usize = 0;
+pub var test_space_probes: usize = 0;
 
 pub fn testSpaceProbe(path: []const u8) ?VolumeSpace {
     _ = path;
     test_space_probes += 1;
     return test_space;
+}
+
+/// Sentinel marker stamped inside a prefix-cache root directory owned by sushi (`ensureCacheRootSentinel`).
+/// `sweepBase` refuses to lock or delete entries under any directory that lacks this marker
+/// (unless it is empty or contains only genuine legacy sushi cache metadata/namespaces).
+pub const CACHE_ROOT_SENTINEL = ".sushi-kv-cache-root";
+
+/// True when `name` is an entry directory created by sushi: `e<digits>` (e.g. `e1`, `e42`).
+pub fn isEntryDirName(name: []const u8) bool {
+    if (name.len < 2 or name[0] != 'e') return false;
+    for (name[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// True when `name` is a private tier root created by `ownPrivateRoot`: `p<pid>-<seq>`.
+pub fn isPrivateRootName(name: []const u8) bool {
+    if (name.len < 4 or name[0] != 'p') return false;
+    const dash = std.mem.indexOfScalar(u8, name[1..], '-') orelse return false;
+    if (dash == 0 or dash + 2 >= name.len) return false;
+    for (name[1 .. 1 + dash]) |c| if (!std.ascii.isDigit(c)) return false;
+    for (name[2 + dash ..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// True when `dir_name` inside `base` looks like an existing sushi prefix-cache namespace
+/// (holds `.lock`, `index.json`, a `v/` CAS layer, or an `e<digits>` entry with `meta.json`/`tokens.bin`).
+fn dirLooksLikeSushiNamespace(io: std.Io, base: std.Io.Dir, dir_name: []const u8) bool {
+    var d = base.openDir(io, dir_name, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    if (d.statFile(io, ROOT_LOCK_NAME, .{})) |_| return true else |_| {}
+    if (d.statFile(io, "index.json", .{})) |_| return true else |_| {}
+    if (d.openDir(io, "v", .{})) |vd_const| {
+        var vd = vd_const;
+        defer vd.close(io);
+        if (vd.statFile(io, "journal", .{})) |_| return true else |_| {}
+        if (vd.statFile(io, "snapshot", .{})) |_| return true else |_| {}
+        if (vd.openDir(io, "packs", .{})) |pd_const| {
+            var pd = pd_const;
+            pd.close(io);
+            return true;
+        } else |_| {}
+    } else |_| {}
+    var it = d.iterate();
+    while (it.next(io) catch null) |dent| {
+        if (dent.kind != .directory or !isEntryDirName(dent.name)) continue;
+        var ed = d.openDir(io, dent.name, .{}) catch continue;
+        defer ed.close(io);
+        if (ed.statFile(io, "meta.json", .{})) |_| return true else |_| {}
+        if (ed.statFile(io, "tokens.bin", .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn isNamespaceGateName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".gate") and isNamespaceName(name[0 .. name.len - 5]);
+}
+
+/// Verifies `base_dir` is a sushi prefix-cache root and stamps `CACHE_ROOT_SENTINEL` when safe:
+/// - Already has `CACHE_ROOT_SENTINEL` -> true.
+/// - Completely empty -> stamps sentinel and returns true.
+/// - Existing genuine legacy `~/.sushi/kv-cache` (contains only sushi cache namespaces/gates/`index.json`,
+///   plus optional `.DS_Store`, with zero foreign files/dirs) -> stamps sentinel and returns true.
+/// - Any directory containing foreign files or directories without the sentinel -> returns false
+///   without stamping or modifying anything.
+pub fn ensureCacheRootSentinel(io: std.Io, base_dir: []const u8) bool {
+    var base = std.Io.Dir.openDirAbsolute(io, base_dir, .{ .iterate = true }) catch return false;
+    defer base.close(io);
+    if (base.statFile(io, CACHE_ROOT_SENTINEL, .{})) |st| {
+        if (st.kind == .file) return true;
+    } else |_| {}
+
+    var non_ds: usize = 0;
+    var saw_sushi = false;
+    var it = base.iterate();
+    while (it.next(io) catch return false) |dent| {
+        if (dent.kind == .file and std.mem.eql(u8, dent.name, CACHE_ROOT_SENTINEL)) return true;
+        if (dent.kind == .file and std.mem.eql(u8, dent.name, ".DS_Store")) continue;
+        non_ds += 1;
+        if (dent.kind == .file and std.mem.eql(u8, dent.name, "index.json")) {
+            saw_sushi = true;
+            continue;
+        }
+        if (dent.kind == .file and isNamespaceGateName(dent.name)) {
+            saw_sushi = true;
+            continue;
+        }
+        if (dent.kind == .directory and isNamespaceName(dent.name) and dirLooksLikeSushiNamespace(io, base, dent.name)) {
+            saw_sushi = true;
+            continue;
+        }
+        // Foreign file, symlink, or non-sushi directory: never stamp or sweep this root.
+        return false;
+    }
+    if (non_ds > 0 and !saw_sushi) return false;
+    const f = base.createFile(io, CACHE_ROOT_SENTINEL, .{ .truncate = false }) catch return false;
+    f.close(io);
+    return true;
 }
 
 /// Identity of the weights the persisted KV was computed against: absolute
@@ -246,6 +337,11 @@ pub fn testSpaceProbe(path: []const u8) ?VolumeSpace {
 /// dirs never mix). 16 hex chars of XxHash64.
 /// Root-wide LRU sweep across sibling model fingerprints (never `keep_root`, which the tier's
 /// own `scan` owns), oldest first until they fit `sibling_budget`, plus index-less strays that
+// `layer` set: `path` is the entry's name inside that sibling's content-addressed layer.
+const SweepVictim = struct { path: []u8, bytes: u64, mtime: i128, layer: ?*prefix_vfs.Vfs = null };
+
+/// Sweeps sibling model roots under `base_dir` to keep total sibling usage under `sibling_budget`.
+/// Roots locked by another live process are skipped; index-less entry dirs are deleted if they
 /// are old enough to be crash leftovers. Best effort.
 pub fn sweepBase(
     allocator: std.mem.Allocator,
@@ -254,12 +350,14 @@ pub fn sweepBase(
     keep_root: []const u8,
     sibling_budget: u64,
 ) void {
+    if (!ensureCacheRootSentinel(io, base_dir)) {
+        log.warn("  [disk-cache] refusing to sweep {s}: directory is not a sushi prefix-cache root (missing {s})\n", .{ base_dir, CACHE_ROOT_SENTINEL });
+        return;
+    }
     var base = std.Io.Dir.openDirAbsolute(io, base_dir, .{ .iterate = true }) catch return;
     defer base.close(io);
 
-    // `layer` set: `path` is the entry's name inside that sibling's content-addressed layer.
-    const Victim = struct { path: []u8, bytes: u64, mtime: i128, layer: ?*prefix_vfs.Vfs = null };
-    var victims = std.ArrayList(Victim).empty;
+    var victims = std.ArrayList(SweepVictim).empty;
     defer {
         for (victims.items) |v| allocator.free(v.path);
         victims.deinit(allocator);
@@ -277,7 +375,10 @@ pub fn sweepBase(
     }
     var layers = std.ArrayList(*prefix_vfs.Vfs).empty;
     defer {
-        for (layers.items) |v| v.close();
+        for (layers.items) |v| {
+            _ = v.reclaim();
+            v.close();
+        }
         layers.deinit(allocator);
     }
 
@@ -304,7 +405,7 @@ pub fn sweepBase(
         var es = fpd.iterate();
         while (es.next(io) catch null) |dent| {
             if (dent.kind != .directory) continue;
-            if (dent.name.len < 2 or dent.name[0] != 'e') continue;
+            if (!isEntryDirName(dent.name)) continue;
             const e_abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ fp_abs, dent.name }) catch continue;
             const meta = std.fmt.allocPrint(allocator, "{s}/meta.json", .{e_abs}) catch {
                 allocator.free(e_abs);
@@ -336,8 +437,8 @@ pub fn sweepBase(
     if (strays > 0) log.info("  [disk-cache] swept {d} stray entry directories under {s}\n", .{ strays, base_dir });
     if (total <= sibling_budget) return;
 
-    std.mem.sort(Victim, victims.items, {}, struct {
-        fn lt(_: void, a: Victim, b: Victim) bool {
+    std.mem.sort(SweepVictim, victims.items, {}, struct {
+        fn lt(_: void, a: SweepVictim, b: SweepVictim) bool {
             return a.mtime < b.mtime;
         }
     }.lt);
@@ -367,7 +468,7 @@ fn openLayer(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8) ?*p
 
 /// The plain-file sweep of one root's entries, on its content-addressed layer: an index-less entry old enough is a
 /// stray and goes now; every other entry becomes a victim. Returns the strays removed.
-fn sweepLayer(allocator: std.mem.Allocator, v: *prefix_vfs.Vfs, victims: anytype, total: *u64) usize {
+fn sweepLayer(allocator: std.mem.Allocator, v: *prefix_vfs.Vfs, victims: *std.ArrayList(SweepVictim), total: *u64) usize {
     const ents = v.iterate(allocator, "") catch return 0;
     defer prefix_vfs.Vfs.freeEntries(allocator, ents);
     var seen = std.AutoHashMap(u64, void).init(allocator);
@@ -375,7 +476,7 @@ fn sweepLayer(allocator: std.mem.Allocator, v: *prefix_vfs.Vfs, victims: anytype
     const now = v.nowNs();
     var strays: usize = 0;
     for (ents) |dent| {
-        if (!dent.is_dir or dent.name.len < 2 or dent.name[0] != 'e') continue;
+        if (!dent.is_dir or !isEntryDirName(dent.name)) continue;
         const files = v.iterate(allocator, dent.name) catch continue;
         defer prefix_vfs.Vfs.freeEntries(allocator, files);
         var bytes: u64 = 0;
@@ -425,6 +526,17 @@ pub fn lockRoot(io: std.Io, root_abs: []const u8) !?std.Io.File {
     };
 }
 
+/// The gate of one namespace, `<base>/<fingerprint>.gate`, taken blocking and held briefly. It lives beside the
+/// namespace directory, never inside it, so deleting the namespace leaves it in place. A tier holds it while it
+/// creates and locks its root; a clear holds it from its liveness check to the end of its delete. A root's own
+/// `.lock` is inside the tree a clear deletes, so it cannot order a clear against a tier that opens meanwhile. The
+/// file is never unlinked (a racing open would lock a second inode).
+pub fn lockNamespaceGate(io: std.Io, base_abs: []const u8, fingerprint: []const u8) !std.Io.File {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}.gate", .{ base_abs, fingerprint });
+    return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .lock = .exclusive });
+}
+
 /// Does a live tier own `root_abs`? A root without a lock file has none.
 pub fn rootIsLive(io: std.Io, root_abs: []const u8) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -445,7 +557,7 @@ pub fn privateRootIsLive(io: std.Io, ns_abs: []const u8) bool {
     defer d.close(io);
     var it = d.iterate();
     while (it.next(io) catch null) |dent| {
-        if (dent.kind != .directory or dent.name.len < 2 or dent.name[0] != 'p') continue;
+        if (dent.kind != .directory or !isPrivateRootName(dent.name)) continue;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const sub = std.fmt.bufPrint(&buf, "{s}/{s}", .{ ns_abs, dent.name }) catch return true;
         if (rootIsLive(io, sub)) return true;
@@ -458,7 +570,7 @@ pub fn ownPrivateRoot(allocator: std.mem.Allocator, io: std.Io, shared: []const 
     for (0..8) |_| {
         const root = try std.fmt.allocPrint(allocator, "{s}/p{d}-{d}", .{ shared, std.c.getpid(), private_root_seq.fetchAdd(1, .monotonic) });
         errdefer allocator.free(root);
-        try std.Io.Dir.cwd().createDirPath(io, root);
+        try io_util.makeDirPath(io, root);
         if (try lockRoot(io, root)) |lock| return .{ .root = root, .lock = lock };
         allocator.free(root);
     }
@@ -472,7 +584,7 @@ pub fn reapPrivateRoots(allocator: std.mem.Allocator, io: std.Io, root_abs: []co
     defer d.close(io);
     var it = d.iterate();
     while (it.next(io) catch null) |dent| {
-        if (dent.kind != .directory or dent.name.len < 2 or dent.name[0] != 'p') continue;
+        if (dent.kind != .directory or !isPrivateRootName(dent.name)) continue;
         const sub = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_abs, dent.name }) catch continue;
         defer allocator.free(sub);
         const lock = (lockRoot(io, sub) catch continue) orelse continue;
@@ -484,7 +596,7 @@ pub fn reapPrivateRoots(allocator: std.mem.Allocator, io: std.Io, root_abs: []co
 }
 
 /// How old an index-less entry directory must be before a sweep may treat it as a crash leftover.
-const STRAY_MIN_AGE_NS: i128 = 10 * 60 * @as(i128, std.time.ns_per_s);
+pub const STRAY_MIN_AGE_NS: i128 = 10 * 60 * @as(i128, std.time.ns_per_s);
 
 /// True when any regular file directly inside `dir_abs` was modified within `age_ns`. Unreadable = young.
 fn dirYoungerThan(io: std.Io, dir_abs: []const u8, age_ns: i128) bool {
@@ -534,7 +646,7 @@ pub fn tierBytes(io: std.Io, base_dir: []const u8, fingerprint: []const u8) u64 
         if (std.mem.eql(u8, dent.name, "v")) {
             for ([_][]const u8{ "v", "v/packs" }) |sub| {
                 const v_abs = std.fmt.bufPrint(&e_buf, "{s}/{s}", .{ root, sub }) catch continue;
-                total +|= dirBytes(io, v_abs, &seen);
+                total +|= heldBytes(io, v_abs);
             }
             continue;
         }
@@ -563,6 +675,23 @@ pub fn dirBytes(io: std.Io, dir_abs: []const u8, seen: *InodeSet) u64 {
     return total;
 }
 
+/// Bytes the files directly inside `dir_abs` hold on the volume: a pack's punched pages are not (`Vfs.reclaim`).
+fn heldBytes(io: std.Io, dir_abs: []const u8) u64 {
+    var d = std.Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var total: u64 = 0;
+    var it = d.iterate();
+    while (it.next(io) catch null) |dent| {
+        if (dent.kind != .file) continue;
+        var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const p = std.fmt.bufPrintSentinel(&pb, "{s}/{s}", .{ dir_abs, dent.name }, 0) catch continue;
+        var st: std.c.Stat = undefined;
+        if (std.c.stat(p.ptr, &st) != 0) continue;
+        total += @min(@as(u64, @intCast(st.size)), @as(u64, @intCast(st.blocks)) * 512);
+    }
+    return total;
+}
+
 pub fn deleteTreeAbsolute(io: std.Io, dir_abs: []const u8) void {
     const parent = std.fs.path.dirname(dir_abs) orelse return;
     const name = std.fs.path.basename(dir_abs);
@@ -584,6 +713,51 @@ fn fingerprintFile(h: *std.hash.XxHash64, io: std.Io, dir: std.Io.Dir, name: []c
     h.update(std.mem.asBytes(&mt));
 }
 
+/// Referenced shard filenames declared by `model.safetensors.index.json`, or null when absent or stale.
+/// Free with `freeShardSet`.
+pub fn indexShardSet(io: std.Io, dir: std.Io.Dir) ?std.StringHashMapUnmanaged(void) {
+    const a = std.heap.page_allocator;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(16 * 1024 * 1024)) catch return null;
+    defer a.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const wm = parsed.value.object.get("weight_map") orelse return null;
+    if (wm != .object) return null;
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    for (wm.object.values()) |v| {
+        if (v != .string) continue;
+        if (set.contains(v.string)) continue;
+        const key = a.dupe(u8, v.string) catch continue;
+        set.put(a, key, {}) catch {
+            a.free(key);
+            continue;
+        };
+    }
+    // An index none of whose shards exist is stale (the repo was re-sharded
+    // after this index was written); the directory is then the set.
+    var any_present = false;
+    var keys = set.keyIterator();
+    while (keys.next()) |k| {
+        _ = dir.statFile(io, k.*, .{}) catch continue;
+        any_present = true;
+        break;
+    }
+    if (!any_present) {
+        log.warn("model.safetensors.index.json names no shard in this directory; loading every *.safetensors instead\n", .{});
+        freeShardSet(&set);
+        return null;
+    }
+    return set;
+}
+
+/// Free a set from `indexShardSet`.
+pub fn freeShardSet(set: *std.StringHashMapUnmanaged(void)) void {
+    var keys = set.keyIterator();
+    while (keys.next()) |k| std.heap.page_allocator.free(k.*);
+    set.deinit(std.heap.page_allocator);
+}
+
 pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) ![]u8 {
     return modelFingerprintWithLayout(allocator, io, model_dir, null);
 }
@@ -601,15 +775,15 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
     h.update(model_dir);
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
     defer allocator.free(cfg_path);
-    if (kv_disk_cache.statFile(io, cfg_path)) |st| {
+    if (std.Io.Dir.cwd().statFile(io, cfg_path, .{}) catch null) |st| {
         h.update(std.mem.asBytes(&st.size));
         const mt: i128 = st.mtime.nanoseconds;
         h.update(std.mem.asBytes(&mt));
     }
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
-    var referenced = model_discovery.indexShardSet(io, dir);
-    defer if (referenced) |*r| model_discovery.freeShardSet(r);
+    var referenced = indexShardSet(io, dir);
+    defer if (referenced) |*r| freeShardSet(r);
     var names = std.ArrayList([]const u8).empty;
     defer {
         for (names.items) |name| allocator.free(name);
@@ -639,7 +813,7 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
     }.less);
     for (names.items) |name| fingerprintFile(&h, io, dir, name);
     fingerprintFile(&h, io, dir, "ngram_table.bin");
-    if (model.getConfigOverrides()) |raw| h.update(raw);
+    if (setting_source.getConfigOverrides()) |raw| h.update(raw);
     if (yarn_factor) |f| h.update(&[_]u8{ 'y', f });
     if (layout) |tag| h.update(tag);
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
@@ -662,67 +836,30 @@ fn cacheBaseDir(allocator: std.mem.Allocator, home: ?[]const u8, override: ?[]co
     return std.fmt.allocPrint(allocator, "{s}/.sushi/kv-cache", .{home orelse return error.NoHome});
 }
 
-fn evictionDuringStoreRound(selected: usize, evicted: usize, ssm_only: bool) !void {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+pub const ns_name_len = 16;
 
-    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-evict", 0, 128);
-    tier.ssd_first = true;
-    const roomy: u64 = 1024 * 1024 * 1024 * 1024;
-    tier.armTestSpace(roomy, 2 * roomy);
+/// A namespace directory is `<16 lowercase hex>`, the model fingerprint (`modelFingerprint`).
+pub fn isNamespaceName(name: []const u8) bool {
+    if (name.len != ns_name_len) return false;
+    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+    return true;
+}
 
-    const seeds = [3]f64{ 0.0, 100_000.0, 200_000.0 };
-    var toks: [3][640]u32 = undefined;
-    for (&toks, 0..) |*t, k| for (t, 0..) |*v, i| {
-        v.* = @intCast(i + 7 + k * 100_000);
-    };
-    for (0..3) |k| {
-        var c = try KVCache.init(testing.allocator, 2);
-        defer c.deinit();
-        try kv_disk_cache.fillCache(&c, s, 2, 600, 8, seeds[k], .float32);
-        _ = try tier.appendCommit(c.entries, c.step, c.config, toks[k][0..600], false, null, s);
-        tier.drainWriter();
-    }
-    try testing.expectEqual(@as(usize, 3), tier.entryCount());
-    for (0..3) |k| try testing.expectEqualSlices(u32, toks[k][0..600], tier.entries.items[k].tokens);
+pub fn namespaceId(name: []const u8) ?u64 {
+    if (!isNamespaceName(name)) return null;
+    return std.fmt.parseInt(u64, name, 16) catch null;
+}
 
-    // Commit entry `selected`, extended to 640 tokens or with a spec sidecar, while the probe evicts `evicted`.
-    var cache = try KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, seeds[selected], .float32);
-    var mtp = try KVCache.init(testing.allocator, 1);
-    defer mtp.deinit();
-    try kv_disk_cache.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
-    const snap: kv_disk_cache.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
-    kv_disk_cache.test_evict_tier = &tier;
-    kv_disk_cache.test_evict_id = tier.entries.items[evicted].id;
-    tier.space_probe = kv_disk_cache.evictingSpaceProbe;
-    const len: usize = if (ssm_only) 600 else 640;
-    _ = try tier.appendCommitWithSpec(cache.entries, len, cache.config, toks[selected][0..len], false, null, null, if (ssm_only) snap else null, s);
-    tier.drainWriter();
-    try testing.expectEqual(@as(?u64, null), kv_disk_cache.test_evict_id);
+/// The namespace a tier root lives in: `<base>/<fp>` or, for a private root, `<base>/<fp>/p<pid>-<n>`.
+/// 0 when the root is not under a namespace directory.
+pub fn namespaceOfRoot(root: []const u8, private_root: bool) u64 {
+    const dir = if (private_root) std.fs.path.dirname(root) orelse return 0 else root;
+    return namespaceId(std.fs.path.basename(dir)) orelse 0;
+}
 
-    tier.deinit();
-    var tier2 = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-evict", 0, 128);
-    defer tier2.deinit();
-    for (0..3) |k| {
-        if (k == evicted and k != selected) continue;
-        const m = tier2.bestMatch(&toks[k], false, kv_quant.KVQuantConfig.dense, .{}).?;
-        const want: u32 = if (k == selected and !ssm_only) 640 else 600;
-        try testing.expectEqual(want, m.usable);
-        var restored = try KVCache.init(testing.allocator, 2);
-        defer restored.deinit();
-        _ = try tier2.restoreInto(&restored, m.idx, s);
-        try testing.expectEqual(seeds[k], try kv_disk_cache.cacheValueAt(&restored, 0, 0, 0, s));
-        try testing.expectEqual(seeds[k] + 8.0 * @as(f64, @floatFromInt(want - 1)), try kv_disk_cache.cacheValueAt(&restored, 0, want - 1, 0, s));
-        // The sidecar belongs to the committed entry alone.
-        const sidecar = tier2.entries.items[m.idx].spec_bytes > 0;
-        try testing.expectEqual(ssm_only and k == selected, sidecar);
-    }
+fn testTmpRoot(tmp: *std.testing.TmpDir, io: std.Io, buf: []u8) ![]const u8 {
+    const n = try tmp.dir.realPath(io, buf);
+    return buf[0..n];
 }
 
 test "prefix cache root: explicit absolute directory and default home path" {
@@ -737,38 +874,12 @@ test "prefix cache root: explicit absolute directory and default home path" {
     try std.testing.expectError(error.NoHome, cacheBaseDir(a, null, null));
 }
 
-test "DiskTier: the root-wide sweep never deletes a root a live tier owns" {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-
-    var held = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-held", 0, 128);
-    defer held.deinit();
-    var cache = try KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
-    var tokens: [600]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-    _ = try held.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
-    const other = try std.fmt.allocPrint(testing.allocator, "{s}/fp-other", .{base});
-    defer testing.allocator.free(other);
-
-    sweepBase(testing.allocator, io, base, other, 0);
-    try testing.expect(kv_disk_fs.testStatAt(io, base, "fp-held/e1/meta.json") != null);
-    try testing.expect(rootIsLive(io, held.root));
-    // A load beside the live tier keeps a private root: none of those bytes are its own.
-    try testing.expectEqual(@as(u64, 0), tierBytes(io, base, "fp-held"));
-}
-
 test "namespaceIsLive: a lock on a private root inside the namespace makes the namespace live" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try testTmpRoot(&tmp, io, &buf);
     try tmp.dir.createDirPath(io, "ns/p999-0");
     try tmp.dir.createDirPath(io, "ns/e1");
     const ns = try std.fmt.allocPrint(testing.allocator, "{s}/ns", .{base});
@@ -788,9 +899,10 @@ test "DiskTier: hard-linked chunks are counted once by the root-wide sweep and t
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try testTmpRoot(&tmp, io, &buf);
 
     const chunk: [1000]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = CACHE_ROOT_SENTINEL, .data = "" });
     try tmp.dir.createDirPath(io, "fp-shared/e1");
     try tmp.dir.createDirPath(io, "fp-shared/e2");
     try tmp.dir.writeFile(io, .{ .sub_path = "fp-shared/e1/c000000.safetensors", .data = &chunk });
@@ -813,7 +925,7 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try testTmpRoot(&tmp, io, &buf);
 
     try tmp.dir.createDirPath(io, "model-a");
     try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
@@ -839,30 +951,30 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
 }
 
 test "modelFingerprint: rolls with --config-overrides" {
-    defer model.setConfigOverrides(null);
+    defer setting_source.setConfigOverrides(null);
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try testTmpRoot(&tmp, io, &buf);
 
     try tmp.dir.createDirPath(io, "model-a");
     try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
     const dir_a = try std.fmt.allocPrint(testing.allocator, "{s}/model-a", .{base});
     defer testing.allocator.free(dir_a);
 
-    model.setConfigOverrides(null);
+    setting_source.setConfigOverrides(null);
     const fp_none = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_none);
 
     const yarn = "{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}}";
-    model.setConfigOverrides(yarn);
+    setting_source.setConfigOverrides(yarn);
     const fp_over = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_over);
     try testing.expectEqual(@as(usize, 16), fp_over.len);
     try testing.expect(!std.mem.eql(u8, fp_none, fp_over));
 
-    model.setConfigOverrides(yarn);
+    setting_source.setConfigOverrides(yarn);
     const fp_again = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_again);
     try testing.expectEqualStrings(fp_over, fp_again);
@@ -871,7 +983,7 @@ test "modelFingerprint: rolls with --config-overrides" {
     // different fingerprint (canonicalizing would hide a YaRN boot restoring
     // an unscaled SSD prefix if the override was re-spelled).
     const yarn_ws = "{\"text_config\": {\"rope_parameters\": {\"rope_type\": \"yarn\", \"factor\": 4.0}}}";
-    model.setConfigOverrides(yarn_ws);
+    setting_source.setConfigOverrides(yarn_ws);
     const fp_ws = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_ws);
     try testing.expect(!std.mem.eql(u8, fp_over, fp_ws));
@@ -882,7 +994,7 @@ test "modelFingerprint: a per-model YaRN factor gets its own namespace, and no f
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
+    const base = try testTmpRoot(&tmp, io, &buf);
 
     try tmp.dir.createDirPath(io, "model-a");
     try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
@@ -904,71 +1016,6 @@ test "modelFingerprint: a per-model YaRN factor gets its own namespace, and no f
     try testing.expect(!std.mem.eql(u8, plain, two));
     try testing.expect(!std.mem.eql(u8, two, four));
     try testing.expectEqualStrings(two, two_again);
-}
-
-test "DiskTier: SSD-first stages the flush off-thread and indexes LAST" {
-    // The commit returns with the whole entry still staged, and meta.json is submitted after
-    // every chunk so the FIFO lands it last.
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-
-    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-ssd-writer", 0, 128);
-    tier.ssd_first = true;
-    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
-    tier.enableBackgroundWriter();
-    try testing.expect(tier.writer != null);
-    try testing.expectEqual(FLUSH_PIECE_BYTES, tier.max_flush_bytes);
-    tier.writer.?.setPaused(true);
-    defer if (tier.writer) |w| w.setPaused(false);
-
-    var cache = try KVCache.init(testing.allocator, 3);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 3, 640, 8, 0.0, .float32);
-    var tokens: [640]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-
-    const complete = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
-    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, complete);
-    try testing.expect(tier.writer.?.pendingBytes() > 0);
-    try testing.expectEqual(@as(u64, 0), tier.writer.?.filesWritten());
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-ssd-writer/e1/meta.json", .{}));
-
-    var paths = std.ArrayList([]const u8).empty;
-    defer {
-        for (paths.items) |p| testing.allocator.free(p);
-        paths.deinit(testing.allocator);
-    }
-    try tier.writer.?.stagedPaths(&paths, testing.allocator);
-    try testing.expectEqual(@as(usize, 6), paths.items.len); // 5 chunks + meta
-    for (paths.items[0 .. paths.items.len - 1]) |p| {
-        try testing.expect(std.mem.indexOf(u8, p, "/c0000") != null);
-    }
-    try testing.expect(std.mem.endsWith(u8, paths.items[paths.items.len - 1], "/meta.json"));
-
-    tier.writer.?.setPaused(false);
-    tier.drainWriter();
-    try testing.expectEqual(@as(u64, 6), tier.writer.?.filesWritten());
-
-    // The staged bytes are a real safetensors image: a fresh tier restores it.
-    tier.deinit();
-    var tier2 = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-ssd-writer", 0, 128);
-    defer tier2.deinit();
-    try testing.expectEqual(@as(usize, 1), tier2.entryCount());
-    var cache2 = try KVCache.init(testing.allocator, 3);
-    defer cache2.deinit();
-    try testing.expectEqual(@as(u32, 640), try tier2.restoreInto(&cache2, 0, s));
-    for ([_]u32{ 0, 1, 2 }) |li| {
-        for ([_]u32{ 0, 127, 128, 511, 639 }) |pos| {
-            try testing.expectEqual(
-                try kv_disk_cache.cacheValueAt(&cache, li, pos, 3, s),
-                try kv_disk_cache.cacheValueAt(&cache2, li, pos, 3, s),
-            );
-        }
-    }
 }
 
 test "resolveDiskBudget: the formula, the 20 GB cap and free disk - 4 GB bind in turn; no room is null; a flag wins" {
@@ -1088,352 +1135,89 @@ test "volumeSpace: free is what the OS grants, never statfs' f_bavail" {
     try testing.expect(sushi_volume_free_for_use("/") > 0);
 }
 
-test "DiskTier: a budget the load line announced is a budget the store honours (10 GiB free on a 1 TiB volume)" {
+test "volumeSpace: sushi_volume_free_for_use returns 0 on empty or invalid UTF-8 paths without aborting" {
+    try testing.expectEqual(@as(u64, 0), sushi_volume_free_for_use(""));
+    try testing.expectEqual(@as(u64, 0), sushi_volume_free_for_use("\xff"));
+    try testing.expect(sushi_volume_free_for_use("/") > 0);
+}
+
+test "H-05: sweepBase never locks or deletes foreign e1/p1 directories without sentinel" {
     const io = std.testing.io;
-    const s = mlx.gpuStream();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-    const free: u64 = 10 * 1024 * 1024 * 1024;
-    const total: u64 = 1024 * 1024 * 1024 * 1024;
-    const plan = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free, 0).?;
-    try testing.expectEqual(DiskBound.free_disk, plan.bound);
+    const base = try testTmpRoot(&tmp, io, &buf);
 
-    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-announced", plan.bytes, 128);
-    defer tier.deinit();
-    tier.ssd_first = true;
-    tier.armTestSpace(free, total);
-    var cache = try KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
-    var tokens: [640]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-    _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-    tier.drainWriter();
-    try testing.expect(!tier.store_declined);
-    try testing.expectEqual(plan.bytes, tier.max_bytes);
-    try testing.expectEqual(@as(usize, 1), tier.entryCount());
-    try testing.expectEqual(@as(u32, 640), tier.bestMatch(&tokens, false, cache.config, .{}).?.usable);
-}
-
-test "DiskTier: a restart on a nearly full volume keeps what the tier already holds" {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-    const total: u64 = 1024 * 1024 * 1024 * 1024;
-
-    // The arithmetic below models a volume of plain files; the layer's twin is the test after this one.
-    {
-        var first = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, "fp-restart", 0, 128, .real);
-        defer first.deinit();
-        first.ssd_first = true;
-        first.armTestSpace(total / 2, total);
-        var cache = try KVCache.init(testing.allocator, 2);
-        defer cache.deinit();
-        try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
-        for ([_]u32{ 7, 90_000 }) |off| {
-            var tokens: [640]u32 = undefined;
-            for (&tokens, 0..) |*t, i| t.* = @intCast(i + off);
-            _ = try first.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        }
-        first.drainWriter();
-        try testing.expectEqual(@as(usize, 2), first.entryCount());
-    }
-    const held = tierBytes(io, base, "fp-restart");
-    try testing.expect(held > 0);
-
-    // Free space is the reserve plus half of what the tier holds: the entries alone are not "free".
-    const free = DISK_FREE_RESERVE + held / 2;
-    const blind = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free, 0).?;
-    try testing.expectEqual(held / 2, blind.bytes);
-    const plan = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free, held).?;
-    try testing.expectEqual(held + held / 2, plan.bytes);
-    try testing.expectEqual(DiskBound.free_disk, plan.bound);
-    try testing.expectEqual(DEFAULT_DISK_CAP, plan.cap);
-
-    var second = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, "fp-restart", plan.bytes, 128, .real);
-    defer second.deinit();
-    second.operator_cap = plan.cap;
-    try testing.expectEqual(@as(usize, 2), second.entryCount());
-    // The live bound holds the entries it was given and follows the free space back up toward the cap.
-    second.armTestSpace(free, total);
-    second.refreshDiskBudget();
-    try testing.expectEqual(free - DISK_FREE_RESERVE + second.total_bytes, second.max_bytes);
-    try testing.expectEqual(@as(usize, 2), second.entryCount());
-    second.armTestSpace(free + 8 * 1024 * 1024 * 1024, total);
-    second.refreshDiskBudget();
-    try testing.expectEqual(free - DISK_FREE_RESERVE + second.total_bytes + 8 * 1024 * 1024 * 1024, second.max_bytes);
-
-    // An explicit flag is the budget as given, whatever the volume holds or leaves.
-    const flag = resolveDiskBudget(true, 3 * held, 32, 262144, 18_400, free, held).?;
-    try testing.expectEqual(3 * held, flag.bytes);
-    try testing.expectEqual(DiskBound.flag, flag.bound);
-    try testing.expectEqual(3 * held, flag.cap);
-}
-
-/// Two plain-file records under `<base>/<fp>`, written by a `real` tier as a build before the layer left them.
-fn writePlainRecords(io: std.Io, base: []const u8, fp: []const u8, cache: *KVCache) !void {
-    var tier = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, fp, 0, 128, .real);
-    defer tier.deinit();
-    for ([_]u32{ 7, 90_000 }) |off| {
-        var tokens: [640]u32 = undefined;
-        for (&tokens, 0..) |*t, i| t.* = @intCast(i + off);
-        _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, mlx.gpuStream());
-    }
-}
-
-test "DiskTier: a content-addressed tier deletes the plain-file records under its root once at attach; a plain one keeps and restores them" {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-    var cache = try KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
-    try writePlainRecords(io, base, "fp-up", &cache);
-    // Foreign names beside the records: none is a plain record.
-    try tmp.dir.createDirPath(io, "fp-up/notes");
-    try tmp.dir.createDirPath(io, "fp-up/e1x");
-    try tmp.dir.writeFile(io, .{ .sub_path = "fp-up/e7", .data = "a file, not a record" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "fp-up/notes/keep.txt", .data = "keep" });
-
-    {
-        var plain = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, "fp-up", 0, 128, .real);
-        defer plain.deinit();
-        try testing.expectEqual(@as(usize, 2), plain.entryCount());
-        var out = try KVCache.init(testing.allocator, 2);
-        defer out.deinit();
-        try testing.expectEqual(@as(u32, 640), try plain.restoreInto(&out, 0, s));
-    }
-    try testing.expect(tmp.dir.statFile(io, "fp-up/e1/meta.json", .{}) catch null != null);
-
-    {
-        var layer = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, "fp-up", 0, 128, .cas);
-        defer layer.deinit();
-        try testing.expectEqual(@as(usize, 0), layer.entryCount());
-        var tokens: [640]u32 = undefined;
-        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 300_000);
-        _ = try layer.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-    }
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-up/e1/meta.json", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-up/e2/meta.json", .{}));
-    try testing.expect(tmp.dir.statFile(io, "fp-up/notes/keep.txt", .{}) catch null != null);
-    try testing.expect(tmp.dir.statFile(io, "fp-up/e7", .{}) catch null != null);
-    var e1x = try tmp.dir.openDir(io, "fp-up/e1x", .{});
-    e1x.close(io);
-
-    // The layer's own records and files survive its next attach.
-    const held = tierBytes(io, base, "fp-up");
-    {
-        var again = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, "fp-up", 0, 128, .cas);
-        defer again.deinit();
-        try testing.expectEqual(@as(usize, 1), again.entryCount());
-    }
-    try testing.expectEqual(held, tierBytes(io, base, "fp-up"));
-}
-
-test "DiskTier: after an attach that removed plain-file records, the refreshed budget is the one the attach resolved" {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-    var cache = try KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
-    try writePlainRecords(io, base, "fp-up", &cache);
-
-    // A volume tight enough that free space bounds the budget: the attach counts the old records as the tier's room.
-    const held = tierBytes(io, base, "fp-up");
-    try testing.expect(held > 0);
-    const free = DISK_FREE_RESERVE + held / 2;
-    const plan = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free, held).?;
-    try testing.expectEqual(DiskBound.free_disk, plan.bound);
-    var tier = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, "fp-up", plan.bytes, 128, .cas);
-    defer tier.deinit();
-    // The live tier's root reads as 0 to `tierBytes`: count the records still on disk directly.
-    var seen = InodeSet.init(testing.allocator);
-    defer seen.deinit();
-    var left: u64 = 0;
-    for ([_][]const u8{ "e1", "e2" }) |e| {
-        var eb: [600]u8 = undefined;
-        left += dirBytes(io, try std.fmt.bufPrint(&eb, "{s}/fp-up/{s}", .{ base, e }), &seen);
-    }
-    const freed = held - left;
-    tier.operator_cap = plan.cap;
-    tier.armTestSpace(free + freed, 1 << 40);
-    tier.refreshDiskBudget();
-    try testing.expectEqual(plan.bytes, tier.max_bytes);
-}
-
-test "DiskTier: on one volume the content-addressed layer resolves and refreshes the budget the plain files do" {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-    const total: u64 = 1024 * 1024 * 1024 * 1024;
-    var cache = try KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
-    var logical: [2]u64 = undefined;
-    for ([_]kv_disk_fs.Backend{ .real, .cas }, [_][]const u8{ "fp-vol-real", "fp-vol-cas" }, 0..) |b, fp, k| {
-        var tier = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, fp, 0, 128, b);
-        defer tier.deinit();
-        tier.enableBackgroundWriter();
-        // Two records of the same rows: the layer stores those rows once.
-        for ([_]u32{ 7, 90_000 }) |off| {
-            var tokens: [640]u32 = undefined;
-            for (&tokens, 0..) |*t, i| t.* = @intCast(i + off);
-            _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        }
-        tier.drainWriter();
-        logical[k] = tier.total_bytes;
-    }
-    try testing.expectEqual(logical[0], logical[1]);
-    const held_real = tierBytes(io, base, "fp-vol-real");
-    const held_cas = tierBytes(io, base, "fp-vol-cas");
-    try testing.expect(held_cas < held_real);
-    // The volume left the same files, so it has what the layer saved on top.
-    const free_real = DISK_FREE_RESERVE + held_real / 2;
-    const free_cas = free_real + held_real - held_cas;
-    const want = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free_real, held_real).?;
-    const got = resolveDiskBudget(false, DEFAULT_DISK_CAP, 32, 262144, 18_400, free_cas, held_cas).?;
-    try testing.expectEqual(want, got);
-
-    var budgets: [2]u64 = undefined;
-    for ([_]kv_disk_fs.Backend{ .real, .cas }, [_][]const u8{ "fp-vol-real", "fp-vol-cas" }, [_]u64{ free_real, free_cas }, 0..) |b, fp, free, k| {
-        var tier = try kv_disk_cache.DiskTier.initBackend(testing.allocator, io, base, fp, want.bytes, 128, b);
-        defer tier.deinit();
-        tier.operator_cap = want.cap;
-        tier.armTestSpace(free, total);
-        tier.refreshDiskBudget();
-        try testing.expectEqual(@as(usize, 2), tier.entryCount());
-        budgets[k] = tier.max_bytes;
-    }
-    try testing.expectEqual(budgets[0], budgets[1]);
-}
-
-test "DiskTier: the free-space probe runs only before a store, never for a copy already on disk" {
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-
-    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-probe", 0, 128);
-    defer tier.deinit();
-    tier.ssd_first = true;
-    const roomy: u64 = 1024 * 1024 * 1024 * 1024;
-    tier.armTestSpace(roomy, 2 * roomy);
-
-    var cache = try KVCache.init(testing.allocator, 2);
-    defer cache.deinit();
-    try kv_disk_cache.fillCache(&cache, s, 2, 640, 8, 0.0, .float32);
-    var tokens: [640]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-
-    var p = test_space_probes;
-    _ = try tier.appendCommit(cache.entries, 600, cache.config, tokens[0..600], false, null, s);
-    tier.drainWriter();
-    try testing.expect(test_space_probes > p);
-
-    // Unchanged recommit: the tier already holds it.
-    p = test_space_probes;
-    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try tier.appendCommit(cache.entries, 600, cache.config, tokens[0..600], false, null, s));
-    try testing.expectEqual(p, test_space_probes);
-
-    // Pending spec work is a store.
-    var mtp = try KVCache.init(testing.allocator, 1);
-    defer mtp.deinit();
-    try kv_disk_cache.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
-    const snap: kv_disk_cache.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
-    p = test_space_probes;
-    _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null, null, snap, s);
-    tier.drainWriter();
-    try testing.expect(test_space_probes > p);
-
-    // An extension is a store.
-    p = test_space_probes;
-    _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-    tier.drainWriter();
-    try testing.expect(test_space_probes > p);
-
-    // With nothing left after the reserve a copy already on disk still counts; a new entry declines.
-    tier.armTestSpace(3 * 1024 * 1024 * 1024, 512 * 1024 * 1024 * 1024);
-    try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s));
-    var other: [640]u32 = undefined;
-    for (&other, 0..) |*t, i| t.* = @intCast(i + 90_000);
-    try testing.expectEqual(kv_disk_cache.PersistOutcome.skipped, try tier.appendCommit(cache.entries, 640, cache.config, &other, false, null, s));
-    try testing.expectEqual(@as(usize, 1), tier.entryCount());
-}
-
-test "DiskTier: a budget refresh that evicts mid-commit cannot redirect the store to another entry" {
-    // swapRemove moves the LAST entry into the hole: a saved index then names another entry or none.
-    try evictionDuringStoreRound(0, 0, false);
-    try evictionDuringStoreRound(2, 0, false);
-    try evictionDuringStoreRound(0, 0, true);
-    try evictionDuringStoreRound(2, 1, true);
-}
-
-test "DiskTier: the root-wide sweep drops strays and never touches the live tier's own root" {
-    // A sibling's index-less entry is a crash leftover only once it is older than
-    // `STRAY_MIN_AGE_NS` (another server's flush writes meta.json last); the live tier's own
-    // root is skipped entirely.
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const base = try kv_disk_cache.tmpRoot(&tmp, io, &buf);
-
-    {
-        var sib = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-sibling", 0, 128);
-        defer sib.deinit();
-        var cache = try KVCache.init(testing.allocator, 1);
-        defer cache.deinit();
-        try kv_disk_cache.fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
-        var tokens: [600]u32 = undefined;
-        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-        _ = try sib.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, null, s);
-    }
-    try tmp.dir.createDirPath(io, "fp-stray/e9");
-    try tmp.dir.writeFile(io, .{ .sub_path = "fp-stray/e9/c000000.safetensors", .data = "orphan" });
+    // Foreign directory layout: no sushi sentinel, contains both direct e1/p1 and nested e1/p1/p123-0 aged past STRAY_MIN_AGE_NS.
+    const dirs = [_][]const u8{
+        "e1",
+        "p1",
+        "foreign_app/e1",
+        "foreign_app/p1",
+        "foreign_app/p123-0",
+    };
     const aged: std.Io.Timestamp = .{
         .nanoseconds = std.Io.Timestamp.now(io, .real).nanoseconds - 2 * @as(i96, @intCast(STRAY_MIN_AGE_NS)),
     };
-    try tmp.dir.setTimestamps(io, "fp-stray/e9/c000000.safetensors", .{ .modify_timestamp = .{ .new = aged } });
-    // Its young twin: index-less but written just now, so it must survive.
-    try tmp.dir.createDirPath(io, "fp-inflight/e3");
-    try tmp.dir.writeFile(io, .{ .sub_path = "fp-inflight/e3/c000000.safetensors", .data = "another server" });
-    var live = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-live", 0, 128);
-    defer live.deinit();
-    live.ssd_first = true;
-    live.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
-    // The live tier's own root, mid-write-through: chunks, no index yet. Staged after init
-    // (init's own `scan` rightly drops an index-less entry).
-    try tmp.dir.createDirPath(io, "fp-live/e1");
-    try tmp.dir.writeFile(io, .{ .sub_path = "fp-live/e1/c000000.safetensors", .data = "inflight" });
-    live.max_bytes = 1 << 40;
-    sweepBase(testing.allocator, io, base, live.root, live.max_bytes);
+    for (dirs) |d| {
+        try tmp.dir.createDirPath(io, d);
+        const fpath = try std.fmt.allocPrint(testing.allocator, "{s}/precious.txt", .{d});
+        defer testing.allocator.free(fpath);
+        try tmp.dir.writeFile(io, .{ .sub_path = fpath, .data = "do not delete" });
+        try tmp.dir.setTimestamps(io, fpath, .{ .modify_timestamp = .{ .new = aged } });
+    }
 
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-stray/e9/c000000.safetensors", .{}));
-    try testing.expect(tmp.dir.statFile(io, "fp-inflight/e3/c000000.safetensors", .{}) catch null != null);
-    try testing.expect(kv_disk_fs.testStatAt(io, base, "fp-sibling/e1/meta.json") != null);
-    try testing.expect(tmp.dir.statFile(io, "fp-live/e1/c000000.safetensors", .{}) catch null != null);
+    const other = try std.fmt.allocPrint(testing.allocator, "{s}/keep-unused", .{base});
+    defer testing.allocator.free(other);
+    sweepBase(testing.allocator, io, base, other, 0);
 
-    // With a budget of zero the siblings' real entries go too, and the live root is still untouched.
-    sweepBase(testing.allocator, io, base, live.root, 0);
-    try testing.expect(kv_disk_fs.testStatAt(io, base, "fp-sibling/e1/meta.json") == null);
-    try testing.expect(tmp.dir.statFile(io, "fp-live/e1/c000000.safetensors", .{}) catch null != null);
-    try testing.expect(tmp.dir.statFile(io, "fp-inflight/e3/c000000.safetensors", .{}) catch null != null);
+    // Every foreign directory and file must survive untouched, and NO `.lock` or sentinel may be created.
+    for (dirs) |d| {
+        const fpath = try std.fmt.allocPrint(testing.allocator, "{s}/precious.txt", .{d});
+        defer testing.allocator.free(fpath);
+        try testing.expect(tmp.dir.statFile(io, fpath, .{}) catch null != null);
+        const lpath = try std.fmt.allocPrint(testing.allocator, "{s}/.lock", .{d});
+        defer testing.allocator.free(lpath);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, lpath, .{}));
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "foreign_app/.lock", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".sushi-kv-cache-root", .{}));
+}
+
+test "H-05: legacy genuine sushi cache root upgrades with sentinel while mixed foreign root is refused" {
+    const io = std.testing.io;
+    // Arm 1: genuine pre-sentinel legacy cache root (only 16-hex sushi namespace with meta.json) stamps sentinel and sweeps.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try testTmpRoot(&tmp, io, &buf);
+        try tmp.dir.createDirPath(io, "0123456789abcdef/e1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef/e1/meta.json", .data = "{}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef/e1/c000000.safetensors", .data = "0123456789" });
+        const other = try std.fmt.allocPrint(testing.allocator, "{s}/fedcba9876543210", .{base});
+        defer testing.allocator.free(other);
+
+        sweepBase(testing.allocator, io, base, other, 0);
+        try testing.expect(tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}) catch null != null);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}));
+    }
+    // Arm 2: directory containing a sushi namespace PLUS a foreign directory refuses to stamp or sweep.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try testTmpRoot(&tmp, io, &buf);
+        try tmp.dir.createDirPath(io, "0123456789abcdef/e1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef/e1/meta.json", .data = "{}" });
+        try tmp.dir.createDirPath(io, "documents/e1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "documents/e1/keep.txt", .data = "keep" });
+        const other = try std.fmt.allocPrint(testing.allocator, "{s}/fedcba9876543210", .{base});
+        defer testing.allocator.free(other);
+
+        sweepBase(testing.allocator, io, base, other, 0);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}));
+        try testing.expect(tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}) catch null != null);
+        try testing.expect(tmp.dir.statFile(io, "documents/e1/keep.txt", .{}) catch null != null);
+    }
 }

@@ -1,19 +1,22 @@
 #!/bin/bash
 # sushi-test: tier=live boot=api
 # test_smoke_matrix.sh — quick hot smoke on the shared api boot, whichever arch the pass booted
-# (qwen4_exp, mimo_v2, glm5_next, deepseek_v41): request configs × every API surface. Not a bench and not a
+# (qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash, step5_vl): request configs × every API surface. Not a bench and not a
 # correctness oracle: the bar per cell is "answers, no leak, no crash", so a checkpoint's choices (to think, to call
 # the tool) are branched on, never asserted.
 #
-#   tests/run.sh --tier live --model <qwen4|mimo2|glm5|dsv41> --only test_smoke_matrix.sh
+#   tests/run.sh --tier live --model <qwen4|mimo2|glm5|dsv41|hy4|step5> --only test_smoke_matrix.sh
 #   SMOKE_CONFIGS=default,kv4 tests/run.sh --tier live --model qwen4 --only test_smoke_matrix.sh
 #
 # Configs are request fields on the one boot: default (the shipping kv8 and speculation) | off (kv_quant off) |
 # kv4 (kv_quant 4) | kv8 (kv_quant 8) | mtp (enable_mtp true, where a head ships and the experts do not stream) |
 # nospec (enable_mtp and enable_drafter false). GLM serves an affine8 MLA latent with DFlash2 and no MTP: it refuses
 # kv4 by name, and kv8 is its default, so its cells are default, off and nospec. DeepSeek has no KV cache and streams its experts, so its
-# cells are default and nospec. GLM has no thinking-off mode: it asks reasoning_effort low and skips "thinking off".
-# Per cell: chat non-stream/stream, thinking on/off, tools, json_schema, logprobs, max_tokens cap, ignore_eos
+# cells are default and nospec. GLM and Step-5 have no thinking-off mode: they ask reasoning_effort low and skip "thinking off".
+# A load on the static bill (Hy4-Flash, Step-5; `/props` carries `memory.ledger`) serves only the KV width it loaded with, so
+# an off/kv4/kv8 cell naming another is one named 400 per surface, never the override line; a cell naming the load's
+# own width runs as everywhere else.
+# Per cell: chat non-stream/stream, thinking on/off, tools, json_schema, logprobs refused, max_tokens cap, ignore_eos
 # (completions: stream == non-stream; chat: 400), 2-way concurrency, /v1/completions (an empty prompt 400s),
 # /v1/messages (both modes), /v1/responses (both modes), /v1/models, /metrics.json. Prefix-cache reuse has its own
 # live tests (test_prefix_cache_ssd_default.sh, test_prefix_cache_mem.sh).
@@ -43,10 +46,14 @@ except Exception: print('')" "$1" 2>/dev/null
 }
 
 # The cell's request fields (CELL_FIELDS) and the arch's thinking defaults ride every body.
+NO_THINK_OFF=0
+case "$SUSHI_ARCH" in
+    glm5_next | step5_vl) NO_THINK_OFF=1 ;;
+esac
 merge() { # $1 path, $2 JSON body
     python3 -I -c 'import json, os, sys
 path, d = sys.argv[1], json.loads(sys.argv[2])
-if os.environ["SUSHI_ARCH"] == "glm5_next":
+if os.environ["SUSHI_ARCH"] in ("glm5_next", "step5_vl"):
     # No thinking-off mode: ask the low effort in each surface'"'"'s own spelling, and leave room to finish the answer.
     if path == "/v1/chat/completions": d.setdefault("reasoning_effort", "low")
     elif path == "/v1/messages": d.setdefault("output_config", {"effort": "low"})
@@ -62,7 +69,7 @@ status() { curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BASE$1" -H "Co
 status_body() { curl -s -w '\n%{http_code}' --max-time 60 "$BASE$1" -H "Content-Type: application/json" -d "$(merge "$1" "$2")"; }
 # Counts in this script's own slice of the shared log; read from a file so no early-exiting grep breaks a pipe.
 log_count() { sushi_log_since > "$WORK/log"; grep -cE "$1" "$WORK/log"; }
-SPEC_RE='spec-stats\] mode=(mtp|dspark|drafter|dflash)'
+SPEC_RE='spec-stats\] mode=(mtp|dflash|dspark|dfly2)'
 Q="$SUSHI_NONCE Reply in one short sentence: what colour is the sky on a clear day?"
 TOOLS='[{"type":"function","function":{"name":"get_weather","description":"Current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]'
 TAGS='<think>|</think>|<\|channel>|<channel\|>|<tool_call>|<function=|DSML'
@@ -121,7 +128,7 @@ print(json.dumps({"c":c,"rc":rc}))' 2>/dev/null)
         local sc srsn; sc=$(echo "$c" | J 'd["c"]'); srsn=$(echo "$c" | J 'd["rc"]')
         check "thinking on stream: reasoning split agrees with non-stream" "$([[ ( -n "$rsn" && -n "$srsn" ) || ( -z "$rsn" && -z "$srsn" ) ]] && echo 0 || echo 1)" "ns_rsn=${#rsn}B st_rsn=${#srsn}B st_content='${sc:0:80}'"
         check "thinking on stream: content not the thought" "$(printf '%s' "$sc" | grep -Eq '<think>|<\|channel>|^thought' && echo 1 || echo 0)" "${sc:0:80}"
-        if [[ "$SUSHI_ARCH" == glm5_next ]]; then skip "thinking off: content" "GLM's template has no thinking-off mode"; else
+        if [[ "$NO_THINK_OFF" == 1 ]]; then skip "thinking off: content" "$SUSHI_ARCH's template has no thinking-off mode"; else
         r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0,\"enable_thinking\":false}")
         c=$(echo "$r" | J 'd["choices"][0]["message"]["content"] or ""')
         check "thinking off: content" "$([[ -n "$c" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"; fi
@@ -145,7 +152,7 @@ print(json.dumps({"c":c,"rc":rc}))' 2>/dev/null)
     c=$(echo "$r" | J 'd["choices"][0]["message"]["content"]')
     check "json_schema: content parses with both keys" "$(echo "$c" | py 'import sys,json;d=json.load(sys.stdin);assert "name" in d and "age" in d' && echo 0 || echo 1)" "${c:0:120}"
 
-    # 6. max_tokens cap, then logprobs (entries describe message.content, so they need a finished answer)
+    # 6. max_tokens cap, then logprobs refused
     r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":5,\"temperature\":0}")
     # A model that finishes under the cap (Spark: "Blue") reports stop; the invariant is the cap.
     fr=$(echo "$r" | J 'd["choices"][0]["finish_reason"]')
@@ -168,11 +175,9 @@ print(repr(t))' 2>/dev/null)
     check "ignore_eos: completion stream == non-stream bytes" "$([[ -n "$c" && "$c" == "$rc" ]] && echo 0 || echo 1)" "ns=${c:0:120} st=${rc:0:120}"
     r=$(status /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"ignore_eos\":true}")
     check "ignore_eos: chat refuses it with a 400" "$([[ "$r" == 400 ]] && echo 0 || echo 1)" "status=$r"
-    r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0,\"logprobs\":true,\"top_logprobs\":2,\"enable_thinking\":false}")
-    c=$(echo "$r" | J 'd["choices"][0]["message"]["content"] or ""')
-    if [[ -z "$c" ]]; then skip "logprobs: entries with top_logprobs" "no content to describe"
-    else
-    check "logprobs: entries with top_logprobs" "$([[ "$(echo "$r" | J 'len(d["choices"][0]["logprobs"]["content"][0]["top_logprobs"])')" == 2 ]] && echo 0 || echo 1)" "$(echo "$r" | J 'str(d["choices"][0].get("logprobs"))[:120]')"; fi
+    # logprobs are not served: a request that asks is a 400 naming the field.
+    r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"logprobs\":true,\"top_logprobs\":2}")
+    check "logprobs: refused with a 400 naming the field" "$([[ "$(echo "$r" | J 'd["error"]["message"]')" == *"'logprobs'"* ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
 
     # 7. concurrency: two at once
     post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Count from one to twenty in words.\"}],\"max_tokens\":600,\"temperature\":0}" > "$WORK/c1.json" &
@@ -210,8 +215,31 @@ print(repr(t))' 2>/dev/null)
     check "/metrics.json: answers" "$(echo "$r" | J 'len(d)>0' | grep -q True && echo 0 || echo 1)"
 
     # 13. the server is still alive and no [mlx] error latched
+    alive_checks
+}
+
+alive_checks() {
     check "server alive after the cell" "$([[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")" == 200 ]] && echo 0 || echo 1)"
     check "no MLX error / crash line in the log" "$([[ "$(log_count '\[mlx\] error|panic|Segmentation|error latched')" == 0 ]] && echo 0 || echo 1)"
+}
+
+# A cell naming a width other than the ledger load's: every surface refuses it with a 400 naming the width the load
+# serves, and the load goes on serving it.
+refusal_cell() { # $1 cfg
+    local surface path body r msg
+    for surface in "chat|/v1/chat/completions|{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8}" \
+        "completions|/v1/completions|{\"model\":\"m\",\"prompt\":\"$Q\",\"max_tokens\":8}" \
+        "messages|/v1/messages|{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}" \
+        "responses|/v1/responses|{\"model\":\"m\",\"input\":\"$Q\",\"max_output_tokens\":8}"; do
+        path=${surface#*|}; body=${path#*|}; path=${path%%|*}
+        r=$(status_body "$path" "$body")
+        msg=$(echo "${r%$'\n'*}" | J 'd["error"]["message"]')
+        check "${surface%%|*}: $1 is a 400 naming the width the load serves ($LEDGER_KV)" "$([[ "${r##*$'\n'}" == 400 && "$msg" == *"serves only kv_quant $LEDGER_WIRE,"* ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
+    done
+    check "the load still serves $LEDGER_KV" "$([[ "$(sushi_kv_scheme)" == "$LEDGER_KV" ]] && echo 0 || echo 1)"
+    r=$(CELL_FIELDS='{}' post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":16,\"temperature\":0}")
+    check "a request naming no width still answers after the refusals" "$([[ -n "$(echo "$r" | J 'd["choices"][0]["message"]["content"] or d["choices"][0]["message"].get("reasoning_content") or ""')" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
+    alive_checks
 }
 
 # cell config: the request fields it adds, or a SKIP reason
@@ -238,6 +266,8 @@ cell_fields() { # $1 cfg; sets CELL_FIELDS, or SKIP_WHY
     esac
 }
 
+# The KV width a load on the ledger serves, else empty. A cell's name (off, kv4, kv8) is its width's /props scheme name.
+if (sushi_require ledger > /dev/null); then LEDGER_KV=$(sushi_kv_scheme) && LEDGER_WIRE=$(sushi_kv_wire) || { echo "smoke matrix: /props names no kv_cache scheme" >&2; exit 1; }; else LEDGER_KV=; LEDGER_WIRE=; fi
 if (sushi_require thinking > /dev/null); then think=yes; else think=no; fi
 IFS=',' read -r -a WANT_CFG <<< "$CONFIGS"
 echo "=== $SUSHI_ARCH on the shared boot ==="
@@ -248,6 +278,10 @@ for cfg in "${WANT_CFG[@]}"; do
     export CELL_FIELDS
     echo ""
     echo "=== $CELL  $CELL_FIELDS ==="
+    case "$cfg" in
+        off | kv4 | kv8)
+            if [[ -n "$LEDGER_KV" && "$cfg" != "$LEDGER_KV" ]]; then refusal_cell "$cfg"; continue; fi ;;
+    esac
     spec0=$(log_count "$SPEC_RE")
     kv0=$(log_count 'kv-quant override: ')
     run_checks "$think"

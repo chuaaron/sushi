@@ -24,6 +24,8 @@ pub const Scope = struct {
     items: std.ArrayList(A) = .empty,
     /// How the trellis linears built through this scope launch.
     rows: exl3.project_rows.Mode = .{},
+    /// True only during `.prefill` model passes, gating zero-copy INT8 NAX mxfp8 prefill.
+    prefill_int8: bool = false,
 
     /// A scope with the default launch mode, for tests, probes and code outside a pass. A scope inside a pass comes
     /// from `Model.scope()` or `child()`, or it drops the pass's exact rows.
@@ -33,7 +35,7 @@ pub const Scope = struct {
 
     /// A scope of its own over the same allocator, stream and launch mode.
     pub fn child(self: *const Scope) Scope {
-        return .{ .a = self.a, .s = self.s, .rows = self.rows };
+        return .{ .a = self.a, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
     }
 
     pub fn deinit(self: *Scope) void {
@@ -55,6 +57,13 @@ pub const Scope = struct {
             return e;
         };
         return self.keep(o.*);
+    }
+
+    /// The scope's own handle on `x`, for an op that makes nothing new: like every op's result it stays valid
+    /// after the caller frees `x`.
+    pub fn share(sc: *Scope, x: A) !A {
+        var o = mlx.mlx_array_new();
+        return sc.res(mlx.mlx_array_set(&o, x), &o);
     }
 
     /// A handle on `x` that outlives the scope (the caller frees it).
@@ -102,26 +111,36 @@ pub const Scope = struct {
         return sc.op2(mlx.mlx_greater_equal, x, y);
     }
 
+    // A scalar or a host array has no stream of its own: it is made on the side of the scope's.
+
     /// An f32 scalar: it promotes bf16 operands, so use `fl` where the operand's dtype must survive.
     pub fn f(sc: *Scope, v: f32) !A {
-        return sc.keep(mlx.mlx_array_new_float(v));
+        const host = mlx.engine.enter(sc.s);
+        defer host.end();
+        return sc.keep(try mlx.newFloat(v));
     }
     /// A scalar of `dt`.
     pub fn fl(sc: *Scope, v: f32, dt: mlx.mlx_dtype) !A {
         return sc.astype(try sc.f(v), dt);
     }
     pub fn i(sc: *Scope, v: i32) !A {
-        return sc.keep(mlx.mlx_array_new_int(v));
+        const host = mlx.engine.enter(sc.s);
+        defer host.end();
+        return sc.keep(try mlx.newInt(v));
     }
     pub fn ints(sc: *Scope, data: []const i32, shape: []const c_int) !A {
-        return sc.keep(mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .int32));
+        const host = mlx.engine.enter(sc.s);
+        defer host.end();
+        return sc.keep(try mlx.newData(data.ptr, shape, .int32));
     }
     pub fn floats(sc: *Scope, data: []const f32, shape: []const c_int) !A {
-        return sc.keep(mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32));
+        const host = mlx.engine.enter(sc.s);
+        defer host.end();
+        return sc.keep(try mlx.newData(data.ptr, shape, .float32));
     }
 
     pub fn astype(sc: *Scope, x: A, dt: mlx.mlx_dtype) !A {
-        if (mlx.mlx_array_dtype(x) == dt) return x;
+        if (mlx.mlx_array_dtype(x) == dt) return sc.share(x);
         var o = mlx.mlx_array_new();
         return sc.res(mlx.mlx_astype(&o, x, dt, sc.s), &o);
     }
@@ -167,7 +186,7 @@ pub const Scope = struct {
         return sc.res(mlx.mlx_slice(&o, x, &start, sh.len, &stop, sh.len, &st, sh.len, sc.s), &o);
     }
     pub fn concat(sc: *Scope, xs: []const A, axis: c_int) !A {
-        if (xs.len == 1) return xs[0];
+        if (xs.len == 1) return sc.share(xs[0]);
         const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
         defer _ = mlx.mlx_vector_array_free(vec);
         var o = mlx.mlx_array_new();
@@ -210,7 +229,8 @@ pub const Scope = struct {
         const neg = try sc.op1(mlx.mlx_negative, x);
         var o = mlx.mlx_array_new();
         const part = try sc.res(mlx.mlx_argpartition_axis(&o, neg, @intCast(k - 1), -1, sc.s), &o);
-        return sc.slice(part, -1, 0, k);
+        // Row-major: the routed experts' lease reads these ids on the host, which refuses a strided view.
+        return sc.contiguous(try sc.slice(part, -1, 0, k));
     }
     /// Indices that sort `x` along axis 0.
     pub fn argsort(sc: *Scope, x: A) !A {
@@ -258,4 +278,50 @@ pub fn hostI32(a: A) ![]const i32 {
     try mlx.check(mlx.mlx_array_eval(a));
     const p = mlx.mlx_array_data_int32(a) orelse return error.HostRead;
     return p[0..mlx.mlx_array_size(a)];
+}
+
+/// Evaluates `a` and reads via `mlx.hostResult` so dry recordings receive fill-patterned slices without reading GPU memory.
+pub fn hostResultF32(a: A) ![]const f32 {
+    try mlx.check(mlx.mlx_array_eval(a));
+    return mlx.hostResult(f32, a, null);
+}
+
+/// Evaluates `a` and reads via `mlx.hostResult`, bounding `.ramp` fill values below `below` when non-null.
+pub fn hostResultI32(a: A, below: ?u32) ![]const i32 {
+    try mlx.check(mlx.mlx_array_eval(a));
+    return mlx.hostResult(i32, a, below);
+}
+
+test "a scope's concat of one part and astype to the same dtype give a handle of the scope's own: the input freed and its box reused, the result keeps its bytes" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const want = [_]f32{ 1, 2, 3, 4 };
+    for (0..2) |case| {
+        var sc = Scope.plain(std.testing.allocator, mlx.engine.stream());
+        defer sc.deinit();
+        const part = sc.out(try sc.floats(&want, &.{4}));
+        const got = if (case == 0) try sc.concat(&.{part}, 0) else try sc.astype(part, .float32);
+        _ = mlx.mlx_array_free(part);
+        _ = try sc.floats(&.{ 9, 9, 9, 9 }, &.{4});
+        try mlx.check(mlx.mlx_array_eval(got));
+        try std.testing.expectEqualSlices(f32, &want, mlx.mlx_array_data_float32(got).?[0..4]);
+    }
+}
+
+test "a scope's top-k indices read back on the host: the op chain's slice of the partition is made row-major" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    var sc = Scope.plain(std.testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+    const x = try sc.floats(&.{ 0.1, 0.9, 0.5, 0.3, 0.7, 0.2, 0.8, 0.4 }, &.{ 2, 4 });
+    const ids = try hostI32(try sc.astype(try sc.topkIdx(x, 2), .int32));
+    try std.testing.expectEqual(@as(usize, 4), ids.len);
+    for ([_][2]i32{ .{ 1, 2 }, .{ 0, 2 } }, 0..) |want, r| {
+        const row = ids[r * 2 ..][0..2];
+        try std.testing.expect((row[0] == want[0] and row[1] == want[1]) or (row[0] == want[1] and row[1] == want[0]));
+    }
 }

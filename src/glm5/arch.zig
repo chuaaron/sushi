@@ -25,6 +25,10 @@ pub const packs = struct { // slot:packs (S2h)
 pub const flags = @import("glm5_flags.zig"); // slot:flags (S2h)
 
 pub const drafter = @import("glm5_drafter.zig");
+pub const spec_rounds = struct {
+    pub const nextDflash = @import("glm5_generate.zig").nextGlmDflash;
+    pub const logNativeRoundStats = @import("glm5_generate.zig").logNativeRoundStats;
+};
 
 pub const load = @import("glm5_load.zig");
 
@@ -46,7 +50,7 @@ const config_file = @import("glm5_config.zig");
 const arch_config = @import("../arch/config.zig");
 pub const config_types = [_][]const u8{ "glm5_next", "glm5_next_text" };
 pub const discovery_types = model_types;
-pub const config_facts: arch_config.Facts = .{ .thinks_by_default = true, .expert_source = .individual_source, .state_beside_kv = true, .no_mtp_head = true, .mtp_unserved = true, .latent_kv = true, .kda_state = true, .evicts_hot_cache = true, .declared_wired_ceiling = true, .own_dflash_bill = true, .prefill_start_width = @import("glm5_forward.zig").prefill_chunk };
+pub const config_facts: arch_config.Facts = .{ .thinks_by_default = true, .expert_source = .individual_source, .state_beside_kv = true, .no_mtp_head = true, .mtp_unserved = true, .latent_kv = true, .kda_state = true, .evicts_hot_cache = true, .own_dflash_bill = true, .prefill_start_width = @import("glm5_forward.zig").prefill_chunk };
 
 /// A pack stores the MTP layers after the trunk's, under the same prefix (`pack_index`'s range check).
 pub fn trailingPackLayers(config: *const Config) u32 {
@@ -55,7 +59,7 @@ pub fn trailingPackLayers(config: *const Config) u32 {
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model.language_model", .stamped = true, .head = .trailing, .refuses_rate_groups = true };
 pub const parseConfig = config_file.parseFamily;
 
-pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
+pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try @import("glm5_diagnostic.zig").streamedSplit(io, allocator, model_dir, config.num_hidden_layers);
 }
 
@@ -101,6 +105,20 @@ pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     _ = config;
     return .{};
 }
+
+pub const memory_bill = struct {
+    pub fn catalogResidentSplit(
+        _: std.mem.Allocator,
+        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
+        config: *const Config,
+        streamed: bool,
+        want_vision: bool,
+        _: bool,
+        _: bool,
+    ) !?@import("../model_weights.zig").ResidentSplit {
+        return try @import("glm5_diagnostic.zig").selectedSplitFromCatalog(catalog, config.num_hidden_layers, streamed, want_vision);
+    }
+};
 
 test "a model stamped as glm5 is dispatched to glm5" {
     const tag = registry.ofModelType(model_types[0]) orelse return;

@@ -33,7 +33,7 @@ const Trunk = transformer_mod.Trunk;
 /// Users can cap rounds with `--mtp-max-depth`; the Generator's adaptive
 /// controller demotes/promotes within [1, configured].
 pub const DEFAULT_DEPTH: u32 = 3;
-pub const MAX_DEPTH: u32 = 8;
+pub const MAX_DEPTH: u32 = @import("mtp_depth_bounds.zig").default_max_depth;
 
 /// `--max-mtp-ctx`: MTP stays off past this many prompt tokens (inclusive; 0 = unlimited).
 /// A machine limit: `enable_mtp:true` in the body does not lift it. MTP only.
@@ -42,7 +42,7 @@ pub fn mtpCtxWithinLimit(max: u32, ctx_tokens: usize) bool {
     return ctx_tokens <= @as(usize, max);
 }
 
-/// Per-silicon adaptive depth cap for machines on the `.generic` cost
+/// Per-silicon adaptive depth cap for machines on an uncalibrated (`generic`) cost
 /// surface. The cap is a MACHINE measurement, so each row is one, never
 /// interpolated between chips; an unmeasured chip keeps the default row.
 ///   M1 Pro: 4 (2026-08-20, Qwen3.8-27B iQ-3.8bpw, forced-depth sweep:
@@ -82,17 +82,6 @@ pub fn adaptiveDepthCapForMachine(chip: []const u8, default_cap: u32) DepthCap {
         std.mem.indexOf(u8, chip, "M5 Ultra") == null) return .{ .cap = 4, .label = "m5", .measured = true };
     return .{ .cap = default_cap, .label = "default" };
 }
-
-/// Exact full-round cost surfaces known to the adaptive MTP controller.
-/// Selection is based on runtime tensor geometry, never a model/repository
-/// name. `generic` retains the conservative M1-M4 surface and auto cap.
-pub const MtpCostProfile = enum {
-    generic,
-    g17_nax_qwen4_q4_gs64,
-    g17_nax_qwen4_mixed_4_8_gs64,
-    /// MiMo's three heads over the MCG K2.5 EXL3 pack: a verify row is ~45% of a forward.
-    mimo_exl3,
-};
 
 /// One linear: quantized (w packed u32, s/b bf16) when `s.ctx != null`,
 /// otherwise a pre-transposed bf16 weight `[in, out]` for plain matmul.
@@ -150,21 +139,21 @@ pub const RerankCoarse = struct {
 };
 
 /// The coarse readout head: a low-bit/gs64 requantized copy of the target's
-/// lm_head, materialized so the first draft does not pay for it. Infallible —
-/// every refusal returns null and the caller keeps its full-readout path.
-pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) ?RerankCoarse {
+/// lm_head, materialized so the first draft does not pay for it. On MLX's stream every refusal returns null and the
+/// caller keeps its full-readout path; on the engine's a failed build is the load's error.
+pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankCoarse {
     if (bits == 0) return null;
-    if (target.lm_head_s.ctx == null) return null; // dense bf16 - row-gather rerank unbuilt/unmeasured
-    const w_shape = mlx.getShape(target.lm_head_w);
+    if (target.head.s.ctx == null) return null; // dense bf16 - row-gather rerank unbuilt/unmeasured
+    const w_shape = mlx.getShape(target.head.w);
     if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
-    const head_qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+    const head_qp = try headQuantParams(&target.config, target.head.w, target.head.s);
     if (bits >= head_qp.bits) return null; // no byte saving over the head we already read
 
     var rc = requantizeRows(
         s,
-        target.lm_head_w,
-        target.lm_head_s,
-        target.lm_head_b,
+        target.head.w,
+        target.head.s,
+        target.head.b,
         head_qp.group_size,
         head_qp.bits,
         head_qp.mode.cstr(),
@@ -172,6 +161,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) ?RerankCo
         bits,
         32768,
     ) catch |err| {
+        if (mlx.engine.isStream(s)) return err;
         log.warn("[mtp] draft rerank coarse build failed ({s}) - keeping the full-readout path\n", .{@errorName(err)});
         return null;
     };
@@ -180,8 +170,9 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) ?RerankCo
     _ = mlx.mlx_vector_array_append_value(eval_vec, rc.w);
     _ = mlx.mlx_vector_array_append_value(eval_vec, rc.s);
     _ = mlx.mlx_vector_array_append_value(eval_vec, rc.b);
-    mlx.check(mlx.mlx_eval(eval_vec)) catch {
+    mlx.check(mlx.mlx_eval(eval_vec)) catch |err| {
         rc.deinit();
+        if (mlx.engine.isStream(s)) return err;
         log.warn("[mtp] draft rerank coarse eval failed - keeping the full-readout path\n", .{});
         return null;
     };
@@ -206,7 +197,7 @@ pub fn maskAndArgmax(s: mlx.mlx_stream, logits_in: mlx.mlx_array, suppress_mask:
     defer _ = mlx.mlx_array_free(logits);
     try mlx.check(mlx.mlx_array_set(&logits, logits_in));
     if (suppress_mask) |m| {
-        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+        const neg_inf = try mlx.newFloat(-std.math.inf(f32));
         defer _ = mlx.mlx_array_free(neg_inf);
         var masked = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_where(&masked, m, neg_inf, logits, s));
@@ -217,6 +208,7 @@ pub fn maskAndArgmax(s: mlx.mlx_stream, logits_in: mlx.mlx_array, suppress_mask:
     defer _ = mlx.mlx_array_free(amax);
     try mlx.check(mlx.mlx_argmax_axis(&amax, logits, -1, false, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, amax, .int32, s));
     return out;
 }
@@ -229,27 +221,27 @@ pub fn fullReadoutArgmax(
     x: mlx.mlx_array,
     suppress_mask: ?mlx.mlx_array,
 ) !mlx.mlx_array {
-    if (trunk_stq.isStq(target.lm_head_w)) {
+    if (trunk_stq.isStq(target.head.w)) {
         const head_logits = try target.lmHeadLogits(x);
         defer _ = mlx.mlx_array_free(head_logits);
         return maskAndArgmax(s, head_logits, suppress_mask);
     }
     var logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(logits);
-    if (target.lm_head_s.ctx == null) {
+    if (target.head.s.ctx == null) {
         const axes = [_]c_int{ 1, 0 };
         var wt = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose_axes(&wt, target.lm_head_w, &axes, 2, s));
+        try mlx.check(mlx.mlx_transpose_axes(&wt, target.head.w, &axes, 2, s));
         try mlx.check(mlx.mlx_matmul(&logits, x, wt, s));
     } else {
-        const qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+        const qp = try headQuantParams(&target.config, target.head.w, target.head.s);
         try mlx.check(mlx.mlx_quantized_matmul(
             &logits,
             x,
-            target.lm_head_w,
-            target.lm_head_s,
-            target.lm_head_b,
+            target.head.w,
+            target.head.s,
+            target.head.b,
             true,
             mlx.mlx_optional_int.some(@intCast(qp.group_size)),
             mlx.mlx_optional_int.some(@intCast(qp.bits)),
@@ -265,7 +257,7 @@ fn rerankMaskCoarse(s: mlx.mlx_stream, logits: *mlx.mlx_array, suppress_mask: ?m
     // The mask goes on the COARSE row: a reserved id that never enters the
     // shortlist cannot be re-scored back into the draft.
     const m = suppress_mask orelse return;
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    const neg_inf = try mlx.newFloat(-std.math.inf(f32));
     defer _ = mlx.mlx_array_free(neg_inf);
     var masked = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_where(&masked, m, neg_inf, logits.*, s));
@@ -308,6 +300,9 @@ fn rerankShortlistRow(
     x_row: mlx.mlx_array,
 ) !?Shortlist {
     const cands = draftTop32(s, flat, rows) catch |err| {
+        // On the engine's stream a launch is never refused for the GPU's sake: a refusal is the request's error, and
+        // the head stays for the next request. Only a shape the kernel does not serve declines it there.
+        if (mlx.engine.isStream(s) and err != error.UnsupportedTop32Shape) return err;
         log.warn("[mtp] draft rerank shortlist failed ({s}) - dropping to the full readout\n", .{@errorName(err)});
         retireCoarse(coarse);
         return null;
@@ -317,17 +312,17 @@ fn rerankShortlistRow(
     // Re-score the shortlist through the trunk head's own rows: gathered
     // packed rows are self-contained (w [V, K*bits/32], scales/biases
     // [V, K/gs]), so a 32-row quantized matmul is exact.
-    const qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+    const qp = try headQuantParams(&target.config, target.head.w, target.head.s);
     var w32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w32);
     var s32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(s32);
     var b32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b32);
-    try mlx.check(mlx.mlx_take_axis(&w32, target.lm_head_w, cands, 0, s));
-    try mlx.check(mlx.mlx_take_axis(&s32, target.lm_head_s, cands, 0, s));
-    if (target.lm_head_b.ctx != null)
-        try mlx.check(mlx.mlx_take_axis(&b32, target.lm_head_b, cands, 0, s));
+    try mlx.check(mlx.mlx_take_axis(&w32, target.head.w, cands, 0, s));
+    try mlx.check(mlx.mlx_take_axis(&s32, target.head.s, cands, 0, s));
+    if (target.head.b.ctx != null)
+        try mlx.check(mlx.mlx_take_axis(&b32, target.head.b, cands, 0, s));
 
     var exact = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(exact);
@@ -356,6 +351,7 @@ pub fn shortlistArgmax(s: mlx.mlx_stream, sl: Shortlist) !mlx.mlx_array {
     defer _ = mlx.mlx_array_free(picked);
     try mlx.check(mlx.mlx_take_axis(&picked, sl.cands, amax, 0, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, picked, .int32, s));
     return out;
 }
@@ -562,6 +558,7 @@ pub fn rerankSelectBatched(
     const vec = mlx.mlx_vector_array_new_data(id_parts[0..N].ptr, N);
     defer _ = mlx.mlx_vector_array_free(vec);
     var stacked = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(stacked);
     try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
     return stacked;
 }
@@ -714,7 +711,7 @@ fn sliceRows(out: *mlx.mlx_array, src: mlx.mlx_array, r0: c_int, r1: c_int, s: m
 /// #81, "Biases must be provided" crash on biasless heads); float scales →
 /// exact per-geometry affine solve (the head's bits routinely differ from
 /// the trunk global on mixed checkpoints — an 8-bit head over a 2-bit trunk).
-fn headQuantParams(config: *const model_mod.ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array) transformer_mod.QuantParams {
+fn headQuantParams(config: *const model_mod.ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array) error{InvalidQuantParams}!transformer_mod.QuantParams {
     return transformer_mod.computeQuantParams(config, w, sc, config.hidden_size);
 }
 
@@ -764,7 +761,7 @@ pub const MropeContext = mrope.PositionContext;
 // above every number, -0.0 == +0.0). Real values never map to 0, so the
 // zero-initialized empty slots below can never be selected while a
 // simdgroup still has real candidates (guaranteed by rows >= TILES*TG).
-const TOP32_ORDINAL_HEADER =
+pub const TOP32_ORDINAL_HEADER =
     \\inline uint sushi_top32_ordinal(float v) {
     \\    if (isnan(v))  { return 0xFFFFFFFFu; }
     \\    if (v == 0.0f) { return 0x80000000u; }
@@ -778,25 +775,26 @@ const TOP32_ORDINAL_HEADER =
 // of simd_max over per-thread slots with a `taken` bitmask (hence the
 // PER_THREAD <= 32 static_assert), then one simdgroup reduces the
 // threadgroup's per-simd lists the same way.
-const TOP32_PARTIAL_SRC =
-    \\constexpr uint REAL_COUNT = (uint)RC;
+pub const TOP32_PARTIAL_SRC =
+    \\const uint REAL_COUNT = (uint)RC;
     \\constexpr uint TG_SIZE    = 256;
     \\constexpr uint STRIDE     = 64u * 256u;
-    \\constexpr uint PER_THREAD = (REAL_COUNT + STRIDE - 1u) / STRIDE;
+    \\const uint PER_THREAD = (REAL_COUNT + STRIDE - 1u) / STRIDE;
     \\constexpr uint TOPK       = 32;
     \\constexpr uint SIMD_SIZE  = 32;
     \\constexpr uint NSIMD      = TG_SIZE / SIMD_SIZE;
     \\constexpr uint PB         = (NSIMD * TOPK) / SIMD_SIZE;
-    \\static_assert(PER_THREAD <= 32, "PER_THREAD exceeds taken-bitmask width");
+    \\#ifndef SUSHI_METALLIB
     \\static_assert(PB <= 32, "PB exceeds tk2-bitmask width");
+    \\#endif
     \\
     \\uint tile = threadgroup_position_in_grid.x;
     \\uint tid  = thread_position_in_threadgroup.x;
     \\uint lane = thread_index_in_simdgroup;
     \\uint sg   = simdgroup_index_in_threadgroup;
     \\
-    \\uint ord[PER_THREAD];
-    \\uint idx[PER_THREAD];
+    \\uint ord[32];
+    \\uint idx[32];
     \\for (uint t = 0; t < PER_THREAD; ++t) { ord[t] = 0u; idx[t] = 0u; }
     \\uint n = 0;
     \\for (uint i = tile * TG_SIZE + tid; i < REAL_COUNT; i += STRIDE) {
@@ -861,7 +859,7 @@ const TOP32_PARTIAL_SRC =
 
 // Stage 2: one threadgroup reduces the TILES*32 candidates to the final 32
 // ids (written ascending by (value, index) — consumers are order-blind).
-const TOP32_FINAL_SRC =
+pub const TOP32_FINAL_SRC =
     \\constexpr uint TG_SIZE    = 256;
     \\constexpr uint PER_THREAD = 8;
     \\constexpr uint TOPK       = 32;
@@ -1036,6 +1034,7 @@ pub fn draftTop32(s: mlx.mlx_stream, row: mlx.mlx_array, rows: c_int) !mlx.mlx_a
     defer _ = mlx.mlx_vector_array_free(outputs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, fk, inputs, cfg, s));
     var token_ids = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(token_ids);
     try mlx.check(mlx.mlx_vector_array_get(&token_ids, outputs, 0));
     return token_ids;
 }
@@ -1175,6 +1174,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     const mk = struct {
         fn arr(shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
             var a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a);
             try mlx.check(mlx.mlx_zeros(&a, shape.ptr, shape.len, dt, st));
             return a;
         }
@@ -1192,7 +1192,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     cfg.quant_group_size = 32;
     cfg.quant_mode = .mxfp8;
 
-    const qp8 = headQuantParams(&cfg, w8, s8);
+    const qp8 = try headQuantParams(&cfg, w8, s8);
     try testing.expectEqual(model_mod.QuantMode.mxfp8, qp8.mode);
     try testing.expectEqual(@as(u32, 8), qp8.bits);
     try testing.expectEqual(@as(u32, 32), qp8.group_size);
@@ -1202,7 +1202,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     defer _ = mlx.mlx_array_free(w4);
     cfg.quant_bits = 4;
     cfg.quant_mode = .mxfp4;
-    const qp4 = headQuantParams(&cfg, w4, s8);
+    const qp4 = try headQuantParams(&cfg, w4, s8);
     try testing.expectEqual(model_mod.QuantMode.mxfp4, qp4.mode);
 
     // Characterization (green before AND after): the mixed-AFFINE shape this
@@ -1213,7 +1213,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     cfg.quant_bits = 2;
     cfg.quant_group_size = 64;
     cfg.quant_mode = .affine;
-    const qpa = headQuantParams(&cfg, w8, sb);
+    const qpa = try headQuantParams(&cfg, w8, sb);
     try testing.expectEqual(model_mod.QuantMode.affine, qpa.mode);
     try testing.expectEqual(@as(u32, 8), qpa.bits);
     try testing.expectEqual(@as(u32, 32), qpa.group_size);
@@ -1241,9 +1241,10 @@ pub const RerankFixture = struct {
         // must not differ by a rounding the test would read as a rerank miss.
         for (buf) |*v| v.* = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -128, 127))) * 0.0078125;
         const shape = [_]c_int{ vocab, hidden };
-        const f32_arr = mlx.mlx_array_new_data(buf.ptr, &shape, 2, .float32);
+        const f32_arr = try mlx.newData(buf.ptr, &shape, .float32);
         defer _ = mlx.mlx_array_free(f32_arr);
         var dense = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(dense);
         try mlx.check(mlx.mlx_astype(&dense, f32_arr, .bfloat16, s));
 
         var qv = mlx.mlx_vector_array_new();
@@ -1259,27 +1260,32 @@ pub const RerankFixture = struct {
         ));
         var xfm: Trunk = undefined;
         xfm.arch_state = .{};
+        xfm.cells = .{};
+        xfm.spec_capture_ssm = false;
+        xfm.suppress_mask = null;
         xfm.config = .{};
         xfm.config.hidden_size = @intCast(hidden);
         xfm.config.quant_mode = .affine;
         xfm.config.quant_bits = bits;
         xfm.config.quant_group_size = gs;
         xfm.s = s;
-        xfm.lm_head_w = mlx.mlx_array_new();
-        xfm.lm_head_s = mlx.mlx_array_new();
-        xfm.lm_head_b = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&xfm.lm_head_w, qv, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&xfm.lm_head_s, qv, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&xfm.lm_head_b, qv, 2));
-        xfm.lm_head = try Linear.bind(&xfm.config, xfm.lm_head_w, xfm.lm_head_s, xfm.lm_head_b);
+        xfm.head = .{
+            .w = mlx.mlx_array_new(),
+            .s = mlx.mlx_array_new(),
+            .b = mlx.mlx_array_new(),
+        };
+        try mlx.check(mlx.mlx_vector_array_get(&xfm.head.w, qv, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&xfm.head.s, qv, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&xfm.head.b, qv, 2));
+        xfm.head.linear = try Linear.bind(&xfm.config, xfm.head.w, xfm.head.s, xfm.head.b);
         return .{ .xfm = xfm, .dense = dense, .vocab = vocab, .hidden = hidden };
     }
 
     pub fn deinit(self: *RerankFixture) void {
         _ = mlx.mlx_array_free(self.dense);
-        _ = mlx.mlx_array_free(self.xfm.lm_head_w);
-        _ = mlx.mlx_array_free(self.xfm.lm_head_s);
-        _ = mlx.mlx_array_free(self.xfm.lm_head_b);
+        _ = mlx.mlx_array_free(self.xfm.head.w);
+        _ = mlx.mlx_array_free(self.xfm.head.s);
+        _ = mlx.mlx_array_free(self.xfm.head.b);
     }
 
     /// `[1, 1, hidden]` bf16 activation.
@@ -1290,9 +1296,10 @@ pub const RerankFixture = struct {
         defer testing.allocator.free(buf);
         for (buf) |*v| v.* = @as(f32, @floatFromInt(rand.intRangeAtMost(i32, -64, 63))) * 0.015625;
         const shape = [_]c_int{ 1, 1, self.hidden };
-        const f32_arr = mlx.mlx_array_new_data(buf.ptr, &shape, 3, .float32);
+        const f32_arr = try mlx.newData(buf.ptr, &shape, .float32);
         defer _ = mlx.mlx_array_free(f32_arr);
         var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_astype(&out, f32_arr, .bfloat16, s));
         return out;
     }
@@ -1300,14 +1307,15 @@ pub const RerankFixture = struct {
     /// The full-vocab logits the real head would produce — the exact answer
     /// the rerank is judged against.
     fn exactLogits(self: *const RerankFixture, s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
-        const qp = headQuantParams(&self.xfm.config, self.xfm.lm_head_w, self.xfm.lm_head_s);
+        const qp = try headQuantParams(&self.xfm.config, self.xfm.head.w, self.xfm.head.s);
         var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_quantized_matmul(
             &out,
             x,
-            self.xfm.lm_head_w,
-            self.xfm.lm_head_s,
-            self.xfm.lm_head_b,
+            self.xfm.head.w,
+            self.xfm.head.s,
+            self.xfm.head.b,
             true,
             mlx.mlx_optional_int.some(@intCast(qp.group_size)),
             mlx.mlx_optional_int.some(@intCast(qp.bits)),
@@ -1361,7 +1369,7 @@ test "mtp: draft rerank returns the exact argmax whenever it is inside the coars
     var fx = try RerankFixture.init(s, TOP32_MIN_ROWS + 96, 256, 8, 64, 0x5EED);
     defer fx.deinit();
 
-    const coarse = buildRerankCoarse(s, &fx.xfm, 3) orelse return error.CoarseBuildDeclined;
+    const coarse = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
     var slot: ?RerankCoarse = coarse;
     defer if (slot) |*q| q.deinit();
     var logged = false;
@@ -1481,7 +1489,7 @@ test "mtp: the coarse rerank head drafts at its BUILT width, not the env's curre
     defer fx.deinit();
 
     // Built at 3 bits...
-    const coarse = buildRerankCoarse(s, &fx.xfm, 3) orelse return error.CoarseBuildDeclined;
+    const coarse = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
     var slot: ?RerankCoarse = coarse;
     defer if (slot) |*q| q.deinit();
     // ...and the head SAYS so, without asking the environment.
@@ -1567,7 +1575,7 @@ test "mtp: batched rerank ids equal N solo rerankSelect" {
     const s = mlx.gpuStream();
     var fx = try RerankFixture.init(s, TOP32_MIN_ROWS + 96, 256, 8, 64, 0xBA7C);
     defer fx.deinit();
-    const coarse = buildRerankCoarse(s, &fx.xfm, 3) orelse return error.CoarseBuildDeclined;
+    const coarse = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
     var slot: ?RerankCoarse = coarse;
     defer if (slot) |*q| q.deinit();
     var logged = false;
@@ -1631,6 +1639,75 @@ test "mtp: rerankSelect declines without a coarse head, and the full readout is 
     try testing.expectEqual(want, try readIdScalar(got));
 }
 
+test "mtp: on the engine's stream a coarse build or a shortlist refused at any checked call or pool buffer fails by its error, and the head stays" {
+    // A launch there is never refused for the GPU's sake: declining would serve the load or every later request on
+    // the full readout, a different load from the one that was asked for.
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    defer mlx.fault.disarm();
+    const es = mlx.engine.stream();
+    var fx = try RerankFixture.init(es, TOP32_MIN_ROWS + 96, 256, 8, 64, 0xFA17);
+    defer fx.deinit();
+    const x = try fx.randomX(es, 3);
+    defer _ = mlx.mlx_array_free(x);
+
+    var k: u64 = 1;
+    while (true) : (k += 1) {
+        mlx.fault.arm(k);
+        const got = buildRerankCoarse(es, &fx.xfm, 3);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        if (got) |built| {
+            var b = built;
+            if (b) |*q| q.deinit();
+            try testing.expect(!fired);
+            break;
+        } else |_| try testing.expect(fired);
+    }
+
+    var coarse: ?RerankCoarse = (try buildRerankCoarse(es, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
+    defer if (coarse) |*q| q.deinit();
+    var logged = false;
+    k = 1;
+    while (true) : (k += 1) {
+        mlx.fault.arm(k);
+        const got = rerankShortlist(es, &fx.xfm, &coarse, &logged, x, null);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        try testing.expect(coarse != null);
+        if (got) |sl| {
+            var l = (sl orelse return error.ShortlistDeclined);
+            l.deinit();
+            try testing.expect(!fired);
+            break;
+        } else |_| try testing.expect(fired);
+    }
+
+    // The pool refusing any one buffer of a shortlist (the engine's own kernels among them) is its error alike.
+    defer mlx.engine.fault.disarm();
+    const c0 = mlx.engine.fault.count();
+    {
+        var l = (try rerankShortlist(es, &fx.xfm, &coarse, &logged, x, null)) orelse return error.ShortlistDeclined;
+        l.deinit();
+    }
+    const total = mlx.engine.fault.count() - c0;
+    try testing.expect(total > 0);
+    var b: u64 = 1;
+    while (b <= total) : (b += 1) {
+        mlx.engine.fault.arm(b);
+        const got = rerankShortlist(es, &fx.xfm, &coarse, &logged, x, null);
+        mlx.engine.fault.disarm();
+        var said: [300]u8 = undefined;
+        if (got) |sl| {
+            var l = (sl orelse return error.ShortlistDeclined);
+            l.deinit();
+        } else |_| _ = mlx.takeError(&said);
+        try testing.expect(coarse != null);
+    }
+}
+
 test "mtp: a suppressed id is never drafted, through the coarse shortlist or the full readout" {
     // The mask goes on the COARSE row, not the re-scored 32: a reserved id
     // that never enters the shortlist cannot be re-scored back into the draft.
@@ -1663,7 +1740,7 @@ test "mtp: a suppressed id is never drafted, through the coarse shortlist or the
     const mask = mlx.mlx_array_new_data(mask_buf.ptr, &mask_shape, 1, .bool_);
     defer _ = mlx.mlx_array_free(mask);
 
-    const coarse = buildRerankCoarse(s, &fx.xfm, 3) orelse return error.CoarseBuildDeclined;
+    const coarse = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
     var slot: ?RerankCoarse = coarse;
     defer if (slot) |*q| q.deinit();
     var logged = false;
@@ -1814,7 +1891,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
     const s = mlx.gpuStream();
     var fx = try RerankFixture.init(s, TOP32_MIN_ROWS + 96, 2560, 8, 64, 0x3B17);
     defer fx.deinit();
-    var rc = buildRerankCoarse(s, &fx.xfm, 3) orelse return error.CoarseBuildDeclined;
+    var rc = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
     defer rc.deinit();
     {
         for ([_]usize{ 2, 4, 8, 17 }) |n| {

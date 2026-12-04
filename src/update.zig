@@ -4,13 +4,13 @@
 //! `sushi update --relaunch -- <argv>`, which updates and replaces itself with the (new or restored) server.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-pub const version = build_options.version;
+pub const version: []const u8 = @import("version_options").version;
 const repo = "beamivalice/sushi";
 pub const asset = "sushi-bin-macos-arm64.tar.gz";
 const asset_sha = asset ++ ".sha256";
@@ -239,12 +239,17 @@ pub fn swapByRenames(io: std.Io, a: []const u8, b: []const u8) !void {
     const tmp = try std.fmt.bufPrint(&tbuf, "{s}.swap", .{a});
     try std.Io.Dir.renameAbsolute(a, tmp, io);
     std.Io.Dir.renameAbsolute(b, a, io) catch |err| {
-        std.Io.Dir.renameAbsolute(tmp, a, io) catch {};
+        std.Io.Dir.renameAbsolute(tmp, a, io) catch |undo_err|
+            log.warn("update: swap undo failed ({s} -> {s}: {t}); previous install remains at {s}\n", .{ tmp, a, undo_err, tmp });
         return err;
     };
     std.Io.Dir.renameAbsolute(tmp, b, io) catch |err| {
-        std.Io.Dir.renameAbsolute(a, b, io) catch {};
-        std.Io.Dir.renameAbsolute(tmp, a, io) catch {};
+        if (std.Io.Dir.renameAbsolute(a, b, io)) |_| {
+            std.Io.Dir.renameAbsolute(tmp, a, io) catch |undo_err|
+                log.warn("update: swap undo failed ({s} -> {s}: {t}); previous install remains at {s}\n", .{ tmp, a, undo_err, tmp });
+        } else |undo_err| {
+            log.warn("update: swap undo failed ({s} -> {s}: {t}); previous install remains at {s}\n", .{ a, b, undo_err, tmp });
+        }
         return err;
     };
 }
@@ -253,12 +258,20 @@ fn previousPath(buf: []u8, dir: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}.previous", .{dir});
 }
 
+fn removeFileIfExists(io: std.Io, path: []const u8) !void {
+    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
 /// After `swapPaths(dir, incoming)` succeeded and the new build runs: the old install, now at `incoming`, becomes
 /// the one `<dir>.previous`.
 pub fn keepPrevious(io: std.Io, dir: []const u8, incoming: []const u8) !void {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const prev = try previousPath(&pbuf, dir);
-    std.Io.Dir.cwd().deleteTree(io, prev) catch {};
+    // `deleteTree` already treats a missing `prev` as a no-op; propagate real removal errors.
+    try std.Io.Dir.cwd().deleteTree(io, prev);
     try std.Io.Dir.renameAbsolute(incoming, prev, io);
 }
 
@@ -317,7 +330,7 @@ var tmp_seq = std.atomic.Value(u32).init(0);
 /// Written beside under a name no other writer (thread or process) uses, then renamed over, so a reader never sees
 /// half a file and the last rename wins whole.
 pub fn writeJsonAtomic(arena: Allocator, io: std.Io, path: []const u8, value: anytype) !void {
-    if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    if (std.fs.path.dirname(path)) |d| try io_util.makeDirPath(io, d);
     const text = try std.json.Stringify.valueAlloc(arena, value, .{});
     const tmp = try std.fmt.allocPrint(arena, "{s}.{d}-{d}.tmp", .{ path, std.c.getpid(), tmp_seq.fetchAdd(1, .monotonic) });
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
@@ -391,11 +404,24 @@ pub fn checkChoice(flag_off: bool, source_build: bool, file: ?bool) CheckChoice 
     return .{ .on = true, .source = "default" };
 }
 
-/// The settings page flips this; the check loop reads it before each look.
+/// The settings page flips this; the check loop waits on `wake_cond` so toggles apply immediately.
 var auto_on = std.atomic.Value(bool).init(true);
+var wake_mu: std.Io.Mutex = .init;
+var wake_cond: std.Io.Condition = .init;
+var wake_ready = std.atomic.Value(bool).init(false);
+var wake_io: std.Io = undefined;
+const max_sleep_s: i64 = 60 * 60;
 
 pub fn setAutoCheck(on: bool) void {
-    auto_on.store(on, .release);
+    if (wake_ready.load(.acquire)) {
+        const io = wake_io;
+        wake_mu.lockUncancelable(io);
+        auto_on.store(on, .release);
+        wake_cond.broadcast(io);
+        wake_mu.unlock(io);
+    } else {
+        auto_on.store(on, .release);
+    }
 }
 
 pub fn autoCheckOn() bool {
@@ -407,14 +433,24 @@ fn looksNow(on: bool, now: i64, next_at: i64) bool {
     return on and (now >= next_at or next_at - now > day_s);
 }
 
+/// Seconds until the next wake, or null to park while automatic checks are off.
+/// Capped at 1 h so wall-clock jumps and suspend/resume still re-check promptly.
+fn nextCheckSleepSecs(on: bool, now: i64, next_at: i64) ?i64 {
+    if (!on) return null;
+    if (looksNow(true, now, next_at)) return 0;
+    return std.math.clamp(next_at - now, 1, max_sleep_s);
+}
+
 /// Logs the resolved choice once and checks on a detached thread: never the inference thread, never in the way of
-/// the boot, silent on failure. `file_on` is the settings file's `update_check`; the thread idles while it is off.
+/// the boot, silent on failure. `file_on` is the settings file's `update_check`; the thread parks while it is off.
 pub fn startDailyCheck(io: std.Io, flag_off: bool, file_on: ?bool) void {
     var ebuf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_dir = selfDir(io, &ebuf) orelse "";
     homebrew.store(isHomebrewKeg(exe_dir), .release);
     const choice = checkChoice(flag_off, isSourceBuild(io, exe_dir), file_on);
     if (choice.on or !std.mem.eql(u8, choice.source, "source build")) log.info("[update] daily check {s} ({s})\n", .{ if (choice.on) "on" else "off", choice.source });
+    wake_io = io;
+    wake_ready.store(true, .release);
     setAutoCheck(choice.on);
     if (flag_off or std.mem.eql(u8, choice.source, "source build")) return;
     const t = std.Thread.spawn(.{}, checkLoop, .{io}) catch |err| {
@@ -424,14 +460,20 @@ pub fn startDailyCheck(io: std.Io, flag_off: bool, file_on: ?bool) void {
     t.detach();
 }
 
-/// Wakes every minute so a toggle from the settings page takes hold within it.
+/// Sleeps until the next due look (at most 1 h) or parks indefinitely while off; `setAutoCheck` wakes it at once.
 fn checkLoop(io: std.Io) void {
     var next_at: i64 = 0;
     while (true) {
         const now = std.Io.Timestamp.now(io, .real).toSeconds();
         if (looksNow(autoCheckOn(), now, next_at)) next_at = now + @max(checkOnce(io), 60);
-        const ts = std.c.timespec{ .sec = 60, .nsec = 0 };
-        _ = std.c.nanosleep(&ts, null);
+        wake_mu.lockUncancelable(io);
+        const sleep_s = nextCheckSleepSecs(autoCheckOn(), std.Io.Timestamp.now(io, .real).toSeconds(), next_at);
+        if (sleep_s) |s| {
+            if (s > 0) wake_cond.waitTimeout(io, &wake_mu, .{ .duration = .{ .raw = .fromSeconds(s), .clock = .awake } }) catch {};
+        } else {
+            wake_cond.waitUncancelable(io, &wake_mu);
+        }
+        wake_mu.unlock(io);
     }
 }
 
@@ -468,7 +510,7 @@ pub fn checkNow(arena: Allocator, io: std.Io, pre: bool) !?Release {
     if (cachePath(&pbuf)) |path| {
         var c = readCache(arena, io, path);
         _ = try applyFetch(&c, arena, f.status, f.body, f.etag, std.Io.Timestamp.now(io, .real).toSeconds());
-        writeCache(arena, io, path, c) catch {};
+        writeCache(arena, io, path, c) catch |err| log.warn("[update] could not write cache {s}: {t}\n", .{ path, err });
         publish(c);
     }
     return r;
@@ -509,7 +551,7 @@ fn fetchNow(arena: Allocator, io: std.Io, url: []const u8, etag: []const u8) any
             .user_agent = .{ .override = "sushi/" ++ version },
             .accept_encoding = .{ .override = "identity" },
         },
-        .extra_headers = headers[0 .. if (etag.len > 0) 2 else 1],
+        .extra_headers = headers[0..if (etag.len > 0) 2 else 1],
     });
     defer req.deinit();
     try req.sendBodiless();
@@ -631,7 +673,7 @@ fn spawn(arena: Allocator, argv: []const []const u8, replace: bool, capture: ?Ca
     var pid: std.c.pid_t = undefined;
     const rc = std.c.posix_spawn(&pid, argv_z[0].?, &actions, &attr, argv_z.ptr, std.c.environ);
     if (rc != 0) {
-        log.err("[update] cannot run {s}: {t}\n", .{ argv[0], @as(std.c.E, @enumFromInt(rc)) });
+        log.err("[update] cannot run {s}: {t}\n", .{ argv[0], @as(std.c.E, @fromBackingInt(@intCast(rc))) });
         return error.SpawnFailed;
     }
     return pid;
@@ -652,7 +694,8 @@ fn runTool(arena: Allocator, argv: []const []const u8, capture: ?Capture) !u8 {
 
 /// Replaces this process; returns only when the exec could not happen, after logging why.
 fn execInPlace(arena: Allocator, argv: []const []const u8) void {
-    _ = spawn(arena, argv, true, null) catch {};
+    _ = spawn(arena, argv, true, null) catch |err|
+        log.err("[update] cannot exec {s}: {t}\n", .{ if (argv.len > 0) argv[0] else "", err });
 }
 
 /// Whether a process running `exe` stops the swap of `dir`: anything from the install but `sushibar`, which
@@ -684,9 +727,21 @@ fn selfDir(io: std.Io, buf: []u8) ?[]const u8 {
     return std.fs.path.dirname(buf[0..n]);
 }
 
+/// Refusal message when another process is running a binary from `dir`.
+pub fn busyInstallRefusal(dir: []const u8, buf: []u8, other_pid: ?c_int) ?[]const u8 {
+    const pid = other_pid orelse return null;
+    return std.fmt.bufPrint(buf, "sushi (pid {d}) is running from {s}: stop it first, or pass --force", .{ pid, dir }) catch "another sushi process is running from this install";
+}
+
+/// Combined install + busy-process check for a directory, testable without probing the live process table.
+pub fn installOrBusyRefusal(io: std.Io, dir: []const u8, buf: []u8, other_pid: ?c_int) ?[]const u8 {
+    if (installRefusal(io, dir, buf)) |why| return why;
+    return busyInstallRefusal(dir, buf, other_pid);
+}
+
 pub fn selfInstallRefusal(io: std.Io, path_buf: []u8, buf: []u8) ?[]const u8 {
     const dir = selfDir(io, path_buf) orelse return "cannot find the running binary";
-    return installRefusal(io, dir, buf);
+    return installOrBusyRefusal(io, dir, buf, otherProcessIn(dir));
 }
 
 /// When `/v1/update` or `/update` asked for it, replaces this (already shut down) server with
@@ -815,11 +870,11 @@ fn locate(arena: Allocator, io: std.Io, opts: Options) !Install {
     var rbuf: [512]u8 = undefined;
     if (installRefusal(io, dir, &rbuf)) |why| return fail("{s}", .{why});
     if (opts.relaunch == null and !opts.force) {
-        if (otherProcessIn(dir)) |pid| return fail("sushi (pid {d}) is running from {s}: stop it first, or pass --force", .{ pid, dir });
+        if (busyInstallRefusal(dir, &rbuf, otherProcessIn(dir))) |why| return fail("{s}", .{why});
     }
     const parent = std.fs.path.dirname(dir).?;
     const work = try std.fmt.allocPrint(arena, "{s}/.{s}.update", .{ parent, std.fs.path.basename(dir) });
-    std.Io.Dir.cwd().createDirPath(io, work) catch return fail("cannot create {s}", .{work});
+    io_util.makeDirPath(io, work) catch return fail("cannot create {s}", .{work});
     return .{ .exe = exe, .dir = dir, .work = work };
 }
 
@@ -835,7 +890,9 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     const tarball = try std.fmt.allocPrint(arena, "{s}/sushi-{s}.tar.gz", .{ inst.work, r.version });
     const sha_file = try std.fmt.allocPrint(arena, "{s}/{s}", .{ inst.work, asset_sha });
     // The digest is always fetched whole: a leftover would resume into a wrong one.
-    for ([_][]const u8{ sha_file, try std.fmt.allocPrint(arena, "{s}.partial", .{sha_file}) }) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    for ([_][]const u8{ sha_file, try std.fmt.allocPrint(arena, "{s}.partial", .{sha_file}) }) |p| {
+        removeFileIfExists(io, p) catch |err| return fail("cannot remove stale {s}: {t}", .{ p, err });
+    }
     try download(arena, io, r.sha256, sha_file);
     std.Io.Dir.cwd().access(io, tarball, .{}) catch try download(arena, io, r.tarball, tarball);
 
@@ -843,7 +900,8 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     const want = parseShaLine(sha_text) orelse return fail("{s} holds no SHA-256", .{asset_sha});
     const got = fileSha256Hex(io, tarball) catch return fail("cannot read {s}", .{tarball});
     if (!eql(u8, &want, &got)) {
-        std.Io.Dir.cwd().deleteFile(io, tarball) catch {};
+        removeFileIfExists(io, tarball) catch |err|
+            log.warn("update: could not delete corrupt download {s}: {t}\n", .{ tarball, err });
         return fail("SHA-256 mismatch: the download is corrupt (deleted; run again)", .{});
     }
     log.info("sha256 ok\n", .{});
@@ -851,8 +909,8 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
     errdefer std.Io.Dir.cwd().deleteFile(io, tarball) catch {};
 
     const unpacked = try std.fmt.allocPrint(arena, "{s}/unpacked", .{inst.work});
-    std.Io.Dir.cwd().deleteTree(io, unpacked) catch {};
-    std.Io.Dir.cwd().createDirPath(io, unpacked) catch return fail("cannot create {s}", .{unpacked});
+    std.Io.Dir.cwd().deleteTree(io, unpacked) catch |err| return fail("cannot clear {s}: {t}", .{ unpacked, err });
+    io_util.makeDirPath(io, unpacked) catch return fail("cannot create {s}", .{unpacked});
     if (try runTool(arena, &.{ "/usr/bin/tar", "-xzf", tarball, "-C", unpacked }, null) != 0) return fail("cannot unpack {s}", .{tarball});
     const incoming = try std.fmt.allocPrint(arena, "{s}/{s}", .{ unpacked, staged_dir });
     const new_bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{incoming});
@@ -868,9 +926,13 @@ fn update(arena: Allocator, io: std.Io, opts: Options) !void {
         swapPaths(io, inst.dir, incoming) catch |err| return fail("the new build {s}, and restoring the old install failed ({t}): it is at {s}", .{ why, err, incoming });
         return fail("the new build {s}; the old install is back", .{why});
     }
-    keepPrevious(io, inst.dir, incoming) catch |err| log.warn("update: could not keep the old install as .previous: {t}\n", .{err});
-    std.Io.Dir.cwd().deleteTree(io, inst.work) catch {};
-    log.info("installed; the previous install is at {s}.previous\n", .{inst.dir});
+    if (keepPrevious(io, inst.dir, incoming)) |_| {
+        std.Io.Dir.cwd().deleteTree(io, inst.work) catch |err|
+            log.warn("update: could not remove staging dir {s}: {t}\n", .{ inst.work, err });
+        log.info("installed; the previous install is at {s}.previous\n", .{inst.dir});
+    } else |err| {
+        log.warn("update: could not keep the old install as .previous ({t}); old install remains at {s}\n", .{ err, incoming });
+    }
     log.info("updated {s} -> {s}\n", .{ version, r.version });
 }
 
@@ -907,12 +969,14 @@ fn verifySignature(arena: Allocator, io: std.Io, inst: Install, new_bin: []const
 fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]const u8 {
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
     const out = try std.fmt.allocPrint(arena, "{s}/run.txt", .{inst.work});
-    if (try runTool(arena, &.{ bin, "--version" }, .{ .path = out }) != 0) return "does not run";
+    const ver_code = runTool(arena, &.{ bin, "--version" }, .{ .path = out }) catch return "does not run";
+    if (ver_code != 0) return "does not run";
     const text = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
     const first = std.mem.sliceTo(text, '\n');
     const expect = try std.fmt.allocPrint(arena, "sushi {s}", .{want});
     if (!eql(u8, first, expect)) return try std.fmt.allocPrint(arena, "reports '{s}', not '{s}'", .{ first, expect });
-    if (try runTool(arena, &.{ bin, "--guest-manifest" }, .{ .path = out }) != 0) return "fails --guest-manifest";
+    const manifest_code = runTool(arena, &.{ bin, "--guest-manifest" }, .{ .path = out }) catch return "fails --guest-manifest";
+    if (manifest_code != 0) return "fails --guest-manifest";
     const manifest = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
     const M = struct { version: []const u8 = "" };
     const m = std.json.parseFromSliceLeaky(M, arena, manifest, .{ .ignore_unknown_fields = true }) catch return "prints no guest manifest";
@@ -923,18 +987,23 @@ fn runsAs(arena: Allocator, io: std.Io, inst: Install, want: []const u8) !?[]con
 
 fn rollback(arena: Allocator, io: std.Io, opts: Options) !void {
     const inst = try locate(arena, io, opts);
+    try rollbackInstall(arena, io, inst);
+}
+
+fn rollbackInstall(arena: Allocator, io: std.Io, inst: Install) !void {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const prev = try previousPath(&pbuf, inst.dir);
     std.Io.Dir.cwd().access(io, prev, .{}) catch return fail("no previous install at {s}", .{prev});
-    swapPaths(io, inst.dir, prev) catch |err| return fail("cannot swap {s} back: {t}", .{ prev, err });
     const out = try std.fmt.allocPrint(arena, "{s}/run.txt", .{inst.work});
     const bin = try std.fmt.allocPrint(arena, "{s}/sushi", .{inst.dir});
-    const code = try runTool(arena, &.{ bin, "--version" }, .{ .path = out });
+    swapPaths(io, inst.dir, prev) catch |err| return fail("cannot swap {s} back: {t}", .{ prev, err });
+    const code: u8 = runTool(arena, &.{ bin, "--version" }, .{ .path = out }) catch 255;
     const text = std.Io.Dir.cwd().readFileAlloc(io, out, arena, .limited(64 * 1024)) catch "";
-    std.Io.Dir.cwd().deleteTree(io, inst.work) catch {};
+    std.Io.Dir.cwd().deleteTree(io, inst.work) catch |err|
+        log.warn("update: could not remove staging dir {s}: {t}\n", .{ inst.work, err });
     const first = std.mem.sliceTo(text, '\n');
     if (code != 0 or !std.mem.startsWith(u8, first, "sushi ")) {
-        swapPaths(io, inst.dir, prev) catch {};
+        swapPaths(io, inst.dir, prev) catch |err| return fail("the previous install does not run, and restoring this install failed ({t}): it is at {s}", .{ err, prev });
         return fail("the previous install does not run; kept this one", .{});
     }
     log.info("rolled back {s} -> {s}\n", .{ version, first["sushi ".len..] });
@@ -966,7 +1035,7 @@ fn relaunch(arena: Allocator, io: std.Io, argv: []const []const u8, result: anye
     if (cachePath(&pbuf)) |path| {
         var c = readCache(arena, io, path);
         c.@"error" = if (result) |_| "" else |err| if (fail_msg.len > 0) fail_msg else @errorName(err);
-        writeCache(arena, io, path, c) catch {};
+        writeCache(arena, io, path, c) catch |err| log.warn("update: could not write cache {s}: {t}\n", .{ path, err });
     }
     var ebuf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = selfDir(io, &ebuf) orelse {
@@ -1123,7 +1192,7 @@ test "update: a source build refuses by name; a release install passes" {
     defer cwd.deleteTree(io, root) catch {};
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ "repo/.git", "repo/zig-out/bin/lib", "repo/tools/bin/lib", "dotfiles/.git", "dotfiles/sushi-macos-arm64/lib", "bare" }) |sub|
-        try cwd.createDirPath(io, try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ root, sub }));
+        try io_util.makeDirPath(io, try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ root, sub }));
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pbuf, "{s}/repo/build.zig", .{root}), .data = "" });
     var buf: [512]u8 = undefined;
 
@@ -1133,6 +1202,25 @@ test "update: a source build refuses by name; a release install passes" {
     const release = try std.fmt.bufPrint(&pbuf, "{s}/dotfiles/sushi-macos-arm64", .{root});
     try testing.expect(!isSourceBuild(io, release));
     try testing.expect(installRefusal(io, release, &buf) == null);
+    try testing.expect(installOrBusyRefusal(io, release, &buf, null) == null);
+    const busy_why = installOrBusyRefusal(io, release, &buf, 4242).?;
+    try testing.expect(std.mem.indexOf(u8, busy_why, "pid 4242") != null);
+    try testing.expect(std.mem.indexOf(u8, busy_why, "is running from") != null);
+    // Guard turns busy-install refusal into 409 Conflict before shutting down the server.
+    const g = guard(.{
+        .bind_host = "127.0.0.1",
+        .port = 12345,
+        .peer_loopback = true,
+        .origin = "http://127.0.0.1:12345",
+        .key_set = false,
+        .key_ok = true,
+        .host_managed = false,
+        .busy = false,
+        .install = busy_why,
+        .available = true,
+    }).?;
+    try testing.expectEqual(@as(u16, 409), g.code);
+    try testing.expect(std.mem.indexOf(u8, g.message, "pid 4242") != null);
     try testing.expect(std.mem.endsWith(u8, installRefusal(io, try std.fmt.bufPrint(&pbuf, "{s}/bare", .{root}), &buf).?, "is not a release install (no lib/ beside sushi)"));
     try testing.expectEqualStrings("part of an app bundle: update the app", installRefusal(io, "/Applications/Sushi.app/Contents/MacOS", &buf).?);
 }
@@ -1448,4 +1536,104 @@ test "update: concurrent writers of one JSON file never expose half a file nor f
     for (threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), run.failed.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), run.torn.load(.monotonic));
+}
+
+test "update: nextCheckSleepSecs parks when off, caps at 1 h when waiting, and wakes immediately when due or clock jumped back" {
+    try testing.expectEqual(@as(?i64, null), nextCheckSleepSecs(false, 1000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, 2000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, 1000, 1000 + day_s + 1));
+    try testing.expectEqual(@as(?i64, 120), nextCheckSleepSecs(true, 1000, 1120));
+    try testing.expectEqual(@as(?i64, max_sleep_s), nextCheckSleepSecs(true, 1000, 1000 + day_s));
+}
+
+test "update: keepPrevious propagates deleteTree errors instead of swallowing them" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inst");
+    try tmp.dir.createDirPath(io, "inst.previous/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst.previous/sub/locked", .data = "old" });
+    try tmp.dir.createDirPath(io, "incoming");
+    try tmp.dir.writeFile(io, .{ .sub_path = "incoming/sushi", .data = "prev" });
+
+    const inst = try tmpPath(&tmp, "inst");
+    defer testing.allocator.free(inst);
+    const sub = try tmpPath(&tmp, "inst.previous/sub");
+    defer testing.allocator.free(sub);
+    const incoming = try tmpPath(&tmp, "incoming");
+    defer testing.allocator.free(incoming);
+
+    // Make `inst.previous/sub` non-writable while `inst.previous` itself stays writable:
+    // `deleteTree` fails with AccessDenied; swallowing it would fall through to `renameAbsolute` -> DirNotEmpty.
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(sub.ptr, 0o555));
+    defer _ = std.c.chmod(sub.ptr, 0o755);
+
+    try testing.expectError(error.AccessDenied, keepPrevious(io, inst, incoming));
+    // `incoming` must remain intact when `keepPrevious` fails.
+    try expectMarker(tmp.dir, "incoming/sushi", "prev");
+}
+
+test "update: removeFileIfExists ignores FileNotFound but propagates real deletion errors" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(&tmp, ".");
+    defer testing.allocator.free(root);
+
+    const missing = try std.fmt.allocPrint(testing.allocator, "{s}/does-not-exist", .{root});
+    defer testing.allocator.free(missing);
+    try removeFileIfExists(io, missing);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "stale.sha256", .data = "abc" });
+    const file = try tmpPath(&tmp, "stale.sha256");
+    defer testing.allocator.free(file);
+    try removeFileIfExists(io, file);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "stale.sha256", .{}));
+
+    // A directory at the target path is a real failure, not FileNotFound.
+    try tmp.dir.createDirPath(io, "dir-blocker");
+    const blocker = try tmpPath(&tmp, "dir-blocker");
+    defer testing.allocator.free(blocker);
+    try testing.expectError(error.IsDir, removeFileIfExists(io, blocker));
+}
+
+test "update: runsAs and rollbackInstall map spawn failure so swapPaths restores prior install" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inst");
+    try tmp.dir.createDirPath(io, "inst.previous");
+    try tmp.dir.createDirPath(io, "work");
+
+    // 1) runsAs: a corrupt / wrong-arch executable that passes execute-bit access but fails posix_spawn
+    // must return "does not run" (not error.SpawnFailed) so update() runs swapPaths undo.
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = "not-a-mach-o-binary" });
+    const dir = try tmpPath(&tmp, "inst");
+    defer testing.allocator.free(dir);
+    const work = try tmpPath(&tmp, "work");
+    defer testing.allocator.free(work);
+    const bin = try tmpPath(&tmp, "inst/sushi");
+    defer testing.allocator.free(bin);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(bin.ptr, 0o755));
+
+    const inst: Install = .{ .exe = bin, .dir = dir, .work = work };
+    const why = try runsAs(arena, io, inst, "9.9.9");
+    try testing.expect(why != null);
+    try testing.expectEqualStrings("does not run", why.?);
+
+    // 2) rollbackInstall: if inst.previous/sushi fails posix_spawn, rollbackInstall must catch the spawn
+    // failure and swap the original install back to inst.dir.
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst/sushi", .data = "current-good-marker" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "inst.previous/sushi", .data = "corrupt-previous-binary" });
+    const prev_bin = try tmpPath(&tmp, "inst.previous/sushi");
+    defer testing.allocator.free(prev_bin);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(prev_bin.ptr, 0o755));
+
+    try testing.expectError(error.UpdateFailed, rollbackInstall(arena, io, inst));
+    try expectMarker(tmp.dir, "inst/sushi", "current-good-marker");
+    try expectMarker(tmp.dir, "inst.previous/sushi", "corrupt-previous-binary");
 }

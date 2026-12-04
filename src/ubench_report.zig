@@ -5,7 +5,7 @@
 const std = @import("std");
 const fx = @import("ubench_report_fixtures_test.zig");
 
-pub const Scope = enum { qwen4, mimo2, glm5, dsv41, enc, shared };
+pub const Scope = enum { qwen4, mimo2, glm5, dsv41, hy4, step5, enc, shared };
 pub const Kind = enum { kernel, pack };
 pub const Unit = enum {
     ns,
@@ -315,12 +315,14 @@ pub fn stats(vals: []const f64) Stats {
     return .{ .median = med, .min = sorted[0], .max = sorted[n - 1] };
 }
 
-/// The arm order of one round: a rotation by the round number, reversed on odd rounds, so no arm
-/// always runs first, last or straight after the same neighbour.
+/// The arm order of one round: a rotation by the round number, reversed on odd rounds for 3+ arms
+/// (for 2 arms, rotation alone alternates `[0, 1]` and `[1, 0]`; reversing would cancel it), so no
+/// arm always runs first, last or straight after the same neighbour.
 pub fn armOrder(round: usize, out: []usize) void {
     const n = out.len;
+    if (n == 0) return;
     for (out, 0..) |*o, i| o.* = (i + round) % n;
-    if (round % 2 == 1) std.mem.reverse(usize, out);
+    if (n > 2 and round % 2 == 1) std.mem.reverse(usize, out);
 }
 
 // ── The result ──────────────────────────────────────────────────────────
@@ -532,7 +534,10 @@ pub fn renderTable(w: *std.Io.Writer, a: std.mem.Allocator, r: Result) !void {
     var header: std.ArrayList([]const u8) = .empty;
     try header.append(a, "rung");
     for (r.arms) |arm| try header.append(a, arm);
-    for (r.arms) |arm| if (!std.mem.eql(u8, arm, r.ref)) try header.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ arm, r.ref }));
+    for (r.arms) |arm| if (!std.mem.eql(u8, arm, r.ref)) {
+        try header.ensureUnusedCapacity(a, 1);
+        header.appendAssumeCapacity(try std.fmt.allocPrint(a, "{s}/{s}", .{ arm, r.ref }));
+    };
     const metric_cols = try metricColumns(a, r);
     for (metric_cols) |m| try header.append(a, m.header);
 
@@ -548,7 +553,8 @@ pub fn renderTable(w: *std.Io.Writer, a: std.mem.Allocator, r: Result) !void {
                 try cells.append(a, "");
                 continue;
             };
-            try cells.append(a, if (ref_ns > 0) try std.fmt.allocPrint(a, "{d:.3}", .{stats(c.ns).median / ref_ns}) else "");
+            try cells.ensureUnusedCapacity(a, 1);
+            cells.appendAssumeCapacity(if (ref_ns > 0) try std.fmt.allocPrint(a, "{d:.3}", .{stats(c.ns).median / ref_ns}) else "");
         }
         for (metric_cols) |m| {
             var text: []const u8 = "";
@@ -573,7 +579,8 @@ fn metricColumns(a: std.mem.Allocator, r: Result) ![]const MetricCol {
         } else false;
         if (seen) continue;
         const label = if (std.mem.eql(u8, m.name, m.unit)) m.name else try std.fmt.allocPrint(a, "{s} [{s}]", .{ m.name, m.unit });
-        try cols.append(a, .{ .arm = m.arm, .name = m.name, .header = if (r.arms.len > 1) try std.fmt.allocPrint(a, "{s} {s}", .{ m.arm, label }) else label });
+        try cols.ensureUnusedCapacity(a, 1);
+        cols.appendAssumeCapacity(.{ .arm = m.arm, .name = m.name, .header = if (r.arms.len > 1) try std.fmt.allocPrint(a, "{s} {s}", .{ m.arm, label }) else label });
     }
     return cols.items;
 }
@@ -605,12 +612,14 @@ pub fn compare(w: *std.Io.Writer, a: std.mem.Allocator, x: Result, y: Result) Co
     var body: std.ArrayList([]const []const u8) = .empty;
     for (x.rows) |rx| {
         const ry = rowNamed(y, rx.label) orelse {
-            try dropped.append(a, try std.fmt.allocPrint(a, "rung {s} (only in A)", .{rx.label}));
+            try dropped.ensureUnusedCapacity(a, 1);
+            dropped.appendAssumeCapacity(try std.fmt.allocPrint(a, "rung {s} (only in A)", .{rx.label}));
             continue;
         };
         for (rx.cells) |cx| {
             const cy = y.cell(ry, cx.arm) orelse {
-                try dropped.append(a, try std.fmt.allocPrint(a, "{s} / {s} (only in A)", .{ rx.label, cx.arm }));
+                try dropped.ensureUnusedCapacity(a, 1);
+                dropped.appendAssumeCapacity(try std.fmt.allocPrint(a, "{s} / {s} (only in A)", .{ rx.label, cx.arm }));
                 continue;
             };
             const sx = stats(cx.ns);
@@ -629,7 +638,10 @@ pub fn compare(w: *std.Io.Writer, a: std.mem.Allocator, x: Result, y: Result) Co
         }
     }
     for (y.rows) |ry| {
-        if (rowNamed(x, ry.label) == null) try dropped.append(a, try std.fmt.allocPrint(a, "rung {s} (only in B)", .{ry.label}));
+        if (rowNamed(x, ry.label) == null) {
+            try dropped.ensureUnusedCapacity(a, 1);
+            dropped.appendAssumeCapacity(try std.fmt.allocPrint(a, "rung {s} (only in B)", .{ry.label}));
+        }
     }
     try writeGrid(w, a, &.{ "rung", "arm", "A", "B", "B/A", "~" }, body.items);
     try w.writeAll("~ marks overlapping min-max ranges: the noise call, not a verdict.\n");
@@ -749,6 +761,22 @@ test "ubench stats: median, min and max, and the arm order of each round" {
     }
 }
 
+test "ubench armOrder: 2-arm microbenches alternate across rounds" {
+    const want2 = [_][2]usize{ .{ 0, 1 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 0 } };
+    for (want2, 0..) |w, round| {
+        var got: [2]usize = undefined;
+        armOrder(round, &got);
+        try testing.expectEqualSlices(usize, &w, &got);
+    }
+    var one: [1]usize = undefined;
+    for (0..4) |round| {
+        armOrder(round, &one);
+        try testing.expectEqualSlices(usize, &.{0}, &one);
+    }
+    var empty: [0]usize = .{};
+    armOrder(0, &empty);
+}
+
 const SampleCtx = struct {
     seen: *std.ArrayList(usize),
     a: std.mem.Allocator,
@@ -778,7 +806,7 @@ test "ubench run: every arm is warmed once, then sampled in the rotated order ea
     var seen: std.ArrayList(usize) = .empty;
     var run: Run = .{ .a = a, .plan = .{ .bench = &fake_registry[0], .arms = &.{ 0, 1 }, .ref = 0, .rungs = &.{}, .opts = &.{} }, .rounds = 3, .steps_override = null, .pack = null, .cancel = &cancel };
     try run.interleave("rows 1", SampleCtx{ .seen = &seen, .a = a }, sampleArm);
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 0, 1, 0, 1 }, seen.items);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 0, 1, 1, 0, 0, 1 }, seen.items);
     try testing.expectEqual(@as(f64, 2000), run.lastMedianNs("b"));
     cancel.store(true, .release);
     try testing.expectError(error.Interrupted, run.interleave("rows 4", SampleCtx{ .seen = &seen, .a = a }, sampleArm));

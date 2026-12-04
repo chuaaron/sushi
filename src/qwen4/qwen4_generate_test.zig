@@ -1,13 +1,14 @@
 const std = @import("std");
 const testTrunk = @import("../test_support.zig").testTrunk;
 const cost_profile = @import("qwen4_cost_profile.zig");
-const settings_resolve = @import("../settings_resolve.zig");
 const mlx = @import("../mlx.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const kv_cache = @import("../kv_cache.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const qwen4_common = @import("qwen4_common.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const model_mod = @import("../model.zig");
 const io_util = @import("../io_util.zig");
 const mtp_mod = @import("../mtp.zig");
@@ -23,7 +24,6 @@ const testing = std.testing;
 const expectError = @import("../test_expect.zig").expectError;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
-const proposalTestRead = sampler.proposalTestRead;
 const sampleRows = sampler.sampleRows;
 const mtp_plan = @import("../mtp_plan.zig");
 const ThoughtPoint = mtp_plan.ThoughtPoint;
@@ -32,18 +32,22 @@ const effectiveSsmCheckpointStride = prefill_plan.effectiveSsmCheckpointStride;
 const reservedPrefillTokens = prefill_plan.reservedPrefillTokens;
 const walkChunkEnds = prefill_plan.walkChunkEnds;
 const generate = @import("../generate.zig");
+const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const Generator = generate.Generator;
 const mtp_round = @import("../mtp_round.zig");
 const mtp_policy = @import("../mtp_policy.zig");
+const prefill_job = @import("../prefill_job.zig");
+const spec_types = @import("../spec_types.zig");
 const MtpHeadRef = generate.MtpHeadRef;
 const MtpCacheRef = MtpHeadRef.Cache;
 const qwen4_state = @import("qwen4_state.zig");
-const MtpPreDraft = mtp_round.MtpPreDraft;
+const MtpPreDraft = spec_types.MtpPreDraft;
 const MtpRoundOpen = mtp_round.MtpRoundOpen;
+const sharedQwen4TestModel = @import("qwen4_fixture_test.zig").sharedQwen4TestModel;
 
 test "a 40k Qwen prefill checkpoints every 8192 tokens at any chunk width the ladder takes" {
     for ([_]usize{ 8192, 4096, 2048, 512 }) |width| {
-        const stride = effectiveSsmCheckpointStride(256, @max(width, settings_resolve.prefill_chunk.value));
+        const stride = effectiveSsmCheckpointStride(256, @max(width, @import("../settings_resolve.zig").static_chunk_rungs[0]));
         try testing.expectEqual(@as(usize, kv_disk_cache_mod.POINT_GRID), stride);
         var buf: [128]usize = undefined;
         const ends = walkChunkEnds(&buf, 39969, &.{width}, true, stride, 0);
@@ -74,7 +78,7 @@ test "MTP EV seed round-trips on the qwen4 head; a fresh or absent head reads nu
     ref.setEvSeed(zeros, 4);
     try testing.expect(ref.evSeed() == null);
 
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.ev_seed_accept = null;
     head.ev_seed_m_lo = 1;
     t.arch_state.qwen4.mtp = head;
@@ -99,88 +103,42 @@ test "MTP EV seed round-trips on the qwen4 head; a fresh or absent head reads nu
 }
 
 test "Qwen4 mixed MTP cost prior prices the measured width-seven fallback" {
-    const costs = Generator.mtpEvCostsForProfile(.g17_nax_qwen4_mixed_4_8_gs64);
+    const costs = cost_profile.MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS;
     // The 8k forced-depth echo sweep measures about 5 ms per position
     // through depth 5, then an approximately 8 ms step at depth 6.
     // Width 7 is outside the single-stream verifier's optimized envelope.
-    const optimized = Generator.mtpEvMarginalCost(costs, 5);
-    const fallback = Generator.mtpEvMarginalCost(costs, 6);
+    const optimized = mtp_policy.mtpEvMarginalCost(costs, 5);
+    const fallback = mtp_policy.mtpEvMarginalCost(costs, 6);
     try testing.expect(fallback > 1.4 * optimized);
-    try testing.expect(Generator.mtpEvMarginalCost(costs, 7) < fallback);
+    try testing.expect(mtp_policy.mtpEvMarginalCost(costs, 7) < fallback);
 
     // At this confidence the old smooth ramp picks depth 6. The measured
     // fallback cost makes depth 5 the better cold-start expected rate.
     const acceptance: [6]f32 = @splat(0.97);
-    const plan = Generator.mtpEvPlanFor(&acceptance, 6, costs, 6);
+    const plan = mtp_policy.mtpEvPlanFor(&acceptance, 6, costs, 6);
     try testing.expectEqual(@as(u32, 5), plan.m_lo);
 }
 
 test "mtpEvPlanFor: realistic warmup EMAs stop the generic surface early and never open qwen4 to depth 8" {
-    const p = mtp_policy.MTP_EV_PRIOR;
+    const p = spec_types.MTP_EV_PRIOR;
     const a = [_]f32{ 0.97, 0.89, p, p, p, p, p, p };
 
     // The M1-M4 surface stops at the first expensive ramp position.
-    const generic = Generator.mtpEvPlanFor(&a, 8, mtp_policy.MTP_EV_DEFAULT_COSTS, 3);
+    const generic = mtp_policy.mtpEvPlanFor(&a, 8, spec_types.MTP_EV_DEFAULT_COSTS, 3);
     try testing.expectEqual(@as(u32, 3), generic.m_lo);
     try testing.expect(generic.m_hi < 8);
 
     // qwen4_exp's measured surface has no NAX takeover — a verify row is
     // bytes at every width — so the same base depth stands but the same
     // evidence must NOT extend to depth 8.
-    const qwen4_plan = Generator.mtpEvPlanFor(&a, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 3);
+    const qwen4_plan = mtp_policy.mtpEvPlanFor(&a, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 3);
     try testing.expectEqual(@as(u32, 3), qwen4_plan.m_lo);
     try testing.expect(qwen4_plan.m_hi < 8);
 
     const cold = [_]f32{ 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
-    const cold_plan = Generator.mtpEvPlanFor(&cold, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 8);
+    const cold_plan = mtp_policy.mtpEvPlanFor(&cold, 8, cost_profile.MTP_EV_G17_NAX_QWEN4_Q4_GS64_COSTS, 8);
     try testing.expectEqual(@as(u32, 1), cold_plan.m_lo);
     try testing.expectEqual(@as(u32, 1), cold_plan.m_hi);
-}
-
-test "MTP TokenV3 full Qwen3.8 vocabulary graph stays finite at depth three" {
-    const s = mlx.gpuStream();
-    const vocab: usize = 248_320;
-    const p_data = try testing.allocator.alloc(f32, 4 * vocab);
-    defer testing.allocator.free(p_data);
-    @memset(p_data, 0);
-    for (0..3) |row| {
-        p_data[row * vocab] = 0.8;
-        p_data[row * vocab + 1] = 0.19;
-        p_data[row * vocab + 2] = 0.01;
-    }
-    p_data[3 * vocab + 3] = 1.0;
-    const p_shape = [_]c_int{ 1, 4, @intCast(vocab) };
-    const probs = mlx.mlx_array_new_data(p_data.ptr, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    const q_data = try testing.allocator.alloc(f32, vocab);
-    defer testing.allocator.free(q_data);
-    @memset(q_data, 0);
-    q_data[0] = 0.1;
-    q_data[1] = 0.2;
-    q_data[2] = 0.7;
-    const q_shape = [_]c_int{ 1, @intCast(vocab) };
-    const q = mlx.mlx_array_new_data(q_data.ptr, &q_shape, 2, .float32);
-    defer _ = mlx.mlx_array_free(q);
-    const draft_id: i32 = 2;
-    const id_shape = [_]c_int{1};
-    const draft = mlx.mlx_array_new_data(&draft_id, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(draft);
-    const drafts = [_]mlx.mlx_array{ draft, draft, draft };
-    const qs = [_]mlx.mlx_array{ q, q, q };
-    var g = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, &qs, 3, 0.95, .{}, s);
-    defer g.deinit();
-    try mlx.check(mlx.mlx_array_eval(g.accept_p));
-    try mlx.check(mlx.mlx_array_eval(g.accept_defer));
-    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
-    const pi_draft = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
-    const deferred = mlx.mlx_array_data_bool(g.accept_defer) orelse return error.InvalidDtype;
-    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
-    for (0..3) |k| {
-        try testing.expectApproxEqAbs(@as(f32, 0.007), pi_draft[k], 1e-5);
-        try testing.expect(deferred[k]);
-        try testing.expect(corr[k] == 0 or corr[k] == 1);
-    }
-    try testing.expectEqual(@as(i32, 3), corr[3]);
 }
 
 test "qwen4: the coarse rerank head is READY before any draft has run" {
@@ -198,7 +156,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
     defer fx.deinit();
     // Only the rerank fields are read by the build; the rest of the head is
     // the trunk's business.
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.rerank = null;
     head.rerank_logged = false;
     head.rerank_tried = false;
@@ -210,7 +168,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
     // Nothing is built by construction...
     try testing.expect(fx.xfm.arch_state.qwen4.mtp.?.rerank == null);
     // ...the eager build stands on its own...
-    try testing.expect(qwen4_forward.qwen4BuildDraftRerank(&fx.xfm));
+    try testing.expect(try qwen4_mtp.qwen4BuildDraftRerank(&fx.xfm));
     const built = fx.xfm.arch_state.qwen4.mtp.?.rerank orelse return error.NoCoarseHead;
     try testing.expectEqual(fx.vocab, built.rows);
     try testing.expect(built.bits > 0 and built.bits < 8);
@@ -224,14 +182,13 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
 
     // One-shot: a second eager build (both load paths firing, a re-probe)
     // keeps the head it already has.
-    try testing.expect(qwen4_forward.qwen4BuildDraftRerank(&fx.xfm));
+    try testing.expect(try qwen4_mtp.qwen4BuildDraftRerank(&fx.xfm));
     try testing.expectEqual(head_ctx, fx.xfm.arch_state.qwen4.mtp.?.rerank.?.q.w.ctx);
 }
 
 test "mtpAdaptiveVoteFor: four real switch events of the qwen4 A/B" {
     // Four switches the v1 controller made on a 62.7k prose prompt where MTP was the faster
     // arm (56.8 vs 51.6 tok/s): the modeled token count ran 12-31% under the cell's own `tok`.
-    const G = Generator;
     const margin = mtp_policy.MTP_ADAPTIVE_MARGIN;
     const Event = struct {
         name: []const u8,
@@ -249,23 +206,23 @@ test "mtpAdaptiveVoteFor: four real switch events of the qwen4 A/B" {
     };
     for (events) |e| {
         try testing.expectEqual(
-            mtp_policy.MtpAdaptiveVote.mtp,
-            G.mtpAdaptiveVoteFor(e.table_ms_tok, e.table_ms_tok, e.serial_ms_tok, margin),
+            spec_types.MtpAdaptiveVote.mtp,
+            mtp_policy.mtpAdaptiveVoteFor(e.table_ms_tok, e.table_ms_tok, e.serial_ms_tok, margin),
         );
         // Must not vote serial on any row; an unfilled window is `.undecided`.
         const win: ?f32 = if (e.window_full) e.window_ms_tok else null;
-        const got = G.mtpAdaptiveVoteFor(e.table_ms_tok, win, e.serial_ms_tok, margin);
+        const got = mtp_policy.mtpAdaptiveVoteFor(e.table_ms_tok, win, e.serial_ms_tok, margin);
         try testing.expect(got != .serial);
         try testing.expectEqual(
-            if (e.window_full) mtp_policy.MtpAdaptiveVote.mtp else mtp_policy.MtpAdaptiveVote.undecided,
+            if (e.window_full) spec_types.MtpAdaptiveVote.mtp else spec_types.MtpAdaptiveVote.undecided,
             got,
         );
     }
     // Rule B ungated reproduces the b1-long2 mistake.
     const b1l2 = events[1];
     try testing.expectEqual(
-        mtp_policy.MtpAdaptiveVote.serial,
-        G.mtpAdaptiveVoteFor(30.0, b1l2.window_ms_tok, b1l2.serial_ms_tok, margin),
+        spec_types.MtpAdaptiveVote.serial,
+        mtp_policy.mtpAdaptiveVoteFor(30.0, b1l2.window_ms_tok, b1l2.serial_ms_tok, margin),
     );
 }
 
@@ -281,14 +238,14 @@ test "reservedPrefillTokens: the KV capacity reservation is qwen4_exp-only; ever
     const KVC = trunk.KVCache;
     try t.expectEqual(
         KVC.reservedTokens(seq, max_tokens, chunk, 1_048_576),
-        reservedPrefillTokens(&qwen4, seq, max_tokens, chunk),
+        reservedPrefillTokens(&qwen4, seq, max_tokens, chunk, 0),
     );
-    try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk) > seq);
+    try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk, 0) > seq);
 
-    // Every other arch: zero, which leaves `nextCapacityReserved` == `nextCapacity`.
+    // Every other arch: zero, which leaves `KVCache.heldRows` the policy alone.
     for ([_][]const u8{ "glm5_next", "deepseek_v41", "not_a_served_arch" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt, .max_position_embeddings = 262_144 };
-        try t.expectEqual(@as(u64, 0), reservedPrefillTokens(&cfg, seq, max_tokens, chunk));
+        try t.expectEqual(@as(u64, 0), reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0));
     }
 
     var cache = try KVC.init(t.allocator, 4);
@@ -320,7 +277,7 @@ const MtpChainTestSlot = struct {
             a.free(entries);
         }
         const ctx: ForwardCtx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.off, .ssm_entries = entries, .capture_hidden = null, .vision_embeddings = null };
-        slot.gen = try Generator.initWithOptions(io, a, xfm, tok, prompt, 256, .{ .temperature = 0 }, &.{}, .{
+        slot.gen = try prefill_job.initWithOptions(io, a, xfm, tok, prompt, 256, .{ .temperature = 0 }, &.{}, .{
             .ctx = ctx,
             .mtp = MtpHeadRef.of("qwen4", xfm),
             .mtp_enabled = true,
@@ -348,7 +305,7 @@ const MtpChainTestSlot = struct {
         g.spec_cost_solo = false;
         g.mtp_batch_head = true;
         defer g.mtp_batch_head = false;
-        const begun = try g.mtpRoundBegin(a);
+        const begun = try mtp_round.mtpRoundBegin(g, a);
         var open = switch (begun) {
             .open => |o| o,
             .verify => |v| {
@@ -374,6 +331,31 @@ const MtpChainTestSlot = struct {
         return open;
     }
 
+    fn queueEqual(list: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !void {
+        if (a.ctx == null or b.ctx == null) {
+            try testing.expect(a.ctx == null and b.ctx == null);
+            return;
+        }
+        var same = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(same);
+        try mlx.check(mlx.mlx_array_equal(&same, a, b, false, s));
+        try list.append(alloc, same);
+    }
+
+    fn flushEqual(list: *std.ArrayList(mlx.mlx_array)) !void {
+        if (list.items.len == 0) return;
+        const vec = mlx.mlx_vector_array_new_data(list.items.ptr, list.items.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+        for (list.items) |same| {
+            var yes = false;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            try testing.expect(yes);
+        }
+        for (list.items) |same| _ = mlx.mlx_array_free(same);
+        list.clearRetainingCapacity();
+    }
+
     fn equal(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream, name: []const u8) !void {
         if (a.ctx == null or b.ctx == null) {
             try testing.expect(a.ctx == null and b.ctx == null);
@@ -393,23 +375,16 @@ const MtpChainTestSlot = struct {
 test "qwen4: the spec warm-up runs a prefill-shaped forward through the grouped expert GEMM (QWEN4_TEST_MODEL)" {
     const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
     try mlx.requireGpu();
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |path| a.free(path);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(model_dir));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
+    const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     if (xfm.arch_state.qwen4.mtp == null) return error.SkipZigTest;
-    const rate_groups = @import("sushi_exl3").rate_groups;
-    const before = rate_groups.prefill_chains;
-    try @import("qwen4_load.zig").warmVerify(&xfm.config, &xfm, 1, @import("../kv_quant.zig").KVQuantConfig.engine_default);
-    try testing.expect(rate_groups.prefill_chains > before);
+    // A rate-group pack prefills through its grouped chains, a uniform one through the grouped GEMM.
+    const api = @import("sushi_exl3");
+    const before = api.rate_groups.prefill_chains + api.kernels.prefill_calls;
+    try @import("qwen4_load.zig").warmVerify(&xfm.config, xfm, 1, @import("../kv_quant.zig").KVQuantConfig.engine_default);
+    try testing.expect(api.rate_groups.prefill_chains + api.kernels.prefill_calls > before);
 }
 
-test "Generator rounds preserve acceptance and next-round stashes at N=2/4" {
+test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
     try mlx.requireGpu();
     const predraft = mtp_round.mtp_predraft_enabled;
@@ -426,24 +401,17 @@ test "Generator rounds preserve acceptance and next-round stashes at N=2/4" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const coarse_before = trunk.mtp_coarse_pair_dispatches;
-    const hc_prepared_before = qwen4_forward.mtp_verify_hc_prepared_calls;
+    const hc_prepared_before = qwen4_common.mtp_verify_hc_prepared_calls;
     const verify_kernel_before = trunk.mtp_verify_kernel_calls;
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |path| a.free(path);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(model_dir));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
+    const config = xfm.config;
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var prompt: [96]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
-    for ([_]usize{ 2, 4 }) |n| {
-        for ([_]u32{ 1, 2, 4 }) |depth| {
+    // Rows 0 and 1 of four are what two rows run; the second round is the first to take a stash.
+    for ([_]usize{4}) |n| {
+        for ([_]u32{ 1, 4 }) |depth| {
             depth_bounds.active = .{ .min = depth, .max = depth };
             var solo: [4]?*MtpChainTestSlot = @splat(null);
             var batch: [4]?*MtpChainTestSlot = @splat(null);
@@ -453,10 +421,10 @@ test "Generator rounds preserve acceptance and next-round stashes at N=2/4" {
             };
             for (0..n) |i| {
                 const ids = prompt[0..if (i % 2 == 0) @as(usize, 96) else 61];
-                solo[i] = try MtpChainTestSlot.init(a, io, &xfm, &tok, ids, depth);
-                batch[i] = try MtpChainTestSlot.init(a, io, &xfm, &tok, ids, depth);
+                solo[i] = try MtpChainTestSlot.init(a, io, xfm, &tok, ids, depth);
+                batch[i] = try MtpChainTestSlot.init(a, io, xfm, &tok, ids, depth);
             }
-            for (0..3) |round| {
+            for (0..2) |round| {
                 var ss: [4]?mtp_round.MtpRoundState = @splat(null);
                 var results: [4]?Generator.DrafterStepResult = @splat(null);
                 defer for (&ss, results) |*state, result| {
@@ -466,11 +434,11 @@ test "Generator rounds preserve acceptance and next-round stashes at N=2/4" {
                 for (0..n) |i| {
                     const g = &solo[i].?.gen.?;
                     const open = try MtpChainTestSlot.begin(g, a, depth, i % 2 == 1);
-                    ss[i] = try g.mtpRoundContinue(a, open);
-                    try g.mtpRoundVerify(&ss[i].?);
+                    ss[i] = try mtp_round.mtpRoundContinue(g, a, open);
+                    try mtp_round.mtpRoundVerify(g, &ss[i].?);
                 }
                 var opens: [4]mtp_round.MtpRoundOpen = undefined;
-                var chains: [4]mtp_round.MtpPreDraft = undefined;
+                var chains: [4]spec_types.MtpPreDraft = undefined;
                 var owns: [4]bool = @splat(false);
                 var gens: [4]*Generator = undefined;
                 defer for (&chains, owns) |*chain, owned| {
@@ -482,7 +450,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=2/4" {
                     chains[i] = opens[i].chain;
                     owns[i] = true;
                 }
-                try Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth);
+                try mtp_round.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth);
                 var batch_states: [4]?mtp_round.MtpRoundState = @splat(null);
                 defer for (&batch_states) |*state| {
                     if (state.*) |*p| p.deinit(a);
@@ -491,69 +459,79 @@ test "Generator rounds preserve acceptance and next-round stashes at N=2/4" {
                 for (0..n) |i| {
                     opens[i].chain = chains[i];
                     owns[i] = false;
-                    batch_states[i] = try gens[i].mtpRoundContinue(a, opens[i]);
+                    batch_states[i] = try mtp_round.mtpRoundContinue(gens[i], a, opens[i]);
                     batch_ptrs[i] = &batch_states[i].?;
                 }
                 const grouped_verify = @import("../mtp_group_planner.zig").enabled();
                 if (grouped_verify) {
-                    try Generator.mtpGroupVerify(gens[0..n], batch_ptrs[0..n]);
-                    try Generator.mtpGroupAccept(gens[0..n], batch_ptrs[0..n]);
+                    try mtp_round.mtpGroupVerify(gens[0..n], batch_ptrs[0..n]);
+                    try mtp_round.mtpGroupAccept(gens[0..n], batch_ptrs[0..n]);
                 } else {
-                    for (gens[0..n], batch_ptrs[0..n]) |g, state| try g.mtpRoundVerify(state);
+                    for (gens[0..n], batch_ptrs[0..n]) |g, state| try mtp_round.mtpRoundVerify(g, state);
+                }
+                var eq_batch: std.ArrayList(mlx.mlx_array) = .empty;
+                defer {
+                    for (eq_batch.items) |arr| _ = mlx.mlx_array_free(arr);
+                    eq_batch.deinit(a);
                 }
                 for (0..n) |i| {
                     const bs = batch_ptrs[i];
                     errdefer std.debug.print("[mtp compare] N={d} depth={d} round={d} row={d}\n", .{ n, depth, round, i });
                     try testing.expectEqual(depth, bs.chain.m);
-                    for (ss[i].?.chain.draft_arrs[0..depth], bs.chain.draft_arrs[0..depth]) |x, y| try MtpChainTestSlot.equal(x, y, xfm.s, "x");
-                    try MtpChainTestSlot.equal(ss[i].?.verify_logits, bs.verify_logits, xfm.s, "ss[i].?.verify_logits");
+                    for (ss[i].?.chain.draft_arrs[0..depth], bs.chain.draft_arrs[0..depth]) |x, y| try MtpChainTestSlot.queueEqual(&eq_batch, a, x, y, xfm.s);
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, ss[i].?.verify_logits, bs.verify_logits, xfm.s);
                     const sg = &solo[i].?.gen.?;
-                    results[i] = try sg.mtpRoundFinish(a, &ss[i].?);
+                    results[i] = try mtp_round.mtpRoundFinish(sg, a, &ss[i].?);
                     try testing.expect(results[i] != null);
-                    const result = (try gens[i].mtpRoundFinish(a, bs)) orelse return error.MtpRoundDeclined;
+                    const result = (try mtp_round.mtpRoundFinish(gens[i], a, bs)) orelse return error.MtpRoundDeclined;
                     defer a.free(result.tokens);
                     try testing.expectEqualSlices(u32, results[i].?.tokens, result.tokens);
                     try testing.expectEqual(ss[i].?.retained, bs.retained);
                     try testing.expectEqual(sg.next_token_id, gens[i].next_token_id);
                     try testing.expectEqual(sg.mtp_accepted_tokens, gens[i].mtp_accepted_tokens);
                     try testing.expectEqual(solo[i].?.off, batch[i].?.off);
-                    try MtpChainTestSlot.equal(sg.last_hidden, gens[i].last_hidden, xfm.s, "sg.last_hidden");
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, sg.last_hidden, gens[i].last_hidden, xfm.s);
                     const sh = sg.mtp_hist_stash orelse return error.MissingSoloStash;
                     const bh = gens[i].mtp_hist_stash orelse return error.MissingBatchStash;
                     try testing.expectEqual(sh.off0, bh.off0);
-                    try MtpChainTestSlot.equal(sh.ids, bh.ids, xfm.s, "sh.ids");
-                    try MtpChainTestSlot.equal(sh.hidden, bh.hidden, xfm.s, "sh.hidden");
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, sh.ids, bh.ids, xfm.s);
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, sh.hidden, bh.hidden, xfm.s);
                     const hs = sg.mtp_cache.?.as("qwen4").batchState();
                     const hb = gens[i].mtp_cache.?.as("qwen4").batchState();
                     try testing.expectEqual(hs.meta(), hb.meta());
-                    try MtpChainTestSlot.equal(hs.entry.aux_state, hb.entry.aux_state, xfm.s, "hs.entry.aux_state");
-                    try MtpChainTestSlot.equal(hs.entry.qsa_pooled, hb.entry.qsa_pooled, xfm.s, "hs.entry.qsa_pooled");
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, hs.entry.aux_state, hb.entry.aux_state, xfm.s);
+                    try MtpChainTestSlot.queueEqual(&eq_batch, a, hs.entry.qsa_pooled, hb.entry.qsa_pooled, xfm.s);
                     for (solo[i].?.entries, batch[i].?.entries) |se, be| {
-                        try MtpChainTestSlot.equal(se.conv_state, be.conv_state, xfm.s, "se.conv_state");
-                        try MtpChainTestSlot.equal(se.ssm_state, be.ssm_state, xfm.s, "se.ssm_state");
-                        try MtpChainTestSlot.equal(se.aux_state, be.aux_state, xfm.s, "se.aux_state");
-                        try MtpChainTestSlot.equal(se.qsa_pooled, be.qsa_pooled, xfm.s, "se.qsa_pooled");
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.conv_state, be.conv_state, xfm.s);
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.ssm_state, be.ssm_state, xfm.s);
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.aux_state, be.aux_state, xfm.s);
+                        try MtpChainTestSlot.queueEqual(&eq_batch, a, se.qsa_pooled, be.qsa_pooled, xfm.s);
                         try testing.expectEqual(se.ple_prev_valid, be.ple_prev_valid);
                         if (se.ple_prev_valid) try testing.expectEqualSlices(u32, &se.ple_prev, &be.ple_prev);
                     }
                 }
+                try MtpChainTestSlot.flushEqual(&eq_batch);
             }
         }
     }
-    if (trunk.verifySharedHardware()) {
-        try testing.expect(trunk.mtp_coarse_pair_dispatches > coarse_before);
-        {
-            try testing.expect(qwen4_forward.mtp_verify_hc_prepared_calls > hc_prepared_before);
-        }
-        inline for (0..3) |i| {
-            {
-                try testing.expect(trunk.mtp_verify_kernel_calls[i] > verify_kernel_before[i]);
-            }
-        }
+    // The coarse pairs, the prepared hyper-connection read and the verify kernels serve the served geometry (hidden
+    // 2560, experts 640 wide): a narrower pack verifies through the general paths, and its rows above still match.
+    // Each verify kernel serves one pack layout, at the served geometry: the coarse pairs an affine head, the joined
+    // trunk projection an affine trunk, the prepared hyper-connection read and its kernel every served pack, the
+    // sorted routing pack affine (split) experts. A pack without the layout verifies through the general path.
+    if (trunk.verifySharedHardware() and config.hidden_size == 2560) {
+        const affine_head = xfm.head.s.ctx != null and mlx.mlx_array_dtype(xfm.head.w) == .uint32;
+        const affine_trunk = config.trunk_quant == null;
+        const affine_experts = config.expert_layout == .quantized_split;
+        try testing.expectEqual(affine_head, trunk.mtp_coarse_pair_dispatches > coarse_before);
+        try testing.expect(qwen4_common.mtp_verify_hc_prepared_calls > hc_prepared_before);
+        try testing.expectEqual(affine_trunk, trunk.mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
+        try testing.expect(trunk.mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
+        try testing.expectEqual(affine_experts, trunk.mtp_verify_kernel_calls[2] > verify_kernel_before[2]);
     }
 }
 
-test "greedy tail on real qwen4 chains: depth 0 hands the verify its density, every later depth a one-hot at its draft (QWEN4_TEST_MODEL)" {
+test "sampled qwen4 chains hand the verify the density each depth drew from (QWEN4_TEST_MODEL)" {
     const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
     try mlx.requireGpu();
     const predraft = mtp_round.mtp_predraft_enabled;
@@ -570,40 +548,48 @@ test "greedy tail on real qwen4 chains: depth 0 hands the verify its density, ev
     depth_bounds.active = .{ .min = depth, .max = depth };
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |path| a.free(path);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(model_dir));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var prompt: [96]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
 
     const Check = struct {
-        fn chain(c: *const mtp_round.MtpPreDraft, s: mlx.mlx_stream) !void {
+        fn chain(c: *const spec_types.MtpPreDraft, s: mlx.mlx_stream) !void {
             const qs = c.q_probs orelse return error.ExpectedProposalRows;
             try testing.expectEqual(c.m, c.n_qp);
+            var sums: [mtp_mod.MAX_DEPTH]mlx.mlx_array = @splat(.{ .ctx = null });
+            var probs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (0..c.m) |i| {
+                if (sums[i].ctx != null) _ = mlx.mlx_array_free(sums[i]);
+                if (probs[i].ctx != null) _ = mlx.mlx_array_free(probs[i]);
+            };
+            const ev = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ev);
             for (0..c.m) |i| {
-                const shape = mlx.getShape(qs[i]);
-                const q = try proposalTestRead(testing.allocator, qs[i], @intCast(shape[shape.len - 1]), s);
-                defer testing.allocator.free(q);
-                const id_read = try proposalTestRead(testing.allocator, c.draft_arrs[i], 1, s);
-                defer testing.allocator.free(id_read);
-                const id: usize = @intFromFloat(id_read[0]);
-                var sum: f64 = 0;
-                var support: usize = 0;
-                for (q) |v| {
-                    sum += v;
-                    if (v > 0) support += 1;
-                }
-                try testing.expect(@abs(sum - 1.0) < 1e-3 and q[id] > 0);
-                if (i > 0) try testing.expect(support == 1 and q[id] == 1.0);
+                var q32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q32);
+                try mlx.check(mlx.mlx_astype(&q32, qs[i], .float32, s));
+                sums[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_sum(&sums[i], q32, false, s));
+                var flat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(flat);
+                try mlx.check(mlx.mlx_reshape(&flat, q32, &[_]c_int{@intCast(mlx.mlx_array_size(q32))}, 1, s));
+                var idx = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(idx);
+                try mlx.check(mlx.mlx_astype(&idx, c.draft_arrs[i], .uint32, s));
+                probs[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_take_axis(&probs[i], flat, idx, 0, s));
+                _ = mlx.mlx_vector_array_append_value(ev, sums[i]);
+                _ = mlx.mlx_vector_array_append_value(ev, probs[i]);
+            }
+            try mlx.check(mlx.mlx_eval(ev));
+            for (0..c.m) |i| {
+                var sum: f32 = 0;
+                try mlx.check(mlx.mlx_array_item_float32(&sum, sums[i]));
+                var p: f32 = 0;
+                try mlx.check(mlx.mlx_array_item_float32(&p, probs[i]));
+                try testing.expect(@abs(sum - 1.0) < 1e-3 and p > 0);
             }
         }
     };
@@ -615,24 +601,23 @@ test "greedy tail on real qwen4 chains: depth 0 hands the verify its density, ev
         if (slot) |x| x.deinit(a);
     };
     for (&slots, 0..) |*slot, i| {
-        slot.* = try MtpChainTestSlot.init(a, io, &xfm, &tok, prompt[0..if (i == 1) @as(usize, 61) else 96], depth);
+        slot.* = try MtpChainTestSlot.init(a, io, xfm, &tok, prompt[0..if (i == 1) @as(usize, 61) else 96], depth);
         const g = &slot.*.?.gen.?;
         g.sampling = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .seed = 11 + i, .suppress_mask = g.sampling.suppress_mask };
-        g.mtp_greedy_tail = true;
     }
-    for (0..3) |_| {
+    for (0..2) |_| {
         const g = &slots[0].?.gen.?;
-        var st = try g.mtpRoundContinue(a, try MtpChainTestSlot.begin(g, a, depth, false));
+        var st = try mtp_round.mtpRoundContinue(g, a, try MtpChainTestSlot.begin(g, a, depth, false));
         defer st.deinit(a);
         try Check.chain(&st.chain, xfm.s);
-        try g.mtpRoundVerify(&st);
-        const r = (try g.mtpRoundFinish(a, &st)) orelse return error.MtpRoundDeclined;
+        try mtp_round.mtpRoundVerify(g, &st);
+        const r = (try mtp_round.mtpRoundFinish(g, a, &st)) orelse return error.MtpRoundDeclined;
         a.free(r.tokens);
     }
-    for (0..3) |_| {
+    for (0..2) |_| {
         var gens: [2]*Generator = undefined;
         var opens: [2]mtp_round.MtpRoundOpen = undefined;
-        var chains: [2]mtp_round.MtpPreDraft = undefined;
+        var chains: [2]spec_types.MtpPreDraft = undefined;
         var owns: [2]bool = @splat(false);
         defer for (&chains, owns) |*c, owned| {
             if (owned) c.deinit(a);
@@ -643,7 +628,7 @@ test "greedy tail on real qwen4 chains: depth 0 hands the verify its density, ev
             chains[i] = opens[i].chain;
             owns[i] = true;
         }
-        try Generator.mtpChainBuildBatched(&gens, &chains, 0, depth);
+        try mtp_round.mtpChainBuildBatched(&gens, &chains, 0, depth);
         var states: [2]?mtp_round.MtpRoundState = @splat(null);
         defer for (&states) |*st| {
             if (st.*) |*v| v.deinit(a);
@@ -652,11 +637,11 @@ test "greedy tail on real qwen4 chains: depth 0 hands the verify its density, ev
         for (0..2) |i| {
             opens[i].chain = chains[i];
             owns[i] = false;
-            states[i] = try gens[i].mtpRoundContinue(a, opens[i]);
+            states[i] = try mtp_round.mtpRoundContinue(gens[i], a, opens[i]);
         }
         for (0..2) |i| {
-            try gens[i].mtpRoundVerify(&states[i].?);
-            const r = (try gens[i].mtpRoundFinish(a, &states[i].?)) orelse return error.MtpRoundDeclined;
+            try mtp_round.mtpRoundVerify(gens[i], &states[i].?);
+            const r = (try mtp_round.mtpRoundFinish(gens[i], a, &states[i].?)) orelse return error.MtpRoundDeclined;
             a.free(r.tokens);
         }
     }
@@ -667,17 +652,8 @@ test "acceptance failure restores every unfinished row after verify returns" {
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
-    defer if (config.ngram_table_path) |path| a.free(path);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(model_dir));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var prompt: [96]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
@@ -730,30 +706,30 @@ test "acceptance failure restores every unfinished row after verify returns" {
         if (keys.ctx != null) _ = mlx.mlx_array_free(keys);
     };
     for (0..2) |i| {
-        slots[i] = try MtpChainTestSlot.init(a, io, &xfm, &tok, prompt[0..if (i == 0) @as(usize, 96) else 61], 1);
+        slots[i] = try MtpChainTestSlot.init(a, io, xfm, &tok, prompt[0..if (i == 0) @as(usize, 96) else 61], 1);
         const slot = slots[i].?;
         gens[i] = &slot.gen.?;
-        states[i] = try gens[i].mtpRoundContinue(a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
+        states[i] = try mtp_round.mtpRoundContinue(gens[i], a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
         ptrs[i] = &states[i].?;
         before[i] = slot.off;
         for (slot.cache.entries, 0..) |entry, layer| {
             if (!entry.initialized) continue;
             layers[i] = layer;
             old_keys[i] = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&old_keys[i], entry.keys));
+            try mlx.check(mlx.mlx_array_set(&old_keys[i], entry.keys.array));
             break;
         }
         try testing.expect(old_keys[i].ctx != null);
         saved_ssm[i] = try a.alloc(trunk.SSMCacheEntrySnapshot, slot.entries.len);
-        for (slot.entries, saved_ssm[i]) |*entry, *snapshot| snapshot.* = trunk.ssmSnapshot(entry);
+        for (slot.entries, saved_ssm[i]) |*entry, *snapshot| snapshot.* = trunk.ssmSnapshot(entry, xfm.s);
         saved_rows += 1;
     }
     const syncs = kv_cache.deferred_ple_group_syncs;
-    try Generator.mtpGroupVerify(&gens, &ptrs);
+    try mtp_round.mtpGroupVerify(&gens, &ptrs);
     try testing.expectEqual(@as(u64, 1), kv_cache.deferred_ple_group_syncs - syncs);
     for (states) |state| try testing.expect(state.?.verify_rollback != null);
     mlx.fault.arm(1);
-    const result = Generator.mtpGroupAccept(&gens, &ptrs);
+    const result = mtp_round.mtpGroupAccept(&gens, &ptrs);
     mlx.fault.disarm();
     try testing.expect(mlx.fault.didFire());
     try testing.expectError(error.MlxError, result);
@@ -763,7 +739,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
         const slot = slots[i].?;
         try testing.expectEqual(before[i], slot.off);
         try testing.expectEqual(before[i], slot.cache.entries[layers[i]].offset);
-        try Prefix.equal(old_keys[i], slot.cache.entries[layers[i]].keys, before[i], xfm.s);
+        try Prefix.equal(old_keys[i], slot.cache.entries[layers[i]].keys.array, before[i], xfm.s);
         try Prefix.state(saved_ssm[i], slot.entries, xfm.s);
         for (slot.entries) |entry| {
             try testing.expectEqual(@as(u32, 0), entry.spec_ple_len);
@@ -771,11 +747,11 @@ test "acceptance failure restores every unfinished row after verify returns" {
         }
     }
     for (0..2) |i| {
-        states[i] = try gens[i].mtpRoundContinue(a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
+        states[i] = try mtp_round.mtpRoundContinue(gens[i], a, try MtpChainTestSlot.begin(gens[i], a, 1, false));
         ptrs[i] = &states[i].?;
     }
-    try Generator.mtpGroupVerify(&gens, &ptrs);
-    try Generator.mtpGroupAccept(&gens, &ptrs);
+    try mtp_round.mtpGroupVerify(&gens, &ptrs);
+    try mtp_round.mtpGroupAccept(&gens, &ptrs);
     try mlx.check(mlx.mlx_synchronize(xfm.s));
     for (&states, 0..) |*state, i| {
         state.*.?.deinit(a);
@@ -783,7 +759,7 @@ test "acceptance failure restores every unfinished row after verify returns" {
         const slot = slots[i].?;
         try testing.expectEqual(before[i], slot.off);
         try testing.expectEqual(before[i], slot.cache.entries[layers[i]].offset);
-        try Prefix.equal(old_keys[i], slot.cache.entries[layers[i]].keys, before[i], xfm.s);
+        try Prefix.equal(old_keys[i], slot.cache.entries[layers[i]].keys.array, before[i], xfm.s);
         try Prefix.state(saved_ssm[i], slot.entries, xfm.s);
         for (slot.entries) |entry| {
             try testing.expectEqual(@as(u32, 0), entry.spec_ple_len);
@@ -841,17 +817,8 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(path));
-    defer if (config.ngram_table_path) |name| a.free(name);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(path));
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const previous = group_planner.enabled_override;
     group_planner.enabled_override = true;
@@ -867,8 +834,8 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
     };
     for (0..2) |row| {
         const ids = prompt[0..if (row == 0) @as(usize, 96) else 61];
-        reference[row] = try MtpChainTestSlot.init(a, io, &xfm, &tok, ids, 2);
-        planned[row] = MtpChainTestSlot.init(a, io, &xfm, &tok, ids, 2) catch |err| {
+        reference[row] = try MtpChainTestSlot.init(a, io, xfm, &tok, ids, 2);
+        planned[row] = MtpChainTestSlot.init(a, io, xfm, &tok, ids, 2) catch |err| {
             reference[row].deinit(a);
             return err;
         };
@@ -878,19 +845,19 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
             gen.mtp_planner_owned = true;
             gen.mtp_planner_width = 2;
             gen.mtp_batch_head = true;
-            const result = (try gen.nextMtp(a)) orelse return error.MissingInitialMtpRound;
+            const result = (try mtp_round.nextMtp(gen, a)) orelse return error.MissingInitialMtpRound;
             a.free(result.tokens);
             try testing.expect(gen.mtp_hist_stash != null);
-            try gen.mtpDetachHead(a, true);
+            try mtp_round.mtpDetachHead(gen, a, true);
         }
     }
     for (0..48) |_| {
-        try L11PlainReplay.tick(&xfm, &reference, true);
-        try L11PlainReplay.tick(&xfm, &planned, false);
+        try L11PlainReplay.tick(xfm, &reference, true);
+        try L11PlainReplay.tick(xfm, &planned, false);
     }
-    for (planned) |slot| try expectError(error.MtpHiddenStale, slot.gen.?.mtpRoundBegin(a));
-    try L11PlainReplay.tick(&xfm, &reference, true);
-    try L11PlainReplay.tick(&xfm, &planned, true);
+    for (planned) |slot| try expectError(error.MtpHiddenStale, mtp_round.mtpRoundBegin(&slot.gen.?, a));
+    try L11PlainReplay.tick(xfm, &reference, true);
+    try L11PlainReplay.tick(xfm, &planned, true);
     for (reference, planned) |ref, candidate| {
         const rg = &ref.gen.?;
         const cg = &candidate.gen.?;
@@ -902,21 +869,21 @@ test "plain to prime resumes the same MTP history and next draft as legacy hidde
         try testing.expectEqual(rh.meta(), ch.meta());
         try MtpChainTestSlot.equal(rh.entry.aux_state, ch.entry.aux_state, xfm.s, "resumed head keys");
         try MtpChainTestSlot.equal(rh.entry.qsa_pooled, ch.entry.qsa_pooled, xfm.s, "resumed head pool");
-        var rs = try rg.mtpRoundContinue(a, try MtpChainTestSlot.begin(rg, a, 2, false));
+        var rs = try mtp_round.mtpRoundContinue(rg, a, try MtpChainTestSlot.begin(rg, a, 2, false));
         defer rs.deinit(a);
-        var cs = try cg.mtpRoundContinue(a, try MtpChainTestSlot.begin(cg, a, 2, false));
+        var cs = try mtp_round.mtpRoundContinue(cg, a, try MtpChainTestSlot.begin(cg, a, 2, false));
         defer cs.deinit(a);
         for (rs.chain.draft_arrs[0..2], cs.chain.draft_arrs[0..2]) |left, right| {
             try MtpChainTestSlot.equal(left, right, xfm.s, "resumed draft ids");
         }
-        try rg.mtpRoundVerify(&rs);
-        try cg.mtpRoundVerify(&cs);
+        try mtp_round.mtpRoundVerify(rg, &rs);
+        try mtp_round.mtpRoundVerify(cg, &cs);
         try MtpChainTestSlot.equal(rs.verify_logits, cs.verify_logits, xfm.s, "resumed verify logits");
         rg.mtp_batch_head = true;
         cg.mtp_batch_head = true;
-        const rr = (try rg.mtpRoundFinish(a, &rs)) orelse return error.MissingReferenceRound;
+        const rr = (try mtp_round.mtpRoundFinish(rg, a, &rs)) orelse return error.MissingReferenceRound;
         defer a.free(rr.tokens);
-        const cr = (try cg.mtpRoundFinish(a, &cs)) orelse return error.MissingPlannedRound;
+        const cr = (try mtp_round.mtpRoundFinish(cg, a, &cs)) orelse return error.MissingPlannedRound;
         defer a.free(cr.tokens);
         try testing.expectEqualSlices(u32, rr.tokens, cr.tokens);
         try testing.expectEqual(rr.accepted_tokens, cr.accepted_tokens);
@@ -931,17 +898,8 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(path));
-    defer if (config.ngram_table_path) |name| a.free(name);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(path));
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const prior = group_planner.enabled_override;
     group_planner.enabled_override = true;
@@ -957,8 +915,8 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
     };
     for (0..2) |row| {
         const ids = prompt[0..if (row == 0) @as(usize, 96) else 61];
-        solo[row] = try MtpChainTestSlot.init(a, io, &xfm, &tok, ids, 1);
-        grouped[row] = MtpChainTestSlot.init(a, io, &xfm, &tok, ids, 1) catch |err| {
+        solo[row] = try MtpChainTestSlot.init(a, io, xfm, &tok, ids, 1);
+        grouped[row] = MtpChainTestSlot.init(a, io, xfm, &tok, ids, 1) catch |err| {
             solo[row].deinit(a);
             return err;
         };
@@ -967,7 +925,7 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
             const gen = &slot.gen.?;
             try testing.expect(gen.mtp_hist_stash == null and gen.mtp_pre_draft == null);
             gen.mtp_cache.?.activate();
-            try qwen4_forward.qwen4MtpReset(&xfm);
+            try qwen4_mtp.qwen4MtpReset(xfm);
             gen.mtp_planner_owned = true;
             gen.mtp_planner_width = 1;
             gen.mtp_batch_head = true;
@@ -975,12 +933,12 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
     }
     for (0..2) |_| {
         for (solo) |slot| {
-            const result = (try slot.gen.?.nextMtp(a)) orelse return error.MissingSoloRound;
+            const result = (try mtp_round.nextMtp(&slot.gen.?, a)) orelse return error.MissingSoloRound;
             a.free(result.tokens);
         }
         var gens: [2]*Generator = undefined;
         var opens: [2]mtp_round.MtpRoundOpen = undefined;
-        var chains: [2]mtp_round.MtpPreDraft = undefined;
+        var chains: [2]spec_types.MtpPreDraft = undefined;
         var owns: [2]bool = @splat(false);
         defer for (&chains, owns) |*chain, owned| {
             if (owned) chain.deinit(a);
@@ -992,7 +950,7 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
             chains[row] = opens[row].chain;
             owns[row] = true;
         }
-        try Generator.mtpChainBuildBatched(&gens, &chains, 0, 1);
+        try mtp_round.mtpChainBuildBatched(&gens, &chains, 0, 1);
         var states: [2]?mtp_round.MtpRoundState = @splat(null);
         defer for (&states) |*state| {
             if (state.*) |*value| value.deinit(a);
@@ -1001,13 +959,13 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         for (0..2) |row| {
             opens[row].chain = chains[row];
             owns[row] = false;
-            states[row] = try gens[row].mtpRoundContinue(a, opens[row]);
+            states[row] = try mtp_round.mtpRoundContinue(gens[row], a, opens[row]);
             pointers[row] = &states[row].?;
         }
-        try Generator.mtpGroupVerify(&gens, &pointers);
-        try Generator.mtpGroupAccept(&gens, &pointers);
+        try mtp_round.mtpGroupVerify(&gens, &pointers);
+        try mtp_round.mtpGroupAccept(&gens, &pointers);
         for (gens, pointers) |gen, state| {
-            const result = (try gen.mtpRoundFinish(a, state)) orelse return error.MissingGroupedRound;
+            const result = (try mtp_round.mtpRoundFinish(gen, a, state)) orelse return error.MissingGroupedRound;
             a.free(result.tokens);
         }
     }
@@ -1015,8 +973,8 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         const rg = &ref.gen.?;
         const bg = &row.gen.?;
         try testing.expect(bg.mtp_hist_stash.?.off0 > 0);
-        try bg.mtpDetachHead(a, true);
-        try rg.mtpDetachHead(a, true);
+        try mtp_round.mtpDetachHead(bg, a, true);
+        try mtp_round.mtpDetachHead(rg, a, true);
         const rh = rg.mtp_cache.?.as("qwen4").batchState();
         const bh = bg.mtp_cache.?.as("qwen4").batchState();
         try testing.expectEqual(@as(c_int, 1), bh.pos_base);
@@ -1025,9 +983,9 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         try MtpChainTestSlot.equal(rg.last_hidden, bg.last_hidden, xfm.s, "cold head committed hidden");
         try MtpChainTestSlot.equal(rh.entry.aux_state, bh.entry.aux_state, xfm.s, "cold head QSA keys");
         try MtpChainTestSlot.equal(rh.entry.qsa_pooled, bh.entry.qsa_pooled, xfm.s, "cold head QSA pool");
-        const rr = (try rg.nextMtp(a)) orelse return error.MissingSoloResume;
+        const rr = (try mtp_round.nextMtp(rg, a)) orelse return error.MissingSoloResume;
         defer a.free(rr.tokens);
-        const br = (try bg.nextMtp(a)) orelse return error.MissingGroupedResume;
+        const br = (try mtp_round.nextMtp(bg, a)) orelse return error.MissingGroupedResume;
         defer a.free(br.tokens);
         try testing.expectEqualSlices(u32, rr.tokens, br.tokens);
         try testing.expectEqual(rr.accepted_tokens, br.accepted_tokens);
@@ -1040,12 +998,12 @@ test "a Qwen round below 8192 KV prices widths by the table's realized tokens an
     // The acceptance EMAs promise deep rounds; the table measured that a wider round realizes fewer tokens per ms.
     // The base follows the table at every KV and only a confident round extends past it.
     var xfm = testTrunk("qwen4_exp");
-    xfm.round_cost = .{ .layout = .long, .first_use_logged = true };
+    xfm.spec.round_cost = .{ .layout = .long, .first_use_logged = true };
     for (0..round_cost.MIN_SAMPLES) |_| {
-        _ = xfm.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
-        _ = xfm.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
-        _ = xfm.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
-        _ = xfm.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
+        _ = xfm.spec.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
+        _ = xfm.spec.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
+        _ = xfm.spec.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
+        _ = xfm.spec.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
     }
     var prompt: [1000]u32 = @splat(0);
     var gen = Generator{
@@ -1075,10 +1033,51 @@ test "a Qwen round below 8192 KV prices widths by the table's realized tokens an
         .mtp_ev_m_lo_prev = 4,
         .spec_cost_solo = false,
     };
-    const plan = gen.mtpRoundPlan();
+    const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
     try testing.expect(plan.m_hi > plan.m_lo);
     try testing.expect(plan.tau_ln < 0.0);
+}
+
+test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at their decode bits, read each round" {
+    const sushi_exl3 = @import("sushi_exl3");
+    var xfm = testTrunk("qwen4_exp");
+    xfm.config.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+    var prompt: [1000]u32 = @splat(0);
+    var gen = Generator{
+        .opts = .{},
+        .xfm = &xfm,
+        .ctx = undefined,
+        .tok = undefined,
+        .next_token_id = 0,
+        .step = 0,
+        .max_tokens = 1,
+        .sampling = .{ .temperature = 0 },
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .finish_reason = "length",
+        .done = false,
+        .eos_token_ids = &.{},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = io_util.Stopwatch.init(testing.io),
+        .last_hidden = .{ .ctx = null },
+        .has_last_hidden = false,
+        .prompt_ids_owned = &prompt,
+        .mtp_depth = mtp_mod.MAX_DEPTH,
+        .mtp_depth_free = mtp_mod.MAX_DEPTH,
+        .mtp_depth_current = mtp_mod.MAX_DEPTH,
+        .spec_cost_solo = false,
+    };
+    // The wide arm lost after the load, as a failed first launch leaves it: the load's own clamp read the wider cap.
+    const previous = sushi_exl3.kernels.gemm_nax_failed;
+    defer sushi_exl3.kernels.gemm_nax_failed = previous;
+    sushi_exl3.kernels.gemm_nax_failed = true;
+    const rows: u32 = @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    try testing.expect(rows < mtp_mod.MAX_DEPTH + 1);
+    const plan = mtp_policy.mtpRoundPlan(&gen);
+    try testing.expectEqual(rows - 1, plan.m_lo);
+    try testing.expectEqual(rows - 1, plan.m_hi);
 }
 
 test "qwen4 thought point: MTP rounds cut at the closer emit the tokens the uncut rounds do, and the state behind the closer is the newest checkpoint (MTP_TEST_MODEL)" {
@@ -1086,26 +1085,17 @@ test "qwen4 thought point: MTP rounds cut at the closer emit the tokens the uncu
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(path));
-    defer if (config.ngram_table_path) |name| a.free(name);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(path));
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var prompt: [96]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
     const want: usize = 48;
 
-    const whole = try MtpChainTestSlot.init(a, io, &xfm, &tok, &prompt, 4);
+    const whole = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer whole.deinit(a);
     while (whole.gen.?.generated_ids.items.len < want) {
-        const round = (try whole.gen.?.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(&whole.gen.?, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     const reference = whole.gen.?.generated_ids.items;
@@ -1113,12 +1103,12 @@ test "qwen4 thought point: MTP rounds cut at the closer emit the tokens the uncu
     const closer = reference[20];
     const at = std.mem.indexOfScalar(u32, reference, closer).?;
 
-    const cut = try MtpChainTestSlot.init(a, io, &xfm, &tok, &prompt, 4);
+    const cut = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer cut.deinit(a);
     const gen = &cut.gen.?;
     gen.thought_point = .{ .closer = closer, .grid = 1, .min_tokens = 0, .base = prompt.len };
     while (gen.generated_ids.items.len < want) {
-        const round = (try gen.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(gen, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
         // The round that took the point ended on the closer, and the state stands right behind it.
         if (gen.thought_point.?.state == .taken and gen.ssm_checkpoints.items.len == 1 and gen.generated_ids.items.len == at + 1) {
@@ -1193,26 +1183,17 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(path));
-    defer if (config.ngram_table_path) |name| a.free(name);
-    var weights = try model_mod.loadWeights(io, a, std.mem.span(path));
-    defer weights.deinit();
-    model_mod.resolveWeightPrefix(&config, &weights);
-    var xfm = try Trunk.init(io, a, config, &weights);
-    defer xfm.deinit();
-    qwen4_forward.compileQwen4Hc(&xfm);
-    qwen4_forward.compileGdnGate(&xfm);
-    xfm.compileMoeRouting();
-    var tok = Tokenizer.initEmptyForTests(a);
+    const xfm = try sharedQwen4TestModel(std.mem.span(path));
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var prompt: [96]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast(1 + (i * 7919) % 40000);
     const want: usize = 64;
 
-    const whole = try MtpChainTestSlot.init(a, io, &xfm, &tok, &prompt, 4);
+    const whole = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer whole.deinit(a);
     while (whole.gen.?.generated_ids.items.len < want) {
-        const round = (try whole.gen.?.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(&whole.gen.?, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     const reference = whole.gen.?.generated_ids.items;
@@ -1222,12 +1203,12 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     const end = prompt.len + at;
 
     // MTP to the end: the round carrying the end-of-turn token stops before it, and the state stands there.
-    const spec = try MtpChainTestSlot.init(a, io, &xfm, &tok, &prompt, 4);
+    const spec = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer spec.deinit(a);
     const gen = &spec.gen.?;
     gen.eos_token_ids = &eos;
     gen.end_point_armed = true;
-    while (try gen.nextMtp(a)) |round| a.free(round.tokens);
+    while (try mtp_round.nextMtp(gen, a)) |round| a.free(round.tokens);
     try testing.expectEqual(@as(?u32, eos[0]), gen.stop_token);
     try testing.expectEqualSlices(u32, reference[0..at], gen.generated_ids.items);
     const kept = gen.ssm_checkpoints.items.len;
@@ -1242,53 +1223,53 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     // Restored from the point against a cold prefill of the same tokens, over the same continuation.
     // As a commit and a restore do: the slot's QSA history rides the newest point, cut to it.
     try qwen4_qsa_state.handoffQsaHistoryToLatest(gen.ssm_checkpoints.items, spec.entries, xfm.s);
-    try trunk.restoreSsmCheckpoint(spec.entries, cp);
+    try trunk.restoreSsmCheckpoint(spec.entries, cp, mlx.gpuStream());
     try qwen4_qsa_state.applyQsaHistoryAt(spec.entries, cp, cp.pos, xfm.s, false);
     var cold_prompt: [96 + want]u32 = undefined;
     @memcpy(cold_prompt[0..prompt.len], &prompt);
     @memcpy(cold_prompt[prompt.len..end], reference[0..at]);
-    const cold = try MtpChainTestSlot.init(a, io, &xfm, &tok, cold_prompt[0..end], 4);
+    const cold = try MtpChainTestSlot.init(a, io, xfm, &tok, cold_prompt[0..end], 4);
     defer cold.deinit(a);
     errdefer std.debug.print("[decode-end] end {d} cold.off {d} spec.off {d} committed {d} base {d}\n", .{ end, cold.off, spec.off, gen.mtpCommittedHistoryLen(), gen.mtp_position_base });
     try testing.expectEqual(end, cold.off);
     try testing.expectEqual(end, spec.off);
     const next = [_]u32{ eos[0], reference[at + 1], reference[at + 2] };
-    const warm_logits = try decodeEndForward(&xfm, &gen.ctx, &next);
+    const warm_logits = try decodeEndForward(xfm, &gen.ctx, &next);
     defer _ = mlx.mlx_array_free(warm_logits);
-    const cold_logits = try decodeEndForward(&xfm, &cold.gen.?.ctx, &next);
+    const cold_logits = try decodeEndForward(xfm, &cold.gen.?.ctx, &next);
     defer _ = mlx.mlx_array_free(cold_logits);
     try decodeEndRowsAgree(cold_logits, warm_logits, xfm.s, 0.05);
 
     // A switch to serial with the end-of-turn token pending still ends on the round's state.
-    const switched = try MtpChainTestSlot.init(a, io, &xfm, &tok, &prompt, 4);
+    const switched = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer switched.deinit(a);
     const sw = &switched.gen.?;
     sw.eos_token_ids = &eos;
     sw.end_point_armed = true;
     while (sw.next_token_id != eos[0]) {
-        const round = (try sw.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(sw, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
-    errdefer std.debug.print("[decode-end] switched: next {d} off {d} generated {d} round_end {?d} stop {?d}\n", .{ sw.next_token_id, switched.off, sw.generated_ids.items.len, sw.spec_round_end, sw.stop_token });
+    errdefer std.debug.print("[decode-end] switched: next {d} off {d} generated {d} round_end {?d} stop {?d}\n", .{ sw.next_token_id, switched.off, sw.generated_ids.items.len, sw.trunk_stands_at, sw.stop_token });
     sw.spec_disabled_runtime = true;
     sw.spec_disable_reason = .max_ctx;
-    try testing.expect(try sw.nextMtp(a) == null);
+    try testing.expect(try mtp_round.nextMtp(sw, a) == null);
     try testing.expectEqual(mtp_plan.EndPoint.taken, sw.handOverEndPoint(end, eos[0]));
 
     // Serial decode to the end: its trunk ran past the reply, so no point is taken and the state stays with the slot.
-    const serial = try MtpChainTestSlot.init(a, io, &xfm, &tok, &prompt, 4);
+    const serial = try MtpChainTestSlot.init(a, io, xfm, &tok, &prompt, 4);
     defer serial.deinit(a);
     const sg = &serial.gen.?;
     sg.eos_token_ids = &eos;
     sg.end_point_armed = true;
     for (0..2) |_| {
-        const round = (try sg.nextMtp(a)) orelse return error.MtpRoundDeclined;
+        const round = (try mtp_round.nextMtp(sg, a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
     sg.spec_disabled_runtime = true;
     sg.spec_disable_reason = .max_ctx;
-    errdefer std.debug.print("[decode-end] serial: off {d} generated {d} round_end {?d} stop {?d}\n", .{ serial.off, sg.generated_ids.items.len, sg.spec_round_end, sg.stop_token });
-    while (try sg.nextMtp(a)) |round| a.free(round.tokens);
+    errdefer std.debug.print("[decode-end] serial: off {d} generated {d} round_end {?d} stop {?d}\n", .{ serial.off, sg.generated_ids.items.len, sg.trunk_stands_at, sg.stop_token });
+    while (try mtp_round.nextMtp(sg, a)) |round| a.free(round.tokens);
     try testing.expectEqualSlices(u32, reference[0..at], sg.generated_ids.items);
     const serial_kept = sg.ssm_checkpoints.items.len;
     try testing.expectEqual(mtp_plan.EndPoint.serial_finish, sg.handOverEndPoint(end, eos[0]));
@@ -1304,8 +1285,8 @@ test "batched MTP state includes the last row activated by round begin" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     const q4 = qwen4_state.stateOf(&xfm);
-    const q4f = @import("qwen4_forward.zig");
-    var head: qwen4_forward.Qwen4Mtp = undefined;
+    const q4f = @import("qwen4_mtp.zig");
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
     head.cache = try KVCache.init(allocator, 1);
     head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
     head.qsa_marks = .{};
@@ -1347,7 +1328,7 @@ test "MTP continuation releases its owned chain when drafting fails" {
     defer _ = mlx.mlx_stream_free(s);
     var xfm = testTrunk("qwen4_exp");
     xfm.s = s;
-    var state: @import("qwen4_forward.zig").Qwen4MtpState = undefined;
+    var state: @import("qwen4_mtp.zig").Qwen4MtpState = undefined;
     var gen: Generator = undefined;
     gen.xfm = &xfm;
     gen.mtp = MtpHeadRef.of("qwen4", &xfm);
@@ -1377,5 +1358,856 @@ test "MTP continuation releases its owned chain when drafting fails" {
         .ph = undefined,
         .round_watch = undefined,
     };
-    try expectError(error.NoMtpHead, gen.mtpRoundContinue(allocator, open));
+    try expectError(error.NoMtpHead, mtp_round.mtpRoundContinue(&gen, allocator, open));
+}
+
+test "PrefillJob.init frees unadopted restored MTP cache on early error or disabled mode" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.arch = @import("../arch/registry.zig").ofModelType("qwen4_exp").?;
+    xfm.config.vocab_size = 1024;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.max_position_embeddings = 4096;
+    xfm.s = s;
+    xfm.allocator = a;
+    xfm.suppress_mask = null;
+    const q4 = qwen4_state.stateOf(&xfm);
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(a, 2);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = -1;
+    q4.mtp = head;
+    defer q4.mtp.?.cache.deinit();
+
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    var slot_kv = try KVCache.init(a, 1);
+    defer slot_kv.deinit();
+    var slot_off: usize = 0;
+    const ctx: ForwardCtx = .{
+        .cache = &slot_kv,
+        .moe_seq_offset = &slot_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    const mtp_head = MtpHeadRef.of("qwen4", &xfm);
+
+    const makeRestored = struct {
+        fn call(alloc: std.mem.Allocator, h: MtpHeadRef, stream: mlx.mlx_stream) !generate.MtpRestored {
+            var mc = try h.makeCache(alloc);
+            errdefer mc.deinit();
+            const kv = mc.kv().?;
+            kv.bound(1024);
+            var rows = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rows);
+            try mlx.check(mlx.mlx_zeros(&rows, &[_]c_int{ 1, 2, 1024, 64 }, 4, .bfloat16, stream));
+            var view = try kv.update(0, rows, rows, stream, 0);
+            defer view.deinit();
+            try mlx.check(mlx.mlx_array_eval(kv.entries[0].keys.array));
+            try mlx.check(mlx.mlx_array_eval(kv.entries[0].values.array));
+            try mlx.check(mlx.mlx_synchronize(stream));
+            return .{ .cache = mc, .base = 0 };
+        }
+    }.call;
+
+    try mlx.check(mlx.mlx_synchronize(s));
+    var base_active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&base_active);
+
+    // (a) EmptyPrompt
+    {
+        const restored = try makeRestored(a, mtp_head, s);
+        var active_with: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_with);
+        try testing.expect(active_with > base_active);
+        try testing.expectError(error.EmptyPrompt, prefill_job.PrefillJob.init(
+            io,
+            a,
+            &xfm,
+            &tok,
+            &.{},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .mtp_enabled = true, .mtp = mtp_head, .mtp_cache_restored = restored },
+        ));
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+
+    // (b) PromptTokenOutOfVocab
+    {
+        const restored = try makeRestored(a, mtp_head, s);
+        try testing.expectError(error.PromptTokenOutOfVocab, prefill_job.PrefillJob.init(
+            io,
+            a,
+            &xfm,
+            &tok,
+            &.{1024},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .mtp_enabled = true, .mtp = mtp_head, .mtp_cache_restored = restored },
+        ));
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+
+    // (c) Disabled mode (mtp_enabled = false) on happy path
+    {
+        const restored = try makeRestored(a, mtp_head, s);
+        var job = try prefill_job.PrefillJob.init(
+            io,
+            a,
+            &xfm,
+            &tok,
+            &.{1},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .mtp_enabled = false, .mtp = mtp_head, .mtp_cache_restored = restored },
+        );
+        job.deinit();
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+
+    // (d) Allocation failure (ids_i32 OOM) after early validation
+    {
+        const restored = try makeRestored(a, mtp_head, s);
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, prefill_job.PrefillJob.init(
+            io,
+            failing.allocator(),
+            &xfm,
+            &tok,
+            &.{1},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .mtp_enabled = true, .mtp = mtp_head, .mtp_cache_restored = restored },
+        ));
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+}
+
+test "PrefillJob.init reserves Qwen4 MTP head QSA only for its own MTP cache and relative to mtp_position_base" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.arch = @import("../arch/registry.zig").ofModelType("qwen4_exp").?;
+    xfm.config.vocab_size = 1024;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.max_position_embeddings = 4096;
+    xfm.s = s;
+    xfm.allocator = a;
+    xfm.suppress_mask = null;
+    const q4 = qwen4_state.stateOf(&xfm);
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(a, 2);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = -1;
+    q4.mtp = head;
+    defer q4.mtp.?.cache.deinit();
+
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    const mtp_head = MtpHeadRef.of("qwen4", &xfm);
+    const SpecWarmSlot = @import("../trunk_ops.zig").SpecWarmSlot;
+
+    // Slot A: short MTP request.
+    var slot_a = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_a.deinit(a);
+    const prompt_short: [16]u32 = @splat(1);
+    var job_a = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_short,
+        8,
+        .{ .temperature = 0 },
+        &.{},
+        .{ .ctx = slot_a.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
+    );
+    defer job_a.deinit();
+    const a_head_reserve = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows;
+    const a_head_end = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows;
+    try testing.expectEqual(@as(usize, 16), a_head_reserve);
+    try testing.expectEqual(slot_a.cache.end_tokens, a_head_end);
+
+    // Slot B: long non-MTP request while Slot A's MTP head is still active on `xfm`.
+    // Slot B must reserve its own trunk SSM entries without clobbering Slot A's active head QSA hold.
+    var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_b.deinit(a);
+    const prompt_long: [64]u32 = @splat(2);
+    var job_b = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_long,
+        100,
+        .{ .temperature = 0 },
+        &.{},
+        .{ .ctx = slot_b.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = false, .mtp = null },
+    );
+    defer job_b.deinit();
+    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).reserve_rows);
+    try testing.expectEqual(slot_b.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_b.entries[0]).end_rows);
+    try testing.expectEqual(a_head_reserve, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(a_head_end, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+
+    job_b.deinit();
+    job_a.deinit();
+
+    // Slot C: warm MTP request with mtp_position_base > 0 (blind start at ssm_checkpoint_pos_offset = 64).
+    // Head QSA reservation must be relative to mtp_position_base while trunk SSM entries stay absolute.
+    var slot_c = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_c.deinit(a);
+    const prompt_tail: [24]u32 = @splat(3);
+    var job_c = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_tail,
+        20,
+        .{ .temperature = 0 },
+        &.{},
+        .{
+            .ctx = slot_c.ctx,
+            .pinned_prefill_chunk = 8,
+            .ssm_checkpoint_pos_offset = 64,
+            .mtp_enabled = true,
+            .mtp = mtp_head,
+        },
+    );
+    defer job_c.deinit();
+    try testing.expectEqual(@as(usize, 64), job_c.mtp_position_base);
+    try testing.expectEqual(@as(usize, 88 - 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+    try testing.expectEqual(slot_c.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_c.entries[0]).end_rows);
+}
+
+test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intact and subtracts mtp_position_base (QWEN4_STQ_TINY)" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    const contract = @import("../cooler_contract_test.zig");
+    const arch_handle = @import("../arch/handle.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const SpecWarmSlot = @import("../trunk_ops.zig").SpecWarmSlot;
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var ld: contract.Load = undefined;
+            try ld.openLight(C, dir, true);
+            defer _ = ld.close();
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+
+            const q4 = qwen4_state.stateOf(ld.xfm);
+            try testing.expect(q4.mtp != null);
+            try testing.expect(q4.plans != null);
+            const mtp_head = MtpHeadRef.fromModel(ld.xfm, true, null) orelse return error.MissingMtpHead;
+            var tok = Tokenizer.initEmpty(a);
+            defer tok.deinit();
+
+            // Slot A: short MTP request.
+            var slot_a = try SpecWarmSlot.init(ld.xfm, .dense, 1);
+            defer slot_a.deinit(a);
+            var job_a = try prefill_job.PrefillJob.init(
+                io,
+                a,
+                ld.xfm,
+                &tok,
+                ids[0..8],
+                4,
+                .{ .temperature = 0 },
+                &.{},
+                .{ .ctx = slot_a.ctx, .mtp_enabled = true, .mtp = mtp_head },
+            );
+            defer job_a.deinit();
+            const a_head_reserve = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows;
+            const a_head_end = qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows;
+            try testing.expectEqual(slot_a.cache.end_tokens, a_head_reserve);
+            try testing.expectEqual(slot_a.cache.end_tokens, a_head_end);
+
+            // Slot B: long non-MTP request must not clobber Slot A's active head QSA hold.
+            var slot_b = try SpecWarmSlot.init(ld.xfm, .dense, 1);
+            defer slot_b.deinit(a);
+            var job_b = try prefill_job.PrefillJob.init(
+                io,
+                a,
+                ld.xfm,
+                &tok,
+                ids,
+                64,
+                .{ .temperature = 0 },
+                &.{},
+                .{ .ctx = slot_b.ctx, .mtp_enabled = false, .mtp = null },
+            );
+            defer job_b.deinit();
+            try testing.expectEqual(a_head_reserve, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+            try testing.expectEqual(a_head_end, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+
+            job_b.deinit();
+            job_a.deinit();
+
+            // Slot C: warm MTP request with mtp_position_base = 64.
+            var slot_c = try SpecWarmSlot.init(ld.xfm, .dense, 1);
+            defer slot_c.deinit(a);
+            var job_c = try prefill_job.PrefillJob.init(
+                io,
+                a,
+                ld.xfm,
+                &tok,
+                ids[0..16],
+                12,
+                .{ .temperature = 0 },
+                &.{},
+                .{
+                    .ctx = slot_c.ctx,
+                    .ssm_checkpoint_pos_offset = 64,
+                    .mtp_enabled = true,
+                    .mtp = mtp_head,
+                },
+            );
+            defer job_c.deinit();
+            try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+            try testing.expectEqual(slot_c.cache.end_tokens - 64, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+            try testing.expectEqual(slot_c.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&slot_c.entries[0]).end_rows);
+        }
+    }.run);
+}
+
+test "qwen4MtpStateNew starts with clean QSA reservation metadata instead of inheriting the active slot" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.arch = @import("../arch/registry.zig").ofModelType("qwen4_exp").?;
+    xfm.config.vocab_size = 1024;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.max_position_embeddings = 4096;
+    xfm.s = s;
+    xfm.allocator = a;
+    xfm.suppress_mask = null;
+    const q4 = qwen4_state.stateOf(&xfm);
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(a, 2);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = 8 };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = -1;
+    q4.mtp = head;
+    defer q4.mtp.?.cache.deinit();
+
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    const mtp_head = MtpHeadRef.of("qwen4", &xfm);
+    const SpecWarmSlot = @import("../trunk_ops.zig").SpecWarmSlot;
+
+    // Slot A: long MTP request leaves a large QSA reservation active on `q4.mtp`.
+    var slot_a = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_a.deinit(a);
+    const prompt_long: [64]u32 = @splat(1);
+    var job_a = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_long,
+        128,
+        .{ .temperature = 0 },
+        &.{},
+        .{ .ctx = slot_a.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
+    );
+    defer job_a.deinit();
+    try testing.expectEqual(@as(usize, 64), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_a.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+
+    // Direct qwen4MtpStateNew while Slot A is active must preserve qsa_ratio only and zero QSA holds.
+    var fresh = try qwen4_mtp.qwen4MtpStateNew(&xfm);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(c_int, 8), fresh.entry.qsa_ratio);
+    try testing.expectEqual(@as(usize, 0), qwen4_qsa_state.qsaAccelConst(&fresh.entry).reserve_rows);
+    try testing.expectEqual(@as(usize, 0), qwen4_qsa_state.qsaAccelConst(&fresh.entry).end_rows);
+
+    // Slot B: short MTP request initialized while Slot A is active must get its own reservation (16), not Slot A's (64).
+    var slot_b = try SpecWarmSlot.init(&xfm, .dense, 1);
+    defer slot_b.deinit(a);
+    const prompt_short: [16]u32 = @splat(2);
+    var job_b = try prefill_job.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &prompt_short,
+        8,
+        .{ .temperature = 0 },
+        &.{},
+        .{ .ctx = slot_b.ctx, .pinned_prefill_chunk = 8, .mtp_enabled = true, .mtp = mtp_head },
+    );
+    defer job_b.deinit();
+    try testing.expectEqual(@as(usize, 16), qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).reserve_rows);
+    try testing.expectEqual(slot_b.cache.end_tokens, qwen4_qsa_state.qsaAccelConst(&q4.mtp.?.entry).end_rows);
+}
+
+test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ_TINY)" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    const contract = @import("../cooler_contract_test.zig");
+    const dflash_mod = @import("../dflash.zig");
+    const safetensors = @import("../safetensors.zig");
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
+        fn writeSlidingAssistant(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, dir_path: []const u8, hidden: usize, sliding_window: usize, s: mlx.mlx_stream) !void {
+            const cfg_json = try std.fmt.allocPrint(alloc,
+                \\{{
+                \\  "architectures": ["DFlashDraftModel"],
+                \\  "model_type": "qwen3_dflash",
+                \\  "is_causal": false,
+                \\  "block_size": 4,
+                \\  "mask_token_id": 0,
+                \\  "target_layer_ids": [0, 3],
+                \\  "hidden_size": {d},
+                \\  "intermediate_size": {d},
+                \\  "num_hidden_layers": 1,
+                \\  "num_attention_heads": 4,
+                \\  "num_key_value_heads": 2,
+                \\  "head_dim": 32,
+                \\  "rms_norm_eps": 1e-5,
+                \\  "rope_theta": 10000.0,
+                \\  "sliding_window": {d},
+                \\  "vocab_size": 128,
+                \\  "layer_types": ["sliding_attention"]
+                \\}}
+            , .{ hidden, hidden, sliding_window });
+            defer alloc.free(cfg_json);
+            try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+            const st_path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors", .{dir_path});
+            defer alloc.free(st_path);
+            var map = safetensors.Loaded.init(alloc);
+            defer map.deinit();
+            const putZeros = struct {
+                fn f(m: *safetensors.Loaded, ev: mlx.mlx_vector_array, key: []const u8, shape: []const c_int, st: mlx.mlx_stream) !void {
+                    var arr = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(arr);
+                    try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), .bfloat16, st));
+                    _ = mlx.mlx_vector_array_append_value(ev, arr);
+                    try m.put(key, arr);
+                }
+            }.f;
+            const putOnes = struct {
+                fn f(m: *safetensors.Loaded, ev: mlx.mlx_vector_array, key: []const u8, len: c_int, st: mlx.mlx_stream) !void {
+                    var arr = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(arr);
+                    const sh = [_]c_int{len};
+                    try mlx.check(mlx.mlx_ones(&arr, &sh, 1, .bfloat16, st));
+                    _ = mlx.mlx_vector_array_append_value(ev, arr);
+                    try m.put(key, arr);
+                }
+            }.f;
+            const ev = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ev);
+            const h: c_int = @intCast(hidden);
+            try putZeros(&map, ev, "encoder.fc.weight", &.{ h, 2 * h }, s);
+            try putOnes(&map, ev, "encoder.output_norm_enc.weight", h, s);
+            try putOnes(&map, ev, "norm.weight", h, s);
+            try putOnes(&map, ev, "layers.0.input_layernorm.weight", h, s);
+            try putOnes(&map, ev, "layers.0.post_attention_layernorm.weight", h, s);
+            try putZeros(&map, ev, "layers.0.self_attn.q_proj.weight", &.{ 128, h }, s);
+            try putOnes(&map, ev, "layers.0.self_attn.q_norm.weight", 32, s);
+            try putZeros(&map, ev, "layers.0.self_attn.k_proj.weight", &.{ 64, h }, s);
+            try putOnes(&map, ev, "layers.0.self_attn.k_norm.weight", 32, s);
+            try putZeros(&map, ev, "layers.0.self_attn.v_proj.weight", &.{ 64, h }, s);
+            try putZeros(&map, ev, "layers.0.self_attn.o_proj.weight", &.{ h, 128 }, s);
+            try putZeros(&map, ev, "layers.0.mlp.gate_proj.weight", &.{ h, h }, s);
+            try putZeros(&map, ev, "layers.0.mlp.up_proj.weight", &.{ h, h }, s);
+            try putZeros(&map, ev, "layers.0.mlp.down_proj.weight", &.{ h, h }, s);
+            try mlx.check(mlx.mlx_eval(ev));
+            _ = try map.writeFile(io, st_path, s);
+        }
+
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var ld: contract.Load = undefined;
+            try ld.openLight(C, dir, false);
+            defer _ = ld.close();
+
+            const chunk_w = prefill_plan.prefillWidth(&ld.xfm.config, 0, 64);
+            var tmp_dir = testing.tmpDir(.{});
+            defer tmp_dir.cleanup();
+            var path_buf: [512]u8 = undefined;
+            const dir_path = path_buf[0..try tmp_dir.dir.realPathFile(io, ".", &path_buf)];
+            // `nextChunkEnd` merges remainders <= TAIL_MERGE_MAX (512) when non-adaptive; add +2 past 2*chunk_w + TAIL_MERGE_MAX
+            // so two full chunks run before the merged final prefix chunk, and size the sliding window past the whole prefix.
+            const prompt_len = 2 * chunk_w + prefill_plan.TAIL_MERGE_MAX + 2;
+            try writeSlidingAssistant(io, a, tmp_dir.dir, dir_path, ld.config.hidden_size, prompt_len + 64, ld.xfm.s);
+
+            var assistant = try dflash_mod.loadDflashQuant(io, a, ld.xfm.s, dir_path, 0);
+            defer assistant.deinit();
+            assistant.sliding_serving = true;
+            try assistant.bind(ld.xfm);
+
+            const prompt = try a.alloc(u32, prompt_len);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+            const dfl_opts: Generator.InitOptions = .{
+                .pinned_prefill_chunk = 64,
+                .dflash_enabled = true,
+                .dflash = &assistant,
+            };
+
+            var tok = Tokenizer.initEmpty(a);
+            defer tok.deinit();
+
+            // Baseline whole prefill with DFlash enabled.
+            var whole: std.ArrayList(u32) = .empty;
+            defer whole.deinit(a);
+            {
+                try ld.xfm.resetCache();
+                var gen = try prefill_job.initWithOptions(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                defer gen.deinit(a);
+                try testing.expectEqual(prompt.len, gen.dflash_ctx.?.absLen());
+                while (try spec_dispatch.nextDflash(&gen, a)) |r| {
+                    defer a.free(r.tokens);
+                    try whole.appendSlice(a, r.tokens);
+                }
+            }
+
+            // Full stepped DFlash prefill matches whole prefill and clears capture_layers between chunks.
+            {
+                try ld.xfm.resetCache();
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                defer job.deinit();
+                try testing.expect(job.dflash_active);
+                try testing.expect(job.dflash_ctx != null);
+                var more: usize = 0;
+                errdefer std.debug.print("dflash stepped: chunk_w={d} prompt_len={d} loop_end={d} pos={d} more={d}\n", .{ chunk_w, prompt.len, job.loop_end, job.pos, more });
+                while (try job.step(0) == .more) : (more += 1) {
+                    try testing.expect(job.ctx.capture_layers == null);
+                    try testing.expectEqual(job.pos, job.dflash_ctx.?.absLen());
+                }
+                try testing.expect(more >= 2);
+                try testing.expect(job.ctx.capture_layers == null);
+                try testing.expectEqual(job.loop_end, job.dflash_ctx.?.absLen());
+                var gen = try job.finish();
+                defer gen.deinit(a);
+                try testing.expect(job.dflash_ctx == null);
+                try testing.expectEqual(prompt.len, gen.dflash_ctx.?.absLen());
+                var got: std.ArrayList(u32) = .empty;
+                defer got.deinit(a);
+                while (try spec_dispatch.nextDflash(&gen, a)) |r| {
+                    defer a.free(r.tokens);
+                    try got.appendSlice(a, r.tokens);
+                }
+                try testing.expectEqualSlices(u32, whole.items, got.items);
+            }
+
+            // Mid-prefill DFlash abort frees dflash_ctx and dfl_out_buf cleanly on idempotent deinit().
+            {
+                try ld.xfm.resetCache();
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                defer job.deinit();
+                try testing.expectEqual(prefill_job.PrefillJob.Step.more, try job.step(0));
+                try testing.expect(job.ctx.capture_layers == null);
+                try testing.expectEqual(job.pos, job.dflash_ctx.?.absLen());
+                job.deinit();
+                try testing.expect(job.dflash_ctx == null);
+                try testing.expectEqual(@as(usize, 0), job.dfl_out_buf.len);
+                try testing.expectEqual(.finished, job.phase);
+                job.deinit();
+            }
+
+            // Latching MLX fault inside step() with DFlash active unwinds capture_layers, transitions to .failed, and leaks nothing.
+            {
+                try ld.xfm.resetCache();
+                var job = try prefill_job.PrefillJob.init(io, a, ld.xfm, &tok, prompt, 6, .{ .temperature = 0.0 }, &.{}, dfl_opts);
+                defer job.deinit();
+                mlx.armLatchingFaultForTest(1);
+                defer mlx.armLatchingFaultForTest(0);
+                const step_res = job.step(0);
+                const fired = mlx.latchingFaultFiredForTest();
+                mlx.armLatchingFaultForTest(0);
+                var latch_buf: [256]u8 = undefined;
+                _ = mlx.takeError(&latch_buf);
+                try testing.expect(fired);
+                try testing.expectError(error.MlxError, step_res);
+                try testing.expect(job.ctx.capture_layers == null);
+                try testing.expectEqual(.failed, job.phase);
+                job.deinit();
+                try testing.expect(job.dflash_ctx == null);
+                try testing.expectEqual(@as(usize, 0), job.dfl_out_buf.len);
+                try testing.expectEqual(.finished, job.phase);
+                job.deinit();
+            }
+        }
+    }.run);
+}
+
+test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a tight cap, shrinks detached views, and guards empty shapes" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const test_support = @import("../test_support.zig");
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
+
+    const s = mlx.engine.stream();
+    var t = testTrunk("qwen4_exp");
+    t.s = s;
+    var head: qwen4_mtp.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(testing.allocator, 1);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    t.arch_state.qwen4.mtp = head;
+    defer {
+        const m = &t.arch_state.qwen4.mtp.?;
+        qwen4_qsa_state.ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+
+    const live_entry = &t.arch_state.qwen4.mtp.?.entry;
+    const cap_blocks: c_int = 2048; // 512 KiB reservation store
+    const used_blocks: c_int = 8; // 2 KiB live slice
+    const hd: c_int = 128;
+
+    // Case 1: direct view over oversized pooled_buf.
+    // Under a zero-slack pool budget (`budget(0)`), shrink must take room via `roomFor`,
+    // evaluate the copy, and settle/evict the 512 KiB store immediately WITHOUT `mlx.engine.close()`.
+    {
+        const qa = qwen4_qsa_state.qsaAccel(live_entry);
+        qa.pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(
+            &live_entry.qsa_pooled,
+            qa.pooled_buf.array,
+            &[_]c_int{ 0, 0, 0 },
+            3,
+            &[_]c_int{ 1, used_blocks, hd },
+            3,
+            &[_]c_int{ 1, 1, 1 },
+            3,
+            s,
+        ));
+        qa.pooled_blocks = used_blocks;
+        mlx.engine.close();
+        mlx.engine.trim();
+
+        const big_len = core.of(live_entry.qsa_pooled).store.len;
+        const small_len = core.of(live_entry.qsa_pooled).nbytes();
+        try testing.expectEqual(@as(usize, @intCast(cap_blocks * hd * 2)), big_len);
+        try testing.expectEqual(@as(usize, @intCast(used_blocks * hd * 2)), small_len);
+        const before_total = mlx.engine.poolTotal();
+
+        try mlx.engine.budget(0);
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
+        try mlx.engine.budget(std.math.maxInt(u64));
+
+        // Still NO `mlx.engine.close()` before `trim()`: the old 512 KiB store must already be settled and evicted.
+        mlx.engine.trim();
+        const after_total = mlx.engine.poolTotal();
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
+        try testing.expectEqual(small_len, core.of(live_entry.qsa_pooled).store.len);
+        try testing.expect(after_total < before_total);
+        try testing.expect(before_total - after_total >= 256 * 1024);
+
+        // Idempotent when there is no slack left.
+        const shrunk_ctx = live_entry.qsa_pooled.ctx;
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
+        try testing.expectEqual(shrunk_ctx, live_entry.qsa_pooled.ctx);
+        qwen4_qsa_state.ssmFreeQsaState(live_entry);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // Case 2: detached view left by `qwen4MtpTruncate` staying within the same QSA block
+    // (`pooled_buf == .none` while `qsa_pooled` still pins the 512 KiB reservation store).
+    {
+        const m = &t.arch_state.qwen4.mtp.?;
+        m.seq_offset = 35;
+        live_entry.qsa_ratio = 4;
+        live_entry.qsa_hist_rows = 35;
+        const qa = qwen4_qsa_state.qsaAccel(live_entry);
+        qa.key_rows = 3;
+        live_entry.aux_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&live_entry.aux_state, &[_]c_int{ 1, 3, hd }, 3, .bfloat16, s));
+        qa.pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(
+            &live_entry.qsa_pooled,
+            qa.pooled_buf.array,
+            &[_]c_int{ 0, 0, 0 },
+            3,
+            &[_]c_int{ 1, used_blocks, hd },
+            3,
+            &[_]c_int{ 1, 1, 1 },
+            3,
+            s,
+        ));
+        qa.pooled_blocks = used_blocks;
+        mlx.engine.close();
+        mlx.engine.trim();
+
+        // Truncate 35 -> 34 stays in block 8 (`34 / 4 == 8 == used_blocks`): `pooled_buf` is cleared
+        // to `.none` and `truncatePooled` returns early, leaving `qsa_pooled` as a detached view over 512 KiB.
+        try qwen4_mtp.qwen4MtpTruncate(&t, 34);
+        mlx.engine.close();
+        mlx.engine.trim();
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
+        try testing.expect(live_entry.qsa_pooled.ctx != null);
+        const small_len = core.of(live_entry.qsa_pooled).nbytes();
+        try testing.expect(core.of(live_entry.qsa_pooled).store.len > small_len);
+        const before_total = mlx.engine.poolTotal();
+
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
+        mlx.engine.trim();
+        const after_total = mlx.engine.poolTotal();
+        try testing.expectEqual(small_len, core.of(live_entry.qsa_pooled).store.len);
+        try testing.expect(after_total < before_total);
+        try testing.expect(before_total - after_total >= 256 * 1024);
+
+        qwen4_qsa_state.ssmFreeQsaState(live_entry);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // Case 3: rank < 2 or zero-block pooled bank cleanly frees to null instead of panicking or copying 0 elements.
+    {
+        const qa = qwen4_qsa_state.qsaAccel(live_entry);
+        qa.pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{4}, 1, .bfloat16, s));
+        qa.pooled_blocks = 1;
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
+        try testing.expect(live_entry.qsa_pooled.ctx == null);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
+        try testing.expectEqual(@as(c_int, 0), qwen4_qsa_state.qsaAccelConst(live_entry).pooled_blocks);
+
+        qwen4_qsa_state.qsaAccel(live_entry).pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{ 1, 0, hd }, 3, .bfloat16, s));
+        qwen4_qsa_state.qsaAccel(live_entry).pooled_blocks = 1;
+        try qwen4_mtp.qwen4MtpShrinkToRows(&t);
+        try testing.expect(live_entry.qsa_pooled.ctx == null);
+        try testing.expect(qwen4_qsa_state.qsaAccelConst(live_entry).pooled_buf.array.ctx == null);
+        try testing.expectEqual(@as(c_int, 0), qwen4_qsa_state.qsaAccelConst(live_entry).pooled_blocks);
+    }
+}
+
+test "thoughtPointTake activates the owning slot MTP state before marking head checkpoints" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const q4f = @import("qwen4_mtp.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.arch = .qwen4;
+    xfm.s = s;
+    xfm.allocator = allocator;
+    const q4 = &xfm.arch_state.qwen4;
+    q4.plans = null;
+    var head: q4f.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(allocator, 1);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    q4.mtp = head;
+    defer {
+        const hm = &q4.mtp.?;
+        @import("qwen4_qsa_state.zig").ssmFreeQsaState(&hm.entry);
+        hm.qsa_marks.deinit();
+        hm.cache.deinit();
+    }
+
+    var zeros_a = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&zeros_a, &[_]c_int{ 1, 5, 4 }, 3, .float32, s));
+    var zeros_b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&zeros_b, &[_]c_int{ 1, 5, 4 }, 3, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(zeros_a));
+    try mlx.check(mlx.mlx_array_eval(zeros_b));
+
+    var st_a: q4f.Qwen4MtpState = .{
+        .cache = try KVCache.init(allocator, 1),
+        .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .aux_state = zeros_a, .qsa_ratio = 4, .qsa_hist_rows = 5, .initialized = true },
+        .seq_offset = 5,
+        .pos_base = 0,
+    };
+    defer {
+        q4f.qwen4MtpRelease(&xfm, &st_a);
+        st_a.deinit();
+    }
+    var st_b: q4f.Qwen4MtpState = .{
+        .cache = try KVCache.init(allocator, 1),
+        .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .aux_state = zeros_b, .qsa_ratio = 4, .qsa_hist_rows = 5, .initialized = true },
+        .seq_offset = 5,
+        .pos_base = 0,
+    };
+    defer {
+        q4f.qwen4MtpRelease(&xfm, &st_b);
+        st_b.deinit();
+    }
+
+    // Slot B is currently active on the shared MTP module when Slot A takes its thought point.
+    q4f.qwen4MtpActivate(&xfm, &st_b);
+    try testing.expectEqual(@intFromPtr(&st_b), @intFromPtr(q4.mtp_owner.?));
+
+    var cache_a = try KVCache.init(allocator, 0);
+    defer cache_a.deinit();
+    var off_a: usize = 5;
+    var ssm_a = [_]@import("../trunk.zig").SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true }};
+
+    var gen_a: Generator = undefined;
+    gen_a.xfm = &xfm;
+    gen_a.ctx = .{ .cache = &cache_a, .moe_seq_offset = &off_a, .ssm_entries = &ssm_a, .capture_hidden = null, .vision_embeddings = null };
+    gen_a.mtp_cache = MtpCacheRef.of("qwen4", .{ .t = &xfm, .st = &st_a, .allocator = allocator });
+    gen_a.mtp_position_base = 0;
+    gen_a.ssm_checkpoint_alloc = allocator;
+    gen_a.ssm_checkpoints = .empty;
+    defer {
+        for (gen_a.ssm_checkpoints.items) |*cp| cp.deinit(allocator);
+        gen_a.ssm_checkpoints.deinit(allocator);
+    }
+    gen_a.thought_point = .{ .closer = 1, .grid = 1, .min_tokens = 1, .base = 0, .state = .cut, .at = 5 };
+
+    gen_a.thoughtPointTake();
+
+    // Release both back off the module so each state struct holds its own marks cleanly.
+    q4f.qwen4MtpRelease(&xfm, &st_a);
+    q4f.qwen4MtpRelease(&xfm, &st_b);
+    try testing.expectEqual(@as(usize, 1), st_a.qsa_marks.slice().len);
+    try testing.expectEqual(@as(c_int, 5), st_a.qsa_marks.slice()[0].pos);
+    try testing.expectEqual(@as(usize, 0), st_b.qsa_marks.slice().len);
 }

@@ -1,13 +1,13 @@
 const std = @import("std");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 const generate_mod = @import("generate.zig");
+const spec_commit = @import("spec_commit.zig");
 const spec_types = @import("spec_types.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const group_planner = @import("mtp_group_planner.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
-const model_mod = @import("model.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
@@ -21,22 +21,26 @@ const DrafterStepResult = Generator.DrafterStepResult;
 const ForwardCtx = model_handle.ForwardCtx;
 const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
+const MtpHistStash = spec_types.MtpHistStash;
+const MtpPreDraft = spec_types.MtpPreDraft;
+const MtpSerialExit = spec_types.MtpSerialExit;
 const MTP_EV_WARMUP_ROUNDS = mtp_policy.MTP_EV_WARMUP_ROUNDS;
 const MtpCostSource = mtp_policy.MtpCostSource;
-const MtpRoundPlan = mtp_policy.MtpRoundPlan;
+const MtpRoundPlan = spec_types.MtpRoundPlan;
 const SubLap = mtp_policy.SubLap;
 const Trunk = trunk.Trunk;
 const arch_state = @import("arch/arch_state.zig");
 const arch_config = @import("arch/config.zig");
+const arch_cooler = @import("arch/cooler.zig");
 const isEosId = spec_types.isEosId;
-const mtpAdaptiveEnabled = Generator.mtpAdaptiveEnabled;
-const mtpAdaptiveSerialEnabled = Generator.mtpAdaptiveSerialEnabled;
-const mtpAdaptiveSerialTickFor = Generator.mtpAdaptiveSerialTickFor;
-const mtpCostTableEnabled = Generator.mtpCostTableEnabled;
-const mtpEmaMs = Generator.mtpEmaMs;
-const mtpPinnedDepth = Generator.mtpPinnedDepth;
-const mtpTraceEnabled = Generator.mtpTraceEnabled;
-const mtpVerifyDraftsMax = Generator.mtpVerifyDraftsMax;
+const mtpAdaptiveEnabled = spec_types.mtpAdaptiveEnabled;
+const mtpAdaptiveSerialEnabled = mtp_policy.mtpAdaptiveSerialEnabled;
+const mtpAdaptiveSerialTickFor = mtp_policy.mtpAdaptiveSerialTickFor;
+const mtpCostTableEnabled = mtp_policy.mtpCostTableEnabled;
+const mtpEmaMs = mtp_policy.mtpEmaMs;
+const mtpPinnedDepth = spec_types.mtpPinnedDepth;
+const mtpRoundOff0 = spec_types.mtpRoundOff0;
+const mtpTraceEnabled = mtp_policy.mtpTraceEnabled;
 const testing = std.testing;
 
 comptime {
@@ -44,8 +48,6 @@ comptime {
 }
 const verifyArgmax = spec_types.verifyArgmax;
 const verifyRows2d = spec_types.verifyRows2d;
-const tokenizer_mod = @import("tokenizer.zig");
-const Tokenizer = tokenizer_mod.Tokenizer;
 
 var mtp_trace_sync_env: ?bool = null;
 
@@ -77,9 +79,11 @@ pub fn draftConfidenceGraph(logits: mlx.mlx_array, draft_id: mlx.mlx_array, s: m
 /// chunk's draft ids (needed on the CPU later anyway) plus their
 /// confidences, and returns the chain log-confidence
 /// `Σ min(0, ln p_head(draft_i))` for the extension gate.
-fn readChainConfidence(draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx.mlx_array, s: mlx.mlx_stream) !f32 {
+fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx.mlx_array, s: mlx.mlx_stream) !f32 {
+    const glue = try arch_cooler.beginGlue(xfm);
+    errdefer glue.abort();
     var conf_vec = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conf_vec);
+    errdefer _ = mlx.mlx_array_free(conf_vec);
     {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -98,50 +102,11 @@ fn readChainConfidence(draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx
     }
     try mlx.check(mlx.mlx_array_eval(conf_vec));
     const data = mlx.mlx_array_data_float32(conf_vec) orelse return error.MlxArrayDataNull;
-    return Generator.mtpChainLogConf(data[0..conf_arrs.len]);
-}
-
-/// Round origin of the MTP head cache: with a pending stash the cache
-/// still holds the PREVIOUS round's draft tail (its step is stale), so
-/// the committed length is the stash origin plus the entries the stash
-/// itself will append; without one, the cache is fully committed.
-pub fn mtpRoundOff0(stash: ?MtpHistStash, cache_step: usize) usize {
-    if (stash) |st| return st.off0 + st.n;
-    return cache_step;
-}
-
-/// Committed-history length actually IN the head cache at rest — what a
-/// prefix-cache commit may snapshot. Everything past it is speculative:
-/// a pending stash's entries are NOT in the cache yet (the cache past
-/// `stash.off0` is the producing round's stale draft tail), and a built
-/// cross-round pre-draft has already appended NEXT-round draft entries
-/// past ITS `off0`. The min over both boundaries is always safe.
-pub fn mtpCommittedLen(cache_step: usize, pre_draft_off0: ?usize, stash_off0: ?usize) usize {
-    var committed = cache_step;
-    if (pre_draft_off0) |o| committed = @min(committed, o);
-    if (stash_off0) |o| committed = @min(committed, o);
-    return committed;
-}
-
-/// `mtpCommittedLen` over this Generator's live state; 0 when MTP is
-/// not active.
-pub fn mtpCommittedHistoryLen(self: *const Generator) usize {
-    if (self.mtp_cache == null) return 0;
-    return mtpCommittedLen(
-        self.mtp_cache.?.step(),
-        if (self.mtp_pre_draft) |*pd| pd.off0 else null,
-        if (self.mtp_hist_stash) |*st| st.off0 else null,
-    );
-}
-
-pub fn mtpMropeContext(self: *const Generator) ?mtp_mod.MropeContext {
-    const positions = arch_state.mropeOf(&self.ctx.arch_ctx) orelse return null;
-    return .{
-        .pos = positions.pos,
-        .total = positions.total,
-        .delta = positions.delta,
-        .base = self.mtp_position_base,
-    };
+    const res = mtp_policy.mtpChainLogConf(data[0..conf_arrs.len]);
+    _ = mlx.mlx_array_free(conf_vec);
+    conf_vec = .{ .ctx = null };
+    try glue.end();
+    return res;
 }
 
 /// Allocate one request-local categorical draw index while the lazy MTP
@@ -149,31 +114,42 @@ pub fn mtpMropeContext(self: *const Generator) ?mtp_mod.MropeContext {
 /// including cross-round pre-drafts, so no two keyed draws reuse a key.
 /// An argmax depth draws nothing.
 pub fn mtpSamplingDraw(self: *Generator, params: sampler.SamplingParams) sampler.SamplingParams {
-    if (sampler.isGreedyTemperature(params.temperature)) return params;
-    var draw = params;
-    draw.draw = self.sampling.draw;
-    self.sampling.draw +%= 1;
-    return draw;
+    return spec_commit.positionDraw(&self.sampling.draw, params);
+}
+
+/// The draft sampler's draw at chain depth `step`: by position (`mtp_policy.mtpDrawsAtPositions`), else the next request-local
+/// index (`mtpSamplingDraw`).
+pub fn mtpDraftDraw(self: *Generator, params: sampler.SamplingParams, step: u32) sampler.SamplingParams {
+    if (!mtp_policy.mtpDrawsAtPositions(self)) return mtpSamplingDraw(self, params);
+    return spec_commit.positionDrawAt(self.sampling.draw, params, step);
 }
 
 /// Allocate an empty draft chain for `plan` (nothing built yet).
 pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !MtpPreDraft {
     if (plan.m_hi > mtp_mod.MAX_DEPTH) return error.MtpDepthRange;
     const consider_ext = plan.m_hi > plan.m_lo;
-    const sharp_drafts = !sampler.isGreedyTemperature(self.mtpDraftSampling(0).temperature);
+    const draft_sampling = mtp_policy.mtpDraftSampling(self);
+    const sharp_drafts = !sampler.isGreedyTemperature(draft_sampling.temperature);
     const drafts = try allocator.alloc(u32, plan.m_hi);
     errdefer allocator.free(drafts);
     const conf_arrs: ?[]mlx.mlx_array = if (consider_ext) try allocator.alloc(mlx.mlx_array, plan.m_lo) else null;
     errdefer if (conf_arrs) |slots| allocator.free(slots);
-    const q_probs: ?[]mlx.mlx_array = if (sharp_drafts) try allocator.alloc(mlx.mlx_array, plan.m_hi) else null;
+    const q_probs: ?[]mlx.mlx_array = if (mtp_policy.mtpKeepsDraftProbs(draft_sampling, mtp_policy.mtpDrawsAtPositions(self))) try allocator.alloc(mlx.mlx_array, plan.m_hi) else null;
+    errdefer if (q_probs) |slots| allocator.free(slots);
     const t1_i32: i32 = @intCast(t1);
     const t1_shape = [_]c_int{1};
+    const glue = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue.abort();
+    var t1_arr = try mlx.newData(&t1_i32, &t1_shape, .int32);
+    errdefer _ = mlx.mlx_array_free(t1_arr);
+    try glue.keep(&t1_arr);
+    try glue.end();
     return .{
         .plan = plan,
         .off0 = mtpRoundOff0(self.mtp_hist_stash, self.mtp_cache.?.step()),
         .head_input_rows = @intCast(1 + if (self.mtp_hist_stash) |stash| stash.n else @as(usize, 0)),
         .t1 = t1,
-        .t1_arr = mlx.mlx_array_new_data(&t1_i32, &t1_shape, 1, .int32),
+        .t1_arr = t1_arr,
         .drafts = drafts,
         .draft_arrs = undefined,
         .n_drafted = 0,
@@ -181,20 +157,10 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
         .n_conf = 0,
         .q_probs = q_probs,
         .n_qp = 0,
+        .sampled = sharp_drafts,
         .h_chain = null,
         .m = plan.m_lo,
     };
-}
-
-/// A lookup draft is a point mass copied from the context, so it takes exact acceptance
-/// (keep it with probability p) whatever the MTP mode: a lossy rule that accepts any
-/// plausible token outright makes copying the context certain, and the output loops.
-pub fn acceptGraphFor(self: *const Generator, lookup: bool) MtpGraphFn {
-    return if (lookup) mtpBatchedExactGraph else self.mtp_accept_graph;
-}
-
-pub fn acceptPrefixFor(self: *const Generator, lookup: bool) mtp_acceptance.PrefixFn {
-    return if (lookup) mtp_acceptance.exactPrefix else self.mtp_accept_prefix;
 }
 
 /// May a lookup stand in for this request's next MTP chain? Not for a batched head or a
@@ -212,25 +178,12 @@ pub fn mtpLookupPriceWidth(plan: MtpRoundPlan, drafted_ema: f32) u32 {
     return std.math.clamp(drafted, plan.m_lo, @max(plan.m_lo, plan.m_hi));
 }
 
-/// A lookup's drafts are verify rows too, so MiMo's stop at its decode-row budget.
-pub fn mtpLookupDraftCap(config: *const trunk.ModelConfig) u32 {
-    return @min(mtp_lookup.MAX_DRAFT_STRONG, mtpVerifyDraftsMax(config));
-}
-
-/// End a round that stays out of the cost table. The regime clock runs from
-/// the last observed round, so an unobserved round must end the interval too.
-pub fn mtpRoundUntimed(self: *Generator) void {
-    if (self.mtp_regime_clock) |*c| c.reset();
-    self.mtp_serial_clock = null;
-    self.mtp_serial_warm = 0;
-}
-
 /// Price a lookup round into the table's lookup row: the wall since the previous round
 /// ended, the quantity the width grid stores. No sample before the regime clock runs.
 pub fn mtpLookupObserve(self: *Generator, drafts: u32, tokens: u32) void {
-    const c = if (self.mtp_regime_clock) |*c| c else return;
-    const ms = @as(f32, @floatFromInt(c.read())) / @as(f32, std.time.ns_per_ms);
-    _ = self.xfm.round_cost.observeLookup(drafts, self.mtpKvLen(), ms, @floatFromInt(tokens), self.spec_cost_solo);
+    const ns = self.mtp_regime_clock.read(self.timer.read(), self.work_epoch) orelse return;
+    const ms = @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
+    _ = self.xfm.spec.round_cost.observeLookup(drafts, self.mtpKvLen(), ms, @floatFromInt(tokens), self.spec_cost_solo);
 }
 
 /// Both rounds in the planner's EV cost units: the MTP chain at `width` as the planner
@@ -249,44 +202,33 @@ pub fn mtpLookupCostsFor(src: MtpCostSource, width: u32) mtp_lookup.Costs {
 /// Count a round's accepted drafts toward its kind and that kind's EMA.
 pub fn mtpRoundAcceptObserve(self: *Generator, lookup: bool, drafted: u32, accepted: u32) void {
     if (lookup) {
-        self.mtp_lookup_streak = accepted == drafted;
-        self.mtp_lookup_accepted += accepted;
-        self.mtp_lookup_ema = mtp_lookup.emaStep(self.mtp_lookup_ema, accepted);
+        self.mtp_lookup.streak = accepted == drafted;
+        self.mtp_lookup.accepted += accepted;
+        self.mtp_lookup.ema = mtp_lookup.emaStep(self.mtp_lookup.ema, accepted);
     } else {
         self.mtp_accepted_tokens += accepted;
-        self.mtp_round_ema = mtp_lookup.emaStep(self.mtp_round_ema, accepted);
-        self.mtp_round_drafted_ema = mtp_lookup.emaStep(self.mtp_round_drafted_ema, drafted);
-        self.mtp_lookup_ema = mtp_lookup.driftStep(self.mtp_lookup_ema);
+        self.mtp_lookup.round_ema = mtp_lookup.emaStep(self.mtp_lookup.round_ema, accepted);
+        self.mtp_lookup.round_drafted_ema = mtp_lookup.emaStep(self.mtp_lookup.round_drafted_ema, drafted);
+        self.mtp_lookup.ema = mtp_lookup.driftStep(self.mtp_lookup.ema);
     }
 }
 
 /// The committed-token index, synced to `generated_ids`.
 pub fn mtpLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_lookup.Index {
-    const lines = LookupLines{ .tok = self.tok };
-    if (self.mtp_lookup_idx == null) {
-        var idx = mtp_lookup.Index.init(allocator);
-        errdefer idx.deinit();
-        try idx.extend(self.prompt_ids_owned, lines);
-        self.mtp_lookup_idx = idx;
-        self.mtp_lookup_gen = 0;
-    }
-    const gen = self.generated_ids.items;
-    try self.mtp_lookup_idx.?.extend(gen[self.mtp_lookup_gen..], lines);
-    self.mtp_lookup_gen = gen.len;
-    return &self.mtp_lookup_idx.?;
+    return self.ensureLookupIndex(allocator);
 }
 
 /// A chain of the context's continuation after `t1`, or null when the gate
 /// prefers the MTP head.
 pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !?MtpPreDraft {
-    if (!self.mtpLookupAllowed()) return null;
-    const idx = try self.mtpLookupIndex(allocator);
+    if (!mtpLookupAllowed(self)) return null;
+    const idx = try mtpLookupIndex(self, allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
-    const lookup_cap = depth_bounds.lookupCap(mtpLookupDraftCap(&self.xfm.config), depth_bounds.active);
+    const lookup_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.active);
     const got = idx.match(t1, lookup_cap);
     const kv = self.mtpKvLen();
-    const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.round_cost else null);
-    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup_ema, self.mtp_round_ema, self.mtp_lookup_streak, mtpLookupCostsFor(src, mtpLookupPriceWidth(plan, self.mtp_round_drafted_ema)));
+    const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
+    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema)));
     if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
     const Once = struct {
         var logged = false;
@@ -302,12 +244,24 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
     errdefer allocator.free(drafts);
     @memcpy(drafts, got.?.draft[0..k]);
     var draft_arrs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    errdefer for (draft_arrs[0..made]) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
+    const glue = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue.abort();
     const one = [_]c_int{1};
     for (drafts, draft_arrs[0..k]) |d, *arr| {
         const v: i32 = @intCast(d);
-        arr.* = mlx.mlx_array_new_data(&v, &one, 1, .int32);
+        arr.* = try mlx.newData(&v, &one, .int32);
+        made += 1;
+        try glue.keep(arr);
     }
     const t1_i32: i32 = @intCast(t1);
+    var t1_arr = try mlx.newData(&t1_i32, &one, .int32);
+    errdefer _ = mlx.mlx_array_free(t1_arr);
+    try glue.keep(&t1_arr);
+    try glue.end();
     var lplan = plan;
     lplan.m_lo = k;
     lplan.m_hi = k;
@@ -317,7 +271,7 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
         .off0 = mtpRoundOff0(self.mtp_hist_stash, self.mtp_cache.?.step()),
         .head_input_rows = 0,
         .t1 = t1,
-        .t1_arr = mlx.mlx_array_new_data(&t1_i32, &one, 1, .int32),
+        .t1_arr = t1_arr,
         .drafts = drafts,
         .draft_arrs = draft_arrs,
         .n_drafted = k,
@@ -338,6 +292,8 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
 /// append (consumes `self.mtp_hist_stash`); a chunk-B call resumes from
 /// `chain.h_chain`.
 pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) !void {
+    const late_was = mlx.engine.lateWhere("an MTP draft chain");
+    defer _ = mlx.engine.lateWhere(late_was);
     const xfm = self.xfm;
     const s = xfm.s;
     const head = self.mtp.?;
@@ -347,7 +303,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
     std.debug.assert(chain.n_drafted == from);
     var i: u32 = from;
     while (i < to) : (i += 1) {
-        const draft_sampling = self.mtpDraftSampling(i);
+        const draft_sampling = mtp_policy.mtpDraftSampling(self);
         const h_prev_arg: mlx.mlx_array = if (chain.h_chain) |h| h else self.last_hidden;
         const prev_tok_arr: mlx.mlx_array = if (i == 0) chain.t1_arr else chain.draft_arrs[i - 1];
         // Rerank drafts skip the head's own logits projection entirely:
@@ -378,6 +334,8 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             // Drop the previous round's stale draft tail — the old
             // Phase 5a truncate, moved to consume time (offset-only).
             try mc.truncate(st.off0, s);
+            const glue_cat = try arch_cooler.beginGlue(xfm);
+            errdefer glue_cat.abort();
             var merged_ids = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(merged_ids);
             var merged_hidden = mlx.mlx_array_new();
@@ -394,6 +352,9 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 _ = mlx.mlx_vector_array_append_value(hv, h_prev_arg);
                 try mlx.check(mlx.mlx_concatenate_axis(&merged_hidden, hv, 1, s));
             }
+            try glue_cat.keep(&merged_ids);
+            try glue_cat.keep(&merged_hidden);
+            try glue_cat.end();
             var merged_host: [mtp_mod.MAX_DEPTH + 2]u32 = undefined;
             @memcpy(merged_host[0..st.n], st.host_ids[0..st.n]);
             merged_host[st.n] = chain.t1;
@@ -410,43 +371,58 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
         defer if (step_out.rerank_x.ctx != null) {
             _ = mlx.mlx_array_free(step_out.rerank_x);
         };
-        if (use_rerank and chain.q_probs != null) {
+        if (use_rerank and chain.sampled) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
-            const slots = chain.q_probs.?;
             if (try head.draftShortlist(xfm, rerank_x, draft_sampling.suppress_mask)) |shortlist| {
                 var sl = shortlist;
                 defer sl.deinit();
-                const prop = try sampler.shortlistStepProposal(sl, self.mtpSamplingDraw(draft_sampling), s);
-                chain.draft_arrs[i] = prop.id;
-                slots[i] = prop.q;
+                const glue_sl = try arch_cooler.beginGlue(xfm);
+                errdefer glue_sl.abort();
+                const at = mtpDraftDraw(self, draft_sampling, i);
+                if (chain.q_probs) |slots| {
+                    const prop = try sampler.shortlistProposal(sl, at, s);
+                    chain.draft_arrs[i] = prop.id;
+                    chain.n_drafted = i + 1;
+                    slots[i] = prop.q;
+                    chain.n_qp = i + 1;
+                    try glue_sl.keep(&slots[i]);
+                } else {
+                    chain.draft_arrs[i] = try sampler.shortlistDraw(sl, at, s);
+                    chain.n_drafted = i + 1;
+                }
+                try glue_sl.keep(&chain.draft_arrs[i]);
+                try glue_sl.end();
             } else {
                 // The coarse head just retired: propose greedily and hand
                 // the verify the one-hot q that proposal really has.
                 const id = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
-                const prop = try sampler.argmaxStepProposal(id, xfm.lmHeadRows(), s);
-                chain.draft_arrs[i] = prop.id;
-                slots[i] = prop.q;
+                try argmaxDraftIntoChain(xfm, id, chain, i, xfm.lmHeadRows(), s);
             }
-            chain.n_qp = i + 1;
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
             chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
-        } else if (chain.q_probs) |slots| {
-            const prop = try sampler.logitsStepProposal(step_out.logits, self.mtpSamplingDraw(draft_sampling), s);
-            slots[i] = prop.q;
-            chain.n_qp = i + 1;
-            chain.draft_arrs[i] = prop.id;
         } else {
-            chain.draft_arrs[i] = sampler.sampleTokenLazy(step_out.logits, draft_sampling, s);
+            const glue_step = try arch_cooler.beginGlue(xfm);
+            errdefer glue_step.abort();
+            if (chain.q_probs) |slots| {
+                const prop = try sampler.logitsStepProposal(step_out.logits, mtpSamplingDraw(self, draft_sampling), s);
+                slots[i] = prop.q;
+                chain.n_qp = i + 1;
+                chain.draft_arrs[i] = prop.id;
+                try glue_step.keep(&slots[i]);
+            } else {
+                chain.draft_arrs[i] = try sampler.sampleTokenLazy(step_out.logits, mtpDraftDraw(self, draft_sampling, i), s);
+            }
+            chain.n_drafted = i + 1;
+            if (chain.conf_arrs != null and i < chain.plan.m_lo) {
+                chain.conf_arrs.?[i] = try draftConfidenceGraph(step_out.logits, chain.draft_arrs[i], s);
+                chain.n_conf = i + 1;
+                try glue_step.keep(&chain.conf_arrs.?[i]);
+            }
+            try glue_step.keep(&chain.draft_arrs[i]);
+            try glue_step.end();
         }
         chain.n_drafted = i + 1;
-        if (chain.conf_arrs != null and i < chain.plan.m_lo) {
-            // Chunk-A confidence: log p_head(draft) — built from the
-            // step's own logits BEFORE they're freed (lazy graphs
-            // hold their inputs internally).
-            chain.conf_arrs.?[i] = try draftConfidenceGraph(step_out.logits, chain.draft_arrs[i], s);
-            chain.n_conf = i + 1;
-        }
         if (step_out.logits.ctx != null) _ = mlx.mlx_array_free(step_out.logits);
         step_out.logits = .{ .ctx = null };
         if (chain.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
@@ -526,7 +502,7 @@ pub fn mtpDraftStepPath(can_rerank: bool, sampled: bool, conf_needed: bool) Draf
 /// two head forwards.
 pub fn mtpRowRerankMode(g: *Generator, c: *const MtpPreDraft, step: u32) bool {
     const conf_needed = c.conf_arrs != null and step < c.plan.m_lo;
-    return mtpDraftStepPath(g.mtp.?.canRerankDrafts(), c.q_probs != null, conf_needed) != .full_logits;
+    return mtpDraftStepPath(g.mtp.?.canRerankDrafts(), c.sampled, conf_needed) != .full_logits;
 }
 
 pub fn mtpChainBuildBatched(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32) !void {
@@ -562,6 +538,39 @@ pub fn mtpChainBuildBatched(gens: []const *Generator, chains: []MtpPreDraft, fro
     }
 }
 
+/// Record an argmax draft `id` into `chain` at `step`, taking ownership of `id`.
+/// When `chain.q_probs` is present, converts `id` into `[1]` + one-hot `q` via
+/// `sampler.argmaxStepProposal` (which consumes `id` itself — never freed twice).
+pub fn argmaxDraftIntoChain(
+    xfm: *Trunk,
+    id: mlx.mlx_array,
+    chain: *MtpPreDraft,
+    step: u32,
+    vocab: c_int,
+    s: mlx.mlx_stream,
+) !void {
+    if (chain.q_probs) |slots| {
+        var id_owned = true;
+        errdefer if (id_owned) {
+            _ = mlx.mlx_array_free(id);
+        };
+        const glue = try arch_cooler.beginGlue(xfm);
+        errdefer glue.abort();
+        id_owned = false; // `argmaxStepProposal` consumes `id`.
+        const prop = try sampler.argmaxStepProposal(id, vocab, s);
+        chain.draft_arrs[step] = prop.id;
+        chain.n_drafted = step + 1;
+        slots[step] = prop.q;
+        chain.n_qp = step + 1;
+        try glue.keep(&chain.draft_arrs[step]);
+        try glue.keep(&slots[step]);
+        try glue.end();
+    } else {
+        chain.draft_arrs[step] = id;
+        chain.n_drafted = step + 1;
+    }
+}
+
 /// One draft step for a group whose rerank rows include sampled chains:
 /// per-row shortlists off ONE coarse readout, then one batched proposal
 /// over the rows that sample this depth when they share a sampler and none
@@ -589,27 +598,29 @@ pub fn mtpGroupSampledDrafts(
             const xsh = mlx.getShape(stacked_x);
             try mlx.check(mlx.mlx_slice(&xk, stacked_x, &[_]c_int{ k_c, 0, 0 }, 3, &[_]c_int{ k_c + 1, 1, xsh[xsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             const id = try g.mtp.?.draftSelect(xfm, xk, g.sampling.suppress_mask);
-            if (c.q_probs) |slots| {
-                const prop = try sampler.argmaxStepProposal(id, vocab, s);
-                c.draft_arrs[step] = prop.id;
-                slots[step] = prop.q;
-                c.n_qp = step + 1;
-            } else c.draft_arrs[step] = id;
-            c.n_drafted = step + 1;
+            try argmaxDraftIntoChain(xfm, id, c, step, vocab, s);
         }
         return;
     }
     defer for (shortlists[0..n]) |*sl| sl.deinit();
 
-    // Which rows sample, and whether one batched draw can serve them all.
+    const glue_grp = try arch_cooler.beginGlue(xfm);
+    errdefer glue_grp.abort();
+    // Which rows sample, and whether one batched draw can serve them all. A row that draws by position draws alone.
     var sampled: [32]usize = undefined;
     var params: [32]sampler.SamplingParams = undefined;
     var samples: [32]bool = @splat(false);
     var k_sampled: usize = 0;
     for (gens, chains, 0..) |g, *c, row| {
-        const row_params = g.mtpDraftSampling(step);
-        if (c.q_probs == null or sampler.isGreedyTemperature(row_params.temperature)) continue;
+        const row_params = mtp_policy.mtpDraftSampling(g);
+        if (!c.sampled or sampler.isGreedyTemperature(row_params.temperature)) continue;
         samples[row] = true;
+        if (c.q_probs == null) {
+            c.draft_arrs[step] = try sampler.shortlistDraw(shortlists[row], mtpDraftDraw(g, row_params, step), s);
+            c.n_drafted = step + 1;
+            try glue_grp.keep(&c.draft_arrs[step]);
+            continue;
+        }
         sampled[k_sampled] = row;
         params[k_sampled] = row_params;
         k_sampled += 1;
@@ -618,33 +629,40 @@ pub fn mtpGroupSampledDrafts(
         sampler.sampleRowsHomogeneous(params[0..k_sampled]) and
         !sampler.sampleRowsAnySeed(params[0..k_sampled]);
 
-    for (gens, chains, 0..) |g, *c, row| {
+    for (chains, 0..) |*c, row| {
         if (samples[row]) continue;
-        if (c.q_probs) |slots| {
-            const prop = try sampler.shortlistStepProposal(shortlists[row], g.mtpDraftSampling(step), s);
-            c.draft_arrs[step] = prop.id;
-            slots[step] = prop.q;
-            c.n_qp = step + 1;
-        } else c.draft_arrs[step] = try mtp_mod.shortlistArgmax(s, shortlists[row]);
+        c.draft_arrs[step] = try mtp_mod.shortlistArgmax(s, shortlists[row]);
         c.n_drafted = step + 1;
+        try glue_grp.keep(&c.draft_arrs[step]);
     }
     if (!batched) {
         for (sampled[0..k_sampled], params[0..k_sampled]) |row, row_params| {
-            const prop = try sampler.shortlistProposal(shortlists[row], gens[row].mtpSamplingDraw(row_params), s);
+            const prop = try sampler.shortlistProposal(shortlists[row], mtpSamplingDraw(gens[row], row_params), s);
             chains[row].draft_arrs[step] = prop.id;
             chains[row].n_drafted = step + 1;
             chains[row].q_probs.?[step] = prop.q;
             chains[row].n_qp = step + 1;
+            try glue_grp.keep(&chains[row].draft_arrs[step]);
+            try glue_grp.keep(&chains[row].q_probs.?[step]);
         }
+        try glue_grp.end();
         return;
     }
-    const group = try sampler.shortlistProposalRows(shortlists[0..n], sampled[0..k_sampled], params[0], s);
+    var draws: [32]sampler.SamplingParams = undefined;
+    for (sampled[0..k_sampled], params[0..k_sampled], draws[0..k_sampled]) |row, row_params, *d| d.* = mtpSamplingDraw(gens[row], row_params);
+    const group = try sampler.shortlistProposalRows(shortlists[0..n], sampled[0..k_sampled], params[0], draws[0..k_sampled], s);
+    // Transfer every returned handle to its chain before any `keep` can fail.
     for (sampled[0..k_sampled], 0..) |row, j| {
         chains[row].draft_arrs[step] = group.ids[j];
         chains[row].n_drafted = step + 1;
         chains[row].q_probs.?[step] = group.qs[j];
         chains[row].n_qp = step + 1;
     }
+    for (sampled[0..k_sampled]) |row| {
+        try glue_grp.keep(&chains[row].draft_arrs[step]);
+        try glue_grp.keep(&chains[row].q_probs.?[step]);
+    }
+    try glue_grp.end();
 }
 
 pub fn mtpBatchHeadPosition(pos_base: c_int, seq_offset: usize) c_int {
@@ -661,22 +679,101 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
         if (!g.mtp.?.batchesHeadRows()) all_batched = false;
     }
     if (!all_batched or any_mrope or gens.len == 1) {
-        for (gens, chains) |g, *c| try g.mtpChainBuild(c, from, to);
+        for (gens, chains) |g, *c| try mtpChainBuild(g, c, from, to);
         return;
     }
-    try gens[0].mtp.?.buildBatchedChains(gens, chains, from, to);
-}
-
-pub fn mtpBatchedExactGraph(
-    probs_all: mlx.mlx_array,
-    draft_arrs: []const mlx.mlx_array,
-    q_probs: ?[]const mlx.mlx_array,
-    m: u32,
-    _: f32,
-    sampling: sampler.SamplingParams,
-    s: mlx.mlx_stream,
-) !MtpBatchedGraph {
-    return mtpBatchedAcceptGraph(probs_all, draft_arrs, q_probs, m, sampling, s);
+    const n = gens.len;
+    if (n > 32) return error.MtpBatchTooWide;
+    const xfm = gens[0].xfm;
+    const head = gens[0].mtp.?;
+    var i: u32 = from;
+    while (i < to) : (i += 1) {
+        const use_rerank = mtpRowRerankMode(gens[0], &chains[0], i);
+        const want: mtp_mod.StepWant = if (use_rerank) .mixed else .logits;
+        var caches: [32]*const generate_mod.MtpCacheRef = undefined;
+        var rows: [32]spec_types.MtpBatchRowView = undefined;
+        for (gens, chains, 0..) |g, *c, k| {
+            caches[k] = &g.mtp_cache.?;
+            rows[k] = .{
+                .h_prev = if (c.h_chain) |h| h else g.last_hidden,
+                .prev_tok = if (i == 0) c.t1_arr else c.draft_arrs[i - 1],
+                .hist_stash = &g.mtp_hist_stash,
+            };
+        }
+        var outs: [32]mtp_mod.StepOut = @splat(.{
+            .logits = .{ .ctx = null },
+            .hidden_next = .{ .ctx = null },
+            .rerank_x = .{ .ctx = null },
+        });
+        defer for (outs[0..n]) |out| {
+            if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+            if (out.hidden_next.ctx != null) _ = mlx.mlx_array_free(out.hidden_next);
+            if (out.rerank_x.ctx != null) _ = mlx.mlx_array_free(out.rerank_x);
+        };
+        try head.forwardBatchedStep(xfm, caches[0..n], rows[0..n], i, to, want, outs[0..n]);
+        if (use_rerank) {
+            var mixed_parts: [32]mlx.mlx_array = undefined;
+            const glue_stack = try arch_cooler.beginGlue(xfm);
+            errdefer glue_stack.abort();
+            for (outs[0..n], 0..) |o, k| mixed_parts[k] = o.rerank_x;
+            const mvec = mlx.mlx_vector_array_new_data(mixed_parts[0..n].ptr, n);
+            defer _ = mlx.mlx_vector_array_free(mvec);
+            var stacked_x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(stacked_x);
+            try mlx.check(mlx.mlx_concatenate_axis(&stacked_x, mvec, 0, xfm.s));
+            try glue_stack.keep(&stacked_x);
+            try glue_stack.end();
+            var any_sampled = false;
+            for (chains) |*c| {
+                if (c.sampled) any_sampled = true;
+            }
+            if (any_sampled) {
+                try mtpGroupSampledDrafts(gens, chains, stacked_x, i);
+            } else {
+                const ids = try head.draftSelectBatched(xfm, stacked_x, gens[0].sampling.suppress_mask);
+                defer _ = mlx.mlx_array_free(ids);
+                for (chains, 0..) |*c, k| {
+                    const k_c: c_int = @intCast(k);
+                    // The chain's deinit frees [0, n_drafted): counted before the call that can fail.
+                    c.draft_arrs[i] = mlx.mlx_array_new();
+                    c.n_drafted = i + 1;
+                    try mlx.check(mlx.mlx_slice(&c.draft_arrs[i], ids, &[_]c_int{ k_c, 0 }, 2, &[_]c_int{ k_c + 1, 1 }, 2, &[_]c_int{ 1, 1 }, 2, xfm.s));
+                }
+            }
+            for (chains, 0..) |*c, k| {
+                c.n_drafted = i + 1;
+                if (c.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
+                c.h_chain = outs[k].hidden_next;
+                outs[k].hidden_next = .{ .ctx = null };
+            }
+        } else {
+            for (gens, chains, 0..) |g, *c, k| {
+                const glue = try arch_cooler.beginGlue(xfm);
+                errdefer glue.abort();
+                const draft_sampling = mtp_policy.mtpDraftSampling(g);
+                if (c.q_probs) |slots| {
+                    const prop = try sampler.logitsStepProposal(outs[k].logits, mtpSamplingDraw(g, draft_sampling), xfm.s);
+                    slots[i] = prop.q;
+                    c.n_qp = i + 1;
+                    c.draft_arrs[i] = prop.id;
+                    try glue.keep(&slots[i]);
+                } else {
+                    c.draft_arrs[i] = try sampler.sampleTokenLazy(outs[k].logits, mtpDraftDraw(g, draft_sampling, i), xfm.s);
+                }
+                c.n_drafted = i + 1;
+                if (c.conf_arrs != null and i < c.plan.m_lo) {
+                    c.conf_arrs.?[i] = try draftConfidenceGraph(outs[k].logits, c.draft_arrs[i], xfm.s);
+                    c.n_conf = i + 1;
+                    try glue.keep(&c.conf_arrs.?[i]);
+                }
+                try glue.keep(&c.draft_arrs[i]);
+                try glue.end();
+                if (c.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
+                c.h_chain = outs[k].hidden_next;
+                outs[k].hidden_next = .{ .ctx = null };
+            }
+        }
+    }
 }
 
 pub fn mtpBatchedAcceptGraph(
@@ -701,9 +798,13 @@ pub fn mtpBatchedAcceptGraph(
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
         for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
+        var joined = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(joined);
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 0, s));
+        // A round's drafts mix int32 and uint32 ids, which join as int64: one index dtype keeps one set of kernels.
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
+        try mlx.check(mlx.mlx_astype(&flat, joined, .int32, s));
         const id2_shape = [_]c_int{ mi, 1 };
         try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
     }
@@ -750,7 +851,7 @@ pub fn mtpBatchedAcceptGraph(
         var diff = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(diff);
         try mlx.check(mlx.mlx_subtract(&diff, p_rows, proposal, s));
-        const zero = mlx.mlx_array_new_float(0.0);
+        const zero = try mlx.newFloat(0.0);
         defer _ = mlx.mlx_array_free(zero);
         var residual = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(residual);
@@ -767,11 +868,8 @@ pub fn mtpBatchedAcceptGraph(
         var log_stack = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(log_stack);
         try mlx.check(mlx.mlx_log(&log_stack, stack, s));
-        const key = sampler.seedKey(sampling);
-        defer _ = mlx.mlx_array_free(key);
-        var sampled = mlx.mlx_array_new();
+        const sampled = try sampler.drawRowsLogProbs(log_stack, sampling, s);
         defer _ = mlx.mlx_array_free(sampled);
-        try mlx.check(mlx.mlx_random_categorical(&sampled, log_stack, -1, key, s));
         try mlx.check(mlx.mlx_astype(&corr_samples, sampled, .int32, s));
     }
 
@@ -807,250 +905,6 @@ pub fn mtpBatchedAcceptGraph(
     return .{ .corr_samples = corr_samples, .accept_p = accept_p, .accept_q = accept_q };
 }
 
-pub fn mtpBatchedTypicalGraph(
-    probs_all: mlx.mlx_array,
-    draft_arrs: []const mlx.mlx_array,
-    q_probs: ?[]const mlx.mlx_array,
-    m: u32,
-    delta: f32,
-    sampling: sampler.SamplingParams,
-    s: mlx.mlx_stream,
-) !MtpBatchedGraph {
-    return mtpBatchedLossyGraph(.typical, probs_all, draft_arrs, q_probs, m, delta, sampling, s);
-}
-
-pub fn mtpBatchedTokenV3Graph(
-    probs_all: mlx.mlx_array,
-    draft_arrs: []const mlx.mlx_array,
-    q_probs: ?[]const mlx.mlx_array,
-    m: u32,
-    alpha: f32,
-    sampling: sampler.SamplingParams,
-    s: mlx.mlx_stream,
-) !MtpBatchedGraph {
-    return mtpBatchedLossyGraph(.tokenv3, probs_all, draft_arrs, q_probs, m, alpha, sampling, s);
-}
-
-/// Specialized at compile time; the installed route adds no mode switch
-/// to a measured MTP round. Both lanes keep corrections in one lazy graph.
-pub fn mtpBatchedLossyGraph(
-    comptime mode: enum { typical, tokenv3 },
-    probs_all: mlx.mlx_array,
-    draft_arrs: []const mlx.mlx_array,
-    q_probs: ?[]const mlx.mlx_array,
-    m: u32,
-    param: f32,
-    sampling: sampler.SamplingParams,
-    s: mlx.mlx_stream,
-) !MtpBatchedGraph {
-    const shape = mlx.getShape(probs_all); // [1, 1+m, V]
-    const vocab = shape[2];
-    const mi: c_int = @intCast(m);
-    const strides2 = [_]c_int{ 1, 1 };
-
-    const p2d = try verifyRows2d(probs_all, m, s);
-    defer _ = mlx.mlx_array_free(p2d);
-
-    var ids_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ids_2d);
-    {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
-        const id2_shape = [_]c_int{ mi, 1 };
-        try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
-    }
-
-    var p_rows = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(p_rows);
-    var bonus = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bonus);
-    {
-        const r_start = [_]c_int{ 0, 0 };
-        const r_stop = [_]c_int{ mi, vocab };
-        try mlx.check(mlx.mlx_slice(&p_rows, p2d, &r_start, 2, &r_stop, 2, &strides2, 2, s));
-        const b_start = [_]c_int{ mi, 0 };
-        const b_stop = [_]c_int{ mi + 1, vocab };
-        try mlx.check(mlx.mlx_slice(&bonus, p2d, &b_start, 2, &b_stop, 2, &strides2, 2, s));
-    }
-
-    // TokenV3 needs the FULL q row. Typical acceptance uses only p and
-    // does not add a proposal concat or one-hot operation to the graph.
-    var proposal: mlx.mlx_array = .{ .ctx = null };
-    defer if (proposal.ctx != null) {
-        _ = mlx.mlx_array_free(proposal);
-    };
-    if (comptime mode == .tokenv3) {
-        proposal = mlx.mlx_array_new();
-        if (q_probs) |qs| {
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (qs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
-            try mlx.check(mlx.mlx_concatenate_axis(&proposal, vec, 0, s));
-        } else {
-            var indices = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(indices);
-            try mlx.check(mlx.mlx_arange(&indices, 0, @as(f64, @floatFromInt(vocab)), 1, .int32, s));
-            var onehot_b = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(onehot_b);
-            try mlx.check(mlx.mlx_equal(&onehot_b, indices, ids_2d, s));
-            try mlx.check(mlx.mlx_astype(&proposal, onehot_b, mlx.mlx_array_dtype(p2d), s));
-        }
-    }
-
-    // TokenV3 Eq. 11: pi = q*1[Top] + p*sum(q outside Top).
-    // The p*eta term applies to EVERY token, including those inside Top.
-    var pi: mlx.mlx_array = .{ .ctx = null };
-    defer if (pi.ctx != null) {
-        _ = mlx.mlx_array_free(pi);
-    };
-    var defer_mask: mlx.mlx_array = .{ .ctx = null };
-    defer if (defer_mask.ctx != null) {
-        _ = mlx.mlx_array_free(defer_mask);
-    };
-    if (comptime mode == .tokenv3) {
-        var peak = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(peak);
-        try mlx.check(mlx.mlx_max_axis(&peak, p_rows, 1, true, s));
-        const complement = mlx.mlx_array_new_float(1.0 - param);
-        defer _ = mlx.mlx_array_free(complement);
-        var cutoff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cutoff);
-        try mlx.check(mlx.mlx_multiply(&cutoff, peak, complement, s));
-        defer_mask = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_less(&defer_mask, p_rows, cutoff, s));
-        const zero = mlx.mlx_array_new_float(0.0);
-        defer _ = mlx.mlx_array_free(zero);
-        var deferred_q = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(deferred_q);
-        try mlx.check(mlx.mlx_where(&deferred_q, defer_mask, proposal, zero, s));
-        var eta = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(eta);
-        try mlx.check(mlx.mlx_sum_axis(&eta, deferred_q, 1, true, s));
-        var kept_q = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(kept_q);
-        try mlx.check(mlx.mlx_where(&kept_q, defer_mask, zero, proposal, s));
-        var recycled = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(recycled);
-        try mlx.check(mlx.mlx_multiply(&recycled, p_rows, eta, s));
-        pi = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_add(&pi, kept_q, recycled, s));
-    }
-    const decision_rows = if (comptime mode == .tokenv3) pi else p_rows;
-
-    var corr_samples = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(corr_samples);
-    {
-        var corr_rows: mlx.mlx_array = .{ .ctx = null };
-        defer if (corr_rows.ctx != null) {
-            _ = mlx.mlx_array_free(corr_rows);
-        };
-        if (comptime mode == .typical) {
-            corr_rows = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&corr_rows, p_rows));
-        } else {
-            var diff = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(diff);
-            try mlx.check(mlx.mlx_subtract(&diff, pi, proposal, s));
-            const zero = mlx.mlx_array_new_float(0.0);
-            defer _ = mlx.mlx_array_free(zero);
-            corr_rows = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_maximum(&corr_rows, diff, zero, s));
-        }
-        var stack = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(stack);
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        _ = mlx.mlx_vector_array_append_value(vec, corr_rows);
-        _ = mlx.mlx_vector_array_append_value(vec, bonus);
-        try mlx.check(mlx.mlx_concatenate_axis(&stack, vec, 0, s));
-        var log_stack = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(log_stack);
-        try mlx.check(mlx.mlx_log(&log_stack, stack, s));
-        const key = sampler.seedKey(sampling);
-        defer _ = mlx.mlx_array_free(key);
-        var sampled = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sampled);
-        try mlx.check(mlx.mlx_random_categorical(&sampled, log_stack, -1, key, s));
-        try mlx.check(mlx.mlx_astype(&corr_samples, sampled, .int32, s));
-    }
-
-    var accept_p = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(accept_p);
-    {
-        var taken = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(taken);
-        try mlx.check(mlx.mlx_take_along_axis(&taken, decision_rows, ids_2d, -1, s));
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        const m_shape = [_]c_int{mi};
-        try mlx.check(mlx.mlx_reshape(&flat, taken, &m_shape, 1, s));
-        try mlx.check(mlx.mlx_astype(&accept_p, flat, .float32, s));
-    }
-
-    var accept_q: mlx.mlx_array = .{ .ctx = null };
-    errdefer if (accept_q.ctx != null) {
-        _ = mlx.mlx_array_free(accept_q);
-    };
-    if (comptime mode == .typical) {
-        // H(p) = -sum p*log(p), with log(0) safely masked by clamping
-        // only the log operand. The p factor remains exactly zero.
-        const tiny = mlx.mlx_array_new_float(1e-30);
-        defer _ = mlx.mlx_array_free(tiny);
-        var safe_p = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(safe_p);
-        try mlx.check(mlx.mlx_maximum(&safe_p, p_rows, tiny, s));
-        var log_p = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(log_p);
-        try mlx.check(mlx.mlx_log(&log_p, safe_p, s));
-        var p_log_p = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(p_log_p);
-        try mlx.check(mlx.mlx_multiply(&p_log_p, p_rows, log_p, s));
-        var sum = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum);
-        try mlx.check(mlx.mlx_sum_axis(&sum, p_log_p, 1, false, s));
-        var scaled = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(scaled);
-        try mlx.check(mlx.mlx_exp(&scaled, sum, s)); // exp(-H)
-        const delta = mlx.mlx_array_new_float(param);
-        defer _ = mlx.mlx_array_free(delta);
-        var raw_floor = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(raw_floor);
-        try mlx.check(mlx.mlx_multiply(&raw_floor, scaled, delta, s));
-        const eps = mlx.mlx_array_new_float(1.0);
-        defer _ = mlx.mlx_array_free(eps);
-        accept_q = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_minimum(&accept_q, raw_floor, eps, s));
-    } else if (q_probs != null) {
-        var taken = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(taken);
-        try mlx.check(mlx.mlx_take_along_axis(&taken, proposal, ids_2d, -1, s));
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        const m_shape = [_]c_int{mi};
-        try mlx.check(mlx.mlx_reshape(&flat, taken, &m_shape, 1, s));
-        accept_q = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_astype(&accept_q, flat, .float32, s));
-    }
-
-    var accept_defer: mlx.mlx_array = .{ .ctx = null };
-    errdefer if (accept_defer.ctx != null) {
-        _ = mlx.mlx_array_free(accept_defer);
-    };
-    if (comptime mode == .tokenv3) {
-        var taken = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(taken);
-        try mlx.check(mlx.mlx_take_along_axis(&taken, defer_mask, ids_2d, -1, s));
-        const m_shape = [_]c_int{mi};
-        accept_defer = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&accept_defer, taken, &m_shape, 1, s));
-    }
-    return .{ .corr_samples = corr_samples, .accept_p = accept_p, .accept_q = accept_q, .accept_defer = accept_defer };
-}
-
 /// A pre-draft chain is only worth its cost when a later round reads it: a request whose
 /// budget is spent, or whose pending token ends it, keeps no reader.
 pub fn mtpPreDraftOpenAllows(completion_tokens: u32, max_tokens: u32, pending_is_eos: bool) bool {
@@ -1074,16 +928,16 @@ pub fn mtpMaybePreDraft(self: *Generator, allocator: std.mem.Allocator) !void {
     if (!mtpPreDraftOpenAllows(self.completion_tokens, self.max_tokens, isEosId(self.next_token_id, self.eos_token_ids))) return;
     if (!mtp_predraft_enabled or self.spec_disabled_runtime or self.mtp_batch_head or self.mtp_planner_pending) return;
     std.debug.assert(self.mtp_pre_draft == null);
-    const plan = self.mtpRoundPlan();
+    const plan = mtp_policy.mtpRoundPlan(self);
     // The plan itself can end speculation or park the request on a serial probe.
     if (self.spec_disabled_runtime or self.mtp_serial_left > 0) return;
-    if (try self.mtpLookupChain(allocator, plan, self.next_token_id)) |lc| {
+    if (try mtpLookupChain(self, allocator, plan, self.next_token_id)) |lc| {
         self.mtp_pre_draft = lc;
         return;
     }
-    var chain = try self.mtpChainInit(allocator, plan, self.next_token_id);
+    var chain = try mtpChainInit(self, allocator, plan, self.next_token_id);
     errdefer chain.deinit(allocator);
-    try self.mtpChainBuild(&chain, 0, plan.m_lo);
+    try mtpChainBuild(self, &chain, 0, plan.m_lo);
     try mtpChainDispatch(&chain, 0, plan.m_lo);
     self.mtp_pre_draft = chain;
 }
@@ -1091,7 +945,7 @@ pub fn mtpMaybePreDraft(self: *Generator, allocator: std.mem.Allocator) !void {
 /// Will this serial block be left behind? Only then is applying the deferred history stash worth a head forward.
 pub fn mtpSerialMayResume(self: *const Generator) bool {
     if (self.mtp_serial_left > 0 or self.mtp_serial_exit != .none) return true;
-    return self.spec_disable_reason == .adaptive and self.mtpAdaptiveHeadMayResume();
+    return self.spec_disable_reason == .adaptive and mtp_policy.mtpAdaptiveHeadMayResume(self);
 }
 
 /// Leave the head cleanly for a serial block; `apply_stash` applies the deferred history
@@ -1105,30 +959,6 @@ pub fn mtpDetachHead(self: *Generator, allocator: std.mem.Allocator, apply_stash
     if (apply_stash) try self.mtpApplyStash();
 }
 
-/// Append the deferred history stash to the head cache now, as a
-/// history-only head forward (lazy; the next head forward realizes it).
-pub fn mtpApplyStash(self: *Generator) !void {
-    var st = self.mtp_hist_stash orelse return;
-    self.mtp_hist_stash = null;
-    defer st.deinit();
-    const mc = &self.mtp_cache.?;
-    try mc.truncate(st.off0, self.xfm.s);
-    // A committed-history append: the mixer and the vocab projection are dead work.
-    const out = try self.mtp.?.forward(
-        self.xfm,
-        mc,
-        st.ids,
-        st.hidden,
-        @intCast(st.off0),
-        .none,
-        self.mtpMropeContext(),
-        st.host_ids[0..st.n],
-    );
-    if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
-    if (out.hidden_next.ctx != null) _ = mlx.mlx_array_free(out.hidden_next);
-    if (out.rerank_x.ctx != null) _ = mlx.mlx_array_free(out.rerank_x);
-}
-
 /// Where an MTP slot re-enters after a forced commit: a planner-owned slot rejoins the planner, which drains
 /// the commit's pending logits and primes a fresh hidden; a serial ramp would keep its whole group plain.
 pub fn mtpSerialExitAfterForced(planner_owned: bool) MtpSerialExit {
@@ -1139,8 +969,8 @@ pub fn mtpSerialExitAfterForced(planner_owned: bool) MtpSerialExit {
 /// hole. Re-seed a qwen4 head (its positions refuse a gap) and take the serial exit ramp back to
 /// MTP. False = not an MTP slot that may resume: the caller disables speculation.
 pub fn mtpResumeAfterForced(self: *Generator, allocator: std.mem.Allocator) !bool {
-    if (self.mtp == null or self.mtp_cache == null or !self.mtpAdaptiveHeadMayResume()) return false;
-    try self.mtpDetachHead(allocator, false);
+    if (self.mtp == null or self.mtp_cache == null or !mtp_policy.mtpAdaptiveHeadMayResume(self)) return false;
+    try mtpDetachHead(self, allocator, false);
     if (try self.mtp_cache.?.reseedAfterForcedCommit()) {
         if (self.mtp_hist_stash) |*st| st.deinit();
         self.mtp_hist_stash = null;
@@ -1157,22 +987,11 @@ pub fn mtpSerialOneToken(allocator: std.mem.Allocator, tok: u32) !DrafterStepRes
     return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
 }
 
-/// Inter-tick wall clock for the table's serial cell (twin of `mtpRegimeWallMs`). Null on the first read of a block.
-pub fn mtpSerialWallMs(self: *Generator) ?f32 {
-    if (self.mtp_serial_clock) |*c| {
-        const ns = c.read();
-        c.reset();
-        return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
-    }
-    self.mtp_serial_clock = io_util.Stopwatch.init(self.timer.io);
-    return null;
-}
-
 /// May `mtpSerialCaptureTick` run? It forwards the one pending token with capture, so
 /// pipelined logits or a pipelined token would publish a hidden for an uncommitted row.
 /// A runtime check: `std.debug.assert` compiles to nothing in ReleaseFast.
-pub fn mtpSerialCaptureReady(has_pending_logits: bool, has_pending_token: bool) bool {
-    return !has_pending_logits and !has_pending_token;
+pub fn mtpSerialCaptureReady(pending: ?spec_types.Pending) bool {
+    return pending == null;
 }
 
 /// Abandon the ramp back to MTP and finish this request on the serial arm. Logged once per request.
@@ -1191,14 +1010,15 @@ pub fn mtpSerialGiveUp(self: *Generator, allocator: std.mem.Allocator, why: []co
 
 /// One tick of a serial block. `.none` is the real serial arm; `.drain` and `.capture` are the exit ramp.
 pub fn mtpSerialTick(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-    if (self.mtp_serial_exit == .capture) return try self.mtpSerialCaptureTick(allocator);
+    const late_was = mlx.engine.lateWhere("a serial step of an MTP request");
+    defer _ = mlx.engine.lateWhere(late_was);
+    if (self.mtp_serial_exit == .capture) return try mtpSerialCaptureTick(self, allocator);
     if (self.mtp_serial_exit == .drain) {
         switch (try self.drainPipelineForSpec(allocator)) {
             .stopped => return null,
-            .stay_disabled => return try self.mtpSerialGiveUp(allocator, "unexpected pipeline state"),
             .already_clean => {
                 self.mtp_serial_exit = .capture;
-                return try self.mtpSerialCaptureTick(allocator);
+                return try mtpSerialCaptureTick(self, allocator);
             },
             .drained => |tok| {
                 self.mtp_serial_exit = .capture;
@@ -1207,7 +1027,7 @@ pub fn mtpSerialTick(self: *Generator, allocator: std.mem.Allocator) !?DrafterSt
         }
     }
     const tok = try self.next(allocator) orelse return null;
-    self.observeSerialTick();
+    mtp_policy.observeSerialTick(self);
     if (self.mtp_serial_left > 0) {
         self.mtp_serial_left -= 1;
         if (self.mtp_serial_left == 0) self.mtp_serial_exit = .drain;
@@ -1218,14 +1038,16 @@ pub fn mtpSerialTick(self: *Generator, allocator: std.mem.Allocator) !?DrafterSt
 /// The one synchronous step that ends a serial block: forward the pending token with
 /// capture and sample its successor without forwarding it (`nextMtp`'s entry invariant).
 pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-    if (!mtpSerialCaptureReady(self.has_pending_logits, self.has_pending_token)) {
-        return try self.mtpSerialGiveUp(allocator, "pipeline not drained");
+    const late_was = mlx.engine.lateWhere("a serial capture step of an MTP request");
+    defer _ = mlx.engine.lateWhere(late_was);
+    if (!mtpSerialCaptureReady(self.pending)) {
+        return try mtpSerialGiveUp(self, allocator, "pipeline not drained");
     }
     if (try self.checkStop()) return null;
     const token = self.next_token_id;
     const tok_i32: i32 = @intCast(token);
     const tok_shape = [_]c_int{ 1, 1 };
-    const tok_input = mlx.mlx_array_new_data(&tok_i32, &tok_shape, 2, .int32);
+    const tok_input = try arch_cooler.forwardIds(self.xfm, &.{tok_i32}) orelse try mlx.newData(&tok_i32, &tok_shape, .int32);
     defer _ = mlx.mlx_array_free(tok_input);
 
     var hidden = mlx.mlx_array_new();
@@ -1243,7 +1065,7 @@ pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?Dr
     // Both checks below return on a Metal abort instead of ending the process, so the
     // handle needs an owner on the error path; a scoped `defer`, not errdefer + manual free.
     const val: i32 = blk: {
-        const lazy = try self.sampleLazy(logits, .committed);
+        const lazy = try self.sampleLazy(logits);
         defer _ = mlx.mlx_array_free(lazy);
         try mlx.check(mlx.mlx_array_eval(lazy));
         var v: i32 = 0;
@@ -1253,9 +1075,9 @@ pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?Dr
     self.next_token_id = @intCast(val);
 
     self.mtp_serial_exit = .none;
-    self.mtp_serial_clock = null;
+    self.mtp_serial_clock.stop();
     self.mtp_serial_warm = 0;
-    self.mtp_regime_clock = null;
+    self.mtp_regime_clock.stop();
     return try mtpSerialOneToken(allocator, token);
 }
 
@@ -1285,26 +1107,28 @@ pub fn mtpFullAccept(accepted: u32, m: u32, verify_len: u32) bool {
 }
 
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
-    var st = switch (try self.mtpRoundBegin(allocator)) {
+    var st = switch (try mtpRoundBegin(self, allocator)) {
         .done => |r| return r,
         .verify => |v| v,
-        .open => |o| try self.mtpRoundContinue(allocator, o),
+        .open => |o| try mtpRoundContinue(self, allocator, o),
     };
     defer st.deinit(allocator);
-    try self.mtpRoundVerify(&st);
-    return self.mtpRoundFinish(allocator, &st);
+    try mtpRoundVerify(self, &st);
+    return mtpRoundFinish(self, allocator, &st);
 }
 
 /// Phases 0–2: serial-block dispatch, the draft chain, rollback anchors, the verify input.
 pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBegin {
+    const late_was = mlx.engine.lateWhere("an MTP round's opening");
+    defer _ = mlx.engine.lateWhere(late_was);
     if (self.done) return .{ .done = null };
     std.debug.assert(self.mtp != null);
     std.debug.assert(self.mtp_cache != null);
     std.debug.assert(self.has_last_hidden);
     if (group_planner.enabled() and self.mtp_planner_owned and self.mtp_hidden_stale) return error.MtpHiddenStale;
     // Release-enforced guard (issue #97): the MTP path cannot honor a
-    // grammar constraint or logprobs (compiled-out asserts before).
-    if (mtp_plan.mtpUnsupported(self.sampling, self.logprobs_n)) return error.SpecDecodeUnsupported;
+    // grammar constraint (compiled-out asserts before).
+    if (mtp_plan.mtpUnsupported(self.sampling)) return error.SpecDecodeUnsupported;
 
     // `--max-mtp-ctx`, checked at the top of the round against prompt + generated. Sticky
     // (context only grows), routed through the same `spec_disabled_runtime` fallback.
@@ -1322,17 +1146,17 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
     // Adaptive serial re-entry: sticky, except when the request crossed into a different KV
     // bucket. `--max-mtp-ctx` (`.max_ctx`) never re-enters.
     if (self.spec_disabled_runtime and self.spec_disable_reason == .adaptive and
-        mtpAdaptiveSerialEnabled() and self.mtpAdaptiveHeadMayResume())
+        mtpAdaptiveSerialEnabled() and mtp_policy.mtpAdaptiveHeadMayResume(self))
     {
         const prev_bucket = self.mtp_adaptive.bucket;
         const prev_arm = self.mtp_adaptive.arm;
-        const action = mtpAdaptiveSerialTickFor(&self.mtp_adaptive, &self.xfm.round_cost, self.mtpKvLen());
-        self.mtpAdaptiveSyncWindow(prev_bucket, prev_arm);
+        const action = mtpAdaptiveSerialTickFor(&self.mtp_adaptive, &self.xfm.spec.round_cost, self.mtpKvLen());
+        mtp_policy.mtpAdaptiveSyncWindow(self, prev_bucket, prev_arm);
         // Re-entry only when the head can prove it is in sync (else `qwen4MtpForward` returns
         // `error.MtpPositionGap`). A decline latches: the drift cannot shrink on its own.
         var may_reenter = action == .to_mtp;
         if (may_reenter) {
-            if (self.mtpHeadDriftNow()) |drift| {
+            if (mtp_policy.mtpHeadDriftNow(self)) |drift| {
                 if (drift != 0) {
                     log.info(
                         "  [mtp] adaptive: re-entry declined (head out of sync by {d}) -> serial for the rest of the request\n",
@@ -1346,7 +1170,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
         if (may_reenter) {
             log.info(
                 "  [mtp] adaptive: kv {d} crossed into bucket {s} -> mtp\n",
-                .{ self.mtpKvLen(), round_cost.bucketName(self.xfm.round_cost.layout, self.xfm.round_cost.bucketOf(self.mtpKvLen())) },
+                .{ self.mtpKvLen(), round_cost.bucketName(self.xfm.spec.round_cost.layout, self.xfm.spec.round_cost.bucketOf(self.mtpKvLen())) },
             );
             self.spec_disabled_runtime = false;
             self.spec_disable_reason = .none;
@@ -1356,14 +1180,14 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
 
     // A round's pending token is on the host and not forwarded: an end of turn stops here, where the decode-end
     // point stands, instead of the serial block forwarding it and its successor first.
-    if (self.end_point_armed and self.spec_round_end == self.ctx.moe_seq_offset.* and !self.has_pending_token and
+    if (self.end_point_armed and self.trunk_stands_at == self.ctx.moe_seq_offset.* and (self.pending == null or self.pending.?.token == null) and
         isEosId(self.next_token_id, self.eos_token_ids) and try self.checkStop()) return .{ .done = null };
 
     // Serial block: the runtime-disabled fallback, the bounded probe, or the ramp back.
     if (self.spec_disabled_runtime or self.mtp_serial_left > 0 or self.mtp_serial_exit != .none) {
-        try self.mtpDetachHead(allocator, self.mtpSerialMayResume());
-        self.mtpMaybeReleaseModuleHead();
-        return .{ .done = try self.mtpSerialTick(allocator) };
+        try mtpDetachHead(self, allocator, mtpSerialMayResume(self));
+        mtp_policy.mtpMaybeReleaseModuleHead(self);
+        return .{ .done = try mtpSerialTick(self, allocator) };
     }
 
     if (try self.checkStop()) return .{ .done = null }; // t1 is this block's first emit: stop before drafting
@@ -1425,9 +1249,9 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
         std.debug.assert(pd.t1 == self.next_token_id);
         break :blk pd;
     } else blk: {
-        const plan_now = self.mtpRoundPlan();
-        if (try self.mtpLookupChain(allocator, plan_now, self.next_token_id)) |lc| break :blk lc;
-        var c = try self.mtpChainInit(allocator, plan_now, self.next_token_id);
+        const plan_now = mtp_policy.mtpRoundPlan(self);
+        if (try mtpLookupChain(self, allocator, plan_now, self.next_token_id)) |lc| break :blk lc;
+        var c = try mtpChainInit(self, allocator, plan_now, self.next_token_id);
         errdefer c.deinit(allocator);
         if (self.mtp_batch_head) {
             return .{ .open = .{
@@ -1438,25 +1262,27 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
             } };
         }
         const chain_lap = SubLap.start(tracing, self.timer.io);
-        try self.mtpChainBuild(&c, 0, plan_now.m_lo);
+        try mtpChainBuild(self, &c, 0, plan_now.m_lo);
         try mtpChainDispatch(&c, 0, plan_now.m_lo);
         chain_lap.stop(&self.mtp_trace, .chain);
         break :blk c;
     };
-    return .{ .verify = try self.mtpRoundAfterChain(allocator, chain, tracing, ph, round_watch) };
+    return .{ .verify = try mtpRoundAfterChain(self, allocator, chain, tracing, ph, round_watch) };
 }
 
 pub fn mtpRoundContinue(self: *Generator, allocator: std.mem.Allocator, open: MtpRoundOpen) !MtpRoundState {
+    const late_was = mlx.engine.lateWhere("an MTP round after its verify");
+    defer _ = mlx.engine.lateWhere(late_was);
     var chain = open.chain;
     if (chain.n_drafted < chain.m) {
         const chain_lap = SubLap.start(open.tracing, self.timer.io);
-        self.mtpChainBuild(&chain, chain.n_drafted, chain.m) catch |err| {
+        mtpChainBuild(self, &chain, chain.n_drafted, chain.m) catch |err| {
             chain.deinit(allocator);
             return err;
         };
         chain_lap.stop(&self.mtp_trace, .chain);
     }
-    return self.mtpRoundAfterChain(allocator, chain, open.tracing, open.ph, open.round_watch);
+    return mtpRoundAfterChain(self, allocator, chain, open.tracing, open.ph, open.round_watch);
 }
 
 pub fn mtpRoundAfterChain(
@@ -1490,7 +1316,7 @@ pub fn mtpRoundAfterChain(
     // pre-drafted (ids + confidences already materialized).
     if (m_max > m_lo) {
         var sync_watch = io_util.Stopwatch.init(self.timer.io);
-        const chain_ln = try readChainConfidence(chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
+        const chain_ln = try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
         const sync_ns = sync_watch.read();
         // Live sync-cost EMA: measured only on considered rounds, so it
         // holds the true per-sync cost (not the suppressed-round average).
@@ -1501,14 +1327,14 @@ pub fn mtpRoundAfterChain(
         }
         if (chain_ln >= plan.tau_ln) {
             chain.m = m_max;
-            self.mtp_ext_rounds += 1;
-            self.mtp_ext_dry_streak = 0;
-            try self.mtpChainBuild(&chain, m_lo, m_max);
+            self.mtp_ext.rounds += 1;
+            self.mtp_ext.dry_streak = 0;
+            try mtpChainBuild(self, &chain, m_lo, m_max);
             try mtpChainDispatch(&chain, m_lo, m_max);
         } else {
             // Considered but the gate didn't clear — feeds the
             // dry-spell policy (mtpExtDryAllows).
-            self.mtp_ext_dry_streak +|= 1;
+            self.mtp_ext.dry_streak +|= 1;
         }
         if (tracing) {
             self.mtp_trace.add(.ext, ph.read());
@@ -1541,14 +1367,16 @@ pub fn mtpRoundAfterChain(
     const moe_seq_offset_snap = self.ctx.moe_seq_offset.*;
 
     // ── Phase 3: verify input [t1, drafts...] as one [1, 1+m] tensor ──
-    const reshape_2d = [_]c_int{ 1, 1 };
-    var t1_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(t1_2d);
-    try mlx.check(mlx.mlx_reshape(&t1_2d, chain.t1_arr, &reshape_2d, 2, s));
-
+    const glue_v = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue_v.abort();
     var verify_input = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(verify_input);
     {
+        const reshape_2d = [_]c_int{ 1, 1 };
+        var t1_2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(t1_2d);
+        try mlx.check(mlx.mlx_reshape(&t1_2d, chain.t1_arr, &reshape_2d, 2, s));
+
         var drafts_2d_buf: [mtp_mod.MAX_DEPTH]mlx.mlx_array = undefined;
         const drafts_2d = drafts_2d_buf[0..m];
         var drafts_2d_n: usize = 0;
@@ -1566,6 +1394,8 @@ pub fn mtpRoundAfterChain(
         for (drafts_2d) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
         try mlx.check(mlx.mlx_concatenate_axis(&verify_input, vec, 1, s));
     }
+    try glue_v.keep(&verify_input);
+    try glue_v.end();
 
     return .{
         .chain = chain,
@@ -1595,6 +1425,11 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     // sequential recurrence AND a full trunk weight read, and at depth > 1
     // MOST rounds are partial, so it dominated the round cost).
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    // Only the finish frees the capture on the request's entries: a round that fails before it frees it here.
+    errdefer {
+        self.ctx.capture_ssm_seq = false;
+        if (self.ctx.ssm_entries) |entries| for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
+    }
     // DIAGNOSTIC (SUSHI_MTP_TRACE_SYNC=1): drain the GPU before the
     // verify build so the `sync` lap shows the pending lazy work (draft
     // chain, rollback, commit) and `verify` the forward alone.
@@ -1625,7 +1460,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     errdefer _ = mlx.mlx_array_free(verify_logits);
     self.ctx.lazy_ids = false;
     self.ctx.capture_ssm_seq = false;
-    xfm.verify_laps.ple_sync_ns = 0;
+    xfm.spec.verify_laps.ple_sync_ns = 0;
     if (tracing) {
         const build_ns = st.ph.read();
         self.mtp_trace.add(.verify, build_ns);
@@ -1635,7 +1470,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     const ple_lap = SubLap.start(tracing, self.timer.io);
     defer if (tracing) {
         ple_lap.stop(&self.mtp_trace, .ple);
-        self.mtp_trace.addSub(.ple_sync, xfm.verify_laps.ple_sync_ns);
+        self.mtp_trace.addSub(.ple_sync, xfm.spec.verify_laps.ple_sync_ns);
     };
     // Fill the deferred PLE leaf: the one host read of the verify ids, and
     // the point at which the entry's n-gram history + `spec_ple_tokens`
@@ -1643,7 +1478,6 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     // the leaf (Phase 4) and `ssmRollbackFromCapture` (Phase 5).
     errdefer arch_state.discardDeferred(xfm, &self.ctx);
     try arch_state.flushDeferred(xfm, &self.ctx);
-    _ = try self.thinkShiftRows(&verify_logits, st.verify_input);
     _ = try self.penaltyShiftRows(&verify_logits, st.verify_input);
     st.verify_logits = verify_logits;
     st.new_hidden = new_hidden;
@@ -1676,19 +1510,21 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
         if (st.tracing) tracing_any = true;
     }
     try xfm.forwardRowAxisVerify(rows[0..n], ctxs[0..n], out_logits[0..n], out_last[0..n], out_all[0..n], if (tracing_any) row_ns[0..n] else null, if (retain_rollback) rollback[0..n] else null);
-    var shifted_any = false;
-    for (gens[0..n], states[0..n], 0..) |gen, st, i| {
+    // Every row owns its outputs before any shift may fail, so the round's unwind frees them all.
+    for (states[0..n], 0..) |st, i| {
         if (retain_rollback) st.verify_rollback = rollback[i];
         st.verify_logits = out_logits[i];
         st.new_hidden = out_last[i];
         st.verify_hidden_all = out_all[i];
-        // Row 0 owns the joined block for the round when the lm_head ran once.
-        if (i == 0) st.group_logits = xfm.takeJoinedVerifyLogits();
-        if (try gen.thinkShiftRows(&st.verify_logits, st.verify_input)) shifted_any = true;
+    }
+    // Row 0 owns the joined block for the round when the lm_head ran once.
+    states[0].group_logits = xfm.takeJoinedVerifyLogits();
+    var shifted_any = false;
+    for (gens[0..n], states[0..n], 0..) |gen, st, i| {
         if (try gen.penaltyShiftRows(&st.verify_logits, st.verify_input)) shifted_any = true;
         if (st.tracing) {
             gen.mtp_trace.add(.verify, row_ns[i]);
-            const laps = xfm.verify_laps;
+            const laps = xfm.spec.verify_laps;
             gen.mtp_trace.addSub(.build, laps.build_ns);
             gen.mtp_trace.addSub(.ple, laps.ple_ns);
             gen.mtp_trace.addSub(.ple_sync, laps.ple_sync_ns);
@@ -1731,10 +1567,29 @@ pub fn mtpGroupAccept(gens: []const *Generator, states: []const *MtpRoundState) 
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_hidden_all);
         if (!sampler.isGreedyTemperature(gen.sampling.temperature)) continue;
+        const glue_a = try arch_cooler.beginGlue(gen.xfm);
+        errdefer glue_a.abort();
         st.verify_argmax = try verifyArgmax(st.verify_logits, gen.sampling.suppress_mask, s);
+        if (st.verify_argmax.present()) try glue_a.keep(&st.verify_argmax.arr);
+        try glue_a.end();
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_argmax.lazy());
     }
-    try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
+    {
+        const glue_sa = try arch_cooler.beginGlue(gens[0].xfm);
+        errdefer glue_sa.abort();
+        try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
+        for (states[0..n]) |st| {
+            if (st.accept_p.ctx != null) try glue_sa.keep(&st.accept_p);
+            if (st.accept_q.ctx != null) try glue_sa.keep(&st.accept_q);
+            if (st.corr.ctx != null) try glue_sa.keep(&st.corr);
+        }
+        try glue_sa.end();
+        for (states[0..n]) |st| {
+            if (st.accept_p.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
+            if (st.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
+            if (st.corr.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
+        }
+    }
     try mlx.check(mlx.mlx_async_eval(eval_vec));
 }
 
@@ -1751,18 +1606,23 @@ pub fn mtpGroupAcceptBatchable(params: []const sampler.SamplingParams) bool {
 /// group's single async eval, instead of a build-wait-build staircase per
 /// row. Declines (every row then builds its own in `mtpRoundFinish`) when
 /// the rows do not share one sampler, any row is seeded, or a row was
-/// padded past `1 + m`.
+/// padded past `1 + m`. A row that draws by position takes its own draws.
 pub fn mtpGroupSampledAccept(
     gens: []const *Generator,
     states: []const *MtpRoundState,
     eval_vec: mlx.mlx_vector_array,
     s: mlx.mlx_stream,
 ) !void {
+    _ = eval_vec;
     var rows: [MTP_GROUP_ROWS_MAX]usize = undefined;
     var params: [MTP_GROUP_ROWS_MAX]sampler.SamplingParams = undefined;
     var k: usize = 0;
     for (gens, states, 0..) |gen, st, i| {
         if (sampler.isGreedyTemperature(gen.sampling.temperature)) continue;
+        if (mtp_policy.mtpDrawsAtPositions(gen)) {
+            st.corr = try sampler.verifyDraws(st.verify_logits, st.chain.m, gen.sampling, s);
+            continue;
+        }
         if (st.chain.m == 0 or st.verify_len != 1 + st.chain.m) return;
         rows[k] = i;
         params[k] = gen.sampling;
@@ -1803,37 +1663,27 @@ pub fn mtpGroupSampledAccept(
         const st = states[i];
         const row_probs = try sampler.groupProbsRow(probs, offs[j], st.verify_len, s);
         defer _ = mlx.mlx_array_free(row_probs);
-        // The row's OWN acceptance mode, threshold and draw index: only the
-        // filter is shared, so a seeded row keeps its own key.
+        // The row's OWN draw index: only the filter is shared, so a seeded row keeps its own key.
         const gen = gens[i];
-        const bg = try gen.acceptGraphFor(st.chain.lookup)(
+        const bg = try mtpBatchedAcceptGraph(
             row_probs,
             st.chain.draft_arrs[0..st.chain.m],
             if (st.chain.q_probs) |qs| qs[0..st.chain.m] else null,
             st.chain.m,
-            gen.mtp_accept_param,
-            gen.mtpSamplingDraw(gen.sampling),
+            mtpSamplingDraw(gen, gen.sampling),
             s,
         );
         st.accept_p = bg.accept_p;
         st.accept_q = bg.accept_q;
-        st.accept_defer = bg.accept_defer;
         st.corr = bg.corr_samples;
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
-        if (st.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
-        if (st.accept_defer.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_defer);
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
     }
 }
 
 /// Phases 4–5 of a round: accept, stash the history, commit or roll back.
 /// `st.verify_len` may exceed `1 + m` when a batched group padded the row;
 /// then even a full accept takes the rollback arm (KV + SSM clamp to `1 + m`).
-pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) struct { accepted: u32, stop: ?u32 } {
-    for (drafts[0..accepted], 0..) |token, i| {
-        if (isEosId(token, eos)) return .{ .accepted = @intCast(i), .stop = token };
-    }
-    return .{ .accepted = accepted, .stop = null };
+pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) spec_commit.StopPrefix {
+    return spec_commit.stopPrefix(drafts, accepted, eos);
 }
 
 // Cap accepted drafts with capAcceptedForTokenBudget before committing.
@@ -1878,11 +1728,11 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     };
     // A lookup round is no MTP width sample, nor is the MTP round after one:
     // its first head step consumes a wider history stash than MTP makes.
-    const times_round = !chain.lookup and !self.mtp_after_lookup;
-    self.mtp_after_lookup = chain.lookup;
+    const times_round = !chain.lookup and !self.mtp_lookup.after_lookup;
+    self.mtp_lookup.after_lookup = chain.lookup;
     if (chain.lookup) {
-        self.mtp_lookup_rounds += 1;
-        self.mtp_lookup_drafted += m;
+        self.mtp_lookup.rounds += 1;
+        self.mtp_lookup.drafted += m;
     } else {
         self.mtp_attempted += 1;
         self.mtp_drafted_tokens += m;
@@ -1897,6 +1747,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     // calls cost one GPU round-trip sync EACH — 3-5 syncs per round that
     // stalled the pipeline for milliseconds while the GPU sat idle.
     const stochastic = !sampler.isGreedyTemperature(self.sampling.temperature);
+    // By position, a sampled row's verdict reads the target's draws as a greedy row's reads its argmax.
+    const by_draws = stochastic and mtp_policy.mtpDrawsAtPositions(self);
+    const leviathan = stochastic and !by_draws;
     const vl_shape = mlx.getShape(verify_logits);
 
     var accept_p_vec = mlx.mlx_array_new();
@@ -1904,10 +1757,6 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     var accept_q_vec: mlx.mlx_array = .{ .ctx = null };
     defer if (accept_q_vec.ctx != null) {
         _ = mlx.mlx_array_free(accept_q_vec);
-    };
-    var accept_defer_vec: mlx.mlx_array = .{ .ctx = null };
-    defer if (accept_defer_vec.ctx != null) {
-        _ = mlx.mlx_array_free(accept_defer_vec);
     };
     // ONE [1+m] pre-sampled correction array, indexed at the realized accept.
     var corr_batch: mlx.mlx_array = .{ .ctx = null };
@@ -1917,38 +1766,50 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     // The group already built and dispatched this row's Phase 4 with the rest
     // of the round (`mtpGroupSampledAccept`); nothing here but the handover.
-    const prepared = stochastic and st.accept_p.ctx != null;
+    const prepared = stochastic and st.corr.ctx != null;
     if (prepared) {
-        _ = mlx.mlx_array_free(accept_p_vec);
-        accept_p_vec = st.accept_p;
+        if (st.accept_p.ctx != null) {
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = st.accept_p;
+        }
         accept_q_vec = st.accept_q;
-        accept_defer_vec = st.accept_defer;
         corr_batch = st.corr;
         st.accept_p = .{ .ctx = null };
         st.accept_q = .{ .ctx = null };
-        st.accept_defer = .{ .ctx = null };
         st.corr = .{ .ctx = null };
+    } else if (by_draws) {
+        const glue_f = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_f.abort();
+        corr_batch = try sampler.verifyDraws(verify_logits, m, self.sampling, s);
+        try glue_f.keep(&corr_batch);
+        try glue_f.end();
     } else if (stochastic) {
         // A group-padded row filters only the 1+m positions it reads.
-        var live_logits = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(live_logits);
-        try mlx.check(mlx.mlx_slice(&live_logits, verify_logits, &.{ 0, 0, 0 }, 3, &.{ vl_shape[0], @intCast(1 + m), vl_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-        const probs_all = try sampler.probsAllPositions(live_logits, self.sampling, s);
-        defer _ = mlx.mlx_array_free(probs_all);
-        const bg = try self.acceptGraphFor(chain.lookup)(
-            probs_all,
-            draft_arrs[0..m],
-            if (q_probs) |qs| qs[0..m] else null,
-            m,
-            self.mtp_accept_param,
-            self.mtpSamplingDraw(self.sampling),
-            s,
-        );
-        corr_batch = bg.corr_samples;
-        _ = mlx.mlx_array_free(accept_p_vec);
-        accept_p_vec = bg.accept_p;
-        accept_q_vec = bg.accept_q;
-        accept_defer_vec = bg.accept_defer;
+        const glue_f = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_f.abort();
+        {
+            var live_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(live_logits);
+            try mlx.check(mlx.mlx_slice(&live_logits, verify_logits, &.{ 0, 0, 0 }, 3, &.{ vl_shape[0], @intCast(1 + m), vl_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+            const probs_all = try sampler.probsAllPositions(live_logits, self.sampling, s);
+            defer _ = mlx.mlx_array_free(probs_all);
+            const bg = try mtpBatchedAcceptGraph(
+                probs_all,
+                draft_arrs[0..m],
+                if (q_probs) |qs| qs[0..m] else null,
+                m,
+                mtpSamplingDraw(self, self.sampling),
+                s,
+            );
+            corr_batch = bg.corr_samples;
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = bg.accept_p;
+            accept_q_vec = bg.accept_q;
+        }
+        try glue_f.keep(&corr_batch);
+        try glue_f.keep(&accept_p_vec);
+        if (accept_q_vec.ctx != null) try glue_f.keep(&accept_q_vec);
+        try glue_f.end();
     }
 
     const group_argmax = st.verify_argmax.present();
@@ -1956,7 +1817,11 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     st.verify_argmax = .{};
     defer verify_argmax.deinit();
     if (!group_argmax and !stochastic) {
+        const glue_arg = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_arg.abort();
         verify_argmax = try verifyArgmax(verify_logits, self.sampling.suppress_mask, s);
+        if (verify_argmax.present()) try glue_arg.keep(&verify_argmax.arr);
+        try glue_arg.end();
     }
     _ = mlx.mlx_array_free(verify_logits);
     verify_logits = .{ .ctx = null };
@@ -1973,9 +1838,8 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
         if (stochastic) {
-            _ = mlx.mlx_vector_array_append_value(eval_vec, accept_p_vec);
+            if (leviathan) _ = mlx.mlx_vector_array_append_value(eval_vec, accept_p_vec);
             if (accept_q_vec.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, accept_q_vec);
-            if (accept_defer_vec.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, accept_defer_vec);
             _ = mlx.mlx_vector_array_append_value(eval_vec, corr_batch);
         } else {
             _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
@@ -2001,7 +1865,11 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     var accepted: u32 = 0;
     var greedy_next_pending: u32 = 0;
-    if (stochastic) {
+    if (by_draws) {
+        try mlx.check(mlx.mlx_array_eval(corr_batch));
+        const d = mlx.mlx_array_data_int32(corr_batch) orelse return error.MlxArrayDataNull;
+        accepted = mtpGreedyVerdict(d[0 .. 1 + m], drafts[0..m], self.completion_tokens, self.max_tokens).accepted;
+    } else if (stochastic) {
         // Sharp drafts: full Leviathan ratio min(1, p/q) against the
         // proposal's own density. Greedy-forced drafts keep the exact
         // one-hot rule min(1, target_p).
@@ -2017,13 +1885,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             };
             q_data = q_ptr[0..m];
         }
-        var defer_data: ?[]const bool = null;
-        if (accept_defer_vec.ctx != null) {
-            try mlx.check(mlx.mlx_array_eval(accept_defer_vec));
-            const defer_ptr = mlx.mlx_array_data_bool(accept_defer_vec) orelse return error.MlxArrayDataNull;
-            defer_data = defer_ptr[0..m];
-        }
-        accepted = self.acceptPrefixFor(chain.lookup)(p_data[0..m], q_data, defer_data, &self.prng);
+        accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, &self.prng);
         accepted = mtp_plan.capAcceptedForTokenBudget(
             accepted,
             self.completion_tokens,
@@ -2035,7 +1897,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         greedy_next_pending = verdict.next_pending;
     }
 
-    const stop_prefix = mtpStopPrefix(drafts, accepted, if (self.mtp_planner_owned or self.end_point_armed) self.eos_token_ids else &.{});
+    const stop_prefix = mtpStopPrefix(drafts, accepted, self.eos_token_ids);
     if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, accepted, stop_prefix.accepted });
     accepted = stop_prefix.accepted;
     var next_pending: u32 = blk: {
@@ -2067,6 +1929,8 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         ph.reset();
     }
     log.debug("  [mtp-round] off0={d} t1={d} m={d}/{d} drafts={any} accepted={d}\n", .{ mtp_off0, t1, m, m_max, drafts[0..m], accepted });
+    // The pending token stands at the position after the kept drafts.
+    if (mtp_policy.mtpDrawsAtPositions(self)) self.sampling.draw +%= accepted + 1;
 
     // ── Phase 5a: stash the committed history for a DEFERRED append ──
     // The old shape paid a second head forward (appendHistory) here every
@@ -2087,7 +1951,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         ids_i32[0] = @intCast(t1);
         for (drafts[0..n_commit], 0..) |d, idx| ids_i32[1 + idx] = @intCast(d);
         const id_shape = [_]c_int{@intCast(1 + n_commit)};
-        const stash_ids = mlx.mlx_array_new_data(ids_i32.ptr, &id_shape, 1, .int32);
+        const glue_h = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_h.abort();
+        var stash_ids = try mlx.newData(ids_i32.ptr, &id_shape, .int32);
         errdefer _ = mlx.mlx_array_free(stash_ids);
 
         var hist_hidden = mlx.mlx_array_new();
@@ -2108,6 +1974,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             _ = mlx.mlx_vector_array_append_value(vec, vh_slice);
             try mlx.check(mlx.mlx_concatenate_axis(&hist_hidden, vec, 1, s));
         }
+        try glue_h.keep(&stash_ids);
+        try glue_h.keep(&hist_hidden);
+        try glue_h.end();
         self.mtp_hist_stash = .{
             .ids = stash_ids,
             .hidden = hist_hidden,
@@ -2125,6 +1994,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     st.retained = mtpRetained(accepted);
     if (mtpFullAccept(accepted, m, st.verify_len)) {
         const tokens = try allocator.alloc(u32, 1 + m);
+        errdefer allocator.free(tokens);
         tokens[0] = t1;
         for (drafts[0..m], 0..) |d, idx| tokens[1 + idx] = d;
 
@@ -2136,34 +2006,34 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         self.has_last_hidden = true;
         new_hidden = .{ .ctx = null };
 
-        self.mtpRoundAcceptObserve(chain.lookup, m, m);
+        mtpRoundAcceptObserve(self, chain.lookup, m, m);
         self.next_token_id = next_pending;
         self.advanceStep(1 + m);
 
         if (!chain.lookup) {
-            self.mtpPlannerObserve(observed_limit, m);
+            mtp_policy.mtpPlannerObserve(self, observed_limit, m);
             if (!group_planner.enabled() or self.mtp_planner_width == null) {
-                if (mtpAdaptiveEnabled()) self.updateMtpEvRound(m, m) else self.updateMtpDepth(m, m);
+                if (mtpAdaptiveEnabled()) mtp_policy.updateMtpEvRound(self, m, m) else mtp_policy.updateMtpDepth(self, m, m);
             }
         }
         if (tracing) {
             self.mtp_trace.add(.commit, ph.read());
             ph.reset();
         }
-        try self.mtpMaybePreDraft(allocator);
+        try mtpMaybePreDraft(self, allocator);
         if (tracing) {
             self.mtp_trace.add(.predraft, ph.read());
             self.mtp_gap_watch = io_util.Stopwatch.init(self.timer.io);
         }
-        self.mtpTraceRoundEnd(m, m, m_lo);
+        mtp_policy.mtpTraceRoundEnd(self, m, m, m_lo);
         if (times_round) {
-            self.mtpRoundEndObserve(m, m + 1, m_max > m_lo, m_lo, plan.width_trial, @as(f32, @floatFromInt(round_watch.read())) / @as(f32, std.time.ns_per_ms));
+            mtp_policy.mtpRoundEndObserve(self, m, m + 1, m_max > m_lo, m_lo, plan.width_trial, @as(f32, @floatFromInt(round_watch.read())) / @as(f32, std.time.ns_per_ms));
             self.mtp_ev_round_ms = mtpEmaMs(self.mtp_ev_round_ms, round_watch.read());
         } else {
-            if (chain.lookup) self.mtpLookupObserve(m, m + 1);
-            self.mtpRoundUntimed();
+            if (chain.lookup) mtpLookupObserve(self, m, m + 1);
+            mtp_policy.mtpRoundUntimed(self);
         }
-        self.spec_round_end = self.ctx.moe_seq_offset.*;
+        self.trunk_stands_at = self.ctx.moe_seq_offset.*;
         self.thoughtPointTake();
         return DrafterStepResult{
             .tokens = tokens,
@@ -2205,7 +2075,12 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         // the restore-based fallback (same rule as the serial path).
         try self.ctx.cache.truncate(moe_seq_offset_snap + accepted_len, s);
         self.ctx.cache.step = kv_step_snap;
-        try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+        {
+            const glue_rb = try arch_cooler.beginGlue(xfm);
+            errdefer glue_rb.abort();
+            try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+            try glue_rb.end();
+        }
         self.ctx.moe_seq_offset.* = moe_seq_offset_snap + accepted_len;
 
         const vh_shape = mlx.getShape(verify_hidden_all);
@@ -2223,7 +2098,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         re_input_buf[0] = @intCast(t1);
         for (drafts[0..accepted], 0..) |d, idx| re_input_buf[1 + idx] = @intCast(d);
         const re_shape = [_]c_int{ 1, re_seq_len };
-        const re_input = mlx.mlx_array_new_data(re_input_buf.ptr, &re_shape, 2, .int32);
+        const re_input = try generate_mod.idsArray(xfm, @ptrCast(re_input_buf.ptr), &re_shape);
         defer _ = mlx.mlx_array_free(re_input);
 
         const re_logits = try xfm.forwardWithCapture(&self.ctx, re_input, &re_new_hidden);
@@ -2239,6 +2114,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     }
 
     const tokens = try allocator.alloc(u32, 1 + accepted);
+    errdefer allocator.free(tokens);
     tokens[0] = t1;
     for (drafts[0..accepted], 0..) |d, idx| tokens[1 + idx] = d;
 
@@ -2250,34 +2126,34 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     self.has_last_hidden = true;
     re_new_hidden = .{ .ctx = null };
 
-    self.mtpRoundAcceptObserve(chain.lookup, m, accepted);
+    mtpRoundAcceptObserve(self, chain.lookup, m, accepted);
     self.next_token_id = next_pending;
     self.advanceStep(1 + accepted);
 
     if (!chain.lookup) {
-        self.mtpPlannerObserve(if (stop_prefix.stop != null) accepted else observed_limit, accepted);
+        mtp_policy.mtpPlannerObserve(self, if (stop_prefix.stop != null) accepted else observed_limit, accepted);
         if (!group_planner.enabled() or self.mtp_planner_width == null) {
-            if (mtpAdaptiveEnabled()) self.updateMtpEvRound(m, accepted) else self.updateMtpDepth(m, accepted);
+            if (mtpAdaptiveEnabled()) mtp_policy.updateMtpEvRound(self, m, accepted) else mtp_policy.updateMtpDepth(self, m, accepted);
         }
     }
     if (tracing) {
         self.mtp_trace.add(.commit, ph.read());
         ph.reset();
     }
-    try self.mtpMaybePreDraft(allocator);
+    try mtpMaybePreDraft(self, allocator);
     if (tracing) {
         self.mtp_trace.add(.predraft, ph.read());
         self.mtp_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
-    self.mtpTraceRoundEnd(m, accepted, m_lo);
+    mtp_policy.mtpTraceRoundEnd(self, m, accepted, m_lo);
     if (times_round) {
-        self.mtpRoundEndObserve(m, accepted + 1, m_max > m_lo, m_lo, plan.width_trial, @as(f32, @floatFromInt(round_watch.read())) / @as(f32, std.time.ns_per_ms));
+        mtp_policy.mtpRoundEndObserve(self, m, accepted + 1, m_max > m_lo, m_lo, plan.width_trial, @as(f32, @floatFromInt(round_watch.read())) / @as(f32, std.time.ns_per_ms));
         self.mtp_ev_round_ms = mtpEmaMs(self.mtp_ev_round_ms, round_watch.read());
     } else {
-        if (chain.lookup) self.mtpLookupObserve(m, accepted + 1);
-        self.mtpRoundUntimed();
+        if (chain.lookup) mtpLookupObserve(self, m, accepted + 1);
+        mtp_policy.mtpRoundUntimed(self);
     }
-    self.spec_round_end = self.ctx.moe_seq_offset.*;
+    self.trunk_stands_at = self.ctx.moe_seq_offset.*;
     self.thoughtPointTake();
     return DrafterStepResult{
         .tokens = tokens,
@@ -2285,154 +2161,13 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     };
 }
 
-/// Greedy drafts for THIS request. `top_k == 1` is a deterministic target
-/// whose filtered p is one-hot, so its argmax proposal is already optimal.
-/// A greedy target keeps the argmax proposal (the temp-0 identity contract); a sampled
-/// target proposes from the draft sampler, where `min(1, p[argmax])` collapses on a flat row.
-pub fn mtpDraftGreedyFor(target: sampler.SamplingParams) bool {
-    return target.temperature <= MTP_SAMPLED_PROPOSAL_MIN_TEMP or target.top_k == 1;
-}
-
-pub fn mtpDraftTempFor(config: *const model_mod.ModelConfig) f32 {
-    return (arch_config.facts(config) orelse arch_config.Facts{}).mtp_draft_temp orelse MTP_DRAFT_TEMP;
-}
-
-/// Draft-proposal sampler for a round: greedy targets keep greedy drafts
-/// (temp-0 identity contract); stochastic targets draft from the fixed
-/// sharpened distribution unless greedy is forced. The constants are not
-/// tunable: swept 2026-08-04 on the oQ4e head (prose@0.6, forced depth 3,
-/// sampled drafts) at draft temp 0.6/0.7/0.85/1.0 and per-draft
-/// acceptance was flat at 49.7-56.9% — no arm beat 0.6.
-pub fn mtpDraftSamplingFor(target: sampler.SamplingParams, force_greedy: bool, draft_temp: f32) sampler.SamplingParams {
-    var d = target;
-    if (force_greedy or sampler.isGreedyTemperature(target.temperature)) {
-        d.temperature = 0.0;
-        return d;
-    }
-    d.temperature = draft_temp;
-    d.top_p = MTP_DRAFT_TOP_P;
-    d.top_k = MTP_DRAFT_TOP_K;
-    return d;
-}
-
-/// Greedy drafts at chain depth `step` (0 = the round's first draft). The
-/// greedy tail samples depth 0 of a sampled request and takes the argmax after it.
-pub fn mtpDraftGreedyAt(target: sampler.SamplingParams, greedy_tail: bool, step: u32) bool {
-    return mtpDraftGreedyFor(target) or (greedy_tail and step > 0);
-}
-
-/// This request's draft sampler at chain depth `step`: the per-request
-/// proposal mode, the greedy tail and the loaded family's draft temperature,
-/// resolved in ONE place so no call site can read a different proposal than
-/// the one the verify's q came from.
-pub fn mtpDraftSampling(self: *const Generator, step: u32) sampler.SamplingParams {
-    return mtpDraftSamplingFor(
-        self.sampling,
-        mtpDraftGreedyAt(self.sampling, self.mtp_greedy_tail, step),
-        mtpDraftTempFor(&self.xfm.config),
-    );
-}
-
 /// Full Leviathan acceptance ratio; q clamped so a sampled draft (q > 0
 /// by construction) can never divide by an underflowed zero.
 pub fn specAcceptProb(p: f32, q_draft: f32) f32 {
-    return @min(1.0, p / @max(q_draft, 1e-12));
+    return spec_commit.acceptProb(p, q_draft);
 }
 
-/// KV length the next verify forward reads.
-pub fn mtpKvLen(self: *const Generator) u32 {
-    return @intCast(self.prompt_ids_owned.len + self.generated_ids.items.len);
-}
-
-pub const MtpGraphFn = *const fn (mlx.mlx_array, []const mlx.mlx_array, ?[]const mlx.mlx_array, u32, f32, sampler.SamplingParams, mlx.mlx_stream) anyerror!MtpBatchedGraph;
-
-/// Qwen native-MTP speculative round. Structure mirrors `nextDrafter`
-/// (same verify invariant: cache.step = prompt_len + emitted, t1 NOT in
-/// cache on entry, verify input `[t1, draft[0..m-1]]`, bonus from row m,
-/// partial-accept snapshot/restore + re-forward) with one addition: the
-/// MTP head's committed-history KV cache. Draft steps append m temporary
-/// entries built from MTP-PREDICTED hiddens; after the verify decision we
-/// restore the round-boundary snapshot and re-append the committed pairs
-/// from TRUE trunk hiddens, so the history never accumulates drift.
-pub const MtpHistStash = struct {
-    /// `[n]` int32 committed token ids: `[t1, drafts[0..accepted]]`.
-    ids: mlx.mlx_array,
-    /// `[1, n, H]` trunk hiddens paired 1:1 with `ids` (a lazy concat of
-    /// last_hidden + a verify-capture slice — the handle pins the ~90 KB
-    /// parent until consumed, deliberately NOT a deep copy).
-    hidden: mlx.mlx_array,
-    n: usize,
-    /// Head-cache position of ids[0]'s entry (the producing round's
-    /// mtp_off0). The consume-time truncate drops the producing round's
-    /// stale draft tail past it.
-    off0: usize,
-    /// `ids` on the host (the MiMo head records committed tokens).
-    host_ids: [mtp_mod.MAX_DEPTH + 1]u32 = undefined,
-
-    pub fn deinit(self: *MtpHistStash) void {
-        _ = mlx.mlx_array_free(self.ids);
-        _ = mlx.mlx_array_free(self.hidden);
-    }
-};
-
-/// One round's lazily-built MTP draft chain — the Phase 0/1 state that
-/// cross-round pre-drafting (`mtpMaybePreDraft`) moves into the PREVIOUS
-/// round's tail. Owns every handle it holds; `deinit` frees whatever was
-/// built so far, so it is safe on partial builds and on a pre-draft left
-/// unconsumed at request end.
-pub const MtpPreDraft = struct {
-    plan: MtpRoundPlan,
-    /// Head-cache position of this round's first draft entry.
-    off0: usize,
-    t1: u32,
-    /// `[1]` int32 t1 — the verify input needs it again in Phase 3.
-    t1_arr: mlx.mlx_array,
-    /// Host draft ids, filled at the Phase 4b sync. len = plan.m_hi.
-    drafts: []u32,
-    /// Lazy `[1]` int32 draft ids; [0..n_drafted) valid.
-    draft_arrs: [mtp_mod.MAX_DEPTH]mlx.mlx_array,
-    n_drafted: u32,
-    /// Rows the head's first step reads (the stash plus t1); 0 for a lookup chain.
-    head_input_rows: u32 = 1,
-    /// Chunk-A log-confidence graphs (two-chunk plans only). len m_lo.
-    conf_arrs: ?[]mlx.mlx_array,
-    n_conf: u32,
-    /// Proposal densities q, present when depth 0 samples; an argmax
-    /// depth's row is its one-hot. len m_hi; [0..n_qp) valid.
-    q_probs: ?[]mlx.mlx_array,
-    n_qp: u32,
-    /// Chain hidden after the last built step (owned) — a chunk-B
-    /// extension resumes from it; freed once the chain is complete.
-    h_chain: ?mlx.mlx_array,
-    /// Tokens actually drafted this round; starts at m_lo, grows to
-    /// m_hi iff the confidence gate clears at the chunk boundary.
-    m: u32,
-    /// Drafts are a context continuation (`mtpLookupChain`): nothing to
-    /// build, and no MTP statistics are fed.
-    lookup: bool = false,
-
-    pub fn deinit(self: *MtpPreDraft, allocator: std.mem.Allocator) void {
-        _ = mlx.mlx_array_free(self.t1_arr);
-        for (self.draft_arrs[0..self.n_drafted]) |arr| _ = mlx.mlx_array_free(arr);
-        if (self.conf_arrs) |slots| {
-            for (slots[0..self.n_conf]) |arr| _ = mlx.mlx_array_free(arr);
-            allocator.free(slots);
-        }
-        if (self.q_probs) |slots| {
-            for (slots[0..self.n_qp]) |arr| _ = mlx.mlx_array_free(arr);
-            allocator.free(slots);
-        }
-        if (self.h_chain) |h| _ = mlx.mlx_array_free(h);
-        allocator.free(self.drafts);
-    }
-};
-
-pub const LookupLines = struct {
-    tok: *const Tokenizer,
-    pub fn hasNewline(self: LookupLines, id: u32) bool {
-        return self.tok.tokenHasNewline(id);
-    }
-};
+pub const LookupLines = spec_commit.LookupLines;
 
 /// What one draft step reads. Both rerank paths skip the head's own vocab
 /// projection (the token comes off the coarse readout's exactly re-scored
@@ -2459,17 +2194,13 @@ pub const MtpBatchedGraph = struct {
     /// [m] f32 filtered target probability of each draft.
     accept_p: mlx.mlx_array,
     /// [m] f32 proposal density at each draft (sharp drafts only;
-    /// null-ctx under greedy proposals). Typical mode stores its entropy
-    /// floor here instead.
+    /// null-ctx under greedy proposals).
     accept_q: mlx.mlx_array,
-    /// [m] bool TokenV3 deferral decisions; null for other modes.
-    accept_defer: mlx.mlx_array = .{ .ctx = null },
 
     pub fn deinit(self: *MtpBatchedGraph) void {
         _ = mlx.mlx_array_free(self.corr_samples);
         _ = mlx.mlx_array_free(self.accept_p);
         if (self.accept_q.ctx != null) _ = mlx.mlx_array_free(self.accept_q);
-        if (self.accept_defer.ctx != null) _ = mlx.mlx_array_free(self.accept_defer);
     }
 };
 
@@ -2500,11 +2231,10 @@ pub const MtpRoundState = struct {
     /// row's state; the accept side filters it once for every sampled row.
     group_logits: mlx.mlx_array = .{ .ctx = null },
     /// Phase-4 terms the group prepared for this row (sampled rows only):
-    /// the accept graph's own outputs, whichever acceptance mode built them.
-    /// `accept_p` null-ctx = this row builds its own in the finish.
+    /// the accept graph's own outputs, or only `corr` when the row draws by position.
+    /// `corr` null-ctx = this row builds its own in the finish.
     accept_p: mlx.mlx_array = .{ .ctx = null },
     accept_q: mlx.mlx_array = .{ .ctx = null },
-    accept_defer: mlx.mlx_array = .{ .ctx = null },
     corr: mlx.mlx_array = .{ .ctx = null },
 
     pub fn deinit(self: *MtpRoundState, allocator: std.mem.Allocator) void {
@@ -2528,7 +2258,7 @@ pub const MtpRoundState = struct {
 
     /// Drop the group-prepared Phase-4 terms, so the row's finish builds its own.
     pub fn releasePreparedAccept(self: *MtpRoundState) void {
-        inline for (.{ &self.accept_p, &self.accept_q, &self.accept_defer, &self.corr }) |slot| {
+        inline for (.{ &self.accept_p, &self.accept_q, &self.corr }) |slot| {
             if (slot.ctx != null) {
                 _ = mlx.mlx_array_free(slot.*);
                 slot.* = .{ .ctx = null };
@@ -2550,43 +2280,19 @@ pub const MtpRoundOpen = struct {
 
 pub const MtpRoundBegin = union(enum) { done: ?DrafterStepResult, verify: MtpRoundState, open: MtpRoundOpen };
 
-/// Target temperature at or below which the GREEDY proposal still wins:
-/// the argmax accepts with `p_target[argmax]`, high only while the target
-/// row is sharp. Measured crossover between 0.3 and 0.7 on Flash Next.
-pub const MTP_SAMPLED_PROPOSAL_MIN_TEMP: f32 = 0.5;
-
-// ── Sharpened stochastic draft proposals (Lightning-class acceptance) ──
-// Drafts for a stochastic target are SAMPLED from a fixed sharper
-// distribution (constants mirror oMLX's _DRAFT_SAMPLER_*: their comment —
-// matched-temp drafting "collapses to ~10-20% on high-entropy content"),
-// acceptance is the full Leviathan/Chen ratio min(1, p/q) with q = the
-// draft sampler's own filtered distribution, and rejection re-samples
-// from normalize(max(p-q, 0)). Output distribution provably equals the
-// target's filtered p for ANY proposal q (pinned by the toy-vocab
-// exactness test); q only moves the ACCEPTANCE RATE, which is why the
-// draft head's quantization never affects correctness.
-pub const MTP_DRAFT_TEMP: f32 = 0.6;
-
-pub const MTP_DRAFT_TOP_P: f32 = 0.95;
-
-pub const MTP_DRAFT_TOP_K: u32 = 20;
-
-/// Where a serial block sits in its ramp back to `nextMtp`'s entry invariant.
-pub const MtpSerialExit = enum { none, drain, capture };
-
 test "a planner-owned slot rejoins the planner after a forced commit, any other takes the serial ramp" {
-    try testing.expectEqual(MtpSerialExit.none, Generator.mtpSerialExitAfterForced(true));
-    try testing.expectEqual(MtpSerialExit.drain, Generator.mtpSerialExitAfterForced(false));
+    try testing.expectEqual(MtpSerialExit.none, mtpSerialExitAfterForced(true));
+    try testing.expectEqual(MtpSerialExit.drain, mtpSerialExitAfterForced(false));
 }
 
 test "specAcceptProb: full Leviathan ratio, q-clamped" {
     // p <= q: accept with p/q.
-    try testing.expect(@abs(Generator.specAcceptProb(0.2, 0.4) - 0.5) < 1e-6);
+    try testing.expect(@abs(specAcceptProb(0.2, 0.4) - 0.5) < 1e-6);
     // p > q: always accept.
-    try testing.expectEqual(@as(f32, 1.0), Generator.specAcceptProb(0.4, 0.2));
-    try testing.expectEqual(@as(f32, 1.0), Generator.specAcceptProb(0.4, 0.4));
+    try testing.expectEqual(@as(f32, 1.0), specAcceptProb(0.4, 0.2));
+    try testing.expectEqual(@as(f32, 1.0), specAcceptProb(0.4, 0.4));
     // Degenerate q underflow never divides by zero.
-    try testing.expectEqual(@as(f32, 1.0), Generator.specAcceptProb(0.5, 0.0));
+    try testing.expectEqual(@as(f32, 1.0), specAcceptProb(0.5, 0.0));
 }
 
 test "spec sampling exactness: draft-from-q + ratio-accept + residual reproduces target p (toy vocab)" {
@@ -2621,7 +2327,7 @@ test "spec sampling exactness: draft-from-q + ratio-accept + residual reproduces
                 break;
             }
         }
-        const a = Generator.specAcceptProb(@floatCast(p[draft]), @floatCast(q[draft]));
+        const a = specAcceptProb(@floatCast(p[draft]), @floatCast(q[draft]));
         if (rnd.float(f32) < a) {
             counts[draft] += 1;
         } else {
@@ -2676,7 +2382,7 @@ test "spec sampling exactness: a SHORTLIST proposal (q zero off the top-k) still
         }
         // A draft is never drawn off the shortlist, so q[draft] > 0 always.
         try testing.expect(q[draft] > 0);
-        if (rnd.float(f32) < Generator.specAcceptProb(@floatCast(p[draft]), @floatCast(q[draft]))) {
+        if (rnd.float(f32) < specAcceptProb(@floatCast(p[draft]), @floatCast(q[draft]))) {
             counts[draft] += 1;
         } else {
             u = rnd.float(f64);
@@ -2716,79 +2422,13 @@ test "batched corrections read only 1+m rows of a group-padded verify block" {
     defer _ = mlx.mlx_array_free(d1);
     const drafts = [_]mlx.mlx_array{ d0, d1 };
 
-    var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
+    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
     defer g.deinit();
     try mlx.check(mlx.mlx_array_eval(g.corr_samples));
     const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
     try testing.expectEqual(@as(i32, 1), corr[0]);
     try testing.expectEqual(@as(i32, 1), corr[1]);
     try testing.expectEqual(@as(i32, 3), corr[2]);
-}
-
-test "MTP typical batched graph uses entropy floor and target-row correction" {
-    const s = mlx.gpuStream();
-    const p_data = [_]f32{ 0.5, 0.5, 0, 0, 0, 0, 0, 1 };
-    const p_shape = [_]c_int{ 1, 2, 4 };
-    const probs = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    const id: i32 = 0;
-    const id_shape = [_]c_int{1};
-    const draft = mlx.mlx_array_new_data(&id, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(draft);
-    const drafts = [_]mlx.mlx_array{draft};
-    var g = try Generator.mtpBatchedTypicalGraph(probs, &drafts, null, 1, 0.2, .{}, s);
-    defer g.deinit();
-    try mlx.check(mlx.mlx_array_eval(g.accept_p));
-    try mlx.check(mlx.mlx_array_eval(g.accept_q));
-    const p = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
-    const floor = mlx.mlx_array_data_float32(g.accept_q) orelse return error.InvalidDtype;
-    try testing.expectApproxEqAbs(@as(f32, 0.5), p[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.1), floor[0], 1e-6);
-    try testing.expect(g.accept_defer.ctx == null);
-    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
-    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
-    try testing.expect(corr[0] == 0 or corr[0] == 1);
-    try testing.expectEqual(@as(i32, 3), corr[1]);
-}
-
-test "a prompt-lookup draft is kept only as often as sampling would keep it under typical acceptance" {
-    // A copied token at p = 0.05 in a high-entropy row clears typical's floor (0.2 * e^-H), so
-    // the typical route keeps it every time; a lookup round must keep it about 5% of the time.
-    const s = mlx.gpuStream();
-    const V = 32;
-    var p_data: [2 * V]f32 = undefined;
-    p_data[0] = 0.05;
-    for (p_data[1..V]) |*v| v.* = 0.95 / @as(f32, V - 1);
-    for (p_data[V..]) |*v| v.* = 1.0 / @as(f32, V);
-    const p_shape = [_]c_int{ 1, 2, V };
-    const probs = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(probs);
-    const id: i32 = 0;
-    const id_shape = [_]c_int{1};
-    const draft = mlx.mlx_array_new_data(&id, &id_shape, 1, .int32);
-    defer _ = mlx.mlx_array_free(draft);
-    const drafts = [_]mlx.mlx_array{draft};
-
-    var g: Generator = undefined;
-    g.mtp_accept_graph = Generator.mtpBatchedTypicalGraph;
-    g.mtp_accept_prefix = mtp_acceptance.typicalPrefix;
-    g.mtp_accept_param = 0.2;
-    var prng = std.Random.DefaultPrng.init(0x100C);
-    var kept: [2]u32 = .{ 0, 0 };
-    for ([_]bool{ false, true }, 0..) |lookup, arm| {
-        var bg = try g.acceptGraphFor(lookup)(probs, &drafts, null, 1, g.mtp_accept_param, .{}, s);
-        defer bg.deinit();
-        try mlx.check(mlx.mlx_array_eval(bg.accept_p));
-        const p = mlx.mlx_array_data_float32(bg.accept_p) orelse return error.InvalidDtype;
-        var q: ?[]const f32 = null;
-        if (bg.accept_q.ctx != null) {
-            try mlx.check(mlx.mlx_array_eval(bg.accept_q));
-            q = (mlx.mlx_array_data_float32(bg.accept_q) orelse return error.InvalidDtype)[0..1];
-        }
-        for (0..400) |_| kept[arm] += g.acceptPrefixFor(lookup)(p[0..1], q, null, &prng);
-    }
-    try testing.expectEqual(@as(u32, 400), kept[0]);
-    try testing.expect(kept[1] > 0 and kept[1] < 60);
 }
 
 test "mtpCommittedLen: speculative tails (pre-draft, stash) bound the committable history" {
@@ -2803,7 +2443,7 @@ test "mtpCommittedLen: speculative tails (pre-draft, stash) bound the committabl
 
 test "mtpRoundOff0: a pending history stash overrides the stale cache length" {
     // No stash: the head cache is fully committed — its step IS the origin.
-    try testing.expectEqual(@as(usize, 42), Generator.mtpRoundOff0(null, 42));
+    try testing.expectEqual(@as(usize, 42), spec_types.mtpRoundOff0(null, 42));
     // Pending stash: the cache still carries the previous round's draft tail
     // (step is stale/uncommitted), so the origin is where the stash's entries
     // will END once the consume-time truncate + merged forward run. A round
@@ -2815,19 +2455,18 @@ test "mtpRoundOff0: a pending history stash overrides the stale cache length" {
         .off0 = 40,
     };
     // cache_step (46 = 40 committed + 6 stale draft entries) must be ignored.
-    try testing.expectEqual(@as(usize, 43), Generator.mtpRoundOff0(st, 46));
+    try testing.expectEqual(@as(usize, 43), spec_types.mtpRoundOff0(st, 46));
 }
 
 test "mtpSerialCaptureReady: the capture step's entry invariant is a RUNTIME check, not an assert" {
-    const G = Generator;
-    try testing.expect(G.mtpSerialCaptureReady(false, false));
-    try testing.expect(!G.mtpSerialCaptureReady(true, false));
-    try testing.expect(!G.mtpSerialCaptureReady(false, true));
-    try testing.expect(!G.mtpSerialCaptureReady(true, true));
+    const none: mlx.mlx_array = .{ .ctx = null };
+    try testing.expect(mtpSerialCaptureReady(null));
+    try testing.expect(!mtpSerialCaptureReady(.{ .logits = none }));
+    try testing.expect(!mtpSerialCaptureReady(.{ .logits = none, .token = none }));
 }
 
 test "group acceptance: every row's verdict comes from its OWN am, at any accept position" {
-    const accept = Generator.mtpGreedyVerdict;
+    const accept = mtpGreedyVerdict;
     {
         const am = [_]i32{ 11, 22, 33 };
         const drafts = [_]u32{ 11, 22 };
@@ -2885,7 +2524,7 @@ test "batched MTP draft rows stop at their own depth" {
     var indices: [3]usize = undefined;
     const expected = [_][]const usize{ &.{ 0, 1, 2 }, &.{ 0, 2 }, &.{ 0, 2 }, &.{0}, &.{}, &.{} };
     for (expected, 0..) |want, step| {
-        const n = Generator.mtpDraftActiveRows(&chains, @intCast(step), &indices);
+        const n = mtpDraftActiveRows(&chains, @intCast(step), &indices);
         try testing.expectEqualSlices(usize, want, indices[0..n]);
         for (indices[0..n]) |row| try testing.expect(step < chains[row].draft_arrs.len);
     }
@@ -2899,7 +2538,7 @@ test "batched MTP draft rows stop without touching inactive generators" {
     chains[0].n_drafted = 4;
     chains[1].m = 1;
     chains[1].n_drafted = 1;
-    try Generator.mtpChainBuildBatched(&ptrs, &chains, 4, 9);
+    try mtpChainBuildBatched(&ptrs, &chains, 4, 9);
     try testing.expectEqual(@as(u32, 4), chains[0].n_drafted);
     try testing.expectEqual(@as(u32, 1), chains[1].n_drafted);
 }
@@ -2907,31 +2546,185 @@ test "batched MTP draft rows stop without touching inactive generators" {
 test "MTP commit stops before an accepted EOS and keeps EOS pending" {
     const drafts = [_]u32{ 11, 2, 12, 3 };
     const eos = [_]u32{ 2, 3 };
-    const stop = Generator.mtpStopPrefix(&drafts, 4, &eos);
+    const stop = mtpStopPrefix(&drafts, 4, &eos);
     try testing.expectEqual(@as(u32, 1), stop.accepted);
     try testing.expectEqual(@as(?u32, 2), stop.stop);
-    try testing.expectEqual(@as(u32, 1), Generator.mtpStopPrefix(&drafts, 2, &eos).accepted);
-    const rejected_eos = Generator.mtpStopPrefix(&drafts, 1, &eos);
+    try testing.expectEqual(@as(u32, 1), mtpStopPrefix(&drafts, 2, &eos).accepted);
+    const rejected_eos = mtpStopPrefix(&drafts, 1, &eos);
     try testing.expectEqual(@as(u32, 1), rejected_eos.accepted);
     try testing.expect(rejected_eos.stop == null);
-    try testing.expectEqual(@as(u32, 0), Generator.mtpStopPrefix(&drafts, 0, &eos).accepted);
-    try testing.expectEqual(@as(u32, 4), Generator.mtpStopPrefix(&drafts, 4, &.{}).accepted);
+    try testing.expectEqual(@as(u32, 0), mtpStopPrefix(&drafts, 0, &eos).accepted);
+    try testing.expectEqual(@as(u32, 4), mtpStopPrefix(&drafts, 4, &.{}).accepted);
+}
+
+test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and end_point_armed are false" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "mimo_v2" };
+    xfm.arch = @import("arch/registry.zig").ofModelType("mimo_v2").?;
+    xfm.s = cpu;
+    xfm.spec = .{};
+    xfm.cooler_budget = .{};
+
+    var kv = try trunk.KVCache.init(a, 0);
+    defer kv.deinit();
+    kv.step = 9;
+    var off: usize = 9;
+
+    const eos = [_]u32{2};
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = null,
+        .vision_embeddings = null,
+        .capture_hidden = null,
+        .arch_ctx = .{},
+    };
+    gen.sampling = .{ .temperature = 0 };
+    gen.eos_token_ids = &eos;
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(a);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 20;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.mtp = null;
+    gen.mtp_planner_owned = false;
+    gen.end_point_armed = false;
+    gen.thought_point = null;
+    gen.mtp_attempted = 0;
+    gen.mtp_drafted_tokens = 0;
+    gen.mtp_accepted_tokens = 0;
+    gen.mtp_lookup = .{ .ema = 0 };
+    gen.mtp_hist_stash = null;
+    defer if (gen.mtp_hist_stash) |*hs| hs.deinit();
+    gen.mtp_pre_draft = null;
+    defer if (gen.mtp_pre_draft) |*pd| pd.deinit(a);
+    gen.mtp_planner_width = null;
+    gen.mtp_depth = 3;
+    gen.mtp_depth_current = 3;
+    gen.mtp_depth_free = 3;
+    gen.mtp_window = .{};
+    gen.mtp_ext = .{};
+    gen.mtp_ev_rounds = 0;
+    gen.mtp_ev_round_ms = 0;
+    gen.mtp_ev_accept = @splat(0);
+    gen.mtp_ev_m_lo_prev = 1;
+    gen.mtp_ev_sync_ms = 0;
+    gen.mtp_regime = .{};
+    gen.mtp_width_trial = .{};
+    gen.mtp_round_log = .{};
+    gen.mtp_price = .{};
+    gen.mtp_adaptive = .{};
+    gen.mtp_serial_left = 0;
+    gen.mtp_serial_exit = .none;
+    gen.mtp_batch_head = true;
+    gen.mtp_planner_pending = false;
+    gen.spec_disabled_runtime = false;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+    gen.spec_cost_solo = true;
+    gen.trunk_stands_at = 0;
+    gen.partial_rounds = 0;
+    gen.mtp_ext.rounds = 0;
+
+    const h0_data = [_]f32{ 1, 2 };
+    gen.last_hidden = mlx.mlx_array_new_data(&h0_data, &[_]c_int{ 1, 1, 2 }, 3, .float32);
+    gen.has_last_hidden = true;
+    defer if (gen.has_last_hidden) {
+        _ = mlx.mlx_array_free(gen.last_hidden);
+    };
+
+    const drafts_buf = try a.alloc(u32, 3);
+    @memcpy(drafts_buf, &[_]u32{ 11, 2, 12 });
+    var draft_arrs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = undefined;
+    for ([_]i32{ 11, 2, 12 }, 0..) |tok, idx| {
+        draft_arrs[idx] = mlx.mlx_array_new_int(tok);
+    }
+    const vl_data: [16]f32 = @splat(0);
+    const vh_data = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const am_data = [_]i32{ 11, 2, 12, 99 };
+
+    var st: MtpRoundState = .{
+        .chain = .{
+            .plan = .{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 },
+            .off0 = 5,
+            .t1 = 10,
+            .t1_arr = mlx.mlx_array_new_int(10),
+            .drafts = drafts_buf,
+            .draft_arrs = draft_arrs,
+            .n_drafted = 3,
+            .conf_arrs = null,
+            .n_conf = 0,
+            .q_probs = null,
+            .n_qp = 0,
+            .h_chain = null,
+            .m = 3,
+            .lookup = false,
+        },
+        .tracing = false,
+        .ph = io_util.Stopwatch.init(testing.io),
+        .round_watch = io_util.Stopwatch.init(testing.io),
+        .kv_step_snap = 5,
+        .moe_seq_offset_snap = 5,
+        .kv_snap = null,
+        .verify_input = mlx.mlx_array_new(),
+        .verify_len = 4,
+        .verify_logits = mlx.mlx_array_new_data(&vl_data, &[_]c_int{ 1, 4, 4 }, 3, .float32),
+        .verify_hidden_all = mlx.mlx_array_new_data(&vh_data, &[_]c_int{ 1, 4, 2 }, 3, .float32),
+        .new_hidden = mlx.mlx_array_new_data(&h0_data, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .verify_argmax = .{ .arr = mlx.mlx_array_new_data(&am_data, &[_]c_int{ 1, 4 }, 2, .int32) },
+    };
+    defer st.deinit(a);
+
+    const res = (try mtpRoundFinish(&gen, a, &st)) orelse return error.TestExpectedTokens;
+    defer a.free(res.tokens);
+
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, res.tokens);
+    try testing.expectEqual(@as(u32, 1), res.accepted_tokens);
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, gen.generated_ids.items);
+    try testing.expectEqual(@as(u64, 1), gen.mtp_accepted_tokens);
+    try testing.expectEqual(@as(u32, 2), gen.completion_tokens);
+    try testing.expectEqual(@as(usize, 7), off);
+    try testing.expectEqual(@as(usize, 7), kv.step);
+    try testing.expectEqual(@as(u32, 2), gen.next_token_id);
+    try testing.expect(gen.mtp_hist_stash != null);
+    try testing.expectEqual(@as(usize, 2), gen.mtp_hist_stash.?.n);
+    try testing.expect(!mtpPreDraftOpenAllows(gen.completion_tokens, gen.max_tokens, isEosId(gen.next_token_id, gen.eos_token_ids)));
+
+    try testing.expect(try gen.checkStop());
+    try testing.expect(gen.done);
+    try testing.expectEqualStrings("stop", gen.finish_reason);
+    try testing.expectEqual(@as(?u32, 2), gen.stop_token);
 }
 
 test "mtpPreDraftOpenAllows: a pre-draft needs a later round to read it" {
-    const G = Generator;
-    try testing.expect(G.mtpPreDraftOpenAllows(9, 10, false));
-    try testing.expect(!G.mtpPreDraftOpenAllows(10, 10, false));
-    try testing.expect(!G.mtpPreDraftOpenAllows(11, 10, false));
-    try testing.expect(!G.mtpPreDraftOpenAllows(5, 10, true));
+    try testing.expect(mtpPreDraftOpenAllows(9, 10, false));
+    try testing.expect(!mtpPreDraftOpenAllows(10, 10, false));
+    try testing.expect(!mtpPreDraftOpenAllows(11, 10, false));
+    try testing.expect(!mtpPreDraftOpenAllows(5, 10, true));
 }
 
 test "cold grouped MTP head seeds the solo position and preserves valid origins" {
-    try testing.expectEqual(@as(c_int, 1), Generator.mtpBatchHeadPosition(-1, 0));
-    try testing.expectEqual(@as(c_int, 0), Generator.mtpBatchHeadPosition(0, 0));
-    try testing.expectEqual(@as(c_int, 8), Generator.mtpBatchHeadPosition(8, 0));
-    try testing.expectEqual(@as(c_int, 12), Generator.mtpBatchHeadPosition(8, 4));
-    try testing.expectEqual(@as(c_int, 10), Generator.mtpBatchHeadPosition(1, 9));
+    try testing.expectEqual(@as(c_int, 1), mtpBatchHeadPosition(-1, 0));
+    try testing.expectEqual(@as(c_int, 0), mtpBatchHeadPosition(0, 0));
+    try testing.expectEqual(@as(c_int, 8), mtpBatchHeadPosition(8, 0));
+    try testing.expectEqual(@as(c_int, 12), mtpBatchHeadPosition(8, 4));
+    try testing.expectEqual(@as(c_int, 10), mtpBatchHeadPosition(1, 9));
 }
 
 test "mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never a batched head or a planner-owned round" {
@@ -2949,39 +2742,39 @@ test "mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never 
     g.mtp = MtpHeadRef.of("qwen4", undefined);
     g.mtp_batch_head = false;
     g.mtp_planner_owned = false;
-    try testing.expect(g.mtpLookupAllowed());
+    try testing.expect(mtpLookupAllowed(&g));
 
     g.mtp = MtpHeadRef.of("mimo2", undefined);
-    try testing.expect(g.mtpLookupAllowed());
+    try testing.expect(mtpLookupAllowed(&g));
     g.mtp = null;
-    try testing.expect(!g.mtpLookupAllowed());
+    try testing.expect(!mtpLookupAllowed(&g));
     g.mtp = MtpHeadRef.of("qwen4", undefined);
 
     depth_bounds.active = .{ .min = 3, .max = 3 };
-    try testing.expect(g.mtpLookupAllowed());
+    try testing.expect(mtpLookupAllowed(&g));
     depth_bounds.active = .{};
 
     g.mtp_batch_head = true;
-    try testing.expect(!g.mtpLookupAllowed());
+    try testing.expect(!mtpLookupAllowed(&g));
     g.mtp_batch_head = false;
 
     g.mtp_planner_owned = true;
-    try testing.expect(!g.mtpLookupAllowed());
+    try testing.expect(!mtpLookupAllowed(&g));
     group_planner.enabled_override = false;
-    try testing.expect(g.mtpLookupAllowed());
+    try testing.expect(mtpLookupAllowed(&g));
 
     g.opts.lookup_disabled = true;
-    try testing.expect(!g.mtpLookupAllowed());
+    try testing.expect(!mtpLookupAllowed(&g));
 }
 
 test "mtpLookupCostsFor: a lookup is the MTP round at its draft count minus the head steps, until the lookup row is measured" {
-    const costs = mtp_policy.MTP_EV_DEFAULT_COSTS;
+    const costs = spec_types.MTP_EV_DEFAULT_COSTS;
     const prior = mtp_policy.MtpCostSource.init(costs, 1000, null);
-    const c = Generator.mtpLookupCostsFor(prior, 3);
-    try testing.expectApproxEqAbs(Generator.mtpEvRoundCostAt(costs, 3, false, 1000), c.mtp, 1e-6);
+    const c = mtpLookupCostsFor(prior, 3);
+    try testing.expectApproxEqAbs(mtp_policy.mtpEvRoundCostAt(costs, 3, false, 1000), c.mtp, 1e-6);
     for (c.lookup, 0..) |x, ki| {
         const k: u32 = @intCast(ki);
-        const want = Generator.mtpEvRoundCostAt(costs, k, false, 1000) - @as(f32, @floatFromInt(k)) * costs.draft;
+        const want = mtp_policy.mtpEvRoundCostAt(costs, k, false, 1000) - @as(f32, @floatFromInt(k)) * costs.draft;
         try testing.expectApproxEqAbs(want, x, 1e-6);
     }
 
@@ -2991,7 +2784,7 @@ test "mtpLookupCostsFor: a lookup is the MTP round at its draft count minus the 
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observeLookup(5, 1000, 40.0, 6.0, true);
     const live = mtp_policy.MtpCostSource.init(costs, 1000, &t);
     try testing.expect(live.fromTable());
-    const m = Generator.mtpLookupCostsFor(live, 2);
+    const m = mtpLookupCostsFor(live, 2);
     try testing.expectApproxEqAbs(30.0 * live.scale, m.mtp, 1e-4);
     try testing.expectApproxEqAbs(40.0 * live.scale, m.lookup[5], 1e-4);
     // An unmeasured draft count keeps the table-scaled MTP round minus its head steps.
@@ -3001,39 +2794,35 @@ test "mtpLookupCostsFor: a lookup is the MTP round at its draft count minus the 
 test "mtpRoundAcceptObserve: a lookup round feeds only the lookup counters, an MTP round only the head's" {
     var g: Generator = undefined;
     g.mtp_accepted_tokens = 0;
-    g.mtp_lookup_accepted = 0;
-    g.mtp_lookup_ema = @floatFromInt(mtp_lookup.MAX_DRAFT);
-    g.mtp_round_ema = 0;
-    g.mtp_round_drafted_ema = 0;
-    g.mtp_lookup_streak = false;
+    g.mtp_lookup = .{};
 
-    g.mtpRoundAcceptObserve(true, 8, 8);
+    mtpRoundAcceptObserve(&g, true, 8, 8);
     try testing.expectEqual(@as(u64, 0), g.mtp_accepted_tokens);
-    try testing.expectEqual(@as(u64, 8), g.mtp_lookup_accepted);
-    try testing.expect(g.mtp_lookup_streak);
-    try testing.expectApproxEqAbs(mtp_lookup.emaStep(@floatFromInt(mtp_lookup.MAX_DRAFT), 8), g.mtp_lookup_ema, 1e-6);
-    try testing.expectEqual(@as(f32, 0), g.mtp_round_ema);
+    try testing.expectEqual(@as(u64, 8), g.mtp_lookup.accepted);
+    try testing.expect(g.mtp_lookup.streak);
+    try testing.expectApproxEqAbs(mtp_lookup.emaStep(@floatFromInt(mtp_lookup.MAX_DRAFT), 8), g.mtp_lookup.ema, 1e-6);
+    try testing.expectEqual(@as(f32, 0), g.mtp_lookup.round_ema);
 
-    g.mtpRoundAcceptObserve(true, 8, 3);
-    try testing.expect(!g.mtp_lookup_streak);
+    mtpRoundAcceptObserve(&g, true, 8, 3);
+    try testing.expect(!g.mtp_lookup.streak);
 
-    const lookup_before = g.mtp_lookup_ema;
-    g.mtpRoundAcceptObserve(false, 4, 2);
+    const lookup_before = g.mtp_lookup.ema;
+    mtpRoundAcceptObserve(&g, false, 4, 2);
     try testing.expectEqual(@as(u64, 2), g.mtp_accepted_tokens);
-    try testing.expectEqual(@as(u64, 11), g.mtp_lookup_accepted);
-    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 2), g.mtp_round_ema, 1e-6);
-    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 4), g.mtp_round_drafted_ema, 1e-6);
-    try testing.expectApproxEqAbs(mtp_lookup.driftStep(lookup_before), g.mtp_lookup_ema, 1e-6);
+    try testing.expectEqual(@as(u64, 11), g.mtp_lookup.accepted);
+    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 2), g.mtp_lookup.round_ema, 1e-6);
+    try testing.expectApproxEqAbs(mtp_lookup.emaStep(0, 4), g.mtp_lookup.round_drafted_ema, 1e-6);
+    try testing.expectApproxEqAbs(mtp_lookup.driftStep(lookup_before), g.mtp_lookup.ema, 1e-6);
 }
 
 test "the lookup gate prices the MTP chain at the width its rounds draft, not the plan's base width" {
     // A two-chunk plan (m_lo 1, extending to 3) whose rounds accept ~2.7: priced at its base width, the
     // MTP side reads 3.7 tokens for a one-draft round and a copy's seven-draft lookup loses.
-    const two_chunk = mtp_policy.MtpRoundPlan{ .m_lo = 1, .m_hi = 3, .tau_ln = 0 };
-    try testing.expectEqual(@as(u32, 1), Generator.mtpLookupPriceWidth(two_chunk, 0));
-    try testing.expectEqual(@as(u32, 3), Generator.mtpLookupPriceWidth(two_chunk, 2.9));
-    try testing.expectEqual(@as(u32, 3), Generator.mtpLookupPriceWidth(two_chunk, 6));
-    try testing.expectEqual(@as(u32, 3), Generator.mtpLookupPriceWidth(.{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 }, 1));
+    const two_chunk = spec_types.MtpRoundPlan{ .m_lo = 1, .m_hi = 3, .tau_ln = 0 };
+    try testing.expectEqual(@as(u32, 1), mtpLookupPriceWidth(two_chunk, 0));
+    try testing.expectEqual(@as(u32, 3), mtpLookupPriceWidth(two_chunk, 2.9));
+    try testing.expectEqual(@as(u32, 3), mtpLookupPriceWidth(two_chunk, 6));
+    try testing.expectEqual(@as(u32, 3), mtpLookupPriceWidth(.{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 }, 1));
 
     var t = round_cost.Table{};
     for (0..round_cost.MIN_SAMPLES + 1) |_| {
@@ -3042,14 +2831,15 @@ test "the lookup gate prices the MTP chain at the width its rounds draft, not th
     }
     _ = t.observeLookup(7, 1000, 500.0, 8.0, true);
     for (0..round_cost.MIN_SAMPLES) |_| _ = t.observeLookup(7, 1000, 71.0, 7.5, true);
-    const src = mtp_policy.MtpCostSource.init(mtp_policy.mtpEvCostsForProfile(.mimo_exl3), 1000, &t);
+    const test_costs: spec_types.MtpEvCosts = .{ .draft = 0.04, .per_pos_lo = 0.44, .per_pos_hi = 0.44, .flat_max = 3, .sync = 0.02 };
+    const src = mtp_policy.MtpCostSource.init(test_costs, 1000, &t);
     try testing.expect(src.fromTable());
     var d: [20]u32 = undefined;
     for (&d, 0..) |*x, i| x.* = @intCast(i);
     const copy = mtp_lookup.Match{ .draft = d[0..7], .suffix = mtp_lookup.STRONG_SUFFIX };
-    try testing.expectEqual(@as(u32, 0), mtp_lookup.gate(copy, 1000, 6.5, 2.7, false, Generator.mtpLookupCostsFor(src, two_chunk.m_lo)));
-    const width = Generator.mtpLookupPriceWidth(two_chunk, 2.9);
-    try testing.expectEqual(@as(u32, 7), mtp_lookup.gate(copy, 1000, 6.5, 2.7, false, Generator.mtpLookupCostsFor(src, width)));
+    try testing.expectEqual(@as(u32, 0), mtp_lookup.gate(copy, 1000, 6.5, 2.7, false, mtpLookupCostsFor(src, two_chunk.m_lo)));
+    const width = mtpLookupPriceWidth(two_chunk, 2.9);
+    try testing.expectEqual(@as(u32, 7), mtp_lookup.gate(copy, 1000, 6.5, 2.7, false, mtpLookupCostsFor(src, width)));
 }
 
 test "MTP depth bounds: a lookup draft is never wider than an explicit max" {
@@ -3063,7 +2853,210 @@ test "MTP depth bounds: a lookup draft is never wider than an explicit max" {
     var text: [80]u32 = undefined;
     for (&text, 0..) |*t, i| t.* = @intCast(1 + i % 40);
     try idx.extend(&text, Lines{});
-    const cap = depth_bounds.lookupCap(Generator.mtpLookupDraftCap(&.{ .model_type = "lookup-cap-test" }), .{ .max = 3 });
+    const cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&.{ .model_type = "lookup-cap-test" }), .{ .max = 3 });
     const got = idx.match(1, cap) orelse return error.NoMatch;
     try testing.expectEqual(@as(usize, 3), got.draft.len);
+}
+
+test "a round keeps its drafts' proposal probabilities only for sampled drafts not drawn at positions, and the planner's price key says the same" {
+    const greedy: sampler.SamplingParams = .{ .temperature = 0 };
+    const sharp: sampler.SamplingParams = .{ .temperature = 0.6 };
+    try testing.expect(!mtp_policy.mtpKeepsDraftProbs(greedy, false));
+    try testing.expect(!mtp_policy.mtpKeepsDraftProbs(greedy, true));
+    try testing.expect(mtp_policy.mtpKeepsDraftProbs(sharp, false));
+    // A served request draws at positions: its chain holds no probabilities, so its rounds record no proposal bit.
+    try testing.expect(!mtp_policy.mtpKeepsDraftProbs(sharp, true));
+    const group_cost = @import("mtp_group_cost.zig");
+    for ([_]bool{ false, true }) |at| {
+        const recorded = group_cost.GroupShape.samplingMode(false, false, mtp_policy.mtpKeepsDraftProbs(sharp, at), true);
+        try testing.expectEqual(recorded, mtp_policy.plannerModeFor(false, sharp, at, true));
+    }
+}
+
+test "mtpDraftStepPath: a sampled proposal keeps the rerank shortlist" {
+    // Bar: a sampled proposal reads the rerank shortlist; only the chunk-A
+    // confidence gate needs the full lm_head.
+    const P = DraftStepPath;
+    try testing.expectEqual(P.rerank_sampled, mtpDraftStepPath(true, true, false));
+    try testing.expectEqual(P.rerank_greedy, mtpDraftStepPath(true, false, false));
+    // The extension gate wants ln p_head over the whole vocabulary.
+    try testing.expectEqual(P.full_logits, mtpDraftStepPath(true, true, true));
+    try testing.expectEqual(P.full_logits, mtpDraftStepPath(true, false, true));
+    // No coarse head: nothing to shortlist.
+    try testing.expectEqual(P.full_logits, mtpDraftStepPath(false, true, false));
+    try testing.expectEqual(P.full_logits, mtpDraftStepPath(false, false, false));
+}
+
+test "batched corrections: point-mass residuals sample deterministically, accept vec gathers draft probs" {
+    const s = mlx.gpuStream();
+    // V=4, m=2. Row residuals are POINT MASSES so the batched categorical
+    // is deterministic end-to-end (no seed dependence):
+    //   row0: p=[.5,.5,0,0], draft=0 → residual [0,.5,0,0] → corr 1
+    //   row1: p=[0,.25,.75,0], draft=2 → residual [0,.25,0,0] → corr 1
+    //   bonus: p=[0,0,0,1] → corr 3
+    const p_data = [_]f32{ 0.5, 0.5, 0, 0, 0, 0.25, 0.75, 0, 0, 0, 0, 1.0 };
+    const p_shape = [_]c_int{ 1, 3, 4 };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+    const id_shape = [_]c_int{1};
+    const d0_data: i32 = 0;
+    const d1_data: i32 = 2;
+    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    // Greedy proposals (q == null): one-hot residuals.
+    var g = try mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{}, s);
+    defer g.deinit();
+    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
+    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
+    try testing.expectEqual(@as(i32, 1), corr[0]);
+    try testing.expectEqual(@as(i32, 1), corr[1]);
+    try testing.expectEqual(@as(i32, 3), corr[2]);
+    try mlx.check(mlx.mlx_array_eval(g.accept_p));
+    const ap = mlx.mlx_array_data_float32(g.accept_p) orelse return error.InvalidDtype;
+    try testing.expectApproxEqAbs(@as(f32, 0.5), ap[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), ap[1], 1e-6);
+    try testing.expect(g.accept_q.ctx == null);
+
+    // Sharp proposals: q rows equal to the one-hots reproduce the same
+    // residuals, and accept_q gathers the proposal's own density.
+    const q_data0 = [_]f32{ 1, 0, 0, 0 };
+    const q_data1 = [_]f32{ 0, 0, 1, 0 };
+    const q_shape = [_]c_int{ 1, 4 };
+    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q1);
+    const qs = [_]mlx.mlx_array{ q0, q1 };
+    var gs = try mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{}, s);
+    defer gs.deinit();
+    try mlx.check(mlx.mlx_array_eval(gs.corr_samples));
+    const corr2 = mlx.mlx_array_data_int32(gs.corr_samples) orelse return error.InvalidDtype;
+    try testing.expectEqual(@as(i32, 1), corr2[0]);
+    try testing.expectEqual(@as(i32, 1), corr2[1]);
+    try testing.expectEqual(@as(i32, 3), corr2[2]);
+    try mlx.check(mlx.mlx_array_eval(gs.accept_q));
+    const aq = mlx.mlx_array_data_float32(gs.accept_q) orelse return error.InvalidDtype;
+    try testing.expectApproxEqAbs(@as(f32, 1.0), aq[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), aq[1], 1e-6);
+}
+
+test "seeded MTP draft and correction draws replay despite unrelated MLX random draws" {
+    const s = mlx.gpuStream();
+    const q_data = [_]f32{ 0.5, 0.5, 0.0, 0.0 };
+    const q_shape = [_]c_int{ 1, 4 };
+    const q = mlx.mlx_array_new_data(&q_data, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q);
+    const p_data = [_]f32{ 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0 };
+    const p_shape = [_]c_int{ 1, 2, 4 };
+    const p = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(p);
+    const d_data: i32 = 3;
+    const d_shape = [_]c_int{1};
+    const d = mlx.mlx_array_new_data(&d_data, &d_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d);
+    const drafts = [_]mlx.mlx_array{d};
+
+    var runs: [2][16][3]i32 = undefined;
+    for (&runs) |*run| {
+        for (run, 0..) |*out, index| {
+            const draft_params = sampler.SamplingParams{ .seed = 0xC0FFEE, .draw = @as(u64, @intCast(index)) * 2 };
+            const lazy_draft = try sampler.sampleFromProbsLazy(q, draft_params, s);
+            defer _ = mlx.mlx_array_free(lazy_draft);
+            try mlx.check(mlx.mlx_array_eval(lazy_draft));
+            try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy_draft));
+
+            const correction_params = sampler.SamplingParams{ .seed = 0xC0FFEE, .draw = draft_params.draw + 1 };
+            var graph = try mtpBatchedAcceptGraph(p, &drafts, null, 1, correction_params, s);
+            defer graph.deinit();
+            try mlx.check(mlx.mlx_array_eval(graph.corr_samples));
+            const corrected = mlx.mlx_array_data_int32(graph.corr_samples) orelse return error.MlxArrayDataNull;
+            out[1] = corrected[0];
+            out[2] = corrected[1];
+        }
+
+        // A seeded replay must not depend on unrelated requests consuming the
+        // process-global MLX RNG between runs.
+        const unrelated = try sampler.sampleFromProbsLazy(q, sampler.SamplingParams{}, s);
+        defer _ = mlx.mlx_array_free(unrelated);
+        try mlx.check(mlx.mlx_array_eval(unrelated));
+    }
+    try testing.expectEqualSlices([3]i32, &runs[0], &runs[1]);
+    var all_same = true;
+    for (runs[0][1..]) |draw| all_same = all_same and std.mem.eql(i32, &draw, &runs[0][0]);
+    try testing.expect(!all_same);
+}
+
+test "the group accept block declines a mixed sampler and any seeded row" {
+    const a = sampler.SamplingParams{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 };
+    var b = a;
+    b.top_k = 40;
+    var seeded = a;
+    seeded.seed = 7;
+    try testing.expect(mtpGroupAcceptBatchable(&.{ a, a }));
+    try testing.expect(!mtpGroupAcceptBatchable(&.{ a, b }));
+    try testing.expect(!mtpGroupAcceptBatchable(&.{ a, seeded }));
+    try testing.expect(!mtpGroupAcceptBatchable(&.{}));
+}
+
+test "argmaxDraftIntoChain consumes id once and populates one-hot q_probs without double-free" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "mimo_v2" };
+    xfm.arch = @import("arch/registry.zig").ofModelType("mimo_v2").?;
+    xfm.arch_state = .{};
+    xfm.s = cpu;
+    xfm.spec = .{};
+    xfm.cooler_budget = .{};
+
+    var chain: MtpPreDraft = .{
+        .plan = .{ .m_lo = 1, .m_hi = 1, .tau_ln = 0 },
+        .off0 = 0,
+        .t1 = 0,
+        .t1_arr = mlx.mlx_array_new_int(0),
+        .drafts = try a.alloc(u32, 1),
+        .draft_arrs = undefined,
+        .n_drafted = 0,
+        .conf_arrs = null,
+        .n_conf = 0,
+        .q_probs = try a.alloc(mlx.mlx_array, 1),
+        .n_qp = 0,
+        .h_chain = null,
+        .m = 1,
+    };
+    defer chain.deinit(a);
+
+    const id = mlx.mlx_array_new_int(2);
+    try argmaxDraftIntoChain(&xfm, id, &chain, 0, 4, cpu);
+    try testing.expectEqual(@as(u32, 1), chain.n_drafted);
+    try testing.expectEqual(@as(u32, 1), chain.n_qp);
+
+    try mlx.check(mlx.mlx_array_eval(chain.draft_arrs[0]));
+    var drafted: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&drafted, chain.draft_arrs[0]));
+    try testing.expectEqual(@as(i32, 2), drafted);
+
+    const q = try sampler.proposalTestRead(a, chain.q_probs.?[0], 4, cpu);
+    defer a.free(q);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 1, 0 }, q);
+}
+
+test "retained position: a padded row can never take the full-accept arm" {
+    // Unpadded full accept commits 1+m and keeps the trunk state the forward left.
+    try testing.expect(mtpFullAccept(2, 2, 3));
+    try testing.expectEqual(@as(u32, 3), mtpRetained(2));
+    // Same accept count, row padded to a neighbour's width: rollback arm.
+    try testing.expect(!mtpFullAccept(2, 2, 5));
+    try testing.expectEqual(@as(u32, 3), mtpRetained(2));
+    // Partial and zero accepts are rollback at any width.
+    try testing.expect(!mtpFullAccept(1, 2, 3));
+    try testing.expect(!mtpFullAccept(0, 2, 3));
+    try testing.expectEqual(@as(u32, 1), mtpRetained(0));
 }

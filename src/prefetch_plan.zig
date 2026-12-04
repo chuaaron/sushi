@@ -15,6 +15,7 @@ pub const PrefetchCredit = struct {
     credit: f64 = 0,
     share: f64 = 0,
     slice: f64 = 0,
+    reserved: f64 = 0,
 
     pub fn init(pct: u8, max_bps: f64, target_layers: usize) PrefetchCredit {
         return .{ .pct = @floatFromInt(pct), .max_bps = max_bps, .target_layers = @floatFromInt(@max(target_layers, 1)) };
@@ -25,7 +26,11 @@ pub const PrefetchCredit = struct {
 
     /// Closes a forward of `round_ns` that read `demand_bytes` for its routes.
     pub fn refill(self: *PrefetchCredit, round_ns: u64, demand_bytes: u64) void {
-        const allowed = self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
+        if (std.math.isInf(self.max_bps)) {
+            self.slice = 0;
+            return;
+        }
+        const allowed: f64 = if (round_ns == 0) 0 else self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
         const grant = @max(0, allowed - @as(f64, @floatFromInt(demand_bytes)));
         self.credit = @min(self.credit, grant) + grant;
         self.share = grant / self.target_layers;
@@ -35,17 +40,35 @@ pub const PrefetchCredit = struct {
     /// Whether the next job could read `bytes` whole: a prediction is worth making only then.
     pub fn affords(self: *const PrefetchCredit, bytes: u64) bool {
         const b: f64 = @floatFromInt(bytes);
-        return self.credit >= b and self.slice + self.share >= b;
+        return self.credit - self.reserved >= b and self.slice - self.reserved + self.share >= b;
+    }
+
+    /// Whether the next target layer can read `bytes` whole. When the round still holds `bytes` of unreserved credit
+    /// but this layer's slice plus its share falls short, its unspent share carries into `slice` for a later layer.
+    pub fn nextAffords(self: *PrefetchCredit, bytes: u64) bool {
+        if (self.affords(bytes)) return true;
+        if (self.credit - self.reserved >= @as(f64, @floatFromInt(bytes))) self.slice += self.share;
+        return false;
     }
 
     pub fn beginJob(self: *PrefetchCredit) void {
         self.slice += self.share;
     }
 
+    /// Holds `bytes` for a queued job until the worker settles its actual reads, preventing consecutive layers from
+    /// burst-queuing against the same unspent credit.
+    pub fn reserve(self: *PrefetchCredit, bytes: u64) void {
+        self.reserved += @floatFromInt(bytes);
+    }
+
+    pub fn unreserve(self: *PrefetchCredit, bytes: u64) void {
+        self.reserved = @max(0, self.reserved - @as(f64, @floatFromInt(bytes)));
+    }
+
     /// Spends `bytes` when the job's slice and the credit both hold them whole.
     pub fn take(self: *PrefetchCredit, bytes: u64) bool {
         const b: f64 = @floatFromInt(bytes);
-        if (self.credit < b or self.slice < b) return false;
+        if (self.credit - self.reserved < b or self.slice - self.reserved < b) return false;
         self.credit -= b;
         self.slice -= b;
         return true;
@@ -57,14 +80,15 @@ pub const PrefetchCredit = struct {
 /// rows offer it, then by the highest predicted pick score any gave it, then by the earliest row and rank.
 pub fn rankWanted(cand: []const u16, score: []const f32, held: []const bool, rows: usize, n: usize, m: usize, out: []u16) usize {
     const Entry = struct { expert: u16, rows: u16, score: f32, first: u16 };
-    if (rows * n > candidates_max or cand.len != rows * n or score.len != cand.len or held.len != cand.len) return 0;
+    const total = std.math.mul(usize, rows, n) catch return 0;
+    if (total == 0 or total > candidates_max or cand.len != total or score.len != cand.len or held.len != cand.len) return 0;
     var entries: [candidates_max]Entry = undefined;
     var len: usize = 0;
     for (0..rows) |r| {
         var taken: usize = 0;
         for (0..n) |k| {
             const at = r * n + k;
-            if (held[at]) continue;
+            if (held[at] or std.math.isNan(score[at])) continue;
             taken += 1;
             const seen = for (entries[0..len]) |*e| {
                 if (e.expert == cand[at]) break e;
@@ -211,9 +235,61 @@ test "rank wanted: rows that want an expert, then its predicted score, then the 
     try testing.expectEqualSlices(u16, &.{ 2, 5, 7, 9 }, out[0..got]);
 }
 
+test "rank wanted: NaN scores are skipped instead of poisoning ordering" {
+    const nan = std.math.nan(f32);
+    const cand = [_]u16{ 1, 2, 3, 4, 5, 6 };
+    const score = [_]f32{ nan, 2.0, nan, 3.0, nan, 1.0 };
+    const held = [_]bool{ false, false, false, false, false, false };
+    var out: [6]u16 = undefined;
+    const got = rankWanted(&cand, &score, &held, 2, 3, 2, &out);
+    try testing.expectEqualSlices(u16, &.{ 4, 2, 6 }, out[0..got]);
+}
+
 test "probe max is the fastest reading and 0 for none" {
     try testing.expectEqual(@as(f64, 9.4e9), probeMax(&.{ 7.2e9, 9.4e9, 9.1e9 }));
     try testing.expectEqual(@as(f64, 0), probeMax(&.{}));
     try testing.expectEqual(@as(f64, 2e9), readRate(1 << 30, 536870912));
     try testing.expectEqual(@as(f64, 0), readRate(100, 0));
+}
+
+test "prefetch credit: nextAffords carries fractional shares and reserve prevents burst-queuing" {
+    // Two experts granted across four target layers (share = 0.5 experts): jobs fire on layers 1 and 3 even when
+    // layer 1's job has not finished on the worker before layer 2 checks `nextAffords`.
+    var c = creditOf(2, 4);
+    var queued_layers: [4]usize = undefined;
+    var n_queued: usize = 0;
+    for (0..4) |layer| {
+        if (!c.nextAffords(expert)) continue;
+        c.beginJob();
+        c.reserve(expert);
+        queued_layers[n_queued] = layer;
+        n_queued += 1;
+    }
+    try testing.expectEqualSlices(usize, &.{ 1, 3 }, queued_layers[0..n_queued]);
+    // Worker settles both queued jobs: neither can steal the other's reservation.
+    c.unreserve(expert);
+    try testing.expect(c.take(expert));
+    try testing.expect(!c.take(expert));
+    c.unreserve(expert);
+    try testing.expect(c.take(expert));
+    try testing.expectApproxEqAbs(@as(f64, 0), c.credit, 1e-6);
+    try testing.expectEqual(@as(f64, 0), c.reserved);
+
+    // Without credit for a whole expert, nextAffords never advances slice or fires.
+    var starved = creditOf(0.99, 4);
+    for (0..4) |_| try testing.expect(!starved.nextAffords(expert));
+    try testing.expectEqual(@as(f64, 0), starved.slice);
+}
+
+test "R5B-07a: unmetered PrefetchCredit.refill(0, ...) does not NaN-poison credit" {
+    var c = PrefetchCredit.unmetered;
+    c.refill(0, 0);
+    c.beginJob();
+    try testing.expect(c.take(1 << 20));
+}
+
+test "R5B-07b: rankWanted guards rows*n multiplication overflow in ReleaseSafe" {
+    var out: [8]u16 = undefined;
+    const huge_rows: usize = (std.math.maxInt(usize) / 2) + 1;
+    try testing.expectEqual(@as(usize, 0), rankWanted(&.{}, &.{}, &.{}, huge_rows, 2, 1, &out));
 }

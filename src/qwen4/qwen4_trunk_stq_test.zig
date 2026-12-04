@@ -7,8 +7,9 @@ const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const mtp_mod = @import("../mtp.zig");
 const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
 const sushi_exl3 = @import("sushi_exl3");
-const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_attn = @import("qwen4_attn.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_test_support = @import("qwen4_test_support.zig");
 const testing = std.testing;
@@ -20,15 +21,25 @@ const KVCache = trunk_mod.KVCache;
 const ModelConfig = model_mod.ModelConfig;
 const Qwen4TestSlot = qwen4_test_support.Qwen4TestSlot;
 const Trunk = trunk_mod.Trunk;
-const Weights = model_mod.Weights;
+const Weights = model_weights.Weights;
 const Linear = @import("../linear.zig").Linear;
 const layer_weights = @import("../layer_weights.zig");
 const bindLinears = layer_weights.bindLinears;
 const mlx_util = @import("../mlx_util.zig");
+const mtp_policy = @import("../mtp_policy.zig");
 
 /// A trellis projection through the kernels against its host-decoded dense twin in bf16: the kernels' bar plus the
 /// twin's own weight rounding (a GDN layer on it measures 3.6e-3 and 4.7e-3).
 pub const STQ_PROJECTION_BAR: f64 = 1e-2;
+/// Prefill-width INT8 NAX bar (`rows > PROJECT_ROWS_MAX`): ~1.1% single linear, ~1.5% across a stacked/chained layer.
+const STQ_PROJECTION_PREFILL_BAR: f64 = 2.2e-2;
+
+fn barForRows(rows: c_int) f64 {
+    return if (rows > sushi_exl3.project_rows.PROJECT_ROWS_MAX and sushi_exl3.kernels.int8PrefillActive())
+        STQ_PROJECTION_PREFILL_BAR
+    else
+        STQ_PROJECTION_BAR;
+}
 
 /// Relative RMS error of `got` against `want`, both read as f32.
 pub fn relRms(s: mlx.mlx_stream, got: mlx.mlx_array, want: mlx.mlx_array) !f64 {
@@ -85,7 +96,9 @@ test "trunk STQ: qmatmul serves a trellis triple as its decoded dense twin and r
         const want = try xfm.qmatmul(x, &twin_lin);
         defer _ = mlx.mlx_array_free(want);
         try testing.expectEqualSlices(c_int, &.{ 1, rows, 384 }, mlx.getShape(got));
-        try testing.expect(try relRms(s, got, want) < STQ_PROJECTION_BAR);
+        const rms = try relRms(s, got, want);
+        errdefer std.debug.print("qmatmul rows={d}: relRms={d:.6}\n", .{ rows, rms });
+        try testing.expect(rms < barForRows(rows));
     }
     xfm.config.trunk_quant = null;
     try testing.expectError(error.TrunkQuantMissing, Linear.bind(&xfm.config, stq.w, stq.s, stq.b));
@@ -117,7 +130,7 @@ fn putZeros(weights: *Weights, name: []const u8, shape: []const c_int, dt: mlx.m
 }
 
 fn putBank(weights: *Weights, base: []const u8, bank: *const trunk_stq.TestBank) !void {
-    const t = bank.tensors();
+    const t = try bank.tensors();
     inline for (.{ "trellis", "suh", "svh" }, 0..) |suffix, i| {
         const key = try std.fmt.allocPrint(weights.allocator, "{s}." ++ suffix, .{base});
         try weights.map.put(key, t[i]);
@@ -173,7 +186,7 @@ test "trunk STQ: the 1-D F16 scales of a bank survive the safetensors loader as 
 
     var weights = Weights.init(testing.allocator);
     defer weights.deinit();
-    try model_mod.loadSafetensorsFile(testing.allocator, &weights, path, cpu, false);
+    try model_weights.loadSafetensorsFile(testing.allocator, &weights, path, cpu, false);
     try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(weights.get("model.layers.0.input_layernorm.weight").?));
 
     var owned = std.ArrayList(mlx.mlx_array).empty;
@@ -253,11 +266,11 @@ test "trunk STQ: a layer loads each projection as the pack stores it, trellis be
     try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(fa.v_w));
     try testing.expectEqual(weights.get("model.layers.0.self_attn.v_proj.scales").?.ctx, fa.v_s.ctx);
     const dense = loaded.moe_layers[0].mlp.dense;
-    try testing.expect(trunk_stq.isStq(dense.gate_w));
-    try testing.expectEqualSlices(c_int, &.{ 1, 8, 16, 48 }, mlx.getShape(dense.gate_w));
-    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dense.up_w));
-    try testing.expectEqualSlices(c_int, &.{ 256, 128 }, mlx.getShape(dense.down_w));
-    try testing.expect(dense.down_s.ctx == null);
+    try testing.expect(trunk_stq.isStq(dense.gate.weight()));
+    try testing.expectEqualSlices(c_int, &.{ 1, 8, 16, 48 }, mlx.getShape(dense.gate.weight()));
+    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dense.up.weight()));
+    try testing.expectEqualSlices(c_int, &.{ 256, 128 }, mlx.getShape(dense.down.weight()));
+    try testing.expect(dense.down.scales().ctx == null);
 
     // A trellis bank with no trunk_quant block is a named refusal.
     config.trunk_quant = null;
@@ -283,10 +296,12 @@ test "trunk STQ: a trellis lm_head reads through the full head and keeps no coar
     defer free(head);
     const twin = try bank.twin(arena.allocator(), dec, s);
     defer free(twin);
-    xfm.lm_head_w = head.w;
-    xfm.lm_head_s = head.s;
-    xfm.lm_head_b = head.b;
-    xfm.lm_head = try Linear.bind(&xfm.config, head.w, head.s, head.b);
+    xfm.head = .{
+        .w = head.w,
+        .s = head.s,
+        .b = head.b,
+        .linear = try Linear.bind(&xfm.config, head.w, head.s, head.b),
+    };
     const twin_lin = try Linear.bind(&xfm.config, twin.w, twin.s, twin.b);
     try testing.expectEqual(@as(c_int, 1024), xfm.lmHeadRows());
 
@@ -299,12 +314,12 @@ test "trunk STQ: a trellis lm_head reads through the full head and keeps no coar
     try testing.expectEqualSlices(c_int, &.{ 3, 1, 1024 }, mlx.getShape(logits));
     try testing.expect(try relRms(s, logits, want) < STQ_PROJECTION_BAR);
     // The per-row head the MTP block reads, one row at a time through the same bank.
-    const rows = try xfm.mtpProjectionRows(x, &xfm.lm_head, true);
+    const rows = try xfm.mtpProjectionRows(x, &xfm.head.linear, true);
     defer _ = mlx.mlx_array_free(rows);
     try testing.expect(try relRms(s, rows, want) < STQ_PROJECTION_BAR);
 
     // No rows to gather: the coarse head declines, and the draft reads the head whole.
-    try testing.expect(mtp_mod.buildRerankCoarse(s, &xfm, 3) == null);
+    try testing.expect((try mtp_mod.buildRerankCoarse(s, &xfm, 3)) == null);
     const x1 = try rand(rnd, &.{ 1, 1, 128 }, 4.0, s);
     defer _ = mlx.mlx_array_free(x1);
     const picked = try mtp_mod.fullReadoutArgmax(s, &xfm, x1, null);
@@ -376,7 +391,7 @@ test "trunk STQ: a layer stacks the projections that share an input and drops th
     xfm.config.trunk_quant = dec;
     const x = try rand(rnd, &.{ 1, 3, 128 }, 4.0, s);
     defer _ = mlx.mlx_array_free(x);
-    var qkv = (try qwen4_forward.stackedAttnProjections(&xfm, x, &fa)).?;
+    var qkv = (try qwen4_attn.stackedAttnProjections(&xfm, x, &fa)).?;
     defer qkv.deinit();
     const pair = (try xfm.stackedPair(x, dense.gate_up_stack)).?;
     defer for (pair) |a| {
@@ -397,7 +412,7 @@ test "trunk STQ: a layer stacks the projections that share an input and drops th
     // Wider than a stacked launch: nothing is made, and the caller projects each alone.
     const wide = try rand(rnd, &.{ 1, 20, 128 }, 4.0, s);
     defer _ = mlx.mlx_array_free(wide);
-    try testing.expect((try qwen4_forward.stackedAttnProjections(&xfm, wide, &fa)) == null);
+    try testing.expect((try qwen4_attn.stackedAttnProjections(&xfm, wide, &fa)) == null);
 }
 
 test "trunk STQ: a full-attention layer on trellis projections tracks its dense twin at prefill, decode and verify widths" {
@@ -410,6 +425,7 @@ fn attnTwinCase(stacked: bool) !void {
     const s = mlx.gpuStream();
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
+    cache.bound(test_request_end);
     var xfm = bareTransformer(s, cache);
     const dec = expert_exl3.Decode.tabled(.spec1, .w15);
     const hidden: usize = 128;
@@ -466,19 +482,23 @@ fn attnTwinCase(stacked: bool) !void {
     try bindLinears(&fa_twin, &xfm.config);
     const slots = [2]*Qwen4TestSlot{ try Qwen4TestSlot.init(testing.allocator, 1), try Qwen4TestSlot.init(testing.allocator, 1) };
     defer for (slots) |sl| sl.deinit(testing.allocator);
-    // A prefill chunk past the stacked launch, a verify block, then single decode ticks.
+    // A prefill chunk past the stacked launch (which seeds the KV cache under INT8 NAX), a verify block, then single decode ticks.
     var offset: c_int = 0;
+    const prefill_bar = if (sushi_exl3.kernels.int8PrefillActive()) STQ_PROJECTION_PREFILL_BAR else STQ_PROJECTION_BAR;
     for ([_]c_int{ 12, 4, 1, 1 }) |seq| {
         const x = try rand(rnd, &.{ 1, seq, @intCast(hidden) }, 2.0, s);
         defer _ = mlx.mlx_array_free(x);
         var outs: [2]mlx.mlx_array = undefined;
+        for (slots) |sl| sl.bindPass(@intCast(seq));
         for ([_]*const FullAttnWeights{ &fa_stq, &fa_twin }, slots, &outs) |fa, sl, *o| {
-            o.* = try qwen4_forward.qwen4AttnWith(&xfm, &sl.ctx, x, fa, &sl.entries[0], 0, offset, 0, 1, seq, seq > 1);
+            o.* = try qwen4_attn.qwen4AttnWith(&xfm, &sl.ctx, x, fa, &sl.entries[0], 0, offset, 0, 1, seq, seq > 1);
         }
         defer for (outs) |o| {
             _ = mlx.mlx_array_free(o);
         };
-        try testing.expect(try relRms(s, outs[0], outs[1]) < STQ_PROJECTION_BAR);
+        const rms = try relRms(s, outs[0], outs[1]);
+        errdefer std.debug.print("attnTwin stacked={} seq={d}: relRms={d:.6}\n", .{ stacked, seq, rms });
+        try testing.expect(rms < prefill_bar);
         offset += seq;
         for (slots) |sl| sl.cache.step = @intCast(offset);
     }
@@ -515,6 +535,7 @@ fn gdnTwinCase(stacked: bool) !void {
     const s = mlx.gpuStream();
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
+    cache.bound(test_request_end);
     var xfm = bareTransformer(s, cache);
     defer inline for (.{ &xfm.arch_state.qwen4.gdn_q_scale, &xfm.arch_state.qwen4.gdn_k_scale, &xfm.arch_state.qwen4.gdn_eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
@@ -603,7 +624,9 @@ fn gdnTwinCase(stacked: bool) !void {
         defer _ = mlx.mlx_array_free(got);
         const want = try qwen4_gdn.gatedDeltaNetProjected(&xfm, x, &la_twin, &entries[1], 0, 1, seq, seq > 1, null, false);
         defer _ = mlx.mlx_array_free(want);
-        try testing.expect(try relRms(s, got, want) < STQ_PROJECTION_BAR);
+        const rms = try relRms(s, got, want);
+        errdefer std.debug.print("gdnTwin stacked={} seq={d}: relRms={d:.6}\n", .{ stacked, seq, rms });
+        try testing.expect(rms < barForRows(seq));
     }
 }
 
@@ -619,7 +642,7 @@ test "trunk: a scales key resolved with an input-width hint keeps those paramete
     const cell = try testing.allocator.create(layer_weights.BitsCache);
     defer testing.allocator.destroy(cell);
     cell.* = .{};
-    xfm.bits_cache = cell;
+    xfm.cells.bits_cache = cell;
     var prng = std.Random.DefaultPrng.init(0x7a21);
     const dense = try rand(prng.random(), &.{ 64, 256 }, 1.0, s);
     defer _ = mlx.mlx_array_free(dense);
@@ -636,13 +659,13 @@ test "trunk: a scales key resolved with an input-width hint keeps those paramete
         _ = mlx.mlx_array_free(a);
     };
     const view: *const Trunk = &xfm;
-    const hinted = view.quantParamsHinted(q[0], q[1], 256);
+    const hinted = try view.quantParamsHinted(q[0], q[1], 256);
     try testing.expectEqual(@as(u32, 8), hinted.bits);
     try testing.expectEqual(@as(u32, 32), hinted.group_size);
     // Without the cached entry the unhinted solve is another pair, which is wrong output on this tensor.
-    const bare = layer_weights.computeQuantParams(&xfm.config, q[0], q[1], null);
+    const bare = try layer_weights.computeQuantParams(&xfm.config, q[0], q[1], null);
     try testing.expect(bare.bits != hinted.bits or bare.group_size != hinted.group_size);
-    const again = view.quantParamsFor(q[0], q[1]);
+    const again = try view.quantParamsFor(q[0], q[1]);
     try testing.expectEqual(hinted.bits, again.bits);
     try testing.expectEqual(hinted.group_size, again.group_size);
 }
@@ -657,20 +680,20 @@ test "trunk: a dense head projects through the loaded view and a trunk without o
     const rnd = prng.random();
     const head = try rand(rnd, &.{ 96, 64 }, 1.0, s);
     defer _ = mlx.mlx_array_free(head);
-    xfm.lm_head_w = head;
-    xfm.lm_head_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xfm.lm_head_s);
+    xfm.head.w = head;
+    xfm.head.s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xfm.head.s);
     const x = try rand(rnd, &.{ 2, 1, 64 }, 1.0, s);
     defer _ = mlx.mlx_array_free(x);
     const alone = try xfm.lmHeadProject(x, false);
     defer _ = mlx.mlx_array_free(alone);
-    try testing.expect(xfm.lm_head_wt.ctx == null);
-    xfm.lm_head_wt = try mlx_util.transposeBf16Weight(head, s);
-    defer _ = mlx.mlx_array_free(xfm.lm_head_wt);
-    const view = xfm.lm_head_wt;
+    try testing.expect(xfm.head.wt.ctx == null);
+    xfm.head.wt = try mlx_util.transposeBf16Weight(head, s);
+    defer _ = mlx.mlx_array_free(xfm.head.wt);
+    const view = xfm.head.wt;
     const viewed = try xfm.lmHeadProject(x, false);
     defer _ = mlx.mlx_array_free(viewed);
-    try testing.expectEqual(view.ctx, xfm.lm_head_wt.ctx);
+    try testing.expectEqual(view.ctx, xfm.head.wt.ctx);
     try testing.expect(try relRms(s, viewed, alone) < 1e-6);
 }
 
@@ -683,17 +706,17 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
     defer cache_b.deinit();
     var a = bareTransformer(s, cache_a);
     var b = bareTransformer(s, cache_b);
-    a.one = mlx_util.bf16Scalar(1.0, s);
-    defer _ = mlx.mlx_array_free(a.one);
-    b.one = mlx_util.bf16Scalar(1.0, s);
-    defer _ = mlx.mlx_array_free(b.one);
+    a.scalars = .{ .one = try mlx_util.bf16Scalar(1.0, s) };
+    defer _ = mlx.mlx_array_free(a.scalars.one);
+    b.scalars = .{ .one = try mlx_util.bf16Scalar(1.0, s) };
+    defer _ = mlx.mlx_array_free(b.scalars.one);
     try a.attachCells();
     defer a.releaseCells();
     try b.attachCells();
 
     const before = try a.createSlidingWindowMask(6, 6, 3);
     defer _ = mlx.mlx_array_free(before);
-    try testing.expect(a.consts.?.mask_zero != null);
+    try testing.expect(a.cells.consts.?.mask_zero != null);
     const theirs = try b.createSlidingWindowMask(6, 6, 3);
     _ = mlx.mlx_array_free(theirs);
     b.releaseCells();
@@ -709,7 +732,197 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
     // The scalar the first trunk cached is still a live array.
     var zero = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(zero);
-    try mlx.check(mlx.mlx_astype(&zero, a.consts.?.mask_zero.?, .float32, s));
+    try mlx.check(mlx.mlx_astype(&zero, a.cells.consts.?.mask_zero.?, .float32, s));
     try mlx.check(mlx.mlx_array_eval(zero));
     try testing.expectEqual(@as(f32, 0), (mlx.mlx_array_data_float32(zero) orelse return error.Unreadable)[0]);
 }
+
+test "trunk STQ: a Qwen verify plans no more rows than the trellis trunk keeps at each row's decode bits; an affine trunk plans the full depth" {
+    try mlx.requireGpu();
+    const stq = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = expert_exl3.Decode.tabled(.spec1, .w15) };
+    const exact_rows: u32 = @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const drafts = mtp_policy.mtpVerifyDraftsMax(&stq);
+    try testing.expect(drafts + 1 <= exact_rows);
+    try testing.expectEqual(@min(mtp_mod.MAX_DEPTH, exact_rows - 1), drafts);
+    const affine = ModelConfig{ .model_type = "qwen4_exp" };
+    try testing.expectEqual(@as(u32, mtp_mod.MAX_DEPTH), mtp_policy.mtpVerifyDraftsMax(&affine));
+}
+
+test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via projectRowsI8 while keeping <=16 exact and legacy MLX untouched" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = dec };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x9432_0108);
+    const rnd = prng.random();
+    const in_dim: usize = 256;
+    const out_dim: usize = 384;
+    const bank = try trunk_stq.TestBank.init(arena.allocator(), rnd, in_dim, out_dim, 64);
+
+    // 1. Sushi Cooler stream: 16 stays bit-identical to apply(); 17/24/32 route through projectRowsI8 inside GemmScope.
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const gs = try sushi_exl3.linear.GemmScope.begin();
+        defer gs.end();
+        const tr = try bank.triple(s);
+        defer free(tr);
+        const twin = try bank.twin(arena.allocator(), dec, s);
+        defer free(twin);
+        const lin = try Linear.bind(&cfg, tr.w, tr.s, tr.b);
+        const lin_twin = try Linear.bind(&cfg, twin.w, twin.s, twin.b);
+        const ctx: @import("../linear.zig").Ctx = .{ .s = s, .config = &cfg, .wide = true };
+
+        for ([_]c_int{ 16, 17, 24, 32 }) |rows| {
+            const x = try rand(rnd, &.{ 1, rows, @intCast(in_dim) }, 2.0, s);
+            defer _ = mlx.mlx_array_free(x);
+            const joined_was = sushi_exl3.trunk.joinedRows(true);
+            defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+            const got = try lin.applyJoinedTrellis(ctx, x);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqualSlices(c_int, &.{ 1, rows, @intCast(out_dim) }, mlx.getShape(got));
+
+            const want = try lin_twin.apply(ctx, x);
+            defer _ = mlx.mlx_array_free(want);
+            const rms = try relRms(s, got, want);
+            if (rows <= sushi_exl3.project_rows.ROWS_NAX_BF16_MAX) {
+                const exact = try lin.apply(ctx, x);
+                defer _ = mlx.mlx_array_free(exact);
+                try testing.expect(try relRms(s, got, exact) == 0.0);
+                try testing.expect(rms < STQ_PROJECTION_BAR);
+            } else {
+                try testing.expect(rms < STQ_PROJECTION_PREFILL_BAR);
+                var x2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x2);
+                try mlx.check(mlx.mlx_reshape(&x2, x, &.{ rows, @intCast(in_dim) }, 2, s));
+                const prev_dyn = sushi_exl3.trunk.joinedRows(false);
+                defer _ = sushi_exl3.trunk.joinedRows(prev_dyn);
+                try dec.requireTable();
+                sushi_exl3.kernels.setDecodeParams(dec);
+                const mode: sushi_exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+                if (sushi_exl3.project_rows.projectRowsI8Serves(x2, tr.w, tr.s, tr.b, mode)) {
+                    const direct2 = try sushi_exl3.project_rows.projectRowsI8(s, x2, tr.w, tr.s, tr.b, null);
+                    defer _ = mlx.mlx_array_free(direct2);
+                    var direct = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(direct);
+                    try mlx.check(mlx.mlx_reshape(&direct, direct2, &.{ 1, rows, @intCast(out_dim) }, 3, s));
+                    try testing.expect(try relRms(s, got, direct) == 0.0);
+                }
+            }
+        }
+    }
+
+    // 2. Legacy MLX stream: applyJoinedTrellis stays on exact apply() (never switches to Cooler INT8 path).
+    {
+        const s = mlx.gpuStream();
+        const tr = try bank.triple(s);
+        defer free(tr);
+        const lin = try Linear.bind(&cfg, tr.w, tr.s, tr.b);
+        const ctx: @import("../linear.zig").Ctx = .{ .s = s, .config = &cfg, .wide = true };
+        const x = try rand(rnd, &.{ 1, 24, @intCast(in_dim) }, 2.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const got = try lin.applyJoinedTrellis(ctx, x);
+        defer _ = mlx.mlx_array_free(got);
+        const want = try lin.apply(ctx, x);
+        defer _ = mlx.mlx_array_free(want);
+        try testing.expect(try relRms(s, got, want) == 0.0);
+    }
+}
+
+test "verify_moe: Cooler affine joined projections scale to 32 rows while legacy MLX stays capped at 16" {
+    try mlx.requireGpu();
+    const verify_moe = @import("../verify_moe.zig");
+    verify_moe.group_rows = 8;
+    defer verify_moe.group_rows = 1;
+    if (!verify_moe.verifySharedHardware()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    var prng = std.Random.DefaultPrng.init(0xAF32_0001);
+    const rnd = prng.random();
+    const k: c_int = 2560;
+    const n: c_int = 640;
+
+    // 1. Cooler stream: 24-row and 32-row decodeRowsProjection + 8x4=32 verifyJoinedProjection match solo qmatmulBits.
+    {
+        const s = mlx.engine.stream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const w_bf = try rand(rnd, &.{ n, k }, 0.25, s);
+        defer _ = mlx.mlx_array_free(w_bf);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+
+        const widths32: [32]c_int = @splat(1);
+        const x32 = try rand(rnd, &.{ 1, 32, k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x32);
+        const dec32 = (try verify_moe.decodeRowsProjection(s, x32, w, sc, bi, &widths32)) orelse return error.DecodeRows32Declined;
+        defer _ = mlx.mlx_array_free(dec32);
+        try testing.expectEqualSlices(c_int, &.{ 1, 32, n }, mlx.getShape(dec32));
+        for ([_]c_int{ 0, 17, 31 }) |r| {
+            var x_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_r);
+            try mlx.check(mlx.mlx_slice(&x_r, x32, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, k }, 3, &.{ 1, 1, 1 }, 3, s));
+            const solo = try verify_moe.qmatmulBits(x_r, w, sc, bi, 8, 64, .affine, s);
+            defer _ = mlx.mlx_array_free(solo);
+            var got_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_r);
+            try mlx.check(mlx.mlx_slice(&got_r, dec32, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, n }, 3, &.{ 1, 1, 1 }, 3, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(solo, got_r, s));
+        }
+
+        const v_widths = [_]c_int{ 4, 4, 4, 4, 4, 4, 4, 4 };
+        const ver32 = (try verify_moe.verifyJoinedProjection(s, x32, w, sc, bi, &v_widths, .shared)) orelse return error.VerifyJoined32Declined;
+        defer _ = mlx.mlx_array_free(ver32);
+        try testing.expect(try test_support.qsaArraysAllEqual(dec32, ver32, s));
+    }
+
+    // 2. Legacy MLX stream: >16 decode rows and >24 shared verify rows stay declined.
+    {
+        const s = mlx.gpuStream();
+        const w_bf = try rand(rnd, &.{ n, k }, 0.25, s);
+        defer _ = mlx.mlx_array_free(w_bf);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
+
+        const widths24: [24]c_int = @splat(1);
+        const x24 = try rand(rnd, &.{ 1, 24, k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x24);
+        try testing.expect((try verify_moe.decodeRowsProjection(s, x24, w, sc, bi, &widths24)) == null);
+        const x32 = try rand(rnd, &.{ 1, 32, k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x32);
+        const v_widths = [_]c_int{ 4, 4, 4, 4, 4, 4, 4, 4 };
+        try testing.expect((try verify_moe.verifyJoinedProjection(s, x32, w, sc, bi, &v_widths, .shared)) == null);
+    }
+}
+
+/// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
+/// sizes its grows (`KVCache.heldRows`).
+const test_request_end: usize = 1 << 20;

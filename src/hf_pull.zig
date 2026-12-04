@@ -2,12 +2,15 @@
 //! content ids, the manifest a finished pull leaves, and the decision to skip a file. A file is kept only when
 //! its content id matches, never by size alone. Links no MLX.
 const std = @import("std");
-const json_text = @import("json_text.zig");
+const json_text = @import("text/json_text.zig");
 
 pub const default_endpoint = "https://huggingface.co";
 
-/// Name of the manifest a finished pull writes into the pack folder.
+/// Name of the record a finished pull writes into the pack folder (`pack_state` is its one reader).
 pub const manifest_name = ".sushi-pull.json";
+
+/// Current record version: v1 rows carry a content id, v2 weights rows also a `Seal`.
+const record_version = 2;
 
 /// Test-only (tests/test_pull_integrity.sh): replaces https://huggingface.co so a stub repo is served offline.
 pub fn endpoint() []const u8 {
@@ -21,13 +24,146 @@ pub fn hfUrl(allocator: std.mem.Allocator, base: []const u8, comptime tail_fmt: 
     return std.fmt.allocPrint(allocator, "{s}" ++ tail_fmt, .{base} ++ args);
 }
 
+/// Parses an HTTP response header dump (which may include redirect blocks separated by HTTP/ status lines)
+/// and returns the `rel="next"` URL from the final response block's `Link` header(s), or null.
+pub fn parseNextLink(headers: []const u8) ?[]const u8 {
+    var block_start: usize = 0;
+    var pos: usize = 0;
+    while (pos < headers.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, headers, pos, '\n') orelse headers.len;
+        const line = std.mem.trimEnd(u8, headers[pos..line_end], "\r");
+        if (std.ascii.startsWithIgnoreCase(line, "HTTP/")) block_start = pos;
+        pos = if (line_end < headers.len) line_end + 1 else headers.len;
+    }
+
+    var lines = std.mem.splitScalar(u8, headers[block_start..], '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.ascii.startsWithIgnoreCase(line, "link:")) continue;
+        var rest = line["link:".len..];
+        while (std.mem.indexOfScalar(u8, rest, '<')) |lt| {
+            const after_lt = rest[lt + 1 ..];
+            const gt = std.mem.indexOfScalar(u8, after_lt, '>') orelse break;
+            const url = std.mem.trim(u8, after_lt[0..gt], " \t");
+            rest = after_lt[gt + 1 ..];
+
+            var in_quotes = false;
+            var entry_end: usize = rest.len;
+            for (rest, 0..) |ch, idx| {
+                if (ch == '"') in_quotes = !in_quotes else if (ch == ',' and !in_quotes) {
+                    entry_end = idx;
+                    break;
+                }
+            }
+            const params = rest[0..entry_end];
+            rest = if (entry_end < rest.len) rest[entry_end + 1 ..] else "";
+
+            var p_it = std.mem.splitScalar(u8, params, ';');
+            while (p_it.next()) |raw_param| {
+                const param = std.mem.trim(u8, raw_param, " \t");
+                const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+                const key = std.mem.trim(u8, param[0..eq], " \t");
+                if (!std.ascii.eqlIgnoreCase(key, "rel")) continue;
+                var val = std.mem.trim(u8, param[eq + 1 ..], " \t");
+                if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                    val = val[1 .. val.len - 1];
+                }
+                var tok_it = std.mem.tokenizeAny(u8, val, " \t");
+                while (tok_it.next()) |tok| {
+                    if (std.ascii.eqlIgnoreCase(tok, "next") and url.len > 0) return url;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolves a `Link: rel="next"` URL against `base`, refusing cross-origin links so auth headers never leak.
+pub fn resolveNextLink(allocator: std.mem.Allocator, base: []const u8, next_raw: []const u8) error{ UnsafeNextLink, OutOfMemory }![]u8 {
+    const trimmed_base = std.mem.trimEnd(u8, base, "/");
+    if (next_raw.len == 0) return error.UnsafeNextLink;
+    if (next_raw[0] == '/' and (next_raw.len == 1 or next_raw[1] != '/')) {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ trimmed_base, next_raw });
+    }
+    if (std.mem.startsWith(u8, next_raw, trimmed_base) and
+        (next_raw.len == trimmed_base.len or next_raw[trimmed_base.len] == '/' or next_raw[trimmed_base.len] == '?'))
+    {
+        return allocator.dupe(u8, next_raw);
+    }
+    return error.UnsafeNextLink;
+}
+
+/// A weights file's identity to `stat`, taken right after its content check passed. A later stat that differs says
+/// the file was replaced or edited since, and the folder is no longer the one the pull verified.
+pub const Seal = struct {
+    inode: u64,
+    mtime_ns: i64,
+
+    pub fn of(st: std.Io.File.Stat) Seal {
+        return .{ .inode = st.inode, .mtime_ns = std.math.cast(i64, st.mtime.nanoseconds) orelse std.math.maxInt(i64) };
+    }
+};
+
+pub const SealCheck = enum { holds, missing, differs };
+
+/// Whether `f.path` under `dir` still has the stat `f.seal` recorded and `f.size` bytes.
+pub fn sealCheck(io: std.Io, dir: std.Io.Dir, f: RepoFile) SealCheck {
+    const seal = f.seal orelse return .holds;
+    if (!safeRelative(f.path)) return .differs;
+    const st = dir.statFile(io, f.path, .{}) catch return .missing;
+    return if (st.kind == .file and st.size == f.size and std.meta.eql(Seal.of(st), seal)) .holds else .differs;
+}
+
+/// Small text files a user may edit by hand, matched on the base name: a record never seals them, so an edit never
+/// refuses a load. Every other file a record lists (weights, the n-gram table, any binary sidecar) is sealed.
+const hand_edited_names = [_][]const u8{ "config.json", "generation_config.json", "special_tokens_map.json" };
+const hand_edited_shapes = [_]struct { prefix: []const u8, suffix: []const u8 }{
+    .{ .prefix = "tokenizer", .suffix = ".json" },
+    .{ .prefix = "chat_template", .suffix = "" },
+    .{ .prefix = "", .suffix = ".jinja" },
+    .{ .prefix = "", .suffix = ".md" },
+    .{ .prefix = "", .suffix = ".txt" },
+};
+
+/// Whether a pull seals `path` once it verified it.
+pub fn sealsPath(path: []const u8) bool {
+    const base = std.fs.path.basename(path);
+    for (hand_edited_names) |n| if (std.mem.eql(u8, base, n)) return false;
+    for (hand_edited_shapes) |shape| {
+        if (std.mem.startsWith(u8, base, shape.prefix) and std.mem.endsWith(u8, base, shape.suffix)) return false;
+    }
+    return true;
+}
+
+pub const weights_index_name = "model.safetensors.index.json";
+
+/// The distinct files the pack's weights index names, owned by `arena`; `error.NoIndex` when there is none.
+pub fn indexedFiles(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) error{ NoIndex, InvalidIndex, OutOfMemory }![]const []const u8 {
+    const raw = dir.readFileAlloc(io, weights_index_name, arena, .limited(64 * 1024 * 1024)) catch |err| return switch (err) {
+        error.FileNotFound => error.NoIndex,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidIndex,
+    };
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.InvalidIndex;
+    if (doc != .object) return error.InvalidIndex;
+    const map = doc.object.get("weight_map") orelse return error.InvalidIndex;
+    if (map != .object) return error.InvalidIndex;
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (map.object.values()) |v| {
+        if (v != .string) return error.InvalidIndex;
+        try seen.put(arena, v.string, {});
+    }
+    return seen.keys();
+}
+
 /// One file of a repo or of a manifest. `oid` is the sha256 for an LFS file and the git blob sha1 for a small one;
-/// empty when the listing carried none.
+/// empty when the listing carried none. `seal` is set on a weights row of a finished pull.
 pub const RepoFile = struct {
     path: []u8,
     size: u64,
     oid: []u8 = &.{},
     lfs: bool = false,
+    seal: ?Seal = null,
 };
 
 pub fn freeRepoFiles(allocator: std.mem.Allocator, files: []RepoFile) void {
@@ -86,7 +222,8 @@ pub fn parseTreeJson(allocator: std.mem.Allocator, json: []const u8) ![]RepoFile
         }
         const path = try allocator.dupe(u8, p.string);
         errdefer allocator.free(path);
-        try files.append(allocator, .{ .path = path, .size = size, .oid = try allocator.dupe(u8, oid), .lfs = lfs });
+        try files.ensureUnusedCapacity(allocator, 1);
+        files.appendAssumeCapacity(.{ .path = path, .size = size, .oid = try allocator.dupe(u8, oid), .lfs = lfs });
     }
     return files.toOwnedSlice(allocator);
 }
@@ -96,8 +233,17 @@ pub const Manifest = struct {
     commit: []const u8 = "",
     files: []const RepoFile = &.{},
 
-    pub fn find(self: Manifest, path: []const u8) ?RepoFile {
+    /// The old row for `path` under `dir_path`: the row spelled the same, else the row naming the same file on disk
+    /// (a repo may rename a file in case only, and a case-insensitive volume holds one file for both spellings).
+    pub fn find(self: Manifest, io: std.Io, dir_path: []const u8, path: []const u8) ?RepoFile {
         for (self.files) |f| if (std.mem.eql(u8, f.path, path)) return f;
+        var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return null;
+        defer dir.close(io);
+        const want = dir.statFile(io, path, .{}) catch return null;
+        for (self.files) |f| {
+            const other = dir.statFile(io, f.path, .{}) catch continue;
+            if (other.inode == want.inode) return f;
+        }
         return null;
     }
 };
@@ -106,36 +252,56 @@ pub fn manifestJson(allocator: std.mem.Allocator, m: Manifest) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"version\":1,\"repo\":{f},\"commit\":{f},\"files\":[", .{ json_text.Str{ .s = m.repo }, json_text.Str{ .s = m.commit } });
+    try w.print("{{\"version\":{d},\"repo\":{f},\"commit\":{f},\"files\":[", .{ record_version, json_text.Str{ .s = m.repo }, json_text.Str{ .s = m.commit } });
     for (m.files, 0..) |f, i| {
-        try w.print("{s}\n{{\"path\":{f},\"size\":{d},\"{s}\":{f}}}", .{ if (i == 0) "" else ",", json_text.Str{ .s = f.path }, f.size, if (f.lfs) "sha256" else "git_oid", json_text.Str{ .s = f.oid } });
+        try w.print("{s}\n{{\"path\":{f},\"size\":{d},\"{s}\":{f}", .{ if (i == 0) "" else ",", json_text.Str{ .s = f.path }, f.size, if (f.lfs) "sha256" else "git_oid", json_text.Str{ .s = f.oid } });
+        if (f.seal) |seal| try w.print(",\"inode\":{d},\"mtime_ns\":{d}", .{ seal.inode, seal.mtime_ns });
+        try w.writeAll("}");
     }
     try w.writeAll("\n]}\n");
     return out.toOwnedSlice();
 }
 
-/// A manifest read back; everything is owned by `arena`.
+/// A manifest read back (v1 rows carry no seal); everything is owned by `arena`.
 pub fn parseManifest(arena: std.mem.Allocator, bytes: []const u8) !Manifest {
-    const Row = struct { path: []const u8, size: u64 = 0, sha256: ?[]const u8 = null, git_oid: ?[]const u8 = null };
+    const Row = struct { path: []const u8, size: u64 = 0, sha256: ?[]const u8 = null, git_oid: ?[]const u8 = null, inode: ?u64 = null, mtime_ns: ?i64 = null };
     const Doc = struct { version: u32 = 0, repo: []const u8 = "", commit: []const u8 = "", files: []const Row = &.{} };
     const doc = std.json.parseFromSliceLeaky(Doc, arena, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidManifest;
-    if (doc.version != 1) return error.InvalidManifest;
+    if (doc.version != 1 and doc.version != record_version) return error.InvalidManifest;
     const files = try arena.alloc(RepoFile, doc.files.len);
-    for (doc.files, files) |r, *f| f.* = .{
-        .path = @constCast(r.path),
-        .size = r.size,
-        .oid = @constCast(r.sha256 orelse r.git_oid orelse ""),
-        .lfs = r.sha256 != null,
-    };
+    for (doc.files, files) |r, *f| {
+        if ((r.inode == null) != (r.mtime_ns == null)) return error.InvalidManifest;
+        f.* = .{
+            .path = @constCast(r.path),
+            .size = r.size,
+            .oid = @constCast(r.sha256 orelse r.git_oid orelse ""),
+            .lfs = r.sha256 != null,
+            .seal = if (r.inode) |ino| .{ .inode = ino, .mtime_ns = r.mtime_ns.? } else null,
+        };
+    }
     return .{ .repo = doc.repo, .commit = doc.commit, .files = files };
 }
 
-/// The manifest in `dir_path`, or null when there is none or it does not parse.
+/// What a folder holds of the pull's record: none, one this sushi reads, or a file it cannot read (a torn or foreign
+/// file, or a version it does not know).
+pub const Record = union(enum) { absent, present: Manifest, unreadable };
+
+pub fn readRecord(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) Record {
+    const raw = dir.readFileAlloc(io, manifest_name, arena, .limited(64 * 1024 * 1024)) catch |err| return switch (err) {
+        error.FileNotFound => .absent,
+        else => .unreadable,
+    };
+    return if (parseManifest(arena, raw)) |m| .{ .present = m } else |_| .unreadable;
+}
+
+/// The manifest in `dir_path`, or null when there is none or it cannot be read.
 pub fn readManifest(arena: std.mem.Allocator, io: std.Io, dir_path: []const u8) ?Manifest {
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return null;
     defer dir.close(io);
-    const raw = dir.readFileAlloc(io, manifest_name, arena, .limited(64 * 1024 * 1024)) catch return null;
-    return parseManifest(arena, raw) catch null;
+    return switch (readRecord(arena, io, dir)) {
+        .present => |m| m,
+        .absent, .unreadable => null,
+    };
 }
 
 /// Written beside its final name and renamed, so a crash never leaves half a manifest.
@@ -208,14 +374,22 @@ fn partialKeyed(dir: std.Io.Dir, io: std.Io, partial: []const u8, f: RepoFile) b
 }
 
 /// Before curl resumes `partial`: keeps it when it is keyed to `f`, else deletes it, and records `f`'s key.
-pub fn claimPartial(io: std.Io, partial: []const u8, f: RepoFile) !void {
-    if (f.oid.len == 0) return;
+/// An oid-less row has no key to resume under, so its partial is always discarded. True when one was.
+pub fn claimPartial(io: std.Io, partial: []const u8, f: RepoFile) !bool {
     const cwd = std.Io.Dir.cwd();
-    if (!partialKeyed(cwd, io, partial, f)) cwd.deleteFile(io, partial) catch {};
+    if (f.oid.len == 0) {
+        const had = if (cwd.access(io, partial, .{})) |_| true else |_| false;
+        dropPartial(io, partial);
+        return had;
+    }
+    const kept = partialKeyed(cwd, io, partial, f);
+    const discarded = if (kept) false else if (cwd.access(io, partial, .{})) |_| true else |_| false;
+    if (!kept) cwd.deleteFile(io, partial) catch {};
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const key_path = try std.fmt.bufPrint(&path_buf, "{s}.oid", .{partial});
     var buf: [128]u8 = undefined;
     try cwd.writeFile(io, .{ .sub_path = key_path, .data = try std.fmt.bufPrint(&buf, "{s} {d}\n", .{ f.oid, f.size }) });
+    return discarded;
 }
 
 /// Removes `partial` and its key.
@@ -324,7 +498,19 @@ pub fn hashMatches(io: std.Io, dir_path: []const u8, files: []const RepoFile, ma
     for (threads[0..spawned]) |t| t.join();
 }
 
-/// Deletes the files the previous manifest named that the repo no longer lists; nothing else in the folder.
+/// Whether a listed path is the same file as `path`: one folder is one device, so the inode is the identity a
+/// case-insensitive volume folds (or a hard link shares) under two spellings.
+fn listedSameFile(dir: std.Io.Dir, io: std.Io, path: []const u8, listing: []const RepoFile) bool {
+    const st = dir.statFile(io, path, .{}) catch return false;
+    for (listing) |f| {
+        const other = dir.statFile(io, f.path, .{}) catch continue;
+        if (other.inode == st.inode) return true;
+    }
+    return false;
+}
+
+/// Deletes the files the previous manifest named that the repo no longer lists and the folder does not hold under a
+/// listed spelling; nothing else in the folder.
 pub fn removeDropped(io: std.Io, dir_path: []const u8, old: Manifest, listing: []const RepoFile) usize {
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return 0;
     defer dir.close(io);
@@ -334,7 +520,7 @@ pub fn removeDropped(io: std.Io, dir_path: []const u8, old: Manifest, listing: [
         const listed = for (listing) |f| {
             if (std.mem.eql(u8, f.path, o.path)) break true;
         } else false;
-        if (listed) continue;
+        if (listed or listedSameFile(dir, io, o.path, listing)) continue;
         dir.deleteFile(io, o.path) catch continue;
         removed += 1;
     }
@@ -382,8 +568,59 @@ test "hf pull: a manifest survives a round trip" {
     try testing.expectEqualStrings("d/m \"1\".safetensors", back.files[1].path);
     try testing.expect(back.files[1].lfs and !back.files[0].lfs);
     try testing.expectEqualStrings("aa11", back.files[0].oid);
-    try testing.expectError(error.InvalidManifest, parseManifest(arena.allocator(), "{\"version\":2}"));
+    try testing.expectError(error.InvalidManifest, parseManifest(arena.allocator(), "{\"version\":3}"));
     try testing.expectError(error.InvalidManifest, parseManifest(arena.allocator(), "nope"));
+}
+
+test "hf pull: a record keeps the seal of a weights row and none on a small file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files = [_]RepoFile{
+        .{ .path = @constCast("config.json"), .size = 12, .oid = @constCast("aa11") },
+        .{ .path = @constCast("m.safetensors"), .size = 99, .oid = @constCast("bb22"), .lfs = true, .seal = .{ .inode = 77, .mtime_ns = 1_700_000_000_123_456_789 } },
+    };
+    const text = try manifestJson(testing.allocator, .{ .repo = "beamster/X", .files = &files });
+    defer testing.allocator.free(text);
+    const back = try parseManifest(arena.allocator(), text);
+    try testing.expect(back.files[0].seal == null);
+    try testing.expectEqual(@as(u64, 77), back.files[1].seal.?.inode);
+    try testing.expectEqual(@as(i64, 1_700_000_000_123_456_789), back.files[1].seal.?.mtime_ns);
+}
+
+test "hf pull: every listed file is sealed except the small text files a user edits by hand" {
+    for ([_][]const u8{ "model.safetensors", "mtp/weights.safetensors", "ngram_table.bin", "model.safetensors.index.json", "tokenizer.model", "preprocessor_config.json" }) |p|
+        try testing.expect(sealsPath(p));
+    for ([_][]const u8{ "config.json", "mtp/config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "tokenizer_extra.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json", "x.jinja", "NOTES.md", "a.txt" }) |p|
+        try testing.expect(!sealsPath(p));
+}
+
+test "hf pull: a seal holds until the file is replaced, edited in size or removed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.safetensors", .data = "12345" });
+    var f: RepoFile = .{ .path = @constCast("m.safetensors"), .size = 5 };
+    try testing.expectEqual(SealCheck.holds, sealCheck(testing.io, tmp.dir, f)); // nothing sealed
+    f.seal = Seal.of(try tmp.dir.statFile(testing.io, f.path, .{}));
+    try testing.expectEqual(SealCheck.holds, sealCheck(testing.io, tmp.dir, f));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.safetensors", .data = "1234567" });
+    try testing.expectEqual(SealCheck.differs, sealCheck(testing.io, tmp.dir, f));
+    try tmp.dir.deleteFile(testing.io, "m.safetensors");
+    try testing.expectEqual(SealCheck.missing, sealCheck(testing.io, tmp.dir, f));
+    f.path = @constCast("../escape");
+    try testing.expectEqual(SealCheck.differs, sealCheck(testing.io, tmp.dir, f));
+}
+
+test "hf pull: the weights index names each shard once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectError(error.NoIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":\"s1.safetensors\",\"b\":\"s2.safetensors\",\"c\":\"s1.safetensors\"}}" });
+    const names = try indexedFiles(arena.allocator(), testing.io, tmp.dir);
+    try testing.expectEqual(@as(usize, 2), names.len);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":3}}" });
+    try testing.expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
 }
 
 test "hf pull: a file is skipped only when its content id matches" {
@@ -462,16 +699,37 @@ test "hf pull: claiming a partial discards an unkeyed or foreign one and keeps i
     defer testing.allocator.free(partial);
     const f: RepoFile = .{ .path = @constCast("m"), .size = 4, .oid = @constCast("abc") };
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial", .data = "xx" });
-    try claimPartial(testing.io, partial, f);
+    _ = try claimPartial(testing.io, partial, f);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial", .data = "xx" });
-    try claimPartial(testing.io, partial, f);
+    _ = try claimPartial(testing.io, partial, f);
     _ = try tmp.dir.statFile(testing.io, "m.partial", .{});
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial.oid", .data = "other 4\n" });
-    try claimPartial(testing.io, partial, f);
+    _ = try claimPartial(testing.io, partial, f);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
     dropPartial(testing.io, partial);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.oid", .{}));
+}
+
+test "hf pull: a stale partial is not resumed for a listing entry with no content id" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    // Bytes of another revision under the final name of this pull's file, and a listing row with no id to check them.
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.partial", .data = "xx" });
+    const f: RepoFile = .{ .path = @constCast("m"), .size = 4 };
+    const partial = try std.fmt.allocPrint(testing.allocator, "{s}/m.partial", .{dir});
+    defer testing.allocator.free(partial);
+    // A partial resumes only under its `.partial.oid` key, and with no id there is no key: it must start from zero.
+    const discarded = try claimPartial(io, partial, f);
+    _ = tmp.dir.statFile(io, "m.partial", .{}) catch {
+        try testing.expect(discarded);
+        return;
+    };
+    std.debug.print("an unkeyed partial survives for an oid-less row, and curl resumes onto it unverified\n", .{});
+    return error.StalePartialKept;
 }
 
 test "hf pull: only files the old manifest named and the repo dropped are removed" {
@@ -491,4 +749,79 @@ test "hf pull: only files the old manifest named and the repo dropped are remove
     _ = try tmp.dir.statFile(testing.io, "kept", .{});
     _ = try tmp.dir.statFile(testing.io, "mine.txt", .{});
     try testing.expect(!safeRelative("/etc/passwd") and !safeRelative("a/../b") and safeRelative("mtp/x.safetensors"));
+}
+
+test "hf pull: a repo that renamed a file in case only keeps it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = p[0..try tmp.dir.realPath(io, &p)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "Shard.safetensors", .data = "12345" });
+    tmp.dir.access(io, "shard.safetensors", .{}) catch return error.SkipZigTest;
+    const old: Manifest = .{ .files = &.{.{ .path = @constCast("shard.safetensors"), .size = 5 }} };
+    const listing = [_]RepoFile{.{ .path = @constCast("Shard.safetensors"), .size = 5 }};
+    try testing.expectEqual(@as(usize, 0), removeDropped(io, dir, old, &listing));
+    _ = tmp.dir.statFile(io, "Shard.safetensors", .{}) catch return error.ListedFileDeleted;
+}
+
+test "hf pull: a repo that renamed a file in case only finds the old row" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = p[0..try tmp.dir.realPath(io, &p)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "Shard.safetensors", .data = "12345" });
+    tmp.dir.access(io, "shard.safetensors", .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const old = try parseManifest(arena.allocator(), "{\"version\":1,\"repo\":\"o/r\",\"commit\":\"c\",\"files\":[{\"path\":\"shard.safetensors\",\"size\":5,\"sha256\":\"aa\"}]}");
+    const row = old.find(io, dir, "Shard.safetensors") orelse return error.OldRowNotFound;
+    try testing.expectEqualStrings("shard.safetensors", row.path);
+    const listed: RepoFile = .{ .path = @constCast("Shard.safetensors"), .size = 5, .oid = @constCast("aa"), .lfs = true };
+    try testing.expectEqual(Action.skip, decide(listed, row, true, 5));
+}
+
+test "hf pull: on a volume that tells two spellings apart only the dropped one is removed" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Shard.safetensors", .data = "12345" });
+    if (tmp.dir.access(io, "shard.safetensors", .{})) |_| return error.SkipZigTest else |_| {}
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.safetensors", .data = "abcde" });
+    var p: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = p[0..try tmp.dir.realPath(io, &p)];
+    const old: Manifest = .{ .files = &.{.{ .path = @constCast("shard.safetensors"), .size = 5 }} };
+    const listing = [_]RepoFile{.{ .path = @constCast("Shard.safetensors"), .size = 5 }};
+    try testing.expectEqual(@as(usize, 1), removeDropped(io, dir, old, &listing));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "shard.safetensors", .{}));
+    _ = tmp.dir.statFile(io, "Shard.safetensors", .{}) catch return error.ListedFileDeleted;
+}
+
+test "M-62: parseNextLink extracts rel=next from the final HTTP response block and resolveNextLink guards origin" {
+    const a = testing.allocator;
+    try testing.expectEqualStrings(
+        "https://huggingface.co/api/models/o/r/tree/main?recursive=true&cursor=abc",
+        parseNextLink("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/api/models/o/r/tree/main?recursive=true&cursor=abc>; rel=\"next\"\r\n\r\n").?,
+    );
+    // Multiple comma-separated links (prev before next) and unquoted rel=next.
+    try testing.expectEqualStrings(
+        "https://huggingface.co/api/models/o/r/tree/main?cursor=p3",
+        parseNextLink("HTTP/2 200\r\nlink: <https://huggingface.co/p1>; rel=\"prev\", <https://huggingface.co/api/models/o/r/tree/main?cursor=p3>; rel=next\r\n\r\n").?,
+    );
+    // Redirect chain: ignore Link from an earlier redirect response if the final block has none.
+    try testing.expect(parseNextLink("HTTP/1.1 302 Found\r\nLink: <https://huggingface.co/stale>; rel=\"next\"\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n") == null);
+    try testing.expect(parseNextLink("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/p1>; rel=\"prev\"\r\n\r\n") == null);
+
+    const same = try resolveNextLink(a, "https://huggingface.co", "https://huggingface.co/api/models/o/r/tree/main?cursor=2");
+    defer a.free(same);
+    try testing.expectEqualStrings("https://huggingface.co/api/models/o/r/tree/main?cursor=2", same);
+
+    const rel = try resolveNextLink(a, "http://127.0.0.1:9999/", "/api/models/o/r/tree/main?cursor=2");
+    defer a.free(rel);
+    try testing.expectEqualStrings("http://127.0.0.1:9999/api/models/o/r/tree/main?cursor=2", rel);
+
+    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://evil.example/api/models/o/r/tree/main"));
+    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "//evil.example/steal"));
+    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://huggingface.co.evil.example/x"));
 }

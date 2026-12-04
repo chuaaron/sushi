@@ -1,12 +1,15 @@
 const kernel_src = @import("kernel_source.zig");
 const log = @import("mlx_host").log;
 const mlx = @import("mlx_host").mlx;
+const host_side = @import("host_side.zig");
 const std = @import("std");
 const kernels = @import("expert_exl3_kernels.zig");
+const src_f16 = @import("kernels_source_f16.zig");
+const policy = @import("policy.zig");
 
 pub const GpuWindowTable = struct { table: kernels.WindowTable, inverse: mlx.mlx_array };
 
-const GPU_WINDOW_SOURCE: [:0]const u8 =
+pub const GPU_WINDOW_SOURCE: [:0]const u8 =
     \\const uint tid = uint(thread_index_in_threadgroup);
     \\const uint n = uint(count[0]);
     \\const uint capacity = (n + uint(WIN) - 1u) / uint(WIN) + uint(EXPERTS);
@@ -38,7 +41,7 @@ var gpu_window_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gpu_window_engaged: bool = false;
 
 /// One thread per expert, in one threadgroup.
-pub const GPU_WINDOW_MAX_EXPERTS: c_int = 512;
+pub const GPU_WINDOW_MAX_EXPERTS: c_int = policy.GPU_WINDOW_MAX_EXPERTS;
 
 pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.mlx_array, n: c_int, win: c_int, experts: c_int) !GpuWindowTable {
     if (experts < 1 or experts > GPU_WINDOW_MAX_EXPERTS or win < 1 or n < 1) return error.BadExl3Shape;
@@ -58,7 +61,7 @@ pub fn buildGpuWindowTable(s: mlx.mlx_stream, eids: mlx.mlx_array, order: mlx.ml
         break :blk c;
     };
     const nn: u32 = @intCast(n);
-    const count = mlx.mlx_array_new_data(&nn, &.{1}, 1, .uint32);
+    const count = try host_side.made(mlx.mlx_array_new_data(&nn, &.{1}, 1, .uint32));
     defer _ = mlx.mlx_array_free(count);
     const kernel = try kernels.getNamedKernel(&gpu_window_kernel, "sushi_exl3_gpu_windows", &.{ "eids", "order", "count" }, &.{ "starts", "nlives", "inverse" }, GPU_WINDOW_SOURCE, "");
     const outputs = try kernels.applyOuts(s, kernel, &.{ eids, order, count }, cfg, 3);
@@ -91,9 +94,9 @@ fn gpuWindowCapacityCase(s: mlx.mlx_stream, experts: c_int) !void {
             id.* = @intCast(@min((i / 97) * 3, ne - 1));
             o.* = @intCast((i + 7) % n);
         }
-        const ea = mlx.mlx_array_new_data(ids.ptr, &.{@intCast(n)}, 1, .uint32);
+        const ea = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &.{@intCast(n)}, 1, .uint32));
         defer _ = mlx.mlx_array_free(ea);
-        const oa = mlx.mlx_array_new_data(ord.ptr, &.{@intCast(n)}, 1, .uint32);
+        const oa = try host_side.made(mlx.mlx_array_new_data(ord.ptr, &.{@intCast(n)}, 1, .uint32));
         defer _ = mlx.mlx_array_free(oa);
         const m = try buildGpuWindowTable(s, ea, oa, @intCast(n), 32, experts);
         defer _ = mlx.mlx_array_free(m.table.starts);
@@ -120,10 +123,29 @@ fn gpuWindowCapacityCase(s: mlx.mlx_stream, experts: c_int) !void {
     }
 }
 
-const SORTED_INVERSE_SOURCE: [:0]const u8 = blk: {
-    const old = "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;";
-    const at = std.mem.indexOf(u8, kernels.REDUCE_SOURCE, old).?;
-    break :blk kernels.REDUCE_SOURCE[0..at] ++ "const size_t xb = (size_t)inverse[slot] * (size_t)(ODIM) + base;" ++ kernels.REDUCE_SOURCE[at + old.len ..];
+pub const SORTED_INVERSE_SOURCE: [:0]const u8 = blk: {
+    const with_inv = src_f16.metalReplaceFound(
+        src_f16.REDUCE_SOURCE,
+        "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;",
+        "const size_t xb = (size_t)inverse[slot] * (size_t)(ODIM) + base;",
+    );
+    const guard_open = src_f16.metalReplaceFound(
+        with_inv,
+        "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
+        "if (eid < uint(svh_shape[0])) {\nconst size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
+    );
+    break :blk src_f16.metalReplaceFound(
+        guard_open,
+        "threadgroup_barrier(mem_flags::mem_threadgroup);",
+        \\} else {
+        \\  vals[sg * 128u + lane] = 0.0f;
+        \\  vals[sg * 128u + lane + 32u] = 0.0f;
+        \\  vals[sg * 128u + lane + 64u] = 0.0f;
+        \\  vals[sg * 128u + lane + 96u] = 0.0f;
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        ,
+    );
 };
 
 var sorted_inverse_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -162,9 +184,7 @@ pub fn finishSortedInverse(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx
 
 /// The GPU window metadata and the inverse-indexed finish, at the two served geometries (MiMo, Flash-Next).
 pub fn gpuWindowPrefillOn(hidden: c_int, inter: c_int, experts: c_int, topk: c_int) bool {
-    if (experts < 1) return false;
-    return (hidden == 4096 and inter == 2048 and experts <= 256 and topk == 8) or
-        (hidden == 2560 and inter == 640 and experts <= GPU_WINDOW_MAX_EXPERTS and topk == 10);
+    return policy.gpuWindowPrefillOn(.{ .hidden = hidden, .inter = inter, .experts = experts, .topk = topk });
 }
 
 test "exl3 GPU window metadata has a routing-independent capacity" {

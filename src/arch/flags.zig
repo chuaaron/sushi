@@ -7,10 +7,9 @@
 //! - `think_rank`, `think_help`, `think_refusal`: the arch's words for `--think`;
 //! - `command`: a subcommand (`name`, `runs_gpu`, `help`, `run`);
 //! - `refusal(use)`: a launch flag this arch cannot act on;
-//! - `drop_expert_elsewhere`: why `--drop-expert` has no effect on the other archs;
+//! - `mtpDepthCap(config)`: optional `?MtpDepthCap` giving the model's draft ceiling (`max_depth`, `label`) above which `--mtp-max-depth`/`--mtp-min-depth` are refused at load;
 //! - `mtp_off_line`, `kvQuantRequestRefusal(kv)`, `kv_quant_choices` (the spellings its cache stores),
-//!   `settings_kv_quant_ignored`, `settingsMtpIgnoredLine(config)`: the arch's lines and refusals where it differs
-//!   from the shared rule;
+//!   `settings_kv_quant_ignored`: the arch's lines and refusals where it differs from the shared rule;
 //! - `serve` (`install`, `uninstall`) and `warm` (`bytes`, `total`): the MLX-side hooks `arch/serve.zig` reaches.
 const std = @import("std");
 const model = @import("../model.zig");
@@ -20,6 +19,10 @@ const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
 const admission = @import("admission.zig");
 const flag_value = @import("../flag_value.zig");
+const settings_resolve = @import("../settings_resolve.zig");
+const arch_sched = @import("sched.zig");
+const sched_policy = @import("../sched_policy.zig");
+const loop_spec = @import("../loop_spec.zig");
 
 /// The launch flags a load can be refused for, as the process was started.
 pub const LaunchFlagUse = struct {
@@ -28,12 +31,13 @@ pub const LaunchFlagUse = struct {
     mtp_head_kv_quant: bool = false,
     drop_expert: bool = false,
     ssd_prefetch: bool = false,
-    mtp_typical: bool = false,
-    mtp_tokenv3: bool = false,
-    mtp_greedy_tail: bool = false,
+    /// `--drafter`: a DFlash2 assistant beside the model.
+    drafter: bool = false,
     /// `--mtp-min-depth` / `--mtp-max-depth` as given; 0 = not given.
     mtp_min_depth: u32 = 0,
     mtp_max_depth: u32 = 0,
+    /// Looped-decoder launch options (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-*`).
+    loop: loop_spec.LoopSpec = .{},
 };
 
 /// `--help` text for one arch-only flag, written as the lines it prints, inserted before the line of shared flag `before`.
@@ -56,6 +60,16 @@ pub const Command = struct {
     runs_gpu: bool,
 };
 
+/// The opt-out flag of arch `t`: its loads decode on MLX; another arch's model loads as it would without it.
+fn coolerOffOption(comptime t: registry.Tag, comptime o: arch_config.CoolerOptOut) Option {
+    return .{ .name = o.flag, .takes_value = false, .apply = struct {
+        fn f(_: []const u8) bool {
+            model.cooler_off.insert(t);
+            return true;
+        }
+    }.f };
+}
+
 fn hasDecl(comptime tag: registry.Tag, comptime name: []const u8) bool {
     return @hasDecl(registry.Mod(tag).flags, name);
 }
@@ -64,10 +78,40 @@ fn flagsOf(comptime tag: registry.Tag) type {
     return registry.Mod(tag).flags;
 }
 
-/// Every enabled arch's options, in registry order.
+/// `--drop-expert`, which any arch whose streamed experts carry a usage list takes (`ExpertStreamTraits.drop_expert`).
+const shared_options = [_]Option{
+    .{ .name = "--drop-expert", .takes_value = true, .apply = setDropExpert, .expected = "expected a multiple of 8 routed experts per layer (0 = off)" },
+    .{ .name = "--prefill-chunk-max", .takes_value = true, .apply = setChunkMax, .expected = chunk_expected },
+    .{ .name = "--prefill-chunk-min", .takes_value = true, .apply = setChunkMin, .expected = chunk_expected },
+};
+
+const chunk_expected = "expected " ++ settings_resolve.static_chunk_rungs_text;
+
+fn chunkRows(value: []const u8) ?u32 {
+    const n = std.fmt.parseInt(u32, value, 10) catch return null;
+    return if (settings_resolve.isStaticChunkRung(n)) n else null;
+}
+
+fn setChunkMax(value: []const u8) bool {
+    settings_resolve.launch.prefill_chunk_max = chunkRows(value) orelse return false;
+    return true;
+}
+
+fn setChunkMin(value: []const u8) bool {
+    settings_resolve.launch.prefill_chunk_min = chunkRows(value) orelse return false;
+    return true;
+}
+
+fn setDropExpert(value: []const u8) bool {
+    model.drop_expert = @import("../expert_usage.zig").parseCount(value) orelse return false;
+    return true;
+}
+
+/// The shared options, then every enabled arch's, in registry order, its Sushi Cooler opt-out first.
 pub const options = blk: {
-    var out: []const Option = &.{};
+    var out: []const Option = &shared_options;
     for (std.meta.tags(registry.Tag)) |t| {
+        if (arch_config.coolerOptOut(t)) |o| out = out ++ [_]Option{coolerOffOption(t, o)};
         if (hasDecl(t, "options")) out = out ++ @as([]const Option, &flagsOf(t).options);
     }
     const final = out[0..out.len].*;
@@ -108,28 +152,145 @@ pub fn bootLines(config: *const model.ModelConfig, use: LaunchFlagUse, out: *[op
     return out[0..options.len];
 }
 
+/// Draft depth ceiling returned by an arch's optional `mtpDepthCap(config)` hook.
+pub const MtpDepthCap = struct {
+    max_depth: u32,
+    label: []const u8,
+};
+
+threadlocal var mtp_depth_refusal_buf: [192]u8 = undefined;
+
+fn mtpDepthRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
+    if (comptime !hasDecl(t, "mtpDepthCap")) return null;
+    const cap: MtpDepthCap = flagsOf(t).mtpDepthCap(config) orelse return null;
+    if (cap.max_depth == 0) return null;
+    const fmt = "{s} {d} is above {s} of {d} drafts; use {d} or lower";
+    if (use.mtp_max_depth > cap.max_depth) {
+        return std.fmt.bufPrint(&mtp_depth_refusal_buf, fmt, .{ "--mtp-max-depth", use.mtp_max_depth, cap.label, cap.max_depth, cap.max_depth }) catch "an MTP depth flag is above this model's draft limit";
+    }
+    if (use.mtp_min_depth > cap.max_depth) {
+        return std.fmt.bufPrint(&mtp_depth_refusal_buf, fmt, .{ "--mtp-min-depth", use.mtp_min_depth, cap.label, cap.max_depth, cap.max_depth }) catch "an MTP depth flag is above this model's draft limit";
+    }
+    return null;
+}
+
+fn archSupportsLoop(comptime t: registry.Tag) bool {
+    return comptime hasDecl(t, "supports_loop") and flagsOf(t).supports_loop;
+}
+
+/// True iff this model's architecture declares looped-decoder support (`supports_loop = true`).
+pub fn supportsLoop(config: *const model.ModelConfig) bool {
+    const tag = arch_config.tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime archSupportsLoop(t),
+    };
+}
+
+threadlocal var loop_refusal_buf: [192]u8 = undefined;
+
+fn loopRefusal(comptime t: registry.Tag, use: LaunchFlagUse) ?[]const u8 {
+    if (comptime archSupportsLoop(t)) return null;
+    const flag = use.loop.firstFlagName() orelse return null;
+    return std.fmt.bufPrint(
+        &loop_refusal_buf,
+        "{s} has no effect on {s}: this model does not support looped decoding; drop the flag",
+        .{ flag, registry.Mod(t).model_types[0] },
+    ) catch "--loop has no effect on this model: it does not support looped decoding; drop the flag";
+}
+
 /// A launch flag with nothing to act on in this arch, named with the reason; null when every flag given applies.
 /// An explicit flag is refused rather than ignored, before the weights load.
 pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
     const traits = admission.expertStream(config);
-    if (use.drop_expert and !traits.drop_expert) return dropExpertElsewhere();
+    if (use.drop_expert and !traits.drop_expert) return "--drop-expert has no effect on this model: only a quantized pack whose experts stream drops them; drop the flag";
     if (use.ssd_prefetch and !traits.prefetch) return "--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag";
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
-        inline else => |t| return if (comptime hasDecl(t, "refusal")) flagsOf(t).refusal(config, use) else null,
+        inline else => |t| {
+            if (loopRefusal(t, use)) |r| return r;
+            if (comptime hasDecl(t, "refusal")) if (flagsOf(t).refusal(config, use)) |r| return r;
+            if (mtpDepthRefusal(t, config, use)) |r| return r;
+            return coolerRefusal(t, config, use);
+        },
     }
 }
 
-fn dropExpertElsewhere() []const u8 {
+/// What a Cooler load serves, whatever its arch: no DFlash2, which runs on MLX only. A flag that asks otherwise is
+/// refused by name, with the arch's own way back to MLX.
+const cooler_refused = [_]struct { field: []const u8, flag: []const u8, why: []const u8 }{
+    .{ .field = "drafter", .flag = "--drafter", .why = "DFlash2 runs on MLX only" },
+};
+
+fn coolerRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
+    if (!@import("../cooler_side.zig").onEngine(config)) return null;
+    const back = comptime if (arch_config.coolerOptOut(t)) |o| ", or pass " ++ o.flag else "";
+    inline for (cooler_refused) |r| if (@field(use, r.field)) return r.flag ++ " is not served on Sushi Cooler: " ++ r.why ++ "; drop the flag" ++ back;
+    return null;
+}
+
+const cooler_archs = blk: {
+    var n: usize = 0;
+    for (std.meta.tags(registry.Tag)) |t| {
+        if (arch_config.coolerOptOut(t) != null) n += 1;
+    }
+    break :blk n;
+};
+
+/// For each Sushi Cooler opt-out flag given for another arch than the model's, the line its load says: the flag
+/// keeps that arch's loads on MLX and leaves this one as it is.
+pub fn coolerOffIgnoredLines(config: *const model.ModelConfig) [cooler_archs]?[]const u8 {
+    var out: [cooler_archs]?[]const u8 = @splat(null);
+    const own = arch_config.tagOf(config);
+    var at: usize = 0;
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (comptime hasDecl(t, "drop_expert_elsewhere")) return flagsOf(t).drop_expert_elsewhere;
+        if (comptime arch_config.coolerOptOut(t)) |o| {
+            if (model.cooler_off.contains(t) and own != t) out[at] = o.flag ++ " has no effect on this model: it keeps " ++ registry.Mod(t).model_types[0] ++ " loads on MLX";
+            at += 1;
+        }
     }
-    return "--drop-expert has no effect on this model; drop the flag";
+    return out;
 }
 
-/// The facts `model_settings.applies` decides a key's reach from, so the settings API and the loader's ignored-key lines agree.
-pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
+/// The model setting that turns the model's arch off Sushi Cooler; null for an arch with no opt-out.
+fn coolerSettingName(config: *const model.ModelConfig) ?[]const u8 {
+    const tag = arch_config.tagOf(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (comptime arch_config.coolerOptOut(t)) |o| o.setting else null,
+    };
+}
+
+/// The model's own Sushi Cooler setting out of its settings row; null when unset or the arch has no opt-out.
+pub fn coolerSettingOf(config: *const model.ModelConfig, o: model_settings.Override) ?bool {
+    const tag = arch_config.tagOf(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (comptime arch_config.coolerOptOut(t)) |opt| @field(o, opt.setting) else null,
+    };
+}
+
+/// Sets the model's own Sushi Cooler setting in `o` to `v`; an arch with no opt-out has none to set.
+pub fn putCoolerSetting(config: *const model.ModelConfig, o: *model_settings.Override, v: ?bool) void {
+    const tag = arch_config.tagOf(config) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime arch_config.coolerOptOut(t)) |opt| {
+            @field(o, opt.setting) = v;
+        },
+    }
+}
+
+/// A Sushi Cooler setting the row carries for another arch than the model's: its load names it as ignored.
+pub fn strayCoolerSetting(config: *const model.ModelConfig, o: model_settings.Override) ?[]const u8 {
+    const own = coolerSettingName(config);
+    inline for (comptime std.meta.tags(registry.Tag)) |t| if (comptime arch_config.coolerOptOut(t)) |opt| {
+        const mine = if (own) |n| std.mem.eql(u8, n, opt.setting) else false;
+        if (!mine and @field(o, opt.setting) != null) return opt.setting;
+    };
+    return null;
+}
+
+fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.Fit {
     const unserved = arch_config.fact(config, "mtp_unserved");
+    const exclusive = if (stub) arch_config.fact(config, "exclusive_decode") else arch_config.exclusiveDecode(config);
+    const row_cap = if (stub) arch_sched.staticRowCap(config) else arch_sched.rowCap(config);
     return .{
         .arch = config.model_type,
         .streams_experts = config.supportsExpertStreaming(),
@@ -139,10 +300,27 @@ pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
         .head_streams = admission.streamedMtpHead(config, config.expert_layout),
         .stq_experts = admission.expertStream(config).stq_experts,
         .prefetch = admission.expertStream(config).prefetch,
+        .cache_bias = admission.expertStream(config).cache_bias,
         .kv_choices = kvQuantChoices(config),
         .context_cap = config.contextCap(),
+        .prefill_chunk_ceiling = @import("../settings_resolve.zig").chunkCeiling(config),
         .reads_yarn = arch_config.fact(config, "reads_yarn"),
+        .cooler_setting = coolerSettingName(config),
+        .exclusive_decode = exclusive,
+        .max_concurrent_cap = if (exclusive) 1 else @intCast(row_cap orelse sched_policy.MAX_BATCH_GROUP),
+        .supports_loop = supportsLoop(config),
+        .loop_available = config.loop.baked_available or config.loop.active,
     };
+}
+
+/// The facts `model_settings.applies` decides a key's reach from, so the settings API and the loader's ignored-key lines agree.
+pub fn settingsFit(config: *const model.ModelConfig) model_settings.Fit {
+    return settingsFitWith(config, false);
+}
+
+/// Like `settingsFit` for an unloaded stub: derives concurrency from static/hardware arch caps without probing dynamic hooks.
+pub fn stubSettingsFit(config: *const model.ModelConfig) model_settings.Fit {
+    return settingsFitWith(config, true);
 }
 
 /// The `kv_quant` spellings this arch's cache stores when it stores fewer than all of them; empty = every width.
@@ -156,28 +334,41 @@ fn kvQuantChoices(config: *const model.ModelConfig) []const []const u8 {
 /// A model-settings.json `ssd_prefetch` on an arch with no expert prefetcher is ignored with this one line, as `kv_quant` is.
 /// A pack of the arch that has one but streams no STQ experts says so at its own load.
 pub fn settingsSsdPrefetchIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (admission.expertStream(config).prefetch or model_settings.applies("ssd_prefetch", settingsFit(config)) or config.ssd_prefetch_override == null) return null;
+    if (admission.expertStream(config).prefetch or model_settings.applies("ssd_prefetch", settingsFit(config)) or config.overrides.ssd_prefetch == null) return null;
     return "model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher";
+}
+
+/// A non-zero `--expert-cache-bias` (flag or model setting) on an engine whose arch has no cache-favoring pick is ignored
+/// with this one line.
+pub fn expertCacheBiasIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
+    if (!(config.expertCacheBias() > 0) or admission.expertStream(config).cache_bias) return null;
+    return "[expert-bias] ignored: this model has no cache-favoring pick";
+}
+
+/// Another arch's Sushi Cooler setting in the model's row is ignored with this one line, as `ssd_prefetch` is.
+pub fn settingsCoolerIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
+    const stray = config.cooler.setting_stray orelse return null;
+    inline for (comptime std.meta.tags(registry.Tag)) |t| if (comptime arch_config.coolerOptOut(t)) |opt| {
+        if (std.mem.eql(u8, stray, opt.setting)) return "model-settings.json " ++ opt.setting ++ " is ignored: it turns Sushi Cooler off for " ++ registry.Mod(t).model_types[0] ++ " only";
+    };
+    return null;
 }
 
 /// A model-settings.json `kv_quant` on an arch with no KV cache is ignored with this one line, never a refusal:
 /// the file outlives the flags that wrote it, and only an explicit launch flag is a request.
 pub fn settingsKvQuantIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (model_settings.applies("kv_quant", settingsFit(config)) or config.kv_quant_override == null) return null;
+    if (model_settings.applies("kv_quant", settingsFit(config)) or config.overrides.kv_quant == null) return null;
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
         inline else => |t| return if (comptime hasDecl(t, "settings_kv_quant_ignored")) flagsOf(t).settings_kv_quant_ignored else null,
     }
 }
 
-/// A model-settings.json `mtp_acceptance` or `mtp_greedy_tail` where no MTP head runs is ignored with this one line, as `kv_quant` is.
-pub fn settingsMtpIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (model_settings.applies("mtp_acceptance", settingsFit(config))) return null;
-    if (arch_config.tagOf(config)) |tag| switch (tag) {
-        inline else => |t| if (comptime hasDecl(t, "settingsMtpIgnoredLine")) return flagsOf(t).settingsMtpIgnoredLine(config),
-    };
-    if (config.mtp_acceptance_override != null or config.mtp_greedy_tail_override != null) return "model-settings.json mtp_acceptance and mtp_greedy_tail are ignored: this load runs no MTP head";
-    return null;
+/// Model-settings.json loop keys on an arch that does not support looped decoding are ignored with one line, never a refusal.
+pub fn settingsLoopIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
+    if (supportsLoop(config)) return null;
+    if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null) return null;
+    return "model-settings.json loop settings are ignored: this model does not support looped decoding";
 }
 
 /// The boot line saying the arch serves no MTP head at all; null where it may.
@@ -310,45 +501,19 @@ test "deepseek_v41 refuses the launch flags it cannot act on, and ignores a mode
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(archFlagRefusal(&dsv41, .{}) == null);
-    const all = LaunchFlagUse{ .kv_quant = true, .qwen_gdn_16 = true, .mtp_head_kv_quant = true, .mtp_typical = true, .mtp_tokenv3 = true, .mtp_greedy_tail = true };
+    const all = LaunchFlagUse{ .kv_quant = true, .qwen_gdn_16 = true, .mtp_head_kv_quant = true };
     try testing.expect(archFlagRefusal(&qwen4, all) == null);
     for ([_]struct { use: LaunchFlagUse, why: []const u8 }{
         .{ .use = .{ .kv_quant = true }, .why = "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag" },
         .{ .use = .{ .qwen_gdn_16 = true }, .why = "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag" },
         .{ .use = .{ .mtp_head_kv_quant = true }, .why = "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag" },
-        .{ .use = .{ .mtp_typical = true }, .why = "--mtp-typical has no effect on deepseek_v41: DSpark accepts drafts by the exact rule only; drop the flag" },
-        .{ .use = .{ .mtp_tokenv3 = true }, .why = "--mtp-tokenv3 has no effect on deepseek_v41: DSpark accepts drafts by the exact rule only; drop the flag" },
-        .{ .use = .{ .mtp_greedy_tail = true }, .why = "--mtp-greedy-tail has no effect on deepseek_v41: DSpark drafts one block from the trunk's own state, with no MTP tail; drop the flag" },
     }) |c| {
         try testing.expectEqualStrings(c.why, archFlagRefusal(&dsv41, c.use) orelse return error.TestExpectedRefusal);
     }
     try testing.expect(settingsKvQuantIgnoredLine(&dsv41) == null);
-    dsv41.kv_quant_override = kv_quant.KVQuantConfig.affine(8);
+    dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.affine(8);
     try testing.expectEqualStrings("model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)", settingsKvQuantIgnoredLine(&dsv41).?);
     try testing.expect(settingsKvQuantIgnoredLine(&qwen4) == null);
-}
-
-test "deepseek_v41 ignores a model-settings mtp_acceptance or mtp_greedy_tail with one line naming the keys set" {
-    if (!built("deepseek_v41")) return error.SkipZigTest;
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    var qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
-    try testing.expect(settingsMtpIgnoredLine(&dsv41) == null);
-    dsv41.mtp_acceptance_override = .{ .typical = .{ .delta = 0.3 } };
-    try testing.expectEqualStrings("model-settings.json mtp_acceptance is ignored on deepseek_v41 (DSpark accepts drafts by the exact rule only)", settingsMtpIgnoredLine(&dsv41).?);
-    dsv41.mtp_acceptance_override = null;
-    dsv41.mtp_greedy_tail_override = true;
-    try testing.expectEqualStrings("model-settings.json mtp_greedy_tail is ignored on deepseek_v41 (DSpark has no MTP tail)", settingsMtpIgnoredLine(&dsv41).?);
-    dsv41.mtp_acceptance_override = .{ .tokenv3 = 0.95 };
-    try testing.expectEqualStrings("model-settings.json mtp_acceptance and mtp_greedy_tail are ignored on deepseek_v41 (DSpark accepts drafts by the exact rule only, with no MTP tail)", settingsMtpIgnoredLine(&dsv41).?);
-    qwen4.mtp_acceptance_override = .{ .tokenv3 = 0.95 };
-    qwen4.mtp_greedy_tail_override = true;
-    try testing.expect(settingsMtpIgnoredLine(&qwen4) == null);
-
-    if (!built("glm5_next")) return;
-    var glm = model.ModelConfig{ .model_type = "glm5_next" };
-    try testing.expect(settingsMtpIgnoredLine(&glm) == null);
-    glm.mtp_greedy_tail_override = true;
-    try testing.expectEqualStrings("model-settings.json mtp_acceptance and mtp_greedy_tail are ignored: this load runs no MTP head", settingsMtpIgnoredLine(&glm).?);
 }
 
 test "settingsFit: a latent-cache arch stores only the latent widths and serves no MTP head; the cap is the model's window" {
@@ -362,7 +527,7 @@ test "settingsFit: a latent-cache arch stores only the latent widths and serves 
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(settingsFit(&qwen4).kv_choices.len == 0 and settingsFit(&qwen4).serves_mtp);
     // A DSpark pack without STQ experts has no prefetcher, and says so at its own load.
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch_override = 30 };
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = 30 } };
     try testing.expect(!model_settings.applies("ssd_prefetch", settingsFit(&dsv41)));
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
 }
@@ -371,7 +536,7 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
     if (!built("deepseek_v41")) return error.SkipZigTest;
     const use = LaunchFlagUse{ .ssd_prefetch = true };
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    dsv41.ssd_prefetch_override = 30;
+    dsv41.overrides.ssd_prefetch = 30;
     try testing.expect(archFlagRefusal(&dsv41, use) == null);
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
     for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
@@ -380,20 +545,44 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
         try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
         try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
-        cfg.ssd_prefetch_override = 30;
+        cfg.overrides.ssd_prefetch = 30;
         try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
     }
 }
 
-test "--drop-expert is refused on every arch but deepseek_v41, before the weights load" {
-    if (!built("deepseek_v41")) return error.SkipZigTest;
+test "a cache bias on a model whose router has no cache-favoring pick is ignored with one line, and where it applies with none" {
+    const saved = model_settings.expert_cache_bias_flag;
+    defer model_settings.expert_cache_bias_flag = saved;
+    model_settings.expert_cache_bias_flag = null;
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+        if (!built(arch)) continue;
+        var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
+        try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
+        cfg.overrides.expert_cache_bias = 0.5;
+        const applies = admission.expertStream(&cfg).cache_bias;
+        try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
+        if (!applies) try testing.expectEqualStrings("[expert-bias] ignored: this model has no cache-favoring pick", expertCacheBiasIgnoredLine(&cfg).?);
+        cfg.overrides.expert_cache_bias = null;
+        model_settings.expert_cache_bias_flag = 0.5;
+        try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
+        model_settings.expert_cache_bias_flag = null;
+    }
+    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
+    if (built("qwen4_exp")) try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
+}
+
+test "--drop-expert is refused on every pack but a quantized one whose experts stream, before the weights load" {
     const use = LaunchFlagUse{ .drop_expert = true };
-    const dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    try testing.expect(archFlagRefusal(&dsv41, use) == null);
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+    const why = "--drop-expert has no effect on this model: only a quantized pack whose experts stream drops them; drop the flag";
+    if (built("deepseek_v41")) try testing.expect(archFlagRefusal(&model.ModelConfig{ .model_type = "deepseek_v41" }, use) == null);
+    if (built("qwen4_exp")) {
+        try testing.expect(archFlagRefusal(&model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 }, use) == null);
+        try testing.expectEqualStrings(why, archFlagRefusal(&model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused }, use) orelse return error.TestExpectedRefusal);
+    }
+    for ([_][]const u8{ "mimo_v2", "glm5_next" }) |arch| {
         if (!built(arch)) continue;
         const cfg = model.ModelConfig{ .model_type = arch };
-        try testing.expectEqualStrings("--drop-expert has no effect on this model: only deepseek_v41 packs carry an expert usage list; drop the flag", archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
+        try testing.expectEqualStrings(why, archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
     }
 }
@@ -407,4 +596,189 @@ test "a latent KV cache refuses a request width it does not store, and an arch w
     try testing.expect(kvQuantRequestRefusal(&qwen4, kv_quant.KVQuantConfig.affine(4)) == null);
     try testing.expectEqualStrings("MTP: off (GLM native serving has no integrated MTP head)", mtpOffLine(&glm).?);
     try testing.expect(mtpOffLine(&qwen4) == null);
+}
+
+test "--ds41-mlx-engine takes no value and keeps DeepSeek loads on MLX; a model of another arch loads as it would, its load naming the flag, and its model setting is ignored there" {
+    if (!built("deepseek_v41")) return error.SkipZigTest;
+    const saved = model.cooler_off;
+    defer model.cooler_off = saved;
+    model.cooler_off = .empty;
+    var i: usize = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&.{ "--ds41-mlx-engine", "--next" }, &i).?);
+    try testing.expectEqual(@as(usize, 0), i);
+    try testing.expectEqual(@as(usize, 1), model.cooler_off.count());
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
+    dsv41.overrides.cooler = coolerSettingOf(&dsv41, .{ .ds41_cooler = false });
+    try testing.expectEqual(@as(?bool, false), dsv41.overrides.cooler);
+    dsv41.cooler.setting_stray = strayCoolerSetting(&dsv41, .{ .ds41_cooler = false });
+    for (coolerOffIgnoredLines(&dsv41)) |line| try testing.expect(line == null);
+    try testing.expect(archFlagRefusal(&dsv41, .{}) == null);
+    try testing.expect(settingsCoolerIgnoredLine(&dsv41) == null);
+    try testing.expect(model_settings.applies("ds41_cooler", settingsFit(&dsv41)));
+    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+        if (!built(arch)) continue;
+        var cfg = model.ModelConfig{ .model_type = arch };
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        var named: usize = 0;
+        for (coolerOffIgnoredLines(&cfg)) |line| if (line) |l| {
+            try testing.expectEqualStrings("--ds41-mlx-engine has no effect on this model: it keeps deepseek_v41 loads on MLX", l);
+            named += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), named);
+        try testing.expect(settingsCoolerIgnoredLine(&cfg) == null);
+        try testing.expect(!model_settings.applies("ds41_cooler", settingsFit(&cfg)));
+        try testing.expectEqual(@as(?bool, null), coolerSettingOf(&cfg, .{ .ds41_cooler = false }));
+        cfg.cooler.setting_stray = strayCoolerSetting(&cfg, .{ .ds41_cooler = false });
+        try testing.expectEqualStrings("model-settings.json ds41_cooler is ignored: it turns Sushi Cooler off for deepseek_v41 only", settingsCoolerIgnoredLine(&cfg).?);
+    }
+}
+
+test "--qwen-mlx-engine takes no value and keeps Flash-Next loads on MLX; a model of another arch loads as it would, its load naming the flag, and qwen_cooler is ignored there" {
+    if (!built("qwen4_exp")) return error.SkipZigTest;
+    const saved = model.cooler_off;
+    defer model.cooler_off = saved;
+    model.cooler_off = .empty;
+    var i: usize = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&.{ "--qwen-mlx-engine", "--next" }, &i).?);
+    try testing.expectEqual(@as(usize, 0), i);
+    var qwen = model.ModelConfig{ .model_type = "qwen4_exp" };
+    for (coolerOffIgnoredLines(&qwen)) |line| try testing.expect(line == null);
+    try testing.expect(archFlagRefusal(&qwen, .{}) == null);
+    try testing.expect(model_settings.applies("qwen_cooler", settingsFit(&qwen)));
+    try testing.expect(!model_settings.applies("ds41_cooler", settingsFit(&qwen)));
+    try testing.expectEqual(@as(?bool, false), coolerSettingOf(&qwen, .{ .qwen_cooler = false, .ds41_cooler = true }));
+    // DeepSeek's setting, stray on a Qwen load, is named only where DeepSeek is built.
+    if (built("deepseek_v41")) {
+        qwen.cooler.setting_stray = strayCoolerSetting(&qwen, .{ .qwen_cooler = false, .ds41_cooler = true });
+        try testing.expectEqualStrings("model-settings.json ds41_cooler is ignored: it turns Sushi Cooler off for deepseek_v41 only", settingsCoolerIgnoredLine(&qwen).?);
+    }
+    for ([_][]const u8{ "deepseek_v41", "mimo_v2", "glm5_next" }) |arch| {
+        if (!built(arch)) continue;
+        var cfg = model.ModelConfig{ .model_type = arch };
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        var named: usize = 0;
+        for (coolerOffIgnoredLines(&cfg)) |line| if (line) |l| {
+            try testing.expectEqualStrings("--qwen-mlx-engine has no effect on this model: it keeps qwen4_exp loads on MLX", l);
+            named += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), named);
+        try testing.expect(!model_settings.applies("qwen_cooler", settingsFit(&cfg)));
+        cfg.cooler.setting_stray = strayCoolerSetting(&cfg, .{ .qwen_cooler = false });
+        try testing.expectEqualStrings("model-settings.json qwen_cooler is ignored: it turns Sushi Cooler off for qwen4_exp only", settingsCoolerIgnoredLine(&cfg).?);
+    }
+}
+
+test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 4096 or 8192 rows on every model and refuse any other" {
+    const saved = settings_resolve.launch;
+    defer settings_resolve.launch = saved;
+    settings_resolve.launch = .{};
+    var i: usize = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-max", "4096" }, &i).?);
+    try testing.expectEqual(@as(usize, 1), i);
+    try testing.expectEqual(@as(?u32, 4096), settings_resolve.launch.prefill_chunk_max);
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-min", "512" }, &i).?);
+    try testing.expectEqual(@as(?u32, 512), settings_resolve.launch.prefill_chunk_min);
+    for ([_][]const u8{ "0", "31", "256", "3000", "4095", "8193", "16384", "-1", "4k" }) |bad| for ([_][]const u8{ "--prefill-chunk-max", "--prefill-chunk-min" }) |flag| {
+        i = 0;
+        const refused = parseOption(&.{ flag, bad }, &i).?.refused;
+        try testing.expectEqualStrings("expected 512, 1024, 2048, 4096 or 8192 rows", refused.expected);
+    };
+    i = 0;
+    try testing.expect(parseOption(&.{"--prefill-chunk-min"}, &i) == null);
+    // Every served model takes them, its settings page offers them, and no arch refuses them.
+    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "hy_v4_flash", "step5_vl" }) |arch| {
+        if (!built(arch)) continue;
+        const cfg = model.ModelConfig{ .model_type = arch };
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        try testing.expect(model_settings.applies("prefill_chunk_max", settingsFit(&cfg)));
+        try testing.expect(model_settings.applies("prefill_chunk_min", settingsFit(&cfg)));
+        try testing.expectEqual(@as([]const []const u8, &model_settings.chunk_choices), model_settings.findKey(&model_settings.model_keys, "prefill_chunk_max").?.choices);
+    }
+}
+
+test "arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp" {
+    // DeepSeek-V4.1: capped by DSpark block, checks --mtp-max-depth before --mtp-min-depth, and orders after arch refusal / before --drafter.
+    if (comptime @hasField(registry.Tag, "dsv41")) {
+        var ds = model.ModelConfig{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+        ds.dsv41 = .{ .dspark = .{ .block = 5 } };
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 7 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_min_depth = 7 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_min_depth = 7, .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", archFlagRefusal(&ds, .{ .mtp_max_depth = 6, .drafter = true }).?);
+        try testing.expect(std.mem.startsWith(u8, archFlagRefusal(&ds, .{ .kv_quant = true, .mtp_max_depth = 6 }).?, "--kv-quant has no effect on deepseek_v41"));
+        try testing.expect(archFlagRefusal(&ds, .{ .mtp_min_depth = 5, .mtp_max_depth = 5 }) == null);
+
+        ds.dsv41 = .{ .dspark = .{ .block = 0 } };
+        try testing.expect(archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }) == null);
+    }
+
+    // Hy4-Flash: capped by DFly2 block and bounded by the verify window; null when no DFly2 draft config.
+    if (comptime @hasField(registry.Tag, "hy4flash")) {
+        var hy = model.ModelConfig{ .model_type = "hy_v4_flash" };
+        try testing.expect(archFlagRefusal(&hy, .{ .mtp_max_depth = 8 }) == null);
+
+        hy.hy4flash = .{ .dfly = .{ .draft = 5 } };
+        try testing.expectEqualStrings("--mtp-max-depth 6 is above hy_v4_flash's DFly2 block of 5 drafts; use 5 or lower", archFlagRefusal(&hy, .{ .mtp_max_depth = 6 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 6 is above hy_v4_flash's DFly2 block of 5 drafts; use 5 or lower", archFlagRefusal(&hy, .{ .mtp_min_depth = 6 }).?);
+        try testing.expect(archFlagRefusal(&hy, .{ .mtp_min_depth = 1, .mtp_max_depth = 5 }) == null);
+
+        hy.hy4flash = .{ .dfly = .{ .draft = 12 } };
+        try testing.expectEqualStrings("--mtp-max-depth 8 is above hy_v4_flash's verify window of 7 drafts; use 7 or lower", archFlagRefusal(&hy, .{ .mtp_max_depth = 8 }).?);
+        try testing.expect(archFlagRefusal(&hy, .{ .mtp_max_depth = 7 }) == null);
+    }
+
+    // Qwen4: capped by MTP head limit (8 drafts).
+    if (comptime @hasField(registry.Tag, "qwen4")) {
+        var qw = model.ModelConfig{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
+        try testing.expect(archFlagRefusal(&qw, .{ .mtp_min_depth = 8, .mtp_max_depth = 8 }) == null);
+        try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);
+        try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", archFlagRefusal(&qw, .{ .mtp_max_depth = 9, .drafter = true }).?);
+    }
+
+    // Step-5: capped by MTP head depth (up to 3 drafts) and bounded by verify window.
+    if (comptime @hasField(registry.Tag, "step5")) {
+        var s5 = model.ModelConfig{ .model_type = "step5_vl" };
+        try testing.expect(archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }) == null);
+
+        s5.step5 = .{ .num_nextn_predict_layers = 3 };
+        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
+        try testing.expectEqualStrings("--mtp-min-depth 4 is above step5_vl's MTP head of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_min_depth = 4 }).?);
+        try testing.expect(archFlagRefusal(&s5, .{ .mtp_min_depth = 1, .mtp_max_depth = 3 }) == null);
+
+        s5.step5 = .{ .num_nextn_predict_layers = 5 };
+        try testing.expectEqualStrings("--mtp-max-depth 4 is above step5_vl's verify window of 3 drafts; use 3 or lower", archFlagRefusal(&s5, .{ .mtp_max_depth = 4 }).?);
+    }
+}
+
+test "arch flags: --loop* flags are refused by name on architectures without supports_loop" {
+    const loop_cases = [_]struct { spec: loop_spec.LoopSpec, flag: []const u8 }{
+        .{ .spec = .{ .enabled = true }, .flag = "--loop" },
+        .{ .spec = .{ .enabled = true, .dir = "/tmp/exp" }, .flag = "--loop" },
+        .{ .spec = .{ .loop_flag_given = true, .no_loop = true }, .flag = "--loop" },
+        .{ .spec = .{ .no_loop = true }, .flag = "--no-loop" },
+        .{ .spec = .{ .depth = 2 }, .flag = "--loop-depth" },
+        .{ .spec = .{ .cd_omega = 0.25, .cd_omega_given = true }, .flag = "--loopcd-omega" },
+        .{ .spec = .{ .cd_omega = 0, .cd_omega_given = true }, .flag = "--loopcd-omega" },
+        .{ .spec = .{ .cd_ref = .first, .cd_ref_given = true }, .flag = "--loopcd-ref" },
+    };
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        const mt = registry.Mod(t).model_types[0];
+        const cfg = model.ModelConfig{ .model_type = mt };
+        const supported = comptime archSupportsLoop(t);
+        try testing.expectEqual(supported, supportsLoop(&cfg));
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        if (!supported) {
+            for (loop_cases) |cs| {
+                const why = archFlagRefusal(&cfg, .{ .loop = cs.spec }) orelse return error.TestExpectedRefusal;
+                try testing.expect(std.mem.startsWith(u8, why, cs.flag));
+                try testing.expect(std.mem.indexOf(u8, why, mt) != null);
+            }
+            var lines: [options.len]?[]const u8 = undefined;
+            for (bootLines(&cfg, .{ .loop = .{ .enabled = true, .depth = 2 } }, &lines)) |line| {
+                if (line) |l| try testing.expect(std.mem.indexOf(u8, l, "loop:") == null);
+            }
+        }
+    }
 }

@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_util = @import("io_util.zig");
+const metallib_path = @import("metallib_path.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 
 /// Drafts per round the table covers (MTP depth <= 8, a DFlash block up to 16); index 0 is serial.
@@ -30,7 +31,7 @@ pub const MAX_WIDTH: u32 = 16;
 pub const N_BUCKETS: usize = 11;
 const BUCKET_EDGES = [_]u32{ 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 786432 };
 pub const BUCKET_NAMES = [N_BUCKETS][]const u8{
-    "<2k",     "2-4k",     "4-8k",     "8-16k", "16-32k", "32-64k",
+    "<2k",     "2-4k",     "4-8k",     "8-16k",    "16-32k", "32-64k",
     "64-128k", "128-256k", "256-512k", "512-768k", "768k+",
 };
 
@@ -59,10 +60,15 @@ pub const Layout = enum {
     full_attention,
 };
 
+pub const LayoutInput = struct {
+    layout: Layout,
+};
+
 /// The one resolver for a model's layout; the layout decides the store version and so
-/// which persisted file a model reads. `anytype`: this module imports nothing but std.
-pub fn layoutFor(config: anytype) Layout {
-    return config.costLayout();
+/// which persisted file a model reads. Takes a concrete `LayoutInput` so this module
+/// stays free of `model.zig`.
+pub fn layoutFor(input: LayoutInput) Layout {
+    return input.layout;
 }
 
 /// Buckets the layout uses; cells past it are never written and never active.
@@ -660,11 +666,15 @@ pub fn schedulePeriodReread(layout: Layout) bool {
 pub fn trialPeriod(a: ?f32, b: ?f32) u32 {
     const x = a orelse return EXPLORE_PERIOD_COLD;
     const y = b orelse return EXPLORE_PERIOD_COLD;
-    if (!(x > 0) or !(y > 0)) return EXPLORE_PERIOD;
+    if (!(x > 0) or !(y > 0) or !std.math.isFinite(x) or !std.math.isFinite(y)) return EXPLORE_PERIOD;
     const gap = @abs(x - y) / @min(x, y);
     const block: f32 = @floatFromInt(EXPLORE_BLOCK);
-    const p: u32 = @intFromFloat(@ceil(block * gap / EXPLORE_DRAG - 1e-3));
-    return @min(EXPLORE_PERIOD_MAX, @max(EXPLORE_PERIOD, p));
+    const raw = @ceil(block * gap / EXPLORE_DRAG - 1e-3);
+    if (std.math.isNan(raw)) return EXPLORE_PERIOD;
+    if (!std.math.isFinite(raw)) return EXPLORE_PERIOD_MAX;
+    const min_f: f32 = @floatFromInt(EXPLORE_PERIOD);
+    const max_f: f32 = @floatFromInt(EXPLORE_PERIOD_MAX);
+    return @intFromFloat(std.math.clamp(raw, min_f, max_f));
 }
 
 /// A standing choice only moves when the challenger beats it by this
@@ -768,8 +778,8 @@ pub fn persistDiagArmedFrom(raws: []const ?[*:0]const u8) bool {
     return false;
 }
 
-pub fn persistDiagArmed() bool {
-    return @import("arch/kernels.zig").diagArmed() or depth_bounds.active.pinned() != null or
+pub fn persistDiagArmed(arch_diag_armed: bool) bool {
+    return arch_diag_armed or depth_bounds.active.pinned() != null or
         persistDiagArmedFrom(&.{std.c.getenv("SUSHI_MTP_TRACE")});
 }
 
@@ -831,6 +841,8 @@ fn exePath(buf: []u8) ?[:0]const u8 {
 }
 
 fn mixMlxArtifacts(h: *std.hash.Fnv1a_64) void {
+    var sushi_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (metallib_path.forThisProcess(&sushi_buf)) |p| mixFileStamp(h, p) else |_| {}
     var dylib_buf: [4096]u8 = undefined;
     const dylib = mlxDylibPath(&dylib_buf) orelse return;
     mixFileStamp(h, dylib);
@@ -980,12 +992,9 @@ pub fn parse(text: []const u8, layout: Layout) ?Table {
     return t;
 }
 
-fn homeDir() []const u8 {
-    return std.mem.span(std.c.getenv("HOME") orelse return "/tmp");
-}
-
 fn cachePath(buf: []u8, key: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{s}/.sushi/round-cost/{s}.txt", .{ homeDir(), key }) catch null;
+    const home = io_util.homeDir() orelse return null;
+    return std.fmt.bufPrint(buf, "{s}/.sushi/round-cost/{s}.txt", .{ home, key }) catch null;
 }
 
 /// Read one table file at `key`, parsed under `layout`. Null on anything at all.
@@ -1031,11 +1040,12 @@ pub fn loadCached(allocator: std.mem.Allocator, io: std.Io, key: []const u8, lay
 }
 
 /// Best-effort: a machine that cannot write re-explores next boot.
-pub fn storeCached(io: std.Io, key: []const u8, t: *const Table) void {
-    if (!storeShouldWrite(persistEnabled(), persistDiagArmed(), key.len)) return;
+pub fn storeCached(io: std.Io, key: []const u8, t: *const Table, arch_diag_armed: bool) void {
+    if (!storeShouldWrite(persistEnabled(), persistDiagArmed(arch_diag_armed), key.len)) return;
     var dir_buf: [512]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buf, "{s}/.sushi/round-cost", .{homeDir()}) catch return;
-    std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+    const home = io_util.homeDir() orelse return;
+    const dir = std.fmt.bufPrint(&dir_buf, "{s}/.sushi/round-cost", .{home}) catch return;
+    io_util.makeDirPath(io, dir) catch return;
     var path_buf: [512]u8 = undefined;
     const path = cachePath(&path_buf, key) orelse return;
     var text: [8192]u8 = undefined;
@@ -1441,28 +1451,17 @@ test "round_cost: the long layout warm-starts from a legacy file — no user boo
 }
 
 test "layoutFor is THE round-cost layout resolver" {
-    const Stub = struct {
-        layout: Layout,
-        fn costLayout(self: *const @This()) Layout {
-            return self.layout;
-        }
-    };
-    const long = Stub{ .layout = .long };
-    const legacy = Stub{ .layout = .legacy };
-    try testing.expectEqual(Layout.long, layoutFor(&long));
-    try testing.expectEqual(Layout.legacy, layoutFor(&legacy));
-    try testing.expect(storeVersion(layoutFor(&long)) != storeVersion(layoutFor(&legacy)));
+    const long = LayoutInput{ .layout = .long };
+    const legacy = LayoutInput{ .layout = .legacy };
+    try testing.expectEqual(Layout.long, layoutFor(long));
+    try testing.expectEqual(Layout.legacy, layoutFor(legacy));
+    try testing.expect(storeVersion(layoutFor(long)) != storeVersion(layoutFor(legacy)));
 }
 
 test "round_cost: a MiMo boot keeps each long-context rung's rounds in its own bucket" {
-    const Stub = struct {
-        fn costLayout(_: *const @This()) Layout {
-            return .full_attention;
-        }
-    };
     // Round walls from one MiMo Sushi-2.25bpw boot, kv8 (w1/w2/w3 = 1/2/3 drafts): the 32k
     // request trusts all three widths, then the 128k request's w3 rounds cost 77 ms.
-    var t = Table{ .layout = layoutFor(&Stub{}) };
+    var t = Table{ .layout = layoutFor(.{ .layout = .full_attention }) };
     feed(&t, 1, 32_780, 35.3, 1.9);
     feed(&t, 2, 32_790, 44.3, 2.6);
     feed(&t, 3, 32_800, 58.3, 3.2);
@@ -1633,22 +1632,23 @@ test "round_cost: persist write is a no-op when a diagnostic that adds barriers 
     try testing.expect(persistDiagArmedFrom(&.{ "0", "0", "0" }) == false);
     try testing.expect(persistDiagArmedFrom(&.{ null, "1", null }));
     try testing.expect(persistDiagArmedFrom(&.{ null, null, "5" }));
+    try testing.expect(persistDiagArmed(true));
 }
 
 test "round_cost: RoundLog names the rounds that stalled, against the median of their own width" {
     // One MiMo 32k request on a binary whose verify pipelines had never compiled: the first
     // round at each width paid its JIT, and two later rounds stalled for ~100 ms.
     const rounds = [_][2]u16{
-        .{ 1, 521 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 36 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 55 }, .{ 2, 450 },
-        .{ 2, 47 }, .{ 3, 461 }, .{ 3, 52 }, .{ 3, 94 }, .{ 3, 81 }, .{ 3, 50 }, .{ 3, 57 }, .{ 2, 48 }, .{ 2, 47 },
-        .{ 2, 88 }, .{ 2, 47 }, .{ 3, 159 }, .{ 2, 44 }, .{ 2, 44 }, .{ 2, 44 }, .{ 2, 43 }, .{ 1, 36 }, .{ 1, 35 },
-        .{ 1, 35 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 147 }, .{ 2, 43 }, .{ 2, 44 }, .{ 2, 43 }, .{ 2, 46 }, .{ 3, 56 },
-        .{ 3, 55 }, .{ 3, 55 }, .{ 3, 55 }, .{ 3, 58 }, .{ 3, 58 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 60 }, .{ 3, 60 },
-        .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 },
-        .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 58 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 58 },
-        .{ 3, 57 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 },
-        .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 60 }, .{ 3, 60 }, .{ 3, 58 }, .{ 3, 59 },
-        .{ 3, 59 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 60 }, .{ 3, 66 },
+        .{ 1, 521 }, .{ 1, 35 },  .{ 1, 35 },  .{ 1, 35 },  .{ 1, 36 }, .{ 1, 35 }, .{ 1, 35 }, .{ 1, 55 }, .{ 2, 450 },
+        .{ 2, 47 },  .{ 3, 461 }, .{ 3, 52 },  .{ 3, 94 },  .{ 3, 81 }, .{ 3, 50 }, .{ 3, 57 }, .{ 2, 48 }, .{ 2, 47 },
+        .{ 2, 88 },  .{ 2, 47 },  .{ 3, 159 }, .{ 2, 44 },  .{ 2, 44 }, .{ 2, 44 }, .{ 2, 43 }, .{ 1, 36 }, .{ 1, 35 },
+        .{ 1, 35 },  .{ 1, 35 },  .{ 1, 35 },  .{ 1, 147 }, .{ 2, 43 }, .{ 2, 44 }, .{ 2, 43 }, .{ 2, 46 }, .{ 3, 56 },
+        .{ 3, 55 },  .{ 3, 55 },  .{ 3, 55 },  .{ 3, 58 },  .{ 3, 58 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 60 }, .{ 3, 60 },
+        .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 57 },  .{ 3, 57 }, .{ 3, 57 }, .{ 3, 58 }, .{ 3, 59 }, .{ 3, 58 },
+        .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 58 },  .{ 3, 58 }, .{ 3, 59 }, .{ 3, 59 }, .{ 3, 58 }, .{ 3, 58 },
+        .{ 3, 57 },  .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 }, .{ 3, 57 },
+        .{ 3, 58 },  .{ 3, 59 },  .{ 3, 58 },  .{ 3, 59 },  .{ 3, 59 }, .{ 3, 60 }, .{ 3, 60 }, .{ 3, 58 }, .{ 3, 59 },
+        .{ 3, 59 },  .{ 3, 58 },  .{ 3, 59 },  .{ 3, 59 },  .{ 3, 60 }, .{ 3, 66 },
     };
     var log = RoundLog{};
     for (rounds) |r| log.add(r[0], @floatFromInt(r[1]));
@@ -1754,4 +1754,14 @@ test "round_cost: formatLookupBucket lists folded draft counts as ms with sample
     feedLookup(&t, 5, 1000, 30.0, 6.0);
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("k5:30.0/3", t.formatLookupBucket(0, &buf));
+}
+
+test "round_cost: trialPeriod clamps huge timing ratios before integer conversion" {
+    const p = trialPeriod(1e6, 1e-4);
+    try testing.expect(p >= EXPLORE_PERIOD and p <= EXPLORE_PERIOD_MAX);
+}
+
+test "round_cost: trialPeriod guards non-finite inputs without panicking" {
+    const p = trialPeriod(std.math.inf(f32), 1.0);
+    try testing.expect(p >= EXPLORE_PERIOD and p <= EXPLORE_PERIOD_MAX);
 }

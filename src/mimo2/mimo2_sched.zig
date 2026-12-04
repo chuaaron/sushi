@@ -11,7 +11,7 @@ const sampler = @import("../sampler.zig");
 const trunk_mod = @import("../trunk.zig");
 const scheduler = @import("../scheduler.zig");
 const sched = @import("../arch/sched.zig");
-const model_load = @import("../model_load.zig");
+const model_load_streaming = @import("../model_load/streaming.zig");
 
 const Slot = scheduler.Slot;
 const Scheduler = scheduler.Scheduler;
@@ -23,8 +23,13 @@ pub fn batches(config: *const ModelConfig) bool {
     return mimo_config.supportsBatchedDecode(config);
 }
 
+pub const row_cap_override: sched.RowCapOverride = .{
+    .rows = 4,
+    .why = "MiMo MLX batched decode uses 1..4-row direct GEMV and affine-rows kernels",
+};
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
-    return if (mimo_config.supportsBatchedDecode(config)) 4 else null;
+    return if (mimo_config.supportsBatchedDecode(config)) row_cap_override.rows else null;
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
@@ -63,10 +68,10 @@ fn mtpCrowdable(slot: *const Slot) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
     if (!slot.enable_mtp or gen.mtp == null or gen.mtp_cache == null or !gen.has_last_hidden) return false;
     if (gen.spec_disabled_runtime or gen.mtp_serial_left > 0 or gen.mtp_serial_exit != .none) return false;
-    if (slot.sampling.constraint != null or slot.logprobs_n > 0 or sampler.penaltyActive(slot.sampling)) return false;
+    if (slot.sampling.constraint != null or sampler.penaltyActive(slot.sampling)) return false;
     const t = arch_handle.trunk(slot.model.handle orelse return false);
     if (!mimo_forward.supportsBatchedMimoDecode(t)) return false;
-    return sched_policy.specTickMode(slot.enable_mtp, true, slot.enable_drafter, gen.dflash != null) == .mtp;
+    return sched_policy.specParadigm(slot.enable_mtp, true, false, slot.enable_drafter, gen.dflash != null) == .autoregressive_mtp;
 }
 
 pub fn tickClass(slot: *const Slot) sched.TickClass {
@@ -75,5 +80,5 @@ pub fn tickClass(slot: *const Slot) sched.TickClass {
 
 pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
     if (!mimo_config.usesSourceTrunk(load.config)) return null;
-    return try model_load.residentColdLoadBillBytes(load.io, load.allocator, load.config, load.path, load.load_vision, load.mtp_on, load.no_drafter, load.drafter_dir);
+    return try model_load_streaming.residentColdLoadBillBytes(load.io, load.allocator, load.config, load.path, load.load_vision, load.mtp_on, load.no_drafter, load.drafter_dir, load.load_serving_bill);
 }

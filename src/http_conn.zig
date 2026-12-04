@@ -1,51 +1,20 @@
 const std = @import("std");
 const http = @import("http.zig");
-const tokenizer_mod = @import("tokenizer.zig");
-const chat_mod = @import("chat.zig");
-const model_mod = @import("model.zig");
 const log = @import("log.zig");
-const responses_mod = @import("responses.zig");
-const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
-const instr = @import("metrics.zig");
 const update_mod = @import("update.zig");
-const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
-const LoadedModel = model_registry_mod.LoadedModel;
-const request_policy = @import("request_policy.zig");
-const writeEffortNoticeHeader = request_policy.writeEffortNoticeHeader;
 const io_util = @import("io_util.zig");
 const ws_mod = @import("ws.zig");
+const http_head = @import("http_head.zig");
+const http_routes = @import("http_routes.zig");
+const ByteBudget = @import("byte_budget.zig").ByteBudget;
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const testing = std.testing;
-const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
-const generation_stream = @import("generation_stream.zig");
-const responses_api = @import("responses_api.zig");
-const completions = @import("completions.zig");
-const anthropic = @import("anthropic.zig");
-const EMPTY_PROMPT_MSG = generation_stream.EMPTY_PROMPT_MSG;
-const SSE_ALLOW_HEADERS_DEFAULT = http.SSE_ALLOW_HEADERS_DEFAULT;
-const bindAddress = http.bindAddress;
-const chatPageUrl = server_mod.chatPageUrl;
-const getOrInitResponseStore = responses_api.getOrInitResponseStore;
-const handleCompletions = completions.handleCompletions;
-const handleConnection = server_mod.handleConnection;
-const handleResponses = responses_api.handleResponses;
-const isAnthropicRoute = anthropic.isAnthropicRoute;
-const jsonEscape = http.jsonEscape;
-const logHttpResponse = http.logHttpResponse;
-const mapGenerationError = generation_stream.mapGenerationError;
-const max_request_bytes = server_mod.max_request_bytes;
-const readAllFromPair = server_mod.readAllFromPair;
-const redactQueryKeys = http.redactQueryKeys;
-const responseBody = http.responseBody;
-const sendErrorResponse = http.sendErrorResponse;
-const sendResponseFramed = http.sendResponseFramed;
-const sendStreamIdle = generation_stream.sendStreamIdle;
 
 pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!std.Io.net.Server {
-    var addr = try bindAddress(host, port);
+    var addr = try http.bindAddress(host, port);
     const ip4 = addr.ip4;
     const rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
     switch (std.posix.errno(rc)) {
@@ -87,6 +56,30 @@ pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.
     return .{ .socket = .{ .handle = fd, .address = addr }, .options = {} };
 }
 
+pub fn ensurePortFree(io: std.Io, host: []const u8, port: u16) (error{InvalidHost} || std.Io.net.IpAddress.ListenError)!void {
+    const addr = try http.bindAddress(host, port);
+    if (addr.connect(io, .{ .mode = .stream })) |s| {
+        s.close(io);
+        return error.AddressInUse;
+    } else |_| {}
+    var probe = try startListener(host, port);
+    probe.deinit(io);
+}
+
+pub fn peerIsLoopback(conn: *const Conn) bool {
+    return http.ipIsLoopback(conn.stream.socket.address);
+}
+
+/// The request line decides the error envelope, HEAD body-omission, and restricted-CORS policy,
+/// so it is read before the reader can answer anything (a 431, a 413, the shutdown error, or pre-registry 503).
+fn noteRequestLine(stream: *Conn, head: []const u8) void {
+    const line = http_head.requestLine(head);
+    const path = line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len];
+    stream.api = http.apiOfPath(path);
+    stream.head_only = std.mem.eql(u8, line.method, "HEAD");
+    stream.cors_restricted = if (http_routes.find(path)) |r| r.restrictsCors() else false;
+}
+
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket
 /// transport instead of HTTP/SSE. When `Conn.ws_mode` is set, `sendResponse`
 /// and `sendAnthropicEvent` send the JSON payload as a single WS text frame
@@ -94,21 +87,12 @@ pub fn startListener(host: []const u8, port: u16) (error{InvalidHost} || std.Io.
 pub const WsBridge = struct {
     impl: *anyopaque,
     sendTextFn: *const fn (impl: *anyopaque, data: []const u8) anyerror!void,
-    /// Captured response id from the first event seen this turn (for moving
-    /// the entry between global and connection-local caches afterwards).
-    /// Owned by `allocator`; freed by the WS handler at end of turn.
-    captured_resp_id: ?[]u8 = null,
     allocator: ?std.mem.Allocator = null,
     /// Status emitted in the most recent `response.completed`-class event,
     /// or null if no terminal event was seen.
     captured_status: ?[]u8 = null,
 
     pub fn sendText(self: *WsBridge, data: []const u8) !void {
-        if (self.captured_resp_id == null) {
-            if (self.allocator) |a| {
-                if (extractResponseId(a, data)) |id| self.captured_resp_id = id;
-            }
-        }
         if (self.allocator) |a| {
             if (extractCompletedStatus(a, data)) |st| {
                 if (self.captured_status) |old| a.free(old);
@@ -120,24 +104,11 @@ pub const WsBridge = struct {
 
     pub fn reset(self: *WsBridge) void {
         if (self.allocator) |a| {
-            if (self.captured_resp_id) |id| a.free(id);
             if (self.captured_status) |st| a.free(st);
         }
-        self.captured_resp_id = null;
         self.captured_status = null;
     }
 };
-
-/// Pull the value of the first `"id":"resp_..."` field out of a JSON
-/// payload. Returns an owned copy or null. Used by `WsBridge.sendText` to
-/// learn the response id without parsing the whole envelope.
-fn extractResponseId(allocator: std.mem.Allocator, data: []const u8) ?[]u8 {
-    const needle = "\"id\":\"resp_";
-    const start = std.mem.indexOf(u8, data, needle) orelse return null;
-    const v_start = start + "\"id\":\"".len;
-    const v_end = std.mem.indexOfScalarPos(u8, data, v_start, '"') orelse return null;
-    return allocator.dupe(u8, data[v_start..v_end]) catch null;
-}
 
 /// Pull the value of `"status":"..."` (response-level, not item-level)
 /// from a `response.completed`/`.failed`/`.incomplete` payload.
@@ -182,6 +153,92 @@ pub const StreamHeartbeat = struct {
     }
 };
 
+/// How long a connection's write waits for the client to take a byte, as its reads are bounded: a client that stops
+/// reading with its socket open fails the write, so its request is cancelled and the model it holds is released.
+const SEND_LIMIT_MS: i64 = 30_000;
+/// `SEND_LIMIT_MS`, which a test shortens.
+pub var send_limit_ms: i64 = SEND_LIMIT_MS;
+
+/// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`err` is then
+/// `error.SendTimedOut`), which the kernel's `SO_SNDTIMEO` enforces.
+pub const SocketWriter = struct {
+    interface: std.Io.Writer,
+    fd: std.posix.fd_t,
+    io: std.Io,
+    err: ?anyerror = null,
+
+    fn init(fd: std.posix.fd_t, io: std.Io, buffer: []u8) SocketWriter {
+        const sock_ms = @max(@as(i64, 1), @min(send_limit_ms, Conn.SHUTDOWN_POLL_MS));
+        const limit: std.posix.timeval = .{ .sec = @intCast(@divTrunc(sock_ms, 1000)), .usec = @intCast(@rem(sock_ms, 1000) * 1000) };
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&limit)) catch |e|
+            log.warn("[http] a connection's writes stay unbounded: SO_SNDTIMEO refused ({s})\n", .{@errorName(e)});
+        return .{ .fd = fd, .io = io, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const w: *SocketWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        var iov: [16]std.posix.iovec_const = undefined;
+        var n: usize = 0;
+        const parts = .{ io_w.buffered(), data[0 .. data.len - 1] };
+        if (parts[0].len > 0) {
+            iov[n] = .{ .base = parts[0].ptr, .len = parts[0].len };
+            n += 1;
+        }
+        for (parts[1]) |d| if (d.len > 0 and n < iov.len) {
+            iov[n] = .{ .base = d.ptr, .len = d.len };
+            n += 1;
+        };
+        const pattern = data[data.len - 1];
+        if (pattern.len > 0) for (0..splat) |_| {
+            if (n == iov.len) break;
+            iov[n] = .{ .base = pattern.ptr, .len = pattern.len };
+            n += 1;
+        };
+        if (n == 0) return io_w.consume(0);
+        const sent = w.sendWithin(iov[0..n]) catch |e| {
+            w.err = e;
+            return error.WriteFailed;
+        };
+        return io_w.consume(sent);
+    }
+
+    /// A send that moved some bytes returns their count; one that moved none in `send_limit_ms` fails.
+    fn sendWithin(w: *SocketWriter, iov: []const std.posix.iovec_const) !usize {
+        const msg: std.posix.msghdr_const = .{ .name = null, .namelen = 0, .iov = iov.ptr, .iovlen = @intCast(iov.len), .control = null, .controllen = 0, .flags = 0 };
+        const deadline = nowMsMonotonic(w.io) +| send_limit_ms;
+        const wake = server_state.shutdownWakeReadFd();
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = w.fd, .events = std.posix.POLL.OUT, .revents = 0 },
+            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        const nfds: usize = if (wake >= 0) 2 else 1;
+        while (true) {
+            const rc = std.posix.system.sendmsg(w.fd, &msg, std.posix.MSG.NOSIGNAL);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => continue,
+                .AGAIN => {
+                    // The socket's own timeout is one poll slice: the send waits out its limit in slices a shutdown wakes.
+                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    const left = deadline - nowMsMonotonic(w.io);
+                    if (left <= 0) return error.SendTimedOut;
+                    const slice_ms = @min(left, Conn.SHUTDOWN_POLL_MS);
+                    const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return error.SendTimedOut;
+                    if (n > 0) {
+                        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                        if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
+                    }
+                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                    continue;
+                },
+                .PIPE => return error.BrokenPipe,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                else => |e| return std.posix.unexpectedErrno(e),
+            }
+        }
+    }
+};
+
 /// Connection wrapper bundling a TCP stream with its `Io` and per-connection
 /// reader/writer buffers. Replaces `std.net.Stream` in 0.16 — methods that took
 /// a bare stream now take `*Conn` so the IO interface and buffers travel together.
@@ -190,7 +247,7 @@ pub const Conn = struct {
     io: std.Io,
     write_buf: [16 * 1024]u8,
     read_buf: [16 * 1024]u8,
-    write_state: std.Io.net.Stream.Writer,
+    write_state: SocketWriter,
     read_state: std.Io.net.Stream.Reader,
     /// Silence tracker for the streaming keepalive. Stamped by every write
     /// path below, so it measures client-visible silence rather than "time
@@ -203,13 +260,39 @@ pub const Conn = struct {
     /// would otherwise be HTTP/SSE is reshaped into WS text frames at the
     /// `sendResponse` / `sendAnthropicEvent` chokepoints.
     ws_mode: ?*WsBridge = null,
+    /// The API this request speaks, from its route: `sendErrorResponse` shapes every error by it.
+    api: http.Api = .openai,
     /// True once this connection has written a `text/event-stream` head: past it a generation
     /// failure can only be an SSE `error` event. Set only in `sendSseHeaders`.
     sse_headers_sent: bool = false,
+    /// True once this connection has written a `Transfer-Encoding: chunked` JSON array head
+    /// (Gemini `:streamGenerateContent` without `?alt=sse`). Set only in `sendChunkedJsonHeaders`.
+    chunked_json_stream: bool = false,
+    /// True once at least one JSON array element has been written on a `chunked_json_stream`.
+    chunked_json_has_items: bool = false,
+    /// True once a true peer disconnect (`RST`, `EPIPE`, `POLLNVAL`, `TCPS_CLOSED`, or `AF_UNIX`
+    /// peer detach) has been observed. Latched because `SO_ERROR` clears on read.
+    peer_gone: bool = false,
+    /// True once a clean `FIN` on an active probeable stream (SSE with comments, or chunked JSON
+    /// array) has been probed to distinguish `close(fd)` (`RST`) from `shutdown(SHUT_WR)` (`ACK`).
+    fin_probed: bool = false,
+    /// Earliest monotonic millisecond at which `peerClosed` may emit the next FIN probe.
+    /// Exponential backoff (`FIN_PROBE_INITIAL_MS` -> `STREAM_KEEPALIVE_MS`) prevents duplicate
+    /// back-to-back probes while avoiding permanent blindness after a half-close or slow RST.
+    fin_probe_next_ms: i64 = 0,
+    fin_probe_backoff_ms: i64 = FIN_PROBE_INITIAL_MS,
+    /// Whether `peerClosed` may emit a `":\n\n"` SSE comment probe on `FIN`.
+    /// Disabled on Gemini `?alt=sse` because Google's `genai` SDK rejects SSE `:` comment lines.
+    sse_comments_ok: bool = true,
+    /// Bytes the request reader took past its request (a WebSocket frame sent with the upgrade): read before the socket.
+    early: []const u8 = &.{},
     /// The request was HEAD: a response sends its head and never its body.
     head_only: bool = false,
     /// A Content-Length response ends by length and can release its socket immediately.
     length_framed: bool = false,
+    /// True on origin-restricted routes (`/v1/responses/{id}`, `/v1/responses/compact`, `/v1/tools`,
+    /// state-mutating endpoints): omits wildcard `Access-Control-Allow-Origin: *` headers.
+    cors_restricted: bool = false,
     /// Set for one request when Qwen `high`/`max` was served as `xhigh`. The
     /// text is the log line; `effort_notice_json` is `,"effort_notice":"..."`.
     effort_notice: ?[]const u8 = null,
@@ -221,12 +304,22 @@ pub const Conn = struct {
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
         c.io = io;
-        c.write_state = stream.writer(io, &c.write_buf);
+        c.write_state = SocketWriter.init(stream.socket.handle, io, &c.write_buf);
         c.read_state = stream.reader(io, &c.read_buf);
         c.ws_mode = null;
+        c.early = &.{};
+        c.api = .openai;
         c.sse_headers_sent = false;
+        c.chunked_json_stream = false;
+        c.chunked_json_has_items = false;
+        c.peer_gone = false;
+        c.fin_probed = false;
+        c.fin_probe_next_ms = 0;
+        c.fin_probe_backoff_ms = FIN_PROBE_INITIAL_MS;
+        c.sse_comments_ok = true;
         c.head_only = false;
         c.length_framed = false;
+        c.cors_restricted = false;
         c.effort_notice = null;
         c.effort_notice_json = null;
         c.max_tokens_cut_len = 0;
@@ -239,11 +332,16 @@ pub const Conn = struct {
         return c.heartbeat.due(nowMsMonotonic(c.io));
     }
 
+    pub fn nowMs(c: *const Conn) i64 {
+        return nowMsMonotonic(c.io);
+    }
+
     pub fn writer(c: *Conn) *std.Io.Writer {
         return &c.write_state.interface;
     }
 
-    pub fn reader(c: *Conn) *std.Io.Reader {
+    /// Only `takeReadable`, `readArrived` and `awaitReadable` reach it (lint `conn-read-unbounded`).
+    fn reader(c: *Conn) *std.Io.Reader {
         return &c.read_state.interface;
     }
 
@@ -263,68 +361,204 @@ pub const Conn = struct {
         try c.writer().flush();
     }
 
-    /// Read up to buf.len bytes; may return fewer (HTTP-style short read). Returns 0 on EOF.
-    /// Uses `readVec` because `readSliceShort` blocks until the buffer is full or EOF —
-    /// wrong semantics for HTTP request parsing where we read until headers terminate.
-    pub fn read(c: *Conn, buf: []u8) !usize {
+    /// The one read of a connection: up to buf.len bytes, maybe fewer, 0 at EOF; `error.ReadStalled` when nothing came
+    /// within `limit_ms` (null: no limit). It waits in `awaitReadable` first, so a shutdown ends it (`error.Shutdown`)
+    /// even with bytes waiting. Bytes the reader holds come back alone: a `readVec` that wants more blocks in the
+    /// socket for the rest.
+    pub fn read(c: *Conn, buf: []u8, limit_ms: ?i64) !usize {
+        if (!try c.awaitReadable(limit_ms)) return error.ReadStalled;
+        return c.takeReadable(buf);
+    }
+
+    /// Up to buf.len of the bytes already here, whatever the shutdown flag says, without waiting: 0 when none. Bounded
+    /// by `buf`, so a shutdown still learns the request line of a request that arrived.
+    pub fn readArrived(c: *Conn, buf: []u8) usize {
+        if (c.early.len == 0 and c.reader().bufferedLen() == 0) {
+            var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if ((std.posix.poll(&fds, 0) catch 0) == 0) return 0;
+        }
+        return c.takeReadable(buf) catch 0;
+    }
+
+    /// The early bytes or the held bytes alone, else one read of a socket seen readable.
+    fn takeReadable(c: *Conn, buf: []u8) !usize {
+        if (c.early.len > 0) {
+            const n = @min(c.early.len, buf.len);
+            @memcpy(buf[0..n], c.early[0..n]);
+            c.early = c.early[n..];
+            return n;
+        }
+        const r = c.reader();
+        if (r.bufferedLen() > 0) {
+            const n = @min(r.bufferedLen(), buf.len);
+            @memcpy(buf[0..n], r.buffered()[0..n]);
+            r.toss(n);
+            return n;
+        }
         var bufs: [1][]u8 = .{buf};
-        return c.reader().readVec(&bufs) catch |err| switch (err) {
+        return r.readVec(&bufs) catch |err| switch (err) {
             error.EndOfStream => 0,
             else => |e| e,
         };
     }
 
-    /// Waits up to `ms` for bytes to read; false when none came. Bytes the reader already
-    /// buffered count as readable.
-    fn awaitReadable(c: *Conn, ms: i64) bool {
-        if (c.reader().bufferedLen() > 0) return true;
-        if (ms <= 0) return false;
-        var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        const n = std.posix.poll(&fds, @intCast(@min(ms, std.math.maxInt(i32)))) catch return true;
-        return n > 0;
+    /// How often a wait for a client's bytes looks at the shutdown flag.
+    const SHUTDOWN_POLL_MS: i64 = 100;
+    var awaiting_readers = std.atomic.Value(u32).init(0);
+
+    pub fn awaitingReaders() u32 {
+        return awaiting_readers.load(.acquire);
+    }
+
+    /// Waits up to `limit_ms` (null: no limit) for bytes to read; false when none came. Every read of a connection
+    /// waits here, and the shutdown flag is read first: a client that keeps bytes arriving cannot hold the drain, and
+    /// an idle one is let go within `SHUTDOWN_POLL_MS`. Bytes the reader already buffered count as readable.
+    fn awaitReadable(c: *Conn, limit_ms: ?i64) error{Shutdown}!bool {
+        if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+        if (c.early.len > 0 or c.reader().bufferedLen() > 0) return true;
+        const deadline = if (limit_ms) |ms| nowMsMonotonic(c.io) +| ms else null;
+        const wake = server_state.shutdownWakeReadFd();
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        const nfds: usize = if (wake >= 0) 2 else 1;
+        var parked = false;
+        defer if (parked) {
+            _ = awaiting_readers.fetchSub(1, .acq_rel);
+        };
+        var slice_ms: i64 = 0;
+        while (true) {
+            if (slice_ms != 0 and !parked) {
+                parked = true;
+                _ = awaiting_readers.fetchAdd(1, .acq_rel);
+            }
+            const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return true;
+            if (n > 0) {
+                if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                if (fds[0].revents != 0) return true;
+                if (nfds == 2 and fds[1].revents != 0) {
+                    server_state.drainShutdownWakeIfNotRequested();
+                    if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+                }
+            }
+            if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
+            if (deadline) |d| {
+                const left = d - nowMsMonotonic(c.io);
+                if (left <= 0) return false;
+                slice_ms = if (nfds == 2) @min(left, std.math.maxInt(i32)) else @min(left, SHUTDOWN_POLL_MS);
+            } else {
+                slice_ms = if (nfds == 2) -1 else SHUTDOWN_POLL_MS;
+            }
+        }
     }
 
     const CLOSE_WAIT_MS: i64 = 5 * 60 * 1000;
     /// How long a length-framed response waits for the client to close first: a client that sent bytes we never
     /// read (a refused body, a reused socket) would otherwise get a reset that can destroy the response.
     const LINGER_MS: i64 = 250;
+    /// `LINGER_MS`, which a test shortens so it does not wait out the real linger.
+    var linger_ms: i64 = LINGER_MS;
+    var close_flushes_for_test = std.atomic.Value(u32).init(0);
 
     /// Keep close-delimited responses owned until the reader closes: orphaned FIN_WAIT_2
     /// sockets can expire with a reset while a slow client is still consuming the body.
     pub fn close(c: *Conn) void {
-        c.flush() catch {};
+        if (c.write_state.err == null) {
+            if (comptime @import("builtin").is_test) _ = close_flushes_for_test.fetchAdd(1, .acq_rel);
+            c.flush() catch {};
+        }
         const fd = c.stream.socket.handle;
         _ = std.posix.system.shutdown(fd, std.posix.SHUT.WR);
-        const deadline = nowMsMonotonic(c.io) + if (c.length_framed) LINGER_MS else CLOSE_WAIT_MS;
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const deadline = nowMsMonotonic(c.io) + if (c.length_framed) linger_ms else CLOSE_WAIT_MS;
+        const wake = server_state.shutdownWakeReadFd();
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        const nfds: usize = if (wake >= 0) 2 else 1;
+        const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
         var sink: [256]u8 = undefined;
         while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
-            const n = std.posix.poll(&fds, @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, 500))) catch break;
+            const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
             if (n == 0) continue;
+            if (server_state.shutdown_requested.load(.acquire)) break;
+            if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
+            if (fds[0].revents == 0) continue;
             // EOF or reset ends the wait; discard any pipelined request bytes.
             if (std.c.recv(fd, &sink, sink.len, std.posix.MSG.DONTWAIT) <= 0) break;
         }
         c.stream.close(c.io);
     }
 
-    /// Non-blocking probe: has the peer closed the connection? TCP send
-    /// buffers absorb hundreds of SSE writes after the client FIN/RST so
-    /// `writeAll` only fails seconds late; this surfaces the disconnect
-    /// promptly so a long-running decode can be cancelled before the GPU
-    /// burns more cycles.
+    /// Non-blocking probe: has the peer truly disconnected (`RST`, `EPIPE`,
+    /// `POLLNVAL`, `TCPS_CLOSED`, or `AF_UNIX` peer detach)? TCP send buffers
+    /// absorb hundreds of SSE writes after the client closes so `writeAll` only
+    /// fails seconds late; this surfaces the disconnect promptly so a long-running
+    /// decode can be cancelled before the GPU burns more cycles, WITHOUT aborting
+    /// a valid half-closed client (`shutdown(SHUT_WR)`) that is still reading its
+    /// response.
     ///
-    /// Uses `poll(timeout=0)` for HUP/ERR, and a zero-byte `recv(MSG_PEEK)`
-    /// to disambiguate `POLLIN`-with-data (still alive, client sending) from
-    /// `POLLIN`-with-FIN (peer closed, `recv` returns 0). Stray bytes from a
-    /// pipelined client are not expected on an SSE response stream — if we
-    /// see them, we conservatively treat the connection as live.
+    /// On Darwin XNU, `poll(POLLIN)` returns `POLLIN | POLLHUP` on both
+    /// `shutdown(SHUT_WR)` and `close(fd)` and leaves `POLLERR` unset even after
+    /// `RST` (`SO_ERROR == ECONNRESET`). Before the server sends new payload bytes,
+    /// `shutdown(SHUT_WR)` and clean `close(fd)` produce byte-identical TCP state
+    /// (`TCPS_CLOSE_WAIT`, `SO_ERROR == 0`, identical `TCP_CONNECTION_INFO`), so
+    /// non-streaming requests and Gemini `?alt=sse` (where `google.golang.org/genai`
+    /// rejects both `:` comments and extra blank lines) cannot write a probe byte
+    /// without violating framing; they rely on `SO_ERROR`, `TCP_CONNECTION_INFO`
+    /// (`TCPS_CLOSED`), and `getpeername` (`AF_UNIX` `close()`). On probeable
+    /// streams (SSE with comments via `":\n\n"`, or chunked JSON array via valid
+    /// RFC 8259 whitespace chunk `"1\r\n \r\n"`), bounded re-probing with
+    /// exponential backoff (`FIN_PROBE_INITIAL_MS` -> `STREAM_KEEPALIVE_MS`)
+    /// forces a closed peer's TCP stack to reply with `RST` while a half-closed
+    /// reader ACKs cleanly — without permanently latching blind after a single
+    /// 1 ms probe.
     /// Idle interval (ms) between keepalive probes while a streaming
     /// request waits on its first tokens (prefill). Short enough that an
     /// abandoned prefill is noticed and cancelled quickly and that clients
     /// never hit stream-idle timeouts; tiny traffic cost.
     pub const STREAM_KEEPALIVE_MS: i64 = 5000;
+    pub const FIN_PROBE_INITIAL_MS: i64 = 250;
+
+    fn socketError(fd: std.posix.fd_t) c_int {
+        var so_err: c_int = 0;
+        var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+        if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, @ptrCast(&so_err), &opt_len) != 0) {
+            return 1;
+        }
+        return so_err;
+    }
+
+    fn peerDetached(fd: std.posix.fd_t) bool {
+        var storage: std.posix.sockaddr.storage = undefined;
+        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        return std.c.getpeername(fd, @ptrCast(&storage), &len) != 0;
+    }
+
+    /// Darwin XNU zero-write TCP state check (`TCP_CONNECTION_INFO`): `tcpi_state == 0`
+    /// (`TCPS_CLOSED`) catches a reset socket even if `SO_ERROR` was already consumed.
+    /// Returns `false` on non-TCP sockets (e.g. `AF_UNIX`, where `getsockopt` fails).
+    fn tcpClosed(fd: std.posix.fd_t) bool {
+        if (@import("builtin").os.tag != .macos) return false;
+        const TCP_CONNECTION_INFO: c_int = 0x106;
+        var info_bytes: [128]u8 = undefined;
+        var opt_len: std.posix.socklen_t = @intCast(info_bytes.len);
+        if (std.c.getsockopt(fd, std.posix.IPPROTO.TCP, TCP_CONNECTION_INFO, &info_bytes, &opt_len) != 0) {
+            return false;
+        }
+        return opt_len >= 1 and info_bytes[0] == 0;
+    }
+
+    fn finProbePayload(c: *const Conn) ?[]const u8 {
+        if (c.ws_mode != null) return null;
+        if (c.sse_headers_sent and c.sse_comments_ok) return ":\n\n";
+        if (c.chunked_json_stream) return "1\r\n \r\n";
+        return null;
+    }
 
     pub fn peerClosed(c: *Conn) bool {
+        if (c.peer_gone or c.write_state.err != null) return true;
         const fd = c.stream.socket.handle;
         var fds = [_]std.posix.pollfd{.{
             .fd = fd,
@@ -334,19 +568,261 @@ pub const Conn = struct {
         const n = std.posix.poll(&fds, 0) catch return false;
         if (n == 0) return false;
         const revents = fds[0].revents;
-        if ((revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return true;
-        if ((revents & std.posix.POLL.IN) == 0) return false;
-        var peek_buf: [1]u8 = undefined;
-        const flags: c_int = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
-        const r = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
-        if (r == 0) return true; // FIN: peer closed cleanly
-        return false; // negative (EAGAIN) or data available → assume alive
+        if ((revents & std.posix.POLL.NVAL) != 0) {
+            c.peer_gone = true;
+            return true;
+        }
+        if (socketError(fd) != 0 or peerDetached(fd) or tcpClosed(fd)) {
+            c.peer_gone = true;
+            return true;
+        }
+        const eof = (revents & std.posix.POLL.HUP) != 0 or blk: {
+            if ((revents & std.posix.POLL.IN) == 0) break :blk false;
+            var peek_buf: [1]u8 = undefined;
+            const flags: c_int = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
+            const r = std.c.recv(fd, &peek_buf, peek_buf.len, flags);
+            break :blk r == 0;
+        };
+        if (!eof) return false;
+
+        // Peer sent FIN with zero socket error and peer still attached:
+        // On active probeable streams, emit a framing-safe probe with bounded
+        // exponential backoff so a closed peer's TCP stack replies with RST while
+        // a half-closed reader (shutdown(SHUT_WR)) ACKs cleanly and a later close()
+        // or delayed RST (>1 ms) is still caught.
+        const probe = c.finProbePayload() orelse return false;
+        const now = nowMsMonotonic(c.io);
+        if (!c.fin_probed or now >= c.fin_probe_next_ms) {
+            c.fin_probed = true;
+            c.fin_probe_next_ms = now +| c.fin_probe_backoff_ms;
+            c.fin_probe_backoff_ms = @min(c.fin_probe_backoff_ms *| 2, STREAM_KEEPALIVE_MS);
+            c.writeAll(probe) catch {
+                c.peer_gone = true;
+                return true;
+            };
+            c.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            if (socketError(fd) != 0 or peerDetached(fd) or tcpClosed(fd)) {
+                c.peer_gone = true;
+                return true;
+            }
+        }
+        return false;
     }
 };
 
 pub fn closeEmbeddedListener(io: std.Io, listener: *std.Io.net.Server, client: ?std.Thread) void {
     listener.deinit(io);
     if (client) |thread| thread.join();
+}
+
+fn effortNoticeHeaderSafe(notice: []const u8) bool {
+    for (notice) |c| if (c < 0x20 or c == 0x7f) return false;
+    return true;
+}
+
+pub fn writeEffortNoticeHeader(stream: *Conn) !void {
+    const notice = stream.effort_notice orelse return;
+    if (!effortNoticeHeaderSafe(notice)) return;
+    try stream.writeAllNoFlush("X-Sushi-Effort-Notice: ");
+    try stream.writeAllNoFlush(notice);
+    try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Effort-Notice\r\n");
+}
+
+pub fn writeMaxTokensCutHeader(stream: *Conn) !void {
+    if (stream.max_tokens_cut_len == 0) return;
+    try stream.writeAllNoFlush("X-Sushi-Max-Tokens-Cut: ");
+    try stream.writeAllNoFlush(stream.max_tokens_cut[0..stream.max_tokens_cut_len]);
+    try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n");
+}
+
+const CORS_WILDCARD_HEADERS = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\nAccess-Control-Allow-Headers: " ++ http.CORS_ALLOW_HEADERS ++ "\r\n";
+
+/// A response whose head carries `extra_headers` (complete `Name: value\r\n` lines), then closes: the 405's
+/// `Allow`, a 503's `Retry-After`, or the Web UI's clickjacking headers.
+pub fn sendResponseWithHeaders(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
+    http.logHttpResponse(status, content_type, body);
+    try sendResponseWithHeadersInner(stream, status, content_type, body, extra_headers);
+}
+
+/// Like `sendResponseWithHeaders`, without dumping the response body to the debug log
+/// (for large static payloads like the embedded Web UI HTML page).
+pub fn sendResponseQuietWithHeaders(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
+    if (log.isDebug()) log.debug("[http] <- {s} {s} body={d}b (scrape; body not logged)\n", .{ status, content_type, body.len });
+    try sendResponseWithHeadersInner(stream, status, content_type, body, extra_headers);
+}
+
+fn sendResponseWithHeadersInner(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
+    if (stream.ws_mode) |bridge| {
+        if (body.len > 0) try bridge.sendText(body);
+        return;
+    }
+    const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
+    var hdr_buf: [1024]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n{s}\r\n", .{
+        status, content_type, body.len, extra_headers, cors,
+    }) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    stream.length_framed = true;
+    if (body.len > 0 and !stream.head_only) try stream.writeAll(body) else try stream.flush();
+}
+
+/// A known path asked with a method it does not answer: 405 with the `Allow` list.
+pub fn sendMethodNotAllowed(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, allow: []const u8) !void {
+    const message = try std.fmt.allocPrint(allocator, "{s} answers {s} only", .{ path, allow });
+    defer allocator.free(message);
+    var allow_line: [96]u8 = undefined;
+    const header = std.fmt.bufPrint(&allow_line, "Allow: {s}\r\n", .{allow}) catch "";
+    try sendErrorResponseWithHeaders(allocator, stream, "405 Method Not Allowed", "invalid_request_error", message, 405, header);
+}
+
+/// The body-less answer to a HEAD request: the head a GET would send, its Content-Length included.
+fn sendHeadOnly(stream: *Conn, status: []const u8, content_type: []const u8, body_len: usize) !void {
+    const cors = if (stream.cors_restricted) "" else "Access-Control-Allow-Origin: *\r\n";
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}\r\n", .{ status, content_type, body_len, cors }) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    stream.length_framed = true;
+    try stream.flush();
+}
+
+pub fn sendResponse(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
+    http.logHttpResponse(status, content_type, body);
+    try sendResponseFramed(stream, status, content_type, body);
+}
+
+/// Like `sendResponse` but does NOT dump the response body to the debug log —
+/// only a one-line status summary. For high-frequency, self-describing bodies
+/// where the full dump is pure noise: the Prometheus scrape (`/metrics`, hit
+/// every couple seconds) and the panel's JSON feed (`/metrics.json`, ~1 Hz).
+pub fn sendResponseQuiet(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
+    if (log.isDebug()) log.debug("[http] <- {s} {s} body={d}b (scrape; body not logged)\n", .{ status, content_type, body.len });
+    try sendResponseFramed(stream, status, content_type, body);
+}
+
+pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8) !void {
+    if (stream.head_only) return sendHeadOnly(stream, status, content_type, body.len);
+    const extra = stream.effort_notice_json orelse "";
+    const inject = extra.len > 0 and body.len > 0 and body[body.len - 1] == '}' and std.mem.indexOf(u8, body, "\"effort_notice\":") == null;
+    const out_len = body.len + if (inject) extra.len else 0;
+    if (stream.ws_mode) |bridge| {
+        if (body.len > 0) try bridge.sendText(body);
+        return;
+    }
+
+    const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
+    var hdr_buf: [1024]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}", .{
+        status,
+        content_type,
+        out_len,
+        cors,
+    }) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    try writeEffortNoticeHeader(stream);
+    try writeMaxTokensCutHeader(stream);
+    try stream.writeAllNoFlush("\r\n");
+    stream.length_framed = true;
+    if (inject) {
+        try stream.writeAllNoFlush(body[0 .. body.len - 1]);
+        try stream.writeAllNoFlush(extra);
+        try stream.writeAll("}");
+    } else if (body.len > 0) {
+        try stream.writeAll(body);
+    } else try stream.flush();
+}
+
+pub fn sendErrorResponse(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32) !void {
+    return sendErrorResponseWithHeaders(allocator, stream, status, err_type, message, code, "");
+}
+
+/// `sendErrorResponse` whose head also carries `extra_headers` (complete `Name: value\r\n` lines).
+pub fn sendErrorResponseWithHeaders(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32, extra_headers: []const u8) !void {
+    return sendError(allocator, stream, status, .{ .openai = err_type, .anthropic = http.anthropicErrorType(http.statusCode(status)) }, message, code, extra_headers);
+}
+
+/// THE error sender: the connection picks the envelope, never the caller. On a Responses WebSocket an error is the
+/// turn's terminal frame; otherwise the request's API (`Conn.api`) shapes the body.
+pub fn sendError(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, types: http.ErrorTypes, message: []const u8, code: ?u32, extra_headers: []const u8) !void {
+    const envelope = http.ErrorEnvelope.of(status, types, message, code);
+    if (stream.ws_mode) |bridge| {
+        const frame = try envelope.wsFrame(allocator);
+        defer allocator.free(frame);
+        http.logHttpResponse(status, "application/json", frame);
+        return bridge.sendText(frame);
+    }
+    const body = try envelope.body(allocator, stream.api);
+    defer allocator.free(body);
+    if (extra_headers.len == 0) return sendResponse(stream, status, "application/json", body);
+    try sendResponseWithHeaders(stream, status, "application/json", body, extra_headers);
+}
+
+/// An error with Anthropic's type named; the connection (`sendError`) picks its envelope.
+pub fn sendAnthropicError(allocator: std.mem.Allocator, stream: *Conn, err_type: []const u8, message: []const u8, status_code: u32) !void {
+    var status_buf: [48]u8 = undefined;
+    try sendError(allocator, stream, http.statusLine(&status_buf, status_code), .{ .openai = err_type, .anthropic = err_type }, message, status_code, "");
+}
+
+pub fn sendAnthropicEvent(stream: *Conn, event_name: []const u8, data: []const u8) !void {
+    if (stream.ws_mode) |bridge| {
+        // WS transport: emit only the JSON payload as a text frame; the
+        // event name lives inside the JSON as `"type": "..."`. (Anthropic
+        // events are not currently WS-bridged — only Responses.)
+        try bridge.sendText(data);
+        return;
+    }
+    http.logHttpSseEvent(event_name, data);
+    try stream.writeAllNoFlush("event: ");
+    try stream.writeAllNoFlush(event_name);
+    try stream.writeAllNoFlush("\ndata: ");
+    try stream.writeAllNoFlush(data);
+    try stream.writeAllNoFlush("\n\n");
+    try stream.flush();
+}
+
+/// Wrap a Responses-API streaming event payload with `sequence_number` (which
+/// the OpenAI Responses streaming schema requires on every event), then send.
+/// The `payload` is expected to be a JSON object string ending in `}`.
+pub fn sendResponsesEvent(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq: *u64,
+    event_name: []const u8,
+    payload: []const u8,
+) !void {
+    if (payload.len < 2 or payload[0] != '{' or payload[payload.len - 1] != '}') {
+        // Malformed payload — fall back to raw send (defensive; should not happen).
+        try sendAnthropicEvent(stream, event_name, payload);
+        return;
+    }
+    var num_buf: [32]u8 = undefined;
+    const num_str = try std.fmt.bufPrint(&num_buf, "{d}", .{seq.*});
+    seq.* += 1;
+    // Detect whether the object has any existing fields (decides leading comma).
+    var has_fields = false;
+    for (payload[1 .. payload.len - 1]) |c| {
+        if (!std.ascii.isWhitespace(c)) {
+            has_fields = true;
+            break;
+        }
+    }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.appendSlice(allocator, payload[0 .. payload.len - 1]);
+    if (has_fields) try buf.append(allocator, ',');
+    try buf.appendSlice(allocator, "\"sequence_number\":");
+    try buf.appendSlice(allocator, num_str);
+    try buf.append(allocator, '}');
+    try sendAnthropicEvent(stream, event_name, buf.items);
+}
+
+pub fn readAllFromPair(fd: std.posix.fd_t, buf: []u8) []u8 {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = std.c.recv(fd, buf[got..].ptr, buf.len - got, 0);
+        if (n <= 0) break;
+        got += @intCast(n);
+    }
+    return buf[0..got];
 }
 
 const ModelRoute = union(enum) { entry: []const u8, default, not_found };
@@ -365,7 +841,7 @@ pub fn routeRequestModel(registry: *ModelRegistry, id: []const u8, home: ?[]cons
         id
     else
         return .default;
-    const e = registry.peekPath(path) orelse return .not_found;
+    const e = registry.peekByPath(path) orelse return .not_found;
     return .{ .entry = e.id };
 }
 
@@ -376,7 +852,7 @@ test "routeRequestModel: a path names its own entry, an unknown name the default
     _ = try reg.registerStub("org/good", "/m/org/good", 1);
     // The exact path wins over another pack registered under the same basename.
     _ = try reg.registerStub("good", "/elsewhere/good", 1);
-    // `--model` and `/v1/load-model` register a path under its basename.
+    // `--model` and `/v1/load-model` register a folder under its name.
     _ = try reg.registerStub("Pack", "/x/y/Pack", 1);
     _ = try reg.registerStub("home-pack", "/Users/t/.sushi/models/home-pack", 1);
     const home: ?[]const u8 = "/Users/t";
@@ -385,8 +861,8 @@ test "routeRequestModel: a path names its own entry, an unknown name the default
     try t.expectEqualDeep(ModelRoute{ .entry = "org/good" }, routeRequestModel(reg, "/m/org/good", home));
     try t.expectEqualDeep(ModelRoute{ .entry = "org/good" }, routeRequestModel(reg, "/m/org/good/", home));
     try t.expectEqualDeep(ModelRoute{ .entry = "Pack" }, routeRequestModel(reg, "/x/y/Pack", home));
-    // The same basename-id resolution `/v1/load-model` applies.
-    try t.expectEqualDeep(ModelRoute{ .entry = "Pack" }, routeRequestModel(reg, "/elsewhere/Pack", home));
+    // A folder no entry is at names none, whatever its name: another model answering would pass for it.
+    try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "/elsewhere/Pack", home));
     try t.expectEqualDeep(ModelRoute{ .entry = "home-pack" }, routeRequestModel(reg, "~/.sushi/models/home-pack", home));
 
     try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "/m/org/missing", home));
@@ -400,74 +876,48 @@ test "routeRequestModel: a path names its own entry, an unknown name the default
     try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "", home));
 }
 
-/// Every path `handleConnection` dispatches. Kept beside the chain rather than
-/// derived from it because one question has to be answerable BEFORE a model is
-/// resolved: does this endpoint exist at all?
-///
-/// Resolution runs ahead of dispatch, so without this an unknown path on a
-/// server with no default model returned 503 "No default model configured"
-/// instead of 404 — and a path's existence has nothing to do with model state.
-/// Every path an equality arm dispatches must be listed here.
-const ROUTE_PATHS = [_][]const u8{
-    "/",
-    "/chat",
-    "/dashboard",
-    "/downloads",
-    "/models",
-    "/settings",
-    "/detokenize",
-    "/health",
-    "/metrics",
-    "/metrics.json",
-    "/metrics/enable",
-    "/props",
-    "/tokenize",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/v1/downloads",
-    "/v1/downloads/cancel",
-    "/v1/load-model",
-    "/v1/messages",
-    "/v1/messages/count_tokens",
-    "/v1/models",
-    "/v1/models/rescan",
-    "/v1/prefix-cache",
-    "/v1/prefix-cache/clear",
-    "/v1/responses",
-    "/v1/responses/compact",
-    "/v1/settings",
-    "/v1/slots/cancel",
-    "/v1/tools",
-    "/v1/unload-model",
-    "/v1/update",
-};
+fn isWildcardHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::") or std.mem.eql(u8, host, "[::]");
+}
+
+fn isIpv6WildcardHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "::") or std.mem.eql(u8, host, "[::]");
+}
 
 /// Model load/unload/rescan and the Responses WebSocket change server state, so a request that carries an
 /// Origin (a browser) must come from this server's own page; clients that send none (curl, SDKs) pass.
 pub fn crossOriginRefused(method: []const u8, path: []const u8, headers: []const u8, host: []const u8, port: u16) bool {
-    const guarded = if (std.mem.eql(u8, path, "/v1/responses"))
-        std.mem.eql(u8, method, "GET") and ws_mod.isUpgrade(headers)
-    else
-        std.mem.eql(u8, path, "/v1/load-model") or std.mem.eql(u8, path, "/v1/unload-model") or
-            std.mem.eql(u8, path, "/v1/models/rescan") or std.mem.eql(u8, path, "/v1/prefix-cache/clear") or
-            std.mem.eql(u8, path, "/v1/prefix-cache") or std.mem.eql(u8, path, "/v1/settings") or std.mem.eql(u8, path, "/metrics/enable") or
-            std.mem.eql(u8, path, "/v1/downloads") or std.mem.eql(u8, path, "/v1/downloads/cancel") or
-            std.mem.eql(u8, path, "/v1/slots/cancel");
+    const guarded = switch (http_routes.crossOriginGuard(path)) {
+        .none => false,
+        .always => true,
+        .ws_upgrade => std.mem.eql(u8, method, "GET") and ws_mod.isUpgrade(headers),
+    };
     if (!guarded) return false;
-    const origin = findHeaderValueCI(headers, "origin") orelse return false;
-    // A wildcard bind has no host of its own: a page opened at any IP address the server answers on is its own
-    // page, so match the Origin against the Host the client reached. Only an IP literal counts: a DNS name can be
-    // rebound to this Mac and would then send itself as both Origin and Host.
-    const want = if (std.mem.eql(u8, host, "0.0.0.0")) hostHeaderIp(headers) orelse "127.0.0.1" else host;
+    const origin = http_head.value(headers, "origin") orelse return false;
+    // A wildcard bind (`0.0.0.0`, `::`, `[::]`) has no host of its own: a page opened at any IP address the
+    // server answers on is its own page, so match the Origin against the Host the client reached. Only an IP
+    // literal counts: a DNS name can be rebound to this Mac and would then send itself as both Origin and Host.
+    if (isWildcardHost(host)) {
+        if (hostHeaderIp(headers)) |ip| return !update_mod.originMatches(origin, ip, port);
+        if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
+        if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
+        return true;
+    }
+    var bracket_buf: [64]u8 = undefined;
+    const want = if (std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[')
+        std.fmt.bufPrint(&bracket_buf, "[{s}]", .{host}) catch host
+    else
+        host;
     return !update_mod.originMatches(origin, want, port);
 }
 
 /// The `Host` header's host when it is an IP literal (IPv4, or bracketed IPv6), its port stripped; null otherwise.
 fn hostHeaderIp(headers: []const u8) ?[]const u8 {
-    const h = std.mem.trim(u8, findHeaderValueCI(headers, "host") orelse return null, " ");
+    const h = std.mem.trim(u8, http_head.value(headers, "host") orelse return null, " ");
     if (h.len == 0) return null;
     if (h[0] == '[') {
         const close = std.mem.indexOfScalar(u8, h, ']') orelse return null;
+        if (close + 1 < h.len and h[close + 1] != ':') return null;
         for (h[1..close]) |c| if (!std.ascii.isHex(c) and c != ':' and c != '.') return null;
         return if (close > 1) h[0 .. close + 1] else null;
     }
@@ -482,41 +932,16 @@ fn hostHeaderIp(headers: []const u8) ?[]const u8 {
     return if (parts == 4) name else null;
 }
 
-const ROUTES_GET = [_][]const u8{
-    "/",             "/chat",    "/dashboard", "/downloads", "/models",    "/settings", "/health",
-    "/metrics",      "/metrics.json", "/props", "/v1/models", "/v1/prefix-cache",
-};
-const ROUTES_POST = [_][]const u8{
-    "/detokenize",         "/tokenize",              "/metrics/enable",      "/v1/chat/completions", "/v1/completions",
-    "/v1/downloads/cancel", "/v1/load-model",        "/v1/messages",         "/v1/messages/count_tokens",
-    "/v1/models/rescan",   "/v1/prefix-cache/clear", "/v1/responses/compact", "/v1/slots/cancel",   "/v1/tools",
-    "/v1/unload-model",    "/v1/update",
-};
-
-/// The methods a known path answers (the `Allow` header of its 405), or null for a path that is no route.
-/// `/v1/models/{id}` is matched by prefix, as `/v1/responses/{id}`.
-pub fn allowedMethods(path: []const u8) ?[]const u8 {
-    for (ROUTES_GET) |p| if (std.mem.eql(u8, path, p)) return "GET, HEAD";
-    for (ROUTES_POST) |p| if (std.mem.eql(u8, path, p)) return "POST";
-    if (std.mem.eql(u8, path, "/v1/settings") or std.mem.eql(u8, path, "/v1/downloads")) return "GET, HEAD, POST";
-    if (std.mem.eql(u8, path, "/v1/responses")) return "GET, POST";
-    if (std.mem.startsWith(u8, path, "/v1/responses/")) return "GET, HEAD, DELETE";
-    if (std.mem.startsWith(u8, path, "/v1/models/")) return "GET, HEAD";
-    return null;
-}
-
-/// Whether `method` is one of the comma-separated `allow` list.
-pub fn methodAllowed(allow: []const u8, method: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, allow, ", ");
-    while (it.next()) |m| if (std.mem.eql(u8, m, method)) return true;
-    return false;
-}
+pub const allowedMethods = http_routes.allowedMethods;
+pub const methodAllowed = http_routes.methodAllowed;
+pub const routeExists = http_routes.routeExists;
 
 test "allowedMethods names each route's methods, and HEAD rides GET" {
     const t = std.testing;
     try t.expectEqualStrings("GET, HEAD", allowedMethods("/health").?);
     try t.expectEqualStrings("POST", allowedMethods("/v1/chat/completions").?);
     try t.expectEqualStrings("POST", allowedMethods("/v1/models/rescan").?);
+    try t.expectEqualStrings("GET, HEAD", allowedMethods("/v1/models/load-preview").?);
     try t.expectEqualStrings("GET, HEAD", allowedMethods("/v1/models/some-id").?);
     try t.expectEqualStrings("GET, HEAD, DELETE", allowedMethods("/v1/responses/resp_1").?);
     try t.expectEqualStrings("POST", allowedMethods("/v1/responses/compact").?);
@@ -524,24 +949,20 @@ test "allowedMethods names each route's methods, and HEAD rides GET" {
     try t.expect(methodAllowed("GET, HEAD", "HEAD"));
     try t.expect(!methodAllowed("POST", "GET"));
     // Every served route has an Allow entry.
-    for (ROUTE_PATHS) |p| try t.expect(allowedMethods(p) != null);
-}
-
-/// Is `path` an endpoint this server serves at all (any method)?
-pub fn routeExists(path: []const u8) bool {
-    // `/v1/responses/{id}` (GET/DELETE) is matched by prefix, not by a literal.
-    if (std.mem.startsWith(u8, path, "/v1/responses/") or std.mem.startsWith(u8, path, "/v1/models/")) return true;
-    for (ROUTE_PATHS) |p| if (std.mem.eql(u8, path, p)) return true;
-    return false;
+    for (http_routes.table) |r| if (r.match == .exact) try t.expect(allowedMethods(r.pattern) != null);
 }
 
 /// The 413 names BOTH numbers it compared (context-overflow-400 class): a
 /// refusal that only names the cap reads as "this should have worked".
-fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
+/// A chunked body stops at the cap, so its size is unknown (`got` null).
+pub fn payloadTooLargeMessage(buf: []u8, got: ?usize, cap: usize) []const u8 {
     const mb = 1024 * 1024;
-    return std.fmt.bufPrint(buf, "Request body too large: {d} MB exceeds the {d} MB limit", .{
-        got / mb + @intFromBool(got % mb != 0), cap / mb,
-    }) catch "Request body too large";
+    const setting = "limit (server.max_request_mb)";
+    const msg = if (got) |n|
+        std.fmt.bufPrint(buf, "Request body too large: {d} MB exceeds the {d} MB " ++ setting, .{ n / mb + @intFromBool(n % mb != 0), cap / mb })
+    else
+        std.fmt.bufPrint(buf, "Request body too large: over the {d} MB " ++ setting, .{cap / mb});
+    return msg catch "Request body too large";
 }
 
 /// Per-connection thread arguments. Heap-allocated so the spawned thread
@@ -561,12 +982,74 @@ fn seedRequestBuf(buf: []u8, already_read: []const u8) usize {
     return n;
 }
 
-const RawRequest = struct {
-    /// Owned; `buf[0..len]` is the head plus as much of the body as arrived.
+/// One whole request, owned: its head (`buf[0..header_end]`), its complete body to `end`, then any bytes the read took
+/// past it (a WebSocket frame sent with the upgrade). Built only once the body is whole, so a short body never reaches
+/// the router.
+pub const RawRequest = struct {
     buf: []u8,
-    len: usize,
     header_end: usize,
+    end: usize,
 };
+
+/// One validated request head stored in a caller-owned `MAX_HEAD_BYTES` buffer:
+/// `head()` is `buf[0..header_end]`, and `leftover()` is any body or pipelined
+/// bytes already pulled into `buf[header_end..total_read]`.
+pub const RequestHead = struct {
+    buf: *[MAX_HEAD_BYTES]u8,
+    header_end: usize,
+    total_read: usize,
+
+    pub fn head(self: RequestHead) []const u8 {
+        return self.buf[0..self.header_end];
+    }
+
+    pub fn leftover(self: RequestHead) []const u8 {
+        return self.buf[self.header_end..self.total_read];
+    }
+};
+
+/// What reading a request head came to; only `.head` proceeds to auth and body reading.
+pub const ReadHeadOutcome = union(enum) {
+    head: RequestHead,
+    /// Nothing came within the read limit: the connection closes bare.
+    stalled,
+    /// The client closed before its head ended.
+    closed,
+    /// The head ran past `MAX_HEAD_BYTES`: answered 431.
+    head_too_large,
+    /// The head failed RFC 9112 grammar validation: answered 400 and closed.
+    bad_framing,
+    /// A shutdown ended the read: a request whose line arrived got the shutdown error.
+    shutdown,
+};
+
+/// What reading one request came to; only `.request` is routed.
+pub const ReadOutcome = union(enum) {
+    request: RawRequest,
+    /// Nothing came within the read limit: the connection closes bare.
+    stalled,
+    /// The client closed before its head ended.
+    closed,
+    /// The client closed mid-body: what arrived is dropped, never routed (RFC 9112 §6.3).
+    cut_short,
+    /// The head ran past `MAX_HEAD_BYTES`: answered 431.
+    head_too_large,
+    /// Refused with its answer sent: a body over the cap (413), a transfer coding (501), an expectation (417), a bad
+    /// chunk (400).
+    refused,
+    /// A body framing that is not one reading (RFC 9112 §6.3): a Content-Length not one number, Transfer-Encoding
+    /// twice or beside Content-Length. Answered 400 and closed.
+    bad_framing,
+    /// A shutdown ended the read: a request whose line arrived got the shutdown error.
+    shutdown,
+};
+
+/// The most a request head (its line and headers) may take.
+pub const MAX_HEAD_BYTES = 16 * 1024;
+
+/// How long reading a single HTTP request (or a WebSocket frame) may stall
+/// before the connection is dropped.
+pub const REQUEST_READ_LIMIT_MS: i64 = 30_000;
 
 /// Decodes a `Transfer-Encoding: chunked` body one piece at a time, however the bytes arrive.
 const ChunkDecoder = struct {
@@ -574,17 +1057,19 @@ const ChunkDecoder = struct {
     remaining: usize = 0,
     line: [80]u8 = undefined,
     line_len: usize = 0,
-    trailer_bytes: usize = 0,
+    /// The bytes of the size or trailer line being read, its CR included.
+    line_raw: usize = 0,
+    cr: bool = false,
 
-    const max_trailer_bytes = 8 * 1024;
-
-    /// Appends the decoded bytes of `input` to `out` (never past `cap`); returns how much of `input` it used.
-    fn feed(d: *ChunkDecoder, a: std.mem.Allocator, out: *std.ArrayList(u8), input: []const u8, cap: usize) error{ BadChunk, TooLarge, OutOfMemory }!usize {
+    /// Appends the decoded bytes of `input` to `out`; returns how much of `input` it used. `budget` takes the data as
+    /// payload and, as idle framing, what a chunk's minimal size line and CRLFs do not need (extensions, leading
+    /// zeros) and every byte of the last chunk and its trailers.
+    fn feed(d: *ChunkDecoder, a: std.mem.Allocator, out: *std.ArrayList(u8), input: []const u8, budget: *ByteBudget) (ByteBudget.Error || error{ BadChunk, OutOfMemory })!usize {
         var i: usize = 0;
         while (i < input.len and d.state != .done) {
             if (d.state == .data) {
                 const n = @min(d.remaining, input.len - i);
-                if (out.items.len +| n > cap) return error.TooLarge;
+                try budget.take(n, 0);
                 try out.appendSlice(a, input[i..][0..n]);
                 i += n;
                 d.remaining -= n;
@@ -593,7 +1078,14 @@ const ChunkDecoder = struct {
             }
             const b = input[i];
             i += 1;
-            if (b == '\r') continue;
+            if (d.state != .data_end) d.line_raw += 1;
+            // CRLF only (RFC 9112 §7.1): CR must be followed by LF, and LF must follow CR.
+            const had_cr = d.cr;
+            d.cr = b == '\r';
+            if (had_cr and b != '\n') return error.BadChunk;
+            // Charge trailer bytes as they arrive so an unterminated trailer line cannot bypass the framing budget.
+            if (d.state == .trailer) try budget.take(0, 1);
+            if (d.cr) continue;
             if (b != '\n') {
                 switch (d.state) {
                     .size => {
@@ -601,21 +1093,23 @@ const ChunkDecoder = struct {
                         d.line[d.line_len] = b;
                         d.line_len += 1;
                     },
-                    .trailer => {
-                        d.trailer_bytes += 1;
-                        if (d.trailer_bytes > max_trailer_bytes) return error.BadChunk;
-                        d.line_len += 1;
-                    },
+                    .trailer => d.line_len += 1,
                     else => return error.BadChunk,
                 }
                 continue;
             }
+            if (!had_cr) return error.BadChunk;
             switch (d.state) {
                 .size => {
                     const text = d.line[0..d.line_len];
-                    const hex = std.mem.trim(u8, text[0 .. std.mem.indexOfScalar(u8, text, ';') orelse text.len], " \t");
-                    const size = std.fmt.parseInt(usize, hex, 16) catch return error.BadChunk;
+                    // chunk-size = 1*HEXDIG, then optional whitespace only before an extension's ';' (RFC 9112 §7.1).
+                    const hex = if (std.mem.indexOfScalar(u8, text, ';')) |semi| std.mem.trimEnd(u8, text[0..semi], " \t") else text;
+                    const size = http_head.digits(hex, 16) orelse return error.BadChunk;
+                    // A chunk that carries data has its minimal size line and CRLFs free; the rest is idle framing.
+                    const free: usize = if (size == 0) 0 else std.fmt.count("{x}", .{size}) + 2;
+                    try budget.take(0, d.line_raw -| free);
                     d.line_len = 0;
+                    d.line_raw = 0;
                     d.remaining = size;
                     d.state = if (size == 0) .trailer else .data;
                 },
@@ -623,6 +1117,7 @@ const ChunkDecoder = struct {
                 .trailer => {
                     if (d.line_len == 0) d.state = .done;
                     d.line_len = 0;
+                    d.line_raw = 0;
                 },
                 else => unreachable,
             }
@@ -631,15 +1126,10 @@ const ChunkDecoder = struct {
     }
 };
 
-fn endsWithChunked(transfer_encoding: []const u8) bool {
-    const last = if (std.mem.lastIndexOfScalar(u8, transfer_encoding, ',')) |at| transfer_encoding[at + 1 ..] else transfer_encoding;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, last, " \t"), "chunked");
-}
-
 /// Answers `Expect: 100-continue` so a client holding its body back sends it; any other expectation is a 417.
 /// False when the request was refused.
 fn answerExpect(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !bool {
-    const expect = findHeaderValueCI(head, "expect") orelse return true;
+    const expect = http_head.value(head, "expect") orelse return true;
     if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
         try stream.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
         return true;
@@ -648,143 +1138,205 @@ fn answerExpect(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !
     return false;
 }
 
+/// A shutdown ended a request's read: one whose request line arrived gets the shutdown error, an idle connection
+/// nothing.
+fn refuseAtShutdown(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !void {
+    if (std.mem.indexOf(u8, head, "\r\n") == null) return;
+    noteRequestLine(stream, head);
+    try sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+}
+
 /// Reads a chunked body after `head` (the request line and headers through the blank line); `leftover` is what
 /// already arrived past it. The result holds the head followed by the decoded body.
-fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64, head: []const u8, leftover: []const u8) !?RawRequest {
+fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64, head: []const u8, leftover: []const u8, max_request_bytes: usize) !ReadOutcome {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, head);
     var decoder: ChunkDecoder = .{};
+    var budget = ByteBudget.init(max_request_bytes -| head.len);
     var buf: [8 * 1024]u8 = undefined;
     var pending = leftover;
     var asked = false;
+    const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     while (true) {
-        _ = decoder.feed(allocator, &out, pending, max_request_bytes) catch |err| switch (err) {
+        const used = decoder.feed(allocator, &out, pending, &budget) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.TooLarge => {
-                try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", "Request body too large", 413);
+                var msg_buf: [128]u8 = undefined;
+                const msg = payloadTooLargeMessage(&msg_buf, null, max_request_bytes);
+                log.warn("[http] 413: {s}\n", .{msg});
+                try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
                 out.deinit(allocator);
-                return null;
+                return .refused;
+            },
+            error.FramingOverAllowance => {
+                const msg = "The chunked body's framing that carries no data (chunk extensions, padding, the last chunk and trailers) is over its 8 KiB allowance";
+                log.warn("[http] 413: {s}\n", .{msg});
+                try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
+                out.deinit(allocator);
+                return .refused;
             },
             error.BadChunk => {
                 try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid chunked request body", 400);
                 out.deinit(allocator);
-                return null;
+                return .refused;
             },
         };
-        if (decoder.state == .done) break;
+        if (decoder.state == .done) {
+            const end = out.items.len;
+            try out.appendSlice(allocator, pending[used..]);
+            const owned = try out.toOwnedSlice(allocator);
+            return .{ .request = .{ .buf = owned, .header_end = head.len, .end = end } };
+        }
         if (!asked) {
             asked = true;
             if (!try answerExpect(allocator, stream, head)) {
                 out.deinit(allocator);
-                return null;
+                return .refused;
             }
         }
-        if (!stream.awaitReadable(limit_ms)) {
+        const left = body_deadline -| nowMsMonotonic(stream.io);
+        if (left <= 0) {
             out.deinit(allocator);
-            return null;
+            return .stalled;
         }
-        const n = try stream.read(&buf);
+        const n = stream.read(&buf, left) catch |err| {
+            out.deinit(allocator);
+            return switch (err) {
+                error.Shutdown => {
+                    try refuseAtShutdown(allocator, stream, head);
+                    return .shutdown;
+                },
+                error.ReadStalled => .stalled,
+                else => err,
+            };
+        };
         if (n == 0) {
             out.deinit(allocator);
-            return null;
+            return .cut_short;
         }
         pending = buf[0..n];
     }
-    const owned = try out.toOwnedSlice(allocator);
-    return .{ .buf = owned, .len = owned.len, .header_end = head.len };
 }
 
-/// Reads one request: the head (up to 16 KB), then its `Content-Length` or chunked body. Null when no
-/// complete head arrived, the client stalled, or the body is over the cap (the 413 is already sent).
-pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64) !?RawRequest {
-    const head_deadline = nowMsMonotonic(stream.io) + limit_ms;
-    // Read HTTP headers first (up to 16KB), then allocate for the full body based on Content-Length.
-    var hdr_buf: [16 * 1024]u8 = undefined;
+/// Phase 1 of request reading: reads and validates only the HTTP request line + headers into `hdr_buf`
+/// (up to `MAX_HEAD_BYTES`, zero heap allocation for the request itself). Sets `Conn.api`, `Conn.head_only`,
+/// and `Conn.cors_restricted` from the request line before any error can be sent, so callers can enforce
+/// CORS preflight and API-key authentication before allocating or reading any request body.
+pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MAX_HEAD_BYTES]u8, limit_ms: i64) !ReadHeadOutcome {
+    const head_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     var total_read: usize = 0;
-    var content_length: ?usize = null;
-    var header_end_pos: usize = 0;
-
-    // Phase 1: Read until we have complete headers
-    while (total_read < hdr_buf.len) {
-        if (!stream.awaitReadable(head_deadline - nowMsMonotonic(stream.io))) return null;
-        const n = try stream.read(hdr_buf[total_read..]);
-        if (n == 0) break;
+    const header_end_pos = while (total_read < hdr_buf.len) {
+        const left = head_deadline -| nowMsMonotonic(stream.io);
+        if (left <= 0) return .stalled;
+        const n = stream.read(hdr_buf[total_read..], left) catch |err| switch (err) {
+            error.Shutdown => {
+                total_read += stream.readArrived(hdr_buf[total_read..]);
+                try refuseAtShutdown(allocator, stream, hdr_buf[0..total_read]);
+                return .shutdown;
+            },
+            error.ReadStalled => return .stalled,
+            else => return err,
+        };
+        if (n == 0) return .closed;
         total_read += n;
+        if (std.mem.indexOf(u8, hdr_buf[0..total_read], "\r\n\r\n")) |he| break he + 4;
+    } else {
+        noteRequestLine(stream, hdr_buf[0..total_read]);
+        log.warn("[http] 431: a request head over {d} KB\n", .{MAX_HEAD_BYTES / 1024});
+        try sendErrorResponse(allocator, stream, "431 Request Header Fields Too Large", "invalid_request_error", "The request head (its line and headers) is over the 16 KB limit", 431);
+        return .head_too_large;
+    };
+    const head = hdr_buf[0..header_end_pos];
+    noteRequestLine(stream, head);
+    http_head.check(head) catch {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request head is malformed: a request line, a field line or a line end the HTTP/1.1 grammar does not allow", 400);
+        return .bad_framing;
+    };
+    return .{ .head = .{ .buf = hdr_buf, .header_end = header_end_pos, .total_read = total_read } };
+}
 
-        if (std.mem.indexOf(u8, hdr_buf[0..total_read], "\r\n\r\n")) |he| {
-            header_end_pos = he + 4;
-            content_length = findContentLength(hdr_buf[0..he]);
-            break;
-        }
-    }
+/// Phase 2 of request reading: parses body framing (`Content-Length` or `Transfer-Encoding: chunked`)
+/// from a validated `req_head`, enforces `max_request_bytes`, answers `Expect: 100-continue`, and
+/// reads the complete request body within `limit_ms`.
+pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
+    const head = req_head.head();
+    const header_end_pos = req_head.header_end;
+    const total_read = req_head.total_read;
+    const max_request_bytes = server_state.max_request_bytes.load(.monotonic);
 
-    if (header_end_pos == 0) return null;
-
-    if (findHeaderValueCI(hdr_buf[0..header_end_pos], "transfer-encoding")) |coding| {
-        if (!endsWithChunked(coding)) {
+    const length = switch (http_head.framing(head) catch |err| switch (err) {
+        error.BadFraming => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request body's framing is ambiguous: a Content-Length that is not one number, or Transfer-Encoding twice or beside Content-Length", 400);
+            return .bad_framing;
+        },
+        error.UnsupportedCoding => {
             try sendErrorResponse(allocator, stream, "501 Not Implemented", "invalid_request_error", "Only Transfer-Encoding: chunked is supported", 501);
-            return null;
-        }
-        return readChunkedRequest(allocator, stream, limit_ms, hdr_buf[0..header_end_pos], hdr_buf[header_end_pos..total_read]);
-    }
-
-    // Phase 2: Allocate buffer for full request and read remaining body
-    const cl = content_length orelse 0;
-    const total_size = header_end_pos +| cl;
+            return .refused;
+        },
+    }) {
+        .chunked => {
+            if (header_end_pos > max_request_bytes) {
+                var msg_buf: [128]u8 = undefined;
+                const msg = payloadTooLargeMessage(&msg_buf, header_end_pos, max_request_bytes);
+                log.warn("[http] 413: {s}\n", .{msg});
+                try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
+                return .refused;
+            }
+            return readChunkedRequest(allocator, stream, limit_ms, head, req_head.leftover(), max_request_bytes);
+        },
+        .length => |n| n,
+    };
+    const total_size = header_end_pos +| length;
     if (total_size > max_request_bytes) {
         var msg_buf: [128]u8 = undefined;
         const msg = payloadTooLargeMessage(&msg_buf, total_size, max_request_bytes);
         log.warn("[http] 413: {s}\n", .{msg});
         try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
-        return null;
+        return .refused;
     }
 
-    const buf = try allocator.alloc(u8, total_size);
-    errdefer allocator.free(buf);
-    total_read = seedRequestBuf(buf, hdr_buf[0..total_read]);
-    if (total_read < total_size and !try answerExpect(allocator, stream, hdr_buf[0..header_end_pos])) {
-        allocator.free(buf);
-        return null;
-    }
-
-    while (total_read < total_size) {
-        if (!stream.awaitReadable(limit_ms)) {
-            allocator.free(buf);
-            return null;
-        }
-        const n = try stream.read(buf[total_read..total_size]);
-        if (n == 0) break;
-        total_read += n;
-    }
-    return .{ .buf = buf, .len = total_read, .header_end = header_end_pos };
-}
-
-/// True for a read-only route that reports on a model without using it.
-/// `GET /props` is the only one: every other status endpoint either answers
-/// before `ensureLoaded` (`/health`, `/metrics`, `/v1/models` return above it) or is a real load
-/// (`/v1/load-model`). `/props` alone falls through to the shared
-/// `ensureLoaded`/release pair, so without this a poll stamps `last_used_ms`
-/// and a client polling faster than `--idle-evict-secs` pins every model.
-pub fn isStatusRoute(method: []const u8, path: []const u8) bool {
-    return std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/props");
-}
-
-/// True for the routes textGenRejectReason protects — used for the
-/// pre-load peek so naming an encoder in a chat request doesn't
-/// cold-load gigabytes just to earn its 400.
-pub fn isTextGenRoute(method: []const u8, path: []const u8) bool {
-    if (std.mem.eql(u8, method, "POST")) {
-        const routes = [_][]const u8{
-            "/v1/chat/completions", "/v1/completions", "/v1/messages",
-            "/v1/messages/count_tokens", "/v1/responses",
+    const buf = try allocator.alloc(u8, @max(total_size, total_read));
+    var whole = false;
+    defer if (!whole) allocator.free(buf);
+    var got = seedRequestBuf(buf, req_head.buf[0..total_read]);
+    if (got < total_size and !try answerExpect(allocator, stream, head)) return .refused;
+    const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
+    while (got < total_size) {
+        const left = body_deadline -| nowMsMonotonic(stream.io);
+        if (left <= 0) return .stalled;
+        const n = stream.read(buf[got..total_size], left) catch |err| switch (err) {
+            error.Shutdown => {
+                try refuseAtShutdown(allocator, stream, head);
+                return .shutdown;
+            },
+            error.ReadStalled => return .stalled,
+            else => return err,
         };
-        for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
-        return false;
+        if (n == 0) return .cut_short;
+        got += n;
     }
-    // WebSocket upgrade handshake for /v1/responses.
-    return std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/responses");
+    whole = true;
+    return .{ .request = .{ .buf = buf, .header_end = header_end_pos, .end = total_size } };
 }
+
+/// Reads one request: the head (up to `MAX_HEAD_BYTES`), then its `Content-Length` or chunked body, whole. Sets
+/// `Conn.api` from the head before it can send anything, so every error of the request takes its API's envelope.
+pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64) !ReadOutcome {
+    var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+    const req_head = switch (try readHeadWithin(allocator, stream, &hdr_buf, limit_ms)) {
+        .head => |h| h,
+        .stalled => return .stalled,
+        .closed => return .closed,
+        .head_too_large => return .head_too_large,
+        .bad_framing => return .bad_framing,
+        .shutdown => return .shutdown,
+    };
+    return readBodyWithin(allocator, stream, req_head, limit_ms);
+}
+
+pub const isStatusRoute = http_routes.isStatusRoute;
+pub const isTextGenRoute = http_routes.isTextGenRoute;
 
 /// The one place a `text/event-stream` response head is written. Past this call a generation
 /// failure is an SSE `error` event; before it the stream answers like its non-streaming twin.
@@ -792,42 +1344,74 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
     try stream.writeAllNoFlush("HTTP/1.1 200 OK\r\n" ++
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++
-        "Connection: close\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
-        "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
-        "Access-Control-Allow-Headers: ");
-    try stream.writeAllNoFlush(allow_headers);
-    try stream.writeAllNoFlush("\r\n");
+        "Connection: close\r\n");
+    if (!stream.cors_restricted) {
+        try stream.writeAllNoFlush("Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\n" ++
+            "Access-Control-Allow-Headers: ");
+        try stream.writeAllNoFlush(allow_headers);
+        try stream.writeAllNoFlush("\r\n");
+    }
     try writeEffortNoticeHeader(stream);
-    try request_policy.writeMaxTokensCutHeader(stream);
+    try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
     stream.sse_headers_sent = true;
     logHttpStreamStart(kind);
 }
 
+/// Write a `Transfer-Encoding: chunked` `application/json` response head for incremental JSON
+/// array streaming (Gemini `:streamGenerateContent` without `?alt=sse`).
+pub fn sendChunkedJsonHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8) !void {
+    try stream.writeAllNoFlush("HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Cache-Control: no-cache\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "Connection: close\r\n");
+    if (!stream.cors_restricted) {
+        try stream.writeAllNoFlush("Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\n" ++
+            "Access-Control-Allow-Headers: ");
+        try stream.writeAllNoFlush(allow_headers);
+        try stream.writeAllNoFlush("\r\n");
+    }
+    try writeEffortNoticeHeader(stream);
+    try writeMaxTokensCutHeader(stream);
+    try stream.writeAll("\r\n");
+    stream.chunked_json_stream = true;
+    if (log.isDebug()) log.debug("[http] <- 200 OK application/json chunked ({s})\n", .{kind});
+}
+
+/// Write one HTTP/1.1 chunked-transfer frame and flush it immediately.
+pub fn writeHttpChunk(stream: *Conn, data: []const u8) !void {
+    if (data.len == 0) return;
+    var len_buf: [24]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{data.len}) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    try stream.writeAllNoFlush(data);
+    try stream.writeAll("\r\n");
+}
+
+/// Write a two-part HTTP/1.1 chunked-transfer frame (`prefix ++ data`) in a single chunk without allocating.
+pub fn writeHttpChunk2(stream: *Conn, prefix: []const u8, data: []const u8) !void {
+    const total = prefix.len + data.len;
+    if (total == 0) return;
+    var len_buf: [24]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{total}) catch return error.Overflow;
+    try stream.writeAllNoFlush(hdr);
+    if (prefix.len > 0) try stream.writeAllNoFlush(prefix);
+    if (data.len > 0) try stream.writeAllNoFlush(data);
+    try stream.writeAll("\r\n");
+}
+
+/// Terminate an HTTP/1.1 chunked-transfer body (`0\r\n\r\n`).
+pub fn finishHttpChunked(stream: *Conn) !void {
+    stream.length_framed = true;
+    try stream.writeAll("0\r\n\r\n");
+}
+
 fn logHttpStreamStart(kind: []const u8) void {
     if (!log.isDebug()) return;
     log.debug("[http] <- 200 OK text/event-stream ({s})\n", .{kind});
-}
-
-fn findContentLength(headers: []const u8) ?usize {
-    var lines = std.mem.splitSequence(u8, headers, "\r\n");
-    while (lines.next()) |line| {
-        const lower = "content-length: ";
-        if (line.len >= lower.len) {
-            var match = true;
-            for (0..lower.len) |j| {
-                if (std.ascii.toLower(line[j]) != lower[j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                return std.fmt.parseInt(usize, std.mem.trim(u8, line[lower.len..], " "), 10) catch null;
-            }
-        }
-    }
-    return null;
 }
 
 /// Whether the API-key auth gate covers this peer at all: a key must be set,
@@ -847,26 +1431,6 @@ test "apiKeyGateApplies: strict removes exactly the loopback exemption" {
     // Key, strict: everyone gated.
     try std.testing.expect(apiKeyGateApplies(true, true, true));
     try std.testing.expect(apiKeyGateApplies(true, true, false));
-}
-
-/// Case-insensitive HTTP header lookup in the raw header block. `name_lower`
-/// must be lowercase (e.g. "authorization"). Returns the trimmed value, or null.
-pub fn findHeaderValueCI(headers: []const u8, name_lower: []const u8) ?[]const u8 {
-    var lines = std.mem.splitSequence(u8, headers, "\r\n");
-    while (lines.next()) |line| {
-        if (line.len <= name_lower.len + 1) continue;
-        var match = true;
-        for (0..name_lower.len) |j| {
-            if (std.ascii.toLower(line[j]) != name_lower[j]) {
-                match = false;
-                break;
-            }
-        }
-        if (!match) continue;
-        if (line[name_lower.len] != ':') continue;
-        return std.mem.trim(u8, line[name_lower.len + 1 ..], " \t");
-    }
-    return null;
 }
 
 /// Constant-time equality — avoids a timing oracle on the API key.
@@ -904,18 +1468,22 @@ fn basicAuthMatches(enc: []const u8, key: []const u8) bool {
 
 /// True if the request is authorized for the configured `g_api_key` (or no key
 /// is set). Accepts, in order: `Authorization: Bearer <key>`, HTTP Basic (key as
-/// the password), `x-api-key: <key>` (Anthropic), and `?api_key=` / `?key=`.
+/// the password), `x-api-key: <key>` (Anthropic), `x-goog-api-key: <key>` (Gemini),
+/// and `?api_key=` / `?key=`.
 pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     const key = server_state.g_api_key orelse return true;
-    if (findHeaderValueCI(raw_headers, "authorization")) |auth| {
+    if (http_head.value(raw_headers, "authorization")) |auth| {
         if (std.ascii.startsWithIgnoreCase(auth, "Bearer ")) {
             if (constTimeEql(std.mem.trim(u8, auth["Bearer ".len..], " \t"), key)) return true;
         } else if (std.ascii.startsWithIgnoreCase(auth, "Basic ")) {
             if (basicAuthMatches(std.mem.trim(u8, auth["Basic ".len..], " \t"), key)) return true;
         }
     }
-    if (findHeaderValueCI(raw_headers, "x-api-key")) |xk| {
+    if (http_head.value(raw_headers, "x-api-key")) |xk| {
         if (constTimeEql(xk, key)) return true;
+    }
+    if (http_head.value(raw_headers, "x-goog-api-key")) |gk| {
+        if (constTimeEql(gk, key)) return true;
     }
     if (queryParamValue(raw_path, "api_key")) |q| {
         if (constTimeEql(q, key)) return true;
@@ -926,23 +1494,10 @@ pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     return false;
 }
 
-/// Send a 401 with a Basic-auth challenge so browsers prompt for the key on the
-/// index + metrics pages; API clients read the JSON error body, in Anthropic's envelope on `/v1/messages`.
-pub fn sendUnauthorized(stream: *Conn, anthropic_shape: bool) !void {
-    const body = if (anthropic_shape)
-        "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"missing or invalid API key\"}}"
-    else
-        "{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\"}}";
-    logHttpResponse("401 Unauthorized", "application/json", body);
-    if (stream.ws_mode) |bridge| {
-        if (body.len > 0) try bridge.sendText(body);
-        return;
-    }
-    var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nWWW-Authenticate: Basic realm=\"sushi\"\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n\r\n", .{body.len}) catch return error.Overflow;
-    try stream.writeAll(hdr);
-    stream.length_framed = true;
-    try stream.writeAll(body);
+/// A 401 with a Basic-auth challenge, so browsers prompt for the key on the index and metrics pages; API clients
+/// read the error envelope of the request's API.
+pub fn sendUnauthorized(allocator: std.mem.Allocator, stream: *Conn) !void {
+    try sendErrorResponseWithHeaders(allocator, stream, "401 Unauthorized", "authentication_error", "missing or invalid API key", 401, "WWW-Authenticate: Basic realm=\"sushi\"\r\n");
 }
 
 test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
@@ -954,6 +1509,9 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     try std.testing.expect(apiKeyAuthorized("Authorization: Bearer s3cret\r\n", "/v1/chat/completions"));
     // x-api-key (Anthropic)
     try std.testing.expect(apiKeyAuthorized("x-api-key: s3cret\r\n", "/v1/messages"));
+    // x-goog-api-key (Gemini)
+    try std.testing.expect(apiKeyAuthorized("x-goog-api-key: s3cret\r\n", "/v1beta/models/m:generateContent"));
+    try std.testing.expect(apiKeyAuthorized("X-Goog-Api-Key: s3cret\r\n", "/v1beta/models/m:streamGenerateContent?alt=sse"));
     // Basic — base64("user:s3cret") = "dXNlcjpzM2NyZXQ="
     try std.testing.expect(apiKeyAuthorized("Authorization: Basic dXNlcjpzM2NyZXQ=\r\n", "/"));
     // Query param (browser fallback)
@@ -963,6 +1521,7 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     // Wrong / missing key is rejected
     try std.testing.expect(!apiKeyAuthorized("Authorization: Bearer wrong\r\n", "/"));
     try std.testing.expect(!apiKeyAuthorized("x-api-key: nope\r\n", "/"));
+    try std.testing.expect(!apiKeyAuthorized("x-goog-api-key: nope\r\n", "/v1beta/models/m:generateContent"));
     // RFC 7235: the auth scheme is case-insensitive.
     try std.testing.expect(apiKeyAuthorized("authorization: bearer s3cret\r\n", "/v1/models"));
     try std.testing.expect(apiKeyAuthorized("Authorization: BASIC dXNlcjpzM2NyZXQ=\r\n", "/"));
@@ -971,290 +1530,6 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     // No key configured ⇒ always authorized (open mode)
     server_state.g_api_key = null;
     try std.testing.expect(apiKeyAuthorized("", "/v1/chat/completions"));
-}
-
-/// One raw request through `handleConnection` from a loopback peer, over a
-/// socketpair against an empty registry; returns the raw response (caller frees).
-pub fn serveOneForTest(request: []const u8) ![]u8 {
-    return serveSplitForTest(request, "");
-}
-
-/// `serveOneForTest` with the request sent in two parts: `rest` goes out once `head` has been answered with
-/// `100 Continue` (when it asks for one), as a client holding its body back does.
-pub fn serveSplitForTest(head: []const u8, rest: []const u8) ![]u8 {
-    const a = std.testing.allocator;
-    const reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
-    defer reg.deinit();
-    reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev_registry = server_state.global_registry;
-    defer server_state.global_registry = prev_registry;
-    server_state.global_registry = reg;
-
-    var sv: [2]std.posix.fd_t = undefined;
-    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed; // AF_UNIX, SOCK_STREAM
-    var client_open = true;
-    defer if (client_open) {
-        _ = std.c.close(sv[1]);
-    };
-    var conn: Conn = undefined;
-    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .loopback(0) } } }, std.testing.io);
-    if (std.c.write(sv[1], head.ptr, head.len) != @as(isize, @intCast(head.len))) return error.WriteFailed;
-    const server = try std.Thread.spawn(.{}, struct {
-        fn run(c: *Conn) void {
-            handleConnection(std.testing.allocator, c) catch {};
-            c.close();
-        }
-    }.run, .{&conn});
-
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(a);
-    var buf: [16 * 1024]u8 = undefined;
-    const interim = "HTTP/1.1 100 Continue\r\n\r\n";
-    while (rest.len > 0) {
-        const n = std.c.read(sv[1], &buf, buf.len);
-        if (n <= 0) break;
-        try out.appendSlice(a, buf[0..@intCast(n)]);
-        if (std.mem.indexOf(u8, out.items, interim) != null or std.mem.startsWith(u8, out.items, "HTTP/1.1 4")) break;
-    }
-    if (rest.len > 0 and std.c.write(sv[1], rest.ptr, rest.len) != @as(isize, @intCast(rest.len))) return error.WriteFailed;
-    while (true) {
-        const n = std.c.read(sv[1], &buf, buf.len);
-        if (n <= 0) break;
-        try out.appendSlice(a, buf[0..@intCast(n)]);
-    }
-    // The client closes first, as a finished one does, so the server's close need not linger.
-    _ = std.c.close(sv[1]);
-    client_open = false;
-    server.join();
-    return out.toOwnedSlice(a);
-}
-
-test "chat page: GET / and GET /chat serve the embedded page as HTML" {
-    const t = std.testing;
-    for ([_][]const u8{ "/", "/chat", "/?utm=x" }) |path| {
-        const request = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
-        defer t.allocator.free(request);
-        const response = try serveOneForTest(request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
-        try t.expect(std.mem.indexOf(u8, response, "\r\nContent-Type: text/html; charset=utf-8\r\n") != null);
-        try t.expectEqualStrings(@embedFile("webui/index.html"), responseBody(response));
-    }
-}
-
-test "dashboard page: GET /dashboard and GET /downloads serve the same embedded page as HTML" {
-    const t = std.testing;
-    for ([_][]const u8{ "/dashboard", "/dashboard?x=1", "/downloads" }) |path| {
-        const request = try std.fmt.allocPrint(t.allocator, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
-        defer t.allocator.free(request);
-        const response = try serveOneForTest(request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
-        try t.expect(std.mem.indexOf(u8, response, "\r\nContent-Type: text/html; charset=utf-8\r\n") != null);
-        try t.expectEqualStrings(@embedFile("webui/index.html"), responseBody(response));
-    }
-}
-
-test "dashboard page: every other method is a 405 and /dashboard/x is not the page" {
-    const t = std.testing;
-    for ([_][]const u8{ "POST", "PUT", "DELETE", "PATCH" }) |method| {
-        const request = try std.fmt.allocPrint(t.allocator, "{s} /dashboard HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}", .{method});
-        defer t.allocator.free(request);
-        const response = try serveOneForTest(request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 405 Method Not Allowed\r\n"));
-    }
-    const response = try serveOneForTest("GET /dashboard/x HTTP/1.1\r\n\r\n");
-    defer t.allocator.free(response);
-    try t.expect(!std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
-}
-
-test "dashboard page: --api-key leaves the page open and keeps the metrics feed behind the key" {
-    const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-    }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
-    const Case = struct { request: []const u8, status: []const u8 };
-    for ([_]Case{
-        .{ .request = "GET /dashboard HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
-        .{ .request = "POST /dashboard HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
-        .{ .request = "GET /metrics.json HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-    }
-}
-
-test "metrics enable: any other method is a 405 and leaves metrics off" {
-    const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
-    for ([_][]const u8{ "GET", "PUT", "DELETE" }) |method| {
-        const request = try std.fmt.allocPrint(t.allocator, "{s} /metrics/enable HTTP/1.1\r\n\r\n", .{method});
-        defer t.allocator.free(request);
-        const response = try serveOneForTest(request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 405 "));
-    }
-    try t.expect(instr.current() == null);
-}
-
-test "metrics enable: --api-key binds the route, and a foreign Origin is refused before it acts" {
-    const t = std.testing;
-    instr.process = .{};
-    defer instr.process = .{};
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
-    defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
-    }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
-    const keyless = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
-    defer t.allocator.free(keyless);
-    try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
-    const wrong = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nAuthorization: Bearer nope\r\nContent-Length: 0\r\n\r\n");
-    defer t.allocator.free(wrong);
-    try t.expect(std.mem.startsWith(u8, wrong, "HTTP/1.1 401 "));
-    try t.expect(instr.current() == null);
-
-    const foreign = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nOrigin: http://evil.test\r\nContent-Length: 0\r\n\r\n");
-    defer t.allocator.free(foreign);
-    try t.expect(std.mem.startsWith(u8, foreign, "HTTP/1.1 403 "));
-    try t.expect(instr.current() == null);
-
-    const ok = try serveOneForTest("POST /metrics/enable HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nOrigin: http://localhost:12345\r\nContent-Length: 0\r\n\r\n");
-    defer t.allocator.free(ok);
-    try t.expect(std.mem.startsWith(u8, ok, "HTTP/1.1 200 OK\r\n"));
-    try t.expect(instr.current() != null);
-}
-
-test "routes: a wrong method is a 405 with Allow, HEAD is a GET without its body, an unserved sub-path says so" {
-    const t = std.testing;
-    const Case = struct { request: []const u8, status: []const u8, has: []const u8 };
-    for ([_]Case{
-        .{ .request = "PUT /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 405 ", .has = "Allow: POST\r\n" },
-        .{ .request = "GET /v1/chat/completions HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .has = "Allow: POST\r\n" },
-        .{ .request = "POST /health HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 405 ", .has = "Allow: GET, HEAD\r\n" },
-        .{ .request = "HEAD /v1/chat/completions HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .has = "Allow: POST\r\n" },
-        .{ .request = "HEAD /health HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n", .has = "Content-Length: 15\r\n" },
-        .{ .request = "GET /v1/models/no-such HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 404 ", .has = "Unknown model id" },
-        .{ .request = "GET /v1/responses/resp_1/input_items HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 404 ", .has = "sub-resource is not supported" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        errdefer std.debug.print("\n{s}\n", .{response});
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-        try t.expect(std.mem.indexOf(u8, response, c.has) != null);
-        if (std.mem.startsWith(u8, c.request, "HEAD")) try t.expectEqual(@as(usize, 0), responseBody(response).len);
-    }
-}
-
-test "chat page: another method on the page paths is refused before any model resolves" {
-    const t = std.testing;
-    const response = try serveOneForTest("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
-    defer t.allocator.free(response);
-    try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 405 Method Not Allowed\r\n"));
-}
-
-test "chat page: the API routes beside it answer as before" {
-    const t = std.testing;
-    const Case = struct { request: []const u8, body: []const u8 };
-    for ([_]Case{
-        .{ .request = "GET /health HTTP/1.1\r\n\r\n", .body = "{\"status\":\"ok\"}" },
-        .{ .request = "GET /v1/models HTTP/1.1\r\n\r\n", .body = "{\"object\":\"list\",\"data\":[]}" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
-        try t.expectEqualStrings(c.body, responseBody(response));
-    }
-    // Only the two exact paths are the page.
-    for ([_][]const u8{ "GET /index.html HTTP/1.1\r\n\r\n", "GET /chat/x HTTP/1.1\r\n\r\n" }) |request| {
-        const response = try serveOneForTest(request);
-        defer t.allocator.free(response);
-        try t.expect(!std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
-    }
-}
-
-test "chat page: --api-key leaves the page open and keeps the API behind the key" {
-    const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-    }
-    // Strict so the loopback test peer is gated like a network one.
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
-    const Case = struct { request: []const u8, status: []const u8 };
-    for ([_]Case{
-        .{ .request = "GET / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
-        .{ .request = "GET /chat HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
-        .{ .request = "POST / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
-        .{ .request = "GET /v1/models HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 401 Unauthorized\r\n" },
-        .{ .request = "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n", .status = "HTTP/1.1 200 OK\r\n" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-    }
-    // The key is refused in each API's own error envelope; the scheme word is any case.
-    const messages_401 = try serveOneForTest("POST /v1/messages HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
-    defer t.allocator.free(messages_401);
-    try t.expect(std.mem.startsWith(u8, responseBody(messages_401), "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\""));
-    const lower = try serveOneForTest("GET /v1/models HTTP/1.1\r\nAuthorization: bearer s3cret\r\n\r\n");
-    defer t.allocator.free(lower);
-    try t.expect(std.mem.startsWith(u8, lower, "HTTP/1.1 200 OK\r\n"));
-}
-
-test "self-update: /v1/update refuses by name over the wire and never shuts the server down" {
-    const t = std.testing;
-    const prev_key = server_state.g_api_key;
-    defer server_state.g_api_key = prev_key;
-    const Case = struct { request: []const u8, status: []const u8, says: []const u8 };
-    for ([_]Case{
-        .{ .request = "GET /v1/update HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "POST only" },
-        .{ .request = "POST /v1/update HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 403 ", .says = "no Origin" },
-        .{ .request = "POST /v1/update HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n", .status = "HTTP/1.1 403 ", .says = "Origin" },
-        // This test binary sits in a checkout: refused as a source build, before asking whether a release is newer.
-        .{ .request = "POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n", .status = "HTTP/1.1 409 ", .says = "built from source" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-        try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
-    }
-    // The key binds this route from loopback too: loopback is otherwise exempt.
-    server_state.g_api_key = "s3cret";
-    const keyless = try serveOneForTest("POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n");
-    defer t.allocator.free(keyless);
-    try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
-    try t.expect(!update_mod.relaunch_requested.load(.acquire));
-    try t.expect(!server_state.shutdown_requested.load(.acquire));
-}
-
-test "chat page URL: a wildcard bind is opened through loopback" {
-    const t = std.testing;
-    var buf: [64]u8 = undefined;
-    try t.expectEqualStrings("http://127.0.0.1:12345/", chatPageUrl(&buf, "127.0.0.1", 12345));
-    try t.expectEqualStrings("http://127.0.0.1:8080/", chatPageUrl(&buf, "0.0.0.0", 8080));
-    try t.expectEqualStrings("http://localhost:1/", chatPageUrl(&buf, "localhost", 1));
-    try t.expectEqualStrings("http://192.168.1.5:18800/", chatPageUrl(&buf, "192.168.1.5", 18800));
 }
 
 test "routeExists answers endpoint existence without consulting the model" {
@@ -1280,367 +1555,7 @@ test "routeExists answers endpoint existence without consulting the model" {
     try std.testing.expect(!routeExists(""));
 }
 
-// ─── WebSocket transport for /v1/responses ────────────────────────────────
-
 const WsConnT = ws_mod.WsConn(Conn);
-
-/// Connection-local cache for `store: false` continuations on a WS session.
-/// Each entry owns its arena (StoredResponse.deinit frees both).
-const WsLocalCache = struct {
-    map: std.StringHashMapUnmanaged(*responses_mod.StoredResponse) = .{},
-    gpa: std.mem.Allocator,
-
-    fn put(self: *WsLocalCache, sr: *responses_mod.StoredResponse) !void {
-        if (self.map.fetchRemove(sr.id)) |kv| kv.value.deinit();
-        try self.map.put(self.gpa, sr.id, sr);
-    }
-
-    fn get(self: *WsLocalCache, id: []const u8) ?*responses_mod.StoredResponse {
-        return self.map.get(id);
-    }
-
-    fn evict(self: *WsLocalCache, id: []const u8) void {
-        if (self.map.fetchRemove(id)) |kv| kv.value.deinit();
-    }
-
-    fn deinit(self: *WsLocalCache) void {
-        var it = self.map.valueIterator();
-        while (it.next()) |sr_ptr| sr_ptr.*.deinit();
-        self.map.deinit(self.gpa);
-    }
-};
-
-/// Returns the call_id of the first `function_call_output` input item that
-/// has no matching `function_call` in the prev response's history (or in
-/// the same input list, for parallel tool-call replies). Returns null if
-/// every output has a matching call.
-fn orphanFunctionCallOutputId(
-    input_val: std.json.Value,
-    prev_id: ?[]const u8,
-    local: *WsLocalCache,
-    global: *responses_mod.ResponseStore,
-) ?[]const u8 {
-    if (input_val != .array) return null;
-    // Collect all known call_ids from (a) prev history and (b) current input's
-    // function_call items.
-    var known: std.StringHashMapUnmanaged(void) = .{};
-    defer known.deinit(std.heap.page_allocator);
-    if (prev_id) |pid| blk: {
-        const sr = local.get(pid) orelse global.get(pid) orelse break :blk;
-        for (sr.history) |m| {
-            if (m.tool_calls) |tcs| for (tcs) |tc| {
-                _ = known.put(std.heap.page_allocator, tc.id, {}) catch {};
-            };
-        }
-    }
-    for (input_val.array.items) |item| {
-        if (item != .object) continue;
-        const t_v = item.object.get("type") orelse continue;
-        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call")) continue;
-        const cid_v = item.object.get("call_id") orelse continue;
-        if (cid_v == .string) {
-            _ = known.put(std.heap.page_allocator, cid_v.string, {}) catch {};
-        }
-    }
-    // Now check each function_call_output.
-    for (input_val.array.items) |item| {
-        if (item != .object) continue;
-        const t_v = item.object.get("type") orelse continue;
-        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call_output")) continue;
-        const cid_v = item.object.get("call_id") orelse return "";
-        if (cid_v != .string) return "";
-        if (!known.contains(cid_v.string)) return cid_v.string;
-    }
-    return null;
-}
-
-fn wsBridgeSend(impl: *anyopaque, data: []const u8) anyerror!void {
-    const ws_conn: *WsConnT = @ptrCast(@alignCast(impl));
-    try ws_conn.writeText(data);
-}
-
-/// Send a JSON error frame for a single WS turn. The compliance suite's
-/// frame handler treats a `{"type":"error"}` text frame as terminal —
-/// emitting a trailing `[DONE]` would land in the *next* turn's bucket
-/// (same bug as success-path: see `handleResponsesWebSocket`).
-fn wsSendErrorTurn(allocator: std.mem.Allocator, ws_conn: *WsConnT, status: u32, code: []const u8, message: []const u8) !void {
-    const esc_code = try jsonEscape(allocator, code);
-    defer allocator.free(esc_code);
-    const esc_msg = try jsonEscape(allocator, message);
-    defer allocator.free(esc_msg);
-    const err_frame = try std.fmt.allocPrint(
-        allocator,
-        \\{{"type":"error","status":{d},"error":{{"code":{s},"message":{s}}}}}
-    ,
-        .{ status, esc_code, esc_msg },
-    );
-    defer allocator.free(err_frame);
-    try ws_conn.writeText(err_frame);
-}
-
-/// Drive a WebSocket connection that bridges to /v1/responses.
-///
-/// Each text frame is a `response.create`-shaped JSON message. We translate
-/// it into an HTTP-like body and reuse `handleResponses` (with a
-/// `Conn.ws_mode` bridge) so all SSE events become WS text frames. After
-/// each turn we emit `[DONE]` and wait for the next message on the same
-/// connection, supporting chained `response.create` calls and
-/// `previous_response_id` continuations.
-pub fn handleResponsesWebSocket(
-    allocator: std.mem.Allocator,
-    stream: *Conn,
-    headers: []const u8,
-    lm: *LoadedModel,
-) !void {
-    ws_mod.handshake(stream, headers) catch |err| {
-        log.warn("WS handshake failed: {s}\n", .{@errorName(err)});
-        return;
-    };
-    log.info("WS /v1/responses connected\n", .{});
-
-    var ws_conn = WsConnT.init(stream);
-    defer ws_conn.deinit(allocator);
-
-    var local_cache: WsLocalCache = .{ .gpa = allocator };
-    defer local_cache.deinit();
-
-    var bridge: WsBridge = .{ .impl = &ws_conn, .sendTextFn = &wsBridgeSend, .allocator = allocator };
-    defer bridge.reset();
-
-    // Frame loop — one iteration per inbound WS message.
-    while (true) {
-        const msg = ws_conn.readMessage(allocator) catch |err| switch (err) {
-            error.WsClosed => return,
-            error.WsProtocol => {
-                ws_conn.writeClose(1002, "protocol error") catch {};
-                return;
-            },
-            error.WsTooLarge => {
-                ws_conn.writeClose(1009, "message too large") catch {};
-                return;
-            },
-            else => return,
-        };
-        defer allocator.free(msg.payload);
-
-        switch (msg.opcode) {
-            .close => {
-                ws_conn.writeClose(1000, "") catch {};
-                return;
-            },
-            .ping => {
-                try ws_conn.writePong(msg.payload);
-                continue;
-            },
-            .pong => continue,
-            .text => {},
-            else => continue,
-        }
-
-        if (chat_mod.jsonNestingExceeds(msg.payload, chat_mod.max_json_nesting)) {
-            try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "JSON nesting is too deep");
-            continue;
-        }
-        // Parse the request payload — must be {"type":"response.create", ...}
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, msg.payload, .{}) catch {
-            try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "Invalid JSON in request body");
-            continue;
-        };
-        defer parsed.deinit();
-        if (parsed.value != .object) {
-            try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "Request must be a JSON object");
-            continue;
-        }
-        const root = parsed.value.object;
-        const type_val = root.get("type");
-        if (type_val == null or type_val.? != .string or !std.mem.eql(u8, type_val.?.string, "response.create")) {
-            try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "Expected type=response.create");
-            continue;
-        }
-        // The plan disallows stream/stream_options/background here — WS is
-        // inherently streaming and stateless (no background jobs).
-        if (root.get("stream") != null or root.get("stream_options") != null or root.get("background") != null) {
-            try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "stream/stream_options/background are not allowed over WebSocket");
-            continue;
-        }
-
-        // ── Resolve previous_response_id against per-conn cache first.
-        //    For store:false continuations on this connection, the chain
-        //    root is in `local_cache` only. For store:true responses we
-        //    fall back to the global store (lets stored chains survive
-        //    across connections). On miss, evict any stale local entry
-        //    before reporting the error.
-        const prev_id_owned: ?[]const u8 = if (root.get("previous_response_id")) |v|
-            (if (v == .string) v.string else null)
-        else
-            null;
-        var prev_in_local: bool = false;
-        if (prev_id_owned) |pid| {
-            if (local_cache.get(pid) != null) {
-                prev_in_local = true;
-            } else {
-                const store = getOrInitResponseStore(stream.io, allocator);
-                if (store.get(pid) == null) {
-                    local_cache.evict(pid);
-                    try wsSendErrorTurn(allocator, &ws_conn, 404, "previous_response_not_found", "previous_response_id not found");
-                    continue;
-                }
-            }
-        }
-
-        // Validate any function_call_output items reference real call_ids
-        // in the prev response's history. An orphan output means the user
-        // is trying to feed back a tool result for a call the model never
-        // made — the turn must fail and (per compliance) evict the chain
-        // root from the local cache.
-        if (prev_id_owned) |pid| {
-            if (root.get("input")) |input_v| {
-                if (orphanFunctionCallOutputId(input_v, prev_id_owned, &local_cache, getOrInitResponseStore(stream.io, allocator))) |_| {
-                    local_cache.evict(pid);
-                    try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", "function_call_output references a missing call_id");
-                    continue;
-                }
-            }
-        }
-
-        // For store:false continuations on this connection, the chain root
-        // lives in `local_cache` (not the global store). Move it into the
-        // global store *just for this turn* so handleResponses' lookup at
-        // line 4634 can find it. We restore the original location at end
-        // of turn. (The kludge avoids modifying handleResponses.)
-        const did_borrow_to_global = prev_id_owned != null and prev_in_local;
-        if (did_borrow_to_global) {
-            const sr = local_cache.map.get(prev_id_owned.?).?;
-            // Remove from local without freeing.
-            _ = local_cache.map.remove(prev_id_owned.?);
-            const store = getOrInitResponseStore(stream.io, allocator);
-            store.put(sr) catch {};
-        }
-
-        // ── Reserialize the request as an HTTP body, forcing
-        //    `stream: true` (WS is inherently streaming) and `store: true`
-        //    so handleResponses always persists the result. We move the
-        //    entry to local_cache below if the user actually wanted
-        //    `store: false`, achieving connection-scoped lifetime.
-        const want_user_store: bool = if (root.get("store")) |v| (if (v == .bool) v.bool else true) else true;
-        const body = try buildResponsesBodyFromWsRequest(allocator, root);
-        defer allocator.free(body);
-
-        // Reset sequence numbering per response per the OpenAI spec.
-        // (handleResponses owns its own seq_num, fresh each call.)
-        var seq: u64 = 0;
-        _ = &seq;
-
-        stream.ws_mode = &bridge;
-        defer stream.ws_mode = null;
-
-        bridge.reset();
-        handleResponses(allocator, stream, body, lm) catch |err| {
-            log.warn("WS handleResponses error: {s}\n", .{@errorName(err)});
-            // Best-effort error frame; same mapping as every HTTP surface.
-            var ws_err_buf: [192]u8 = undefined;
-            const ws_wire = mapGenerationError(err, &ws_err_buf);
-            wsSendErrorTurn(allocator, &ws_conn, ws_wire.code, ws_wire.openai_type, ws_wire.message) catch {};
-            // Restore borrowed prev entry back to local cache on failure.
-            if (did_borrow_to_global and prev_id_owned != null) {
-                const store = getOrInitResponseStore(stream.io, allocator);
-                if (store.map.fetchRemove(prev_id_owned.?)) |kv| {
-                    store.lru.remove(&kv.value.list_node);
-                    local_cache.map.put(local_cache.gpa, kv.value.id, kv.value) catch {};
-                }
-            }
-            continue;
-        };
-
-        // Handle the borrowed prev: move it back from global to local
-        // cache. On success, also do the eviction-on-failure check —
-        // if the just-completed turn ended in a non-completed status
-        // (failed/incomplete), evict the chain root from local cache.
-        if (did_borrow_to_global and prev_id_owned != null) {
-            const store = getOrInitResponseStore(stream.io, allocator);
-            if (store.map.fetchRemove(prev_id_owned.?)) |kv| {
-                store.lru.remove(&kv.value.list_node);
-                const turn_failed = bridge.captured_status != null and !std.mem.eql(u8, bridge.captured_status.?, "completed");
-                if (turn_failed) {
-                    // Compliance: a failed continuation evicts the chain root.
-                    kv.value.deinit();
-                } else {
-                    local_cache.map.put(local_cache.gpa, kv.value.id, kv.value) catch {};
-                }
-            }
-        }
-
-        // For store:false on this WS, move the freshly-stored response
-        // from the global store into the connection-local cache so it
-        // (a) survives the user's `store: false` semantics within this
-        // connection (allowing previous_response_id chains) and
-        // (b) does NOT leak across reconnects (other WS connections
-        // looking up this id should get previous_response_not_found).
-        if (!want_user_store) {
-            if (bridge.captured_resp_id) |rid| {
-                const store = getOrInitResponseStore(stream.io, allocator);
-                if (store.map.fetchRemove(rid)) |kv| {
-                    store.lru.remove(&kv.value.list_node);
-                    local_cache.map.put(local_cache.gpa, kv.value.id, kv.value) catch {};
-                }
-            }
-        }
-
-        // No `[DONE]` on the WS success path: over WebSocket the per-response
-        // terminator is `response.completed` (or .failed/.incomplete), and the
-        // compliance suite advances to the next turn the moment it sees one. A
-        // trailing `[DONE]` would arrive *after* that advance and be misread
-        // as the next turn's marker, killing chained sessions. HTTP SSE is the
-        // opposite: one response per stream, and OpenAI ends it with
-        // `data: [DONE]` (emitted in handleResponses, gated on ws_mode). We
-        // still emit `[DONE]` for error fallbacks (see `wsSendErrorTurn`)
-        // where no terminal event is sent.
-    }
-}
-
-/// Reshape a WS `response.create` JSON object into an OpenAI-Responses HTTP
-/// request body. We strip the `type` discriminator and force both
-/// `stream: true` (WS is inherently streaming) and `store: true` (so
-/// handleResponses persists the response in the global store, where the WS
-/// handler can later move it into the connection-local cache when the user
-/// requested `store: false`).
-fn buildResponsesBodyFromWsRequest(allocator: std.mem.Allocator, root: std.json.ObjectMap) ![]u8 {
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.append(allocator, '{');
-    var first = true;
-    var stream_seen = false;
-    var store_seen = false;
-    var iter = root.iterator();
-    while (iter.next()) |entry| {
-        const k = entry.key_ptr.*;
-        if (std.mem.eql(u8, k, "type")) continue;
-        if (std.mem.eql(u8, k, "stream")) stream_seen = true;
-        if (std.mem.eql(u8, k, "store")) store_seen = true;
-        if (!first) try buf.append(allocator, ',');
-        first = false;
-        const ek = try jsonEscape(allocator, k);
-        defer allocator.free(ek);
-        try buf.appendSlice(allocator, ek);
-        try buf.append(allocator, ':');
-        if (std.mem.eql(u8, k, "stream") or std.mem.eql(u8, k, "store")) {
-            try buf.appendSlice(allocator, "true");
-        } else {
-            try responses_mod.serializeJsonValue(allocator, &buf, entry.value_ptr.*);
-        }
-    }
-    if (!stream_seen) {
-        if (!first) try buf.append(allocator, ',');
-        first = false;
-        try buf.appendSlice(allocator, "\"stream\":true");
-    }
-    if (!store_seen) {
-        if (!first) try buf.append(allocator, ',');
-        try buf.appendSlice(allocator, "\"store\":true");
-    }
-    try buf.append(allocator, '}');
-    return try buf.toOwnedSlice(allocator);
-}
 
 test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     // Create a connected socket pair (AF_UNIX SOCK_STREAM via socketpair).
@@ -1653,11 +1568,8 @@ test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     const server_fd = sv[0];
     const client_fd = sv[1];
 
-    // Build a Conn that wraps the server-side fd. We only need
-    // `stream.socket.handle` for peerClosed, so the Reader/Writer state
-    // can stay zeroed.
     var conn: Conn = undefined;
-    conn.stream = .{ .socket = .{ .handle = server_fd, .address = undefined } };
+    Conn.init(&conn, .{ .socket = .{ .handle = server_fd, .address = undefined } }, testing.io);
 
     // Healthy connection: no data pending, no FIN → peerClosed returns false.
     try testing.expect(!conn.peerClosed());
@@ -1670,13 +1582,280 @@ test "Conn.peerClosed: alive socket returns false, closed peer returns true" {
     const closed = conn.peerClosed();
     _ = std.c.close(server_fd);
     try testing.expect(closed);
+    try testing.expect(conn.peer_gone);
+}
+
+fn tcpLoopbackPairForTest() !struct { server_fd: std.posix.fd_t, client_fd: std.posix.fd_t } {
+    var listener = try startListener("127.0.0.1", 0);
+    defer listener.deinit(testing.io);
+    const client_stream = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+    const client_fd = client_stream.socket.handle;
+    errdefer _ = std.c.close(client_fd);
+    const accepted = std.c.accept(listener.socket.handle, null, null);
+    if (accepted < 0) return error.AcceptFailed;
+    return .{ .server_fd = accepted, .client_fd = client_fd };
+}
+
+fn waitUntilReadableForTest(fd: std.posix.fd_t, timeout_ms: i32) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    return (std.posix.poll(&fds, timeout_ms) catch 0) > 0;
+}
+
+test "M-34: Conn.peerClosed distinguishes AF_UNIX shutdown(SHUT_WR) from close()" {
+    // 1. Non-streaming half-close stays open (peerClosed == false), then full close returns true.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[0]);
+        var client_open = true;
+        defer if (client_open) {
+            _ = std.c.close(sv[1]);
+        };
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.peerClosed());
+
+        // Server can still deliver a full response to the half-closed client.
+        try conn.writeAll("ok");
+        var buf: [8]u8 = undefined;
+        const n = std.c.recv(sv[1], &buf, buf.len, 0);
+        try testing.expectEqual(@as(isize, 2), n);
+        try testing.expectEqualStrings("ok", buf[0..2]);
+
+        _ = std.c.close(sv[1]);
+        client_open = false;
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 2. Gemini SSE (sse_comments_ok == false) never emits ":\n\n" on AF_UNIX shutdown(SHUT_WR).
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        conn.sse_headers_sent = true;
+        conn.sse_comments_ok = false;
+        _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.fin_probed);
+        _ = std.c.close(sv[0]);
+
+        var buf: [16]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), readAllFromPair(sv[1], &buf).len);
+    }
+}
+
+test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from close(fd) and RST" {
+    // 1. Non-streaming TCP shutdown(SHUT_WR): peerClosed returns false and response delivers cleanly.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.peer_gone);
+        try conn.writeAll("{\"ok\":true}");
+
+        var buf: [64]u8 = undefined;
+        const n = std.c.recv(pair.client_fd, &buf, buf.len, 0);
+        try testing.expectEqual(@as(isize, 11), n);
+        try testing.expectEqualStrings("{\"ok\":true}", buf[0..11]);
+    }
+
+    // 2. Non-streaming TCP RST (SO_LINGER={1,0}): peerClosed returns true and latches peer_gone.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const linger: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&linger), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+        // Must remain latched true on subsequent calls even though SO_ERROR clears on read.
+        try testing.expect(conn.peerClosed());
+    }
+
+    // 3. SSE TCP shutdown(SHUT_WR): one-shot ":\n\n" probe is ACKed, peerClosed stays false, data flows.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(!conn.peer_gone);
+        // Second call must not emit a duplicate probe.
+        try testing.expect(!conn.peerClosed());
+
+        try conn.writeAll("data: ok\n\n");
+        var buf: [64]u8 = undefined;
+        var got: usize = 0;
+        while (got < ":\n\ndata: ok\n\n".len) {
+            const n = std.c.recv(pair.client_fd, buf[got..].ptr, buf.len - got, 0);
+            try testing.expect(n > 0);
+            got += @intCast(n);
+        }
+        try testing.expectEqualStrings(":\n\ndata: ok\n\n", buf[0..got]);
+    }
+
+    // 4. SSE TCP clean close(fd): one-shot ":\n\n" probe triggers RST and detects disconnect on call 1.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 5. Gemini SSE (sse_comments_ok == false) TCP shutdown(SHUT_WR): never writes ":\n\n".
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        conn.sse_comments_ok = false;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(!conn.fin_probed);
+        try conn.writeAll("data: {}\n\n");
+        _ = std.c.close(pair.server_fd);
+
+        var buf: [64]u8 = undefined;
+        const got = readAllFromPair(pair.client_fd, &buf);
+        try testing.expectEqualStrings("data: {}\n\n", got);
+    }
+
+    // 6. D2-01: SSE FIN probe uses bounded backoff rather than latching permanently: a half-closed
+    //    client that later closes its fd is caught on the next probe window.
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.sse_headers_sent = true;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        // First probe is ACKed by the half-closed reader; immediate repeat does not re-probe.
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        const first_next = conn.fin_probe_next_ms;
+        try testing.expect(!conn.peerClosed());
+        try testing.expectEqual(first_next, conn.fin_probe_next_ms);
+
+        // Drain the first probe, then close the client socket completely.
+        var drain: [16]u8 = undefined;
+        try testing.expectEqual(@as(isize, 3), std.c.recv(pair.client_fd, &drain, drain.len, 0));
+        _ = std.c.close(pair.client_fd);
+
+        // Simulate elapsed backoff window: re-probe elicits RST and catches the close.
+        conn.fin_probe_next_ms = nowMsMonotonic(testing.io);
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 7. D2-01 + D2-02: chunked JSON array stream probes FIN with valid JSON whitespace ("1\r\n \r\n").
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+        defer _ = std.c.close(pair.client_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.chunked_json_stream = true;
+        _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(!conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(!conn.peer_gone);
+        var buf: [32]u8 = undefined;
+        const n = std.c.recv(pair.client_fd, &buf, buf.len, 0);
+        try testing.expectEqual(@as(isize, "1\r\n \r\n".len), n);
+        try testing.expectEqualStrings("1\r\n \r\n", buf[0..@intCast(n)]);
+    }
+    {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        conn.chunked_json_stream = true;
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.fin_probed);
+        try testing.expect(conn.peer_gone);
+    }
+
+    // 8. D2-01: Darwin TCP_CONNECTION_INFO (TCPS_CLOSED) detects RST even if SO_ERROR was already cleared.
+    if (@import("builtin").os.tag == .macos) {
+        const pair = try tcpLoopbackPairForTest();
+        defer _ = std.c.close(pair.server_fd);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const linger: Linger = .{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&linger), @sizeOf(Linger));
+        _ = std.c.close(pair.client_fd);
+        try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
+
+        // Consume and clear SO_ERROR before calling peerClosed().
+        _ = Conn.socketError(pair.server_fd);
+        try testing.expectEqual(@as(c_int, 0), Conn.socketError(pair.server_fd));
+        try testing.expect(conn.peerClosed());
+        try testing.expect(conn.peer_gone);
+    }
 }
 
 /// Runs `Conn.close` after one response, with a peer that stays connected, and checks whether it
 /// held the socket (`close_delimited`) or returned at once.
 fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
+    Conn.linger_ms = 20;
+    defer Conn.linger_ms = Conn.LINGER_MS;
     const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
-    defer server_state.shutdown_requested.store(was_shutdown, .release);
+    defer {
+        server_state.shutdown_requested.store(was_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
     var sv: [2]std.posix.fd_t = undefined;
     const AF_UNIX: c_uint = 1;
     const SOCK_STREAM: c_uint = 1;
@@ -1686,7 +1865,7 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     const tail: []const u8 = if (close_delimited) "data: [DONE]\n\n" else "{}";
     if (close_delimited) {
-        try sendSseHeaders(&conn, "test", SSE_ALLOW_HEADERS_DEFAULT);
+        try sendSseHeaders(&conn, "test", http.SSE_ALLOW_HEADERS_DEFAULT);
         try conn.writeAll(tail);
     } else {
         try sendResponseFramed(&conn, "200 OK", "application/json", tail);
@@ -1706,9 +1885,9 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     };
 
     // The reader gets the whole response and then EOF ...
-    var buf: [512]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     var got: usize = 0;
-    while (true) {
+    while (got < buf.len) {
         const n = std.c.recv(sv[1], &buf[got], buf.len - got, 0);
         if (n <= 0) break;
         got += @intCast(n);
@@ -1716,16 +1895,19 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     try testing.expect(std.mem.endsWith(u8, buf[0..got], tail));
 
     // ... a Content-Length body lingers only briefly, and only a close-delimited body keeps the server's end
-    // open, so the kernel cannot reset a lagging reader.
+    // open, so the kernel cannot reset a lagging reader. The held socket is watched for twice the linger; the
+    // lingering one is given up to a second (the 5-minute close wait is what it must not take).
     var waited: u32 = 0;
-    while (!closed.load(.acquire) and waited < 2 * Conn.LINGER_MS) : (waited += 1) {
+    const watch_ms: u32 = if (close_delimited) @intCast(2 * Conn.linger_ms) else 1000;
+    while (!closed.load(.acquire) and waited < watch_ms) : (waited += 1) {
         std.Io.sleep(testing.io, .fromMilliseconds(1), .real) catch {};
     }
     try testing.expectEqual(!close_delimited, closed.load(.acquire));
 
     if (stop_server) {
         server_state.shutdown_requested.store(true, .release);
-        // A stray byte wakes the close's poll so it re-reads the flag now, not at the end of its 500 ms slice.
+        server_state.wakeShutdown();
+        // A stray byte wakes the close's poll when no wake pipe is open yet.
         _ = std.c.send(sv[1], "x", 1, 0);
     } else {
         _ = std.c.close(sv[1]);
@@ -1750,20 +1932,37 @@ test "Conn.close stops waiting when the server shuts down" {
     try expectCloseWaitsForPeer(true, true);
 }
 
-test "findContentLength parses header" {
-    try testing.expectEqual(@as(?usize, 42), findContentLength("Host: localhost\r\nContent-Length: 42\r\nAccept: */*"));
-}
+/// A connection on one end of a socket pair, for a test that reads what a stream writes: silence grows by `advance`
+/// (a fake clock for `keepaliveDue`), and `read` returns the bytes written since the last read.
+pub const TestWire = struct {
+    conn: Conn,
+    peer: std.posix.fd_t,
+    far: std.posix.fd_t,
 
-test "findContentLength case insensitive" {
-    try testing.expectEqual(@as(?usize, 100), findContentLength("content-length: 100"));
-    try testing.expectEqual(@as(?usize, 100), findContentLength("Content-Length: 100"));
-    try testing.expectEqual(@as(?usize, 100), findContentLength("CONTENT-LENGTH: 100"));
-}
+    /// In place: the connection holds its own address.
+    pub fn init(self: *TestWire) !void {
+        var sv: [2]std.posix.fd_t = undefined;
+        if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed;
+        self.peer = sv[1];
+        self.far = sv[0];
+        Conn.init(&self.conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    }
 
-test "findContentLength returns null when missing" {
-    try testing.expect(findContentLength("Host: localhost\r\nAccept: */*") == null);
-    try testing.expect(findContentLength("") == null);
-}
+    pub fn deinit(self: *TestWire) void {
+        _ = std.c.close(self.far);
+        _ = std.c.close(self.peer);
+    }
+
+    /// `ms` more of silence: the last write moves back.
+    pub fn advance(self: *TestWire, ms: i64) void {
+        self.conn.heartbeat.last_write_ms -= ms;
+    }
+
+    pub fn read(self: *TestWire, buf: []u8) []u8 {
+        const n = std.c.recv(self.peer, buf.ptr, buf.len, std.c.MSG.DONTWAIT);
+        return buf[0..if (n > 0) @intCast(n) else 0];
+    }
+};
 
 test "StreamHeartbeat: a write resets the deadline, silence expires it" {
     var hb = StreamHeartbeat{ .last_write_ms = 1_000, .interval_ms = 5_000 };
@@ -1820,7 +2019,9 @@ test "effort notice rides the response header and does not replace the answer" {
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"effort_notice\":\"" ++ notice ++ "\"") != null);
 }
 
-fn rawResponseFor(conn: *Conn, peer: std.posix.fd_t, buf: []u8) ![]u8 {
+pub fn rawResponseFor(conn: *Conn, peer: std.posix.fd_t, buf: []u8) ![]u8 {
+    // The peer ends its side first, as a client does: `close` waits for it, minutes on a close-delimited answer.
+    _ = std.posix.system.shutdown(peer, std.posix.SHUT.WR);
     conn.close();
     var got: usize = 0;
     while (got < buf.len) {
@@ -1829,42 +2030,6 @@ fn rawResponseFor(conn: *Conn, peer: std.posix.fd_t, buf: []u8) ![]u8 {
         got += @intCast(n);
     }
     return buf[0..got];
-}
-
-test "a max_tokens the window cuts rides the response head of a JSON and an SSE answer; an uncut or omitted one adds no header" {
-    var sv: [2]std.posix.fd_t = undefined;
-    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
-    defer _ = std.c.close(sv[1]);
-    var conn: Conn = undefined;
-    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
-    try std.testing.expectEqual(@as(u32, 96), request_policy.clampMaxTokensFor(&conn, 64000, 4000, 4096));
-    try sendResponseFramed(&conn, "200 OK", "application/json", "{}");
-    var buf: [2048]u8 = undefined;
-    const json_raw = try rawResponseFor(&conn, sv[1], &buf);
-    try std.testing.expect(std.mem.indexOf(u8, json_raw, "\r\nX-Sushi-Max-Tokens-Cut: 64000 -> 96\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json_raw, "Access-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n") != null);
-
-    var sv2: [2]std.posix.fd_t = undefined;
-    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv2) == 0);
-    defer _ = std.c.close(sv2[1]);
-    var sse: Conn = undefined;
-    Conn.init(&sse, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, std.testing.io);
-    _ = request_policy.clampMaxTokensFor(&sse, 64000, 4000, 4096);
-    try sendSseHeaders(&sse, "chat", "Content-Type");
-    const sse_raw = try rawResponseFor(&sse, sv2[1], &buf);
-    try std.testing.expect(std.mem.indexOf(u8, sse_raw, "\r\nX-Sushi-Max-Tokens-Cut: 64000 -> 96\r\n") != null);
-
-    for ([_]u32{ 50, request_policy.omittedMaxTokensDefaultWith(4096, 0, 0) }) |asked| {
-        var sv3: [2]std.posix.fd_t = undefined;
-        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv3) == 0);
-        defer _ = std.c.close(sv3[1]);
-        var plain: Conn = undefined;
-        Conn.init(&plain, .{ .socket = .{ .handle = sv3[0], .address = undefined } }, std.testing.io);
-        _ = request_policy.clampMaxTokensFor(&plain, asked, 4000, 4096);
-        try sendResponseFramed(&plain, "200 OK", "application/json", "{}");
-        const raw = try rawResponseFor(&plain, sv3[1], &buf);
-        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Max-Tokens-Cut") == null);
-    }
 }
 
 test "isTextGenRoute covers exactly the guarded surfaces" {
@@ -1887,45 +2052,15 @@ test "isStatusRoute: only /props reaches the shared release" {
     try std.testing.expect(!isStatusRoute("POST", "/props"));
 }
 
-test "POST /v1/completions with a prompt that tokenizes to nothing answers 400 before any generation" {
-    const t = std.testing;
-    const a = t.allocator;
-    var tok = Tokenizer.initEmptyForTests(a);
-    defer tok.deinit();
-    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0, .pinned_context = 4096 };
-    var lm: LoadedModel = undefined;
-    lm.id = "";
-    lm.config = &cfg;
-    lm.tokenizer = &tok;
-    lm.handle = null;
-    lm.dflash = null;
-    lm.mtp = null;
-
-    var sv: [2]std.posix.fd_t = undefined;
-    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0); // AF_UNIX, SOCK_STREAM
-    defer _ = std.c.close(sv[1]);
-    var conn: Conn = undefined;
-    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-    try handleCompletions(a, &conn, "{\"prompt\":\"\",\"max_tokens\":4}", &lm);
-    _ = std.c.close(sv[0]);
-
-    var buf: [4096]u8 = undefined;
-    var got: usize = 0;
-    while (got < buf.len) {
-        const n = std.c.read(sv[1], buf[got..].ptr, buf.len - got);
-        if (n <= 0) break;
-        got += @intCast(n);
-    }
-    try t.expect(std.mem.startsWith(u8, buf[0..got], "HTTP/1.1 400 Bad Request\r\n"));
-    try t.expect(std.mem.indexOf(u8, buf[0..got], "\"invalid_request_error\"") != null);
-    try t.expect(std.mem.indexOf(u8, buf[0..got], EMPTY_PROMPT_MSG) != null);
-}
-
-test "the 413 names both counts it compared" {
+test "the 413 names both counts it compared, and the setting that moves the limit" {
     var buf: [128]u8 = undefined;
-    const msg = payloadTooLargeMessage(&buf, 97 * 1024 * 1024 + 1, 64 * 1024 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "98 MB") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "64 MB") != null);
+    try std.testing.expectEqualStrings("Request body too large: 98 MB exceeds the 64 MB limit (server.max_request_mb)", payloadTooLargeMessage(&buf, 97 * 1024 * 1024 + 1, 64 * 1024 * 1024));
+    try std.testing.expectEqualStrings("Request body too large: over the 64 MB limit (server.max_request_mb)", payloadTooLargeMessage(&buf, null, 64 * 1024 * 1024));
+    // At the widest counts both still fit the 123 bytes a WebSocket close reason carries, so no 413 or 1009 is cut.
+    var close: [123]u8 = undefined;
+    const most = std.math.maxInt(usize);
+    try std.testing.expect(std.mem.endsWith(u8, payloadTooLargeMessage(&close, most, most), "(server.max_request_mb)"));
+    try std.testing.expect(std.mem.endsWith(u8, payloadTooLargeMessage(&close, null, most), "(server.max_request_mb)"));
 }
 
 test "startListener: a second bind on the same port is refused" {
@@ -1971,56 +2106,6 @@ test "one-shot shutdown closes an unaccepted connection before joining its clien
     try std.testing.expect(waiter.disconnected);
 }
 
-test "web tools: list, confined execution, and browser origin guard" {
-    const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
-    defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
-    }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
-    const Case = struct { origin: []const u8, body: []const u8, status: []const u8, contains: []const u8, lacks: []const u8 = "" };
-    const write_call = "{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"../outside.md\\\",\\\"content\\\":\\\"x\\\"}\",\"write\":true}";
-    const cases = [_]Case{
-        .{ .origin = "http://localhost:12345", .body = "{}", .status = "200 OK", .contains = "web_search" },
-        .{ .origin = "http://evil.test", .body = "{}", .status = "403 Forbidden", .contains = "Origin" },
-        .{ .origin = "null", .body = "{}", .status = "403 Forbidden", .contains = "Origin" },
-        .{ .origin = "http://localhost:12345", .body = "[]", .status = "400 Bad Request", .contains = "object" },
-        .{ .origin = "http://localhost:12345", .body = "{\"browse\":true}", .status = "200 OK", .contains = "directories" },
-        .{ .origin = "http://localhost:12345", .body = "{\"directory\":3}", .status = "400 Bad Request", .contains = "absolute" },
-        .{ .origin = "http://localhost:12345", .body = "{\"directory\":\"/sushi-folder-does-not-exist\"}", .status = "400 Bad Request", .contains = "no such folder" },
-        .{ .origin = "http://localhost:12345", .body = "{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"../outside\\\"}\"}", .status = "200 OK", .contains = "refused" },
-        .{ .origin = "http://localhost:12345", .body = "{\"name\":\"exec\",\"arguments\":\"{}\"}", .status = "200 OK", .contains = "unknown tool" },
-        // The chat's own write flag is the switch: with it the call reaches the confinement check,
-        // which is what keeps the test from writing anything; without it the call is refused.
-        .{ .origin = "http://localhost:12345", .body = write_call, .status = "200 OK", .contains = "outside the folder" },
-        .{ .origin = "http://localhost:12345", .body = "{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/hosts\\\",\\\"old_string\\\":\\\"a\\\",\\\"new_string\\\":\\\"b\\\"}\",\"write\":true}", .status = "200 OK", .contains = "outside the folder" },
-        .{ .origin = "http://localhost:12345", .body = "{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"x.md\\\",\\\"content\\\":\\\"x\\\"}\"}", .status = "200 OK", .contains = "writing files is off" },
-        .{ .origin = "http://localhost:12345", .body = "{}", .status = "200 OK", .contains = "\"edit_default\":false", .lacks = "write_file" },
-        .{ .origin = "http://localhost:12345", .body = "{\"write\":true,\"vision\":true}", .status = "200 OK", .contains = "edit_file" },
-        .{ .origin = "http://localhost:12345", .body = "{\"write\":\"yes\"}", .status = "400 Bad Request", .contains = "boolean" },
-        .{ .origin = "http://evil.test", .body = write_call, .status = "403 Forbidden", .contains = "Origin" },
-    };
-    const old_edit = server_state.g_web_edit;
-    defer server_state.g_web_edit = old_edit;
-    for ([_]bool{ false, true }) |edit_default| {
-        server_state.g_web_edit = edit_default;
-        // --edit on only changes what a new chat starts with; it never writes on its own.
-        const extra = [_]Case{.{ .origin = "http://localhost:12345", .body = "{}", .status = "200 OK", .contains = if (edit_default) "\"edit_default\":true" else "\"edit_default\":false", .lacks = "write_file" }};
-        for (if (edit_default) &extra else &cases) |c| {
-            const req = try std.fmt.allocPrint(t.allocator, "POST /v1/tools HTTP/1.1\r\nOrigin: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.origin, c.body.len, c.body });
-            defer t.allocator.free(req);
-            const response = try serveOneForTest(req);
-            defer t.allocator.free(response);
-            try t.expect(std.mem.indexOf(u8, response, c.status) != null);
-            try t.expect(std.mem.indexOf(u8, responseBody(response), c.contains) != null);
-            if (c.lacks.len > 0) try t.expect(std.mem.indexOf(u8, responseBody(response), c.lacks) == null);
-        }
-    }
-}
-
 test "cross-origin policy: a foreign Origin is refused on the state-changing routes only" {
     const t = std.testing;
     const ws = "Upgrade: websocket\r\nConnection: Upgrade\r\n";
@@ -2037,6 +2122,12 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         .{ .method = "POST", .path = "/v1/downloads", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/downloads/cancel", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/slots/cancel", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "DELETE", .path = "/v1/responses/resp_abc", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "POST", .path = "/v1/responses/compact", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
+        .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "", .refused = false },
+        .{ .method = "POST", .path = "/v1/responses/compact", .headers = "", .refused = false },
         .{ .method = "POST", .path = "/v1/slots/cancel", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
         .{ .method = "POST", .path = "/v1/downloads", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
         .{ .method = "POST", .path = "/metrics/enable", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
@@ -2058,82 +2149,27 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test\r\nHost: 192.168.1.5:12345\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/unload-model", .headers = "Host: x\r\n", .refused = false },
         .{ .method = "GET", .path = "/v1/responses", .headers = ws, .refused = false },
+        // IPv6 wildcard (`::`, `[::]`) and explicit IPv6 bind hosts (D2-03).
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]:12345\r\n", .host = "[::]", .refused = false },
+        .{ .method = "POST", .path = "/v1/settings", .headers = "Origin: http://[fe80::1]:12345\r\nHost: [fe80::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "GET", .path = "/v1/responses", .headers = ws ++ "Origin: http://[::1]:12345\r\nHost: [::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://localhost:12345\r\nHost: localhost:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://192.168.1.5:12345\r\nHost: 192.168.1.5:12345\r\n", .host = "::", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://192.168.1.5:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test:12345\r\nHost: [::1]:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test:12345\r\nHost: evil.test:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12346\r\nHost: [::1]:12345\r\n", .host = "::", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\nHost: [::1]evil.test\r\n", .host = "0.0.0.0", .refused = true },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\n", .host = "::1", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://[::1]:12345\r\n", .host = "[::1]", .refused = false },
+        .{ .method = "POST", .path = "/v1/load-model", .headers = "Origin: http://evil.test:12345\r\n", .host = "::1", .refused = true },
         // The inference routes stay open to any page.
         .{ .method = "POST", .path = "/v1/chat/completions", .headers = "Origin: http://evil.test\r\n", .refused = false },
         .{ .method = "GET", .path = "/v1/responses", .headers = "Origin: http://evil.test\r\n", .refused = false },
     }) |c| try t.expectEqual(c.refused, crossOriginRefused(c.method, c.path, c.headers, c.host, 12345));
-}
-
-test "cross-origin policy: the routes answer 403 over the wire before any model resolves" {
-    const t = std.testing;
-    const old_host = server_state.listen_host;
-    const old_port = server_state.listen_port;
-    defer {
-        server_state.listen_host = old_host;
-        server_state.listen_port = old_port;
-    }
-    server_state.listen_host = "127.0.0.1";
-    server_state.listen_port = 12345;
-    const Case = struct { request: []const u8, status: []const u8 };
-    for ([_]Case{
-        .{ .request = "POST /v1/load-model HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 403 " },
-        .{ .request = "POST /v1/unload-model HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 403 " },
-        .{ .request = "POST /v1/slots/cancel HTTP/1.1\r\nOrigin: http://evil.test\r\nContent-Length: 10\r\n\r\n{\"id\":123}", .status = "HTTP/1.1 403 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nOrigin: http://evil.test\r\n\r\n", .status = "HTTP/1.1 403 " },
-        .{ .request = "GET /v1/responses HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://evil.test\r\n\r\n", .status = "HTTP/1.1 403 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 200 " },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-    }
-    server_state.listen_host = "0.0.0.0";
-    for ([_]Case{
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://192.168.1.5:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 192.168.1.5:12345\r\nOrigin: http://evil.test:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: evil.test:12345\r\nOrigin: http://evil.test:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: http://127.0.0.1:12345\r\n\r\n", .status = "HTTP/1.1 200 " },
-        .{ .request = "POST /v1/models/rescan HTTP/1.1\r\nOrigin: http://192.168.1.5:12345\r\n\r\n", .status = "HTTP/1.1 403 " },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-    }
-}
-
-test "downloads: the routes refuse a bad request by name before any model resolves" {
-    const t = std.testing;
-    const Case = struct { request: []const u8, status: []const u8, says: []const u8 };
-    for ([_]Case{
-        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 400 ", .says = "Send {" },
-        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 21\r\n\r\n{\"repo\":\"other/Pack\"}", .status = "HTTP/1.1 400 ", .says = "org beamster only" },
-        .{ .request = "POST /v1/downloads/cancel HTTP/1.1\r\nContent-Length: 24\r\n\r\n{\"repo\":\"beamster/None\"}", .status = "HTTP/1.1 404 ", .says = "queued or running" },
-        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 22\r\n\r\n{\"repo\":\"beamster/..\"}", .status = "HTTP/1.1 400 ", .says = "org beamster only" },
-        .{ .request = "POST /v1/downloads HTTP/1.1\r\nContent-Length: 30\r\n\r\n{\"repo\":\"beamster/Not-A-Pack\"}", .status = "HTTP/1.1 404 ", .says = "published Sushi pack" },
-        .{ .request = "DELETE /v1/downloads HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "GET" },
-        .{ .request = "GET /v1/downloads/cancel HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "POST" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-        try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
-    }
-}
-
-test "slots: cancel route validates request and method" {
-    const t = std.testing;
-    const Case = struct { request: []const u8, status: []const u8, says: []const u8 };
-    for ([_]Case{
-        .{ .request = "GET /v1/slots/cancel HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 405 ", .says = "POST only" },
-        .{ .request = "POST /v1/slots/cancel HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", .status = "HTTP/1.1 400 ", .says = "Send {\\\"id\\\": <request_id>}" },
-        .{ .request = "POST /v1/slots/cancel HTTP/1.1\r\nContent-Length: 12\r\n\r\n{\"id\":\"bad\"}", .status = "HTTP/1.1 400 ", .says = "Send {\\\"id\\\": <request_id>}" },
-    }) |c| {
-        const response = try serveOneForTest(c.request);
-        defer t.allocator.free(response);
-        try t.expect(std.mem.startsWith(u8, response, c.status));
-        try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
-    }
 }
 
 test "seedRequestBuf drops bytes past the allocation" {
@@ -2150,6 +2186,10 @@ fn readerGivesUp(sent: []const u8, limit_ms: i64, drip_ms: u64) !bool {
     const t = std.testing;
     var sv: [2]std.posix.fd_t = undefined;
     try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0); // AF_UNIX, SOCK_STREAM
+    // Wide enough that `sent` lands whole, so the first read can take more than the head.
+    const wide: c_int = 256 * 1024;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
     defer conn.close();
@@ -2158,7 +2198,7 @@ fn readerGivesUp(sent: []const u8, limit_ms: i64, drip_ms: u64) !bool {
     var done = std.atomic.Value(bool).init(false);
     const reader = try std.Thread.spawn(.{}, struct {
         fn run(c: *Conn, limit: i64, d: *std.atomic.Value(bool)) void {
-            if (readRequestWithin(t.allocator, c, limit) catch null) |r| t.allocator.free(r.buf);
+            if (readRequestWithin(t.allocator, c, limit) catch null) |o| if (o == .request) t.allocator.free(o.request.buf);
             d.store(true, .release);
         }
     }.run, .{ &conn, limit_ms, &done });
@@ -2180,87 +2220,10 @@ test "readRequest: a client that stalls its head or body, or drips its head, is 
     try std.testing.expect(try readerGivesUp(head ++ "Content-Length: 100\r\n\r\n{}", 40, 0));
 }
 
-test "readRequest: a Content-Length that wraps the size sum is a 413" {
-    const response = try serveOneForTest("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n{}");
-    defer std.testing.allocator.free(response);
-    try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 413"));
-}
-
-/// What an SSE parser keeps: the events, with every comment block dropped.
-fn sseEventsOnly(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var blocks = std.mem.splitSequence(u8, raw, "\n\n");
-    while (blocks.next()) |block| {
-        if (block.len == 0 or block[0] == ':') continue;
-        try out.appendSlice(allocator, block);
-        try out.appendSlice(allocator, "\n\n");
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-test "a queued stream gets SSE comments while it waits and its events are the same bytes as when not queued" {
-    const t = std.testing;
-    const events = [_][]const u8{
-        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
-        "data: [DONE]\n\n",
-    };
-    const wait = slot_admission.QueueWait{ .ahead = 2, .running_prompt = 3000, .running_generated = 8012, .running_max = 32768, .tps = 0 };
-    var outs: [2][]u8 = undefined;
-    var raws: [2][]u8 = undefined;
-    for ([_]bool{ true, false }, 0..) |queued, i| {
-        var sv: [2]std.posix.fd_t = undefined;
-        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
-        defer _ = std.c.close(sv[1]);
-        var conn: Conn = undefined;
-        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-        for (events) |ev| {
-            if (queued) try sendStreamIdle(&conn, wait);
-            try conn.writeAll(ev);
-        }
-        try sendStreamIdle(&conn, null);
-        _ = std.c.close(sv[0]);
-        var buf: [4096]u8 = undefined;
-        raws[i] = try t.allocator.dupe(u8, readAllFromPair(sv[1], &buf));
-        outs[i] = try sseEventsOnly(t.allocator, raws[i]);
-    }
-    defer for (outs) |o| t.allocator.free(o);
-    defer for (raws) |r| t.allocator.free(r);
-    const note = ": queued behind 2 request(s); running 8012 of 32768 tokens\n\n";
-    try t.expect(std.mem.startsWith(u8, raws[0], note));
-    try t.expectEqual(@as(usize, 3), std.mem.count(u8, raws[0], note));
-    try t.expectEqual(@as(usize, 0), std.mem.count(u8, raws[1], "queued"));
-    try t.expect(std.mem.endsWith(u8, raws[1], ": keepalive\n\n"));
-    try t.expectEqualStrings(outs[1], outs[0]);
-}
-
-test "count_tokens: routed like /v1/messages, with Anthropic-shaped refusals, behind the key" {
-    const t = std.testing;
-    try t.expect(routeExists("/v1/messages/count_tokens"));
-    try t.expect(isTextGenRoute("POST", "/v1/messages/count_tokens"));
-    try t.expect(isAnthropicRoute("/v1/messages/count_tokens"));
-
-    const prev_key = server_state.g_api_key;
-    const prev_strict = server_state.g_api_key_strict;
-    defer {
-        server_state.g_api_key = prev_key;
-        server_state.g_api_key_strict = prev_strict;
-    }
-    server_state.g_api_key = "s3cret";
-    server_state.g_api_key_strict = true;
-    const keyless = try serveOneForTest("POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
-    defer t.allocator.free(keyless);
-    try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
-}
-
-test "the debug log redacts api_key and key query values and keeps the rest" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("/metrics", redactQueryKeys(&buf, "/metrics"));
-    try std.testing.expectEqualStrings("/metrics?api_key=***", redactQueryKeys(&buf, "/metrics?api_key=s3cret"));
-    try std.testing.expectEqualStrings("/m?a=1&key=***&b=2", redactQueryKeys(&buf, "/m?a=1&key=abc&b=2"));
-    try std.testing.expectEqualStrings("/m?api_key=***&key=***", redactQueryKeys(&buf, "/m?api_key=x&key=y"));
-    try std.testing.expectEqualStrings("/m?apikey=1&flag", redactQueryKeys(&buf, "/m?apikey=1&flag"));
-    try std.testing.expectEqualStrings("/m?", redactQueryKeys(&buf, "/m?" ++ "a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&" ++ "key=zzzz"));
+test "readRequest: a body read past the reader's buffer and then stalled is dropped at the limit, by length or chunked" {
+    const pad: [24_000]u8 = @splat('a');
+    try std.testing.expect(try readerGivesUp("POST /v1/completions HTTP/1.1\r\nContent-Length: 40000\r\n\r\n" ++ pad, 40, 0));
+    try std.testing.expect(try readerGivesUp("POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n9c40\r\n" ++ pad, 40, 0));
 }
 
 test "chunked decoder: any split of the bytes decodes the same body" {
@@ -2269,10 +2232,11 @@ test "chunked decoder: any split of the bytes decodes the same body" {
     var step: usize = 1;
     while (step <= wire.len) : (step += 1) {
         var d: ChunkDecoder = .{};
+        var budget = ByteBudget.init(1024);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(t.allocator);
         var at: usize = 0;
-        while (at < wire.len) : (at += step) _ = try d.feed(t.allocator, &out, wire[at..@min(wire.len, at + step)], 1024);
+        while (at < wire.len) : (at += step) _ = try d.feed(t.allocator, &out, wire[at..@min(wire.len, at + step)], &budget);
         try t.expectEqualStrings("hello world0123456789", out.items);
         try t.expect(d.state == .done);
     }
@@ -2282,61 +2246,1007 @@ test "chunked decoder: a bad size, an over-cap body and a bare line are refused"
     const t = std.testing;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(t.allocator);
+    var roomy = ByteBudget.init(1024);
     var bad: ChunkDecoder = .{};
-    try t.expectError(error.BadChunk, bad.feed(t.allocator, &out, "zz\r\nab\r\n", 1024));
+    try t.expectError(error.BadChunk, bad.feed(t.allocator, &out, "zz\r\nab\r\n", &roomy));
+    var small = ByteBudget.init(8);
     var big: ChunkDecoder = .{};
-    try t.expectError(error.TooLarge, big.feed(t.allocator, &out, "20\r\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\r\n", 8));
+    try t.expectError(error.TooLarge, big.feed(t.allocator, &out, "20\r\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\r\n", &small));
     var stray: ChunkDecoder = .{};
-    try t.expectError(error.BadChunk, stray.feed(t.allocator, &out, "1\r\nab\r\n", 1024));
+    try t.expectError(error.BadChunk, stray.feed(t.allocator, &out, "1\r\nab\r\n", &roomy));
 }
 
-test "request framing: a chunked body is decoded and routed like its Content-Length twin" {
-    const t = std.testing;
-    const chunked = "POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" ++
-        "6\r\n{\"repo\r\n8\r\n\":\"other\r\n7\r\n/Pack\"}\r\n0\r\n\r\n";
-    const response = try serveOneForTest(chunked);
-    defer t.allocator.free(response);
-    try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 "));
-    try t.expect(std.mem.indexOf(u8, responseBody(response), "org beamster only") != null);
+/// A client for the read tests: sends `sent` whole (a wide socket, so the first read can take past the head), then
+/// drips, floods or stalls; the shutdown flag is set after `shutdown_after_ms`.
+const ReadOpts = struct {
+    sent: []const u8,
+    /// Sent one byte per `drip_ms` after `sent`.
+    drip: []const u8 = "",
+    drip_ms: u64 = 0,
+    limit_ms: i64,
+    shutdown_after_ms: ?u64 = null,
+    /// Sent forever after `sent` (and `drip`), as fast as the socket takes it.
+    flood: ?[]const u8 = null,
+    wait_ms: u64 = 2000,
+    /// The WebSocket message cap `wsReadAgainst` reads with.
+    ws_limit: usize = 1 << 20,
+    /// The shutdown flag is set before the read starts, with every byte of `sent` already waiting.
+    shutdown_first: bool = false,
+    /// The client closes its side after `sent` and `drip`.
+    half_close: bool = false,
+    /// `WsConnT.frame_limit_ms` for `wsReadAgainst`.
+    ws_frame_limit_ms: ?i64 = null,
+};
+const ReadResult = struct { returned: bool, ms: i64, outcome: ?std.meta.Tag(ReadOutcome), len: ?usize, reply: []u8, body: []u8 };
 
-    const gzip = try serveOneForTest("POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n");
-    defer t.allocator.free(gzip);
-    try t.expect(std.mem.startsWith(u8, gzip, "HTTP/1.1 501 "));
-    const garbled = try serveOneForTest("POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nnot-hex\r\n");
-    defer t.allocator.free(garbled);
-    try t.expect(std.mem.startsWith(u8, garbled, "HTTP/1.1 400 "));
+const FeedClient = struct {
+    fd: std.posix.fd_t,
+    o: ReadOpts,
+    stop: *std.atomic.Value(bool),
+    fn sendAllNb(fd: std.posix.fd_t, bytes: []const u8, stop: *std.atomic.Value(bool)) bool {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            if (stop.load(.acquire)) return false;
+            const n = std.c.send(fd, bytes[off..].ptr, bytes.len - off, std.posix.MSG.DONTWAIT);
+            if (n > 0) {
+                off += @intCast(n);
+                continue;
+            }
+            if (n < 0 and std.posix.errno(n) == .AGAIN) {
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .real) catch {};
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+    fn run(c: *FeedClient) void {
+        if (!c.o.shutdown_first and !sendAllNb(c.fd, c.o.sent, c.stop)) return;
+        for (c.o.drip) |b| {
+            std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(c.o.drip_ms)), .real) catch {};
+            if (!sendAllNb(c.fd, &.{b}, c.stop)) return;
+        }
+        if (c.o.half_close) _ = std.c.shutdown(c.fd, std.posix.SHUT.WR);
+        if (c.o.flood) |f| {
+            var block: [64 * 1024]u8 = undefined;
+            var i: usize = 0;
+            while (i + f.len <= block.len) : (i += f.len) @memcpy(block[i..][0..f.len], f);
+            while (!c.stop.load(.acquire)) if (!sendAllNb(c.fd, block[0..i], c.stop)) return;
+        }
+    }
+};
+
+fn widePair() ![2]std.posix.fd_t {
+    var sv: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed;
+    const wide: c_int = 256 * 1024;
+    for (sv) |fd| {
+        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+        _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&wide), @sizeOf(c_int));
+    }
+    // The client's send gives up after 20 ms when the server stops reading (MSG_DONTWAIT alone can still block here).
+    const send_limit: std.posix.timeval = .{ .sec = 0, .usec = 20_000 };
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&send_limit), @sizeOf(std.posix.timeval));
+    return sv;
 }
 
-test "request framing: Expect 100-continue is answered before the body is read" {
-    const t = std.testing;
-    const body = "{\"repo\":\"other/Pack\"}";
-    const sized = try serveSplitForTest("POST /v1/downloads HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 21\r\n\r\n", body);
-    defer t.allocator.free(sized);
-    try t.expect(std.mem.startsWith(u8, sized, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 "));
-    try t.expect(std.mem.indexOf(u8, responseBody(sized["HTTP/1.1 100 Continue\r\n\r\n".len..]), "org beamster only") != null);
-
-    const chunked = try serveSplitForTest("POST /v1/downloads HTTP/1.1\r\nexpect: 100-Continue\r\nTransfer-Encoding: chunked\r\n\r\n", "15\r\n" ++ body ++ "\r\n0\r\n\r\n");
-    defer t.allocator.free(chunked);
-    try t.expect(std.mem.startsWith(u8, chunked, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 "));
-
-    const other = try serveSplitForTest("POST /v1/downloads HTTP/1.1\r\nExpect: 200-ok\r\nContent-Length: 21\r\n\r\n", body);
-    defer t.allocator.free(other);
-    try t.expect(std.mem.startsWith(u8, other, "HTTP/1.1 417 "));
+fn drainReply(a: std.mem.Allocator, fd: std.posix.fd_t) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.recv(fd, &buf, buf.len, std.posix.MSG.DONTWAIT);
+        if (n <= 0) break;
+        try out.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(a);
 }
 
-test "every response says Connection: close, because the server closes after one request" {
+/// `readRequestWithin(limit_ms)` against a client that sends `o.sent` whole (a wide socket, so the first read can take
+/// past the head), then drips, floods or stalls; the shutdown flag set after `shutdown_after_ms`.
+fn readAgainst(o: ReadOpts) !ReadResult {
     const t = std.testing;
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    var stop = std.atomic.Value(bool).init(false);
+    var client: FeedClient = .{ .fd = sv[1], .o = o, .stop = &stop };
+    const State = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        outcome: ?ReadOutcome = null,
+        len: ?usize = null,
+        body: []u8 = &.{},
+        ms: i64 = 0,
+    };
+    var st: State = .{};
+    if (o.shutdown_first) {
+        _ = std.c.send(sv[1], o.sent.ptr, o.sent.len, 0);
+        server_state.shutdown_requested.store(true, .release);
+    }
+    const t0 = nowMsMonotonic(t.io);
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, limit: i64, s: *State, start: i64) void {
+            if (readRequestWithin(t.allocator, c, limit) catch null) |got| {
+                s.outcome = got;
+                if (got == .request) {
+                    s.len = got.request.end;
+                    s.body = t.allocator.dupe(u8, got.request.buf[got.request.header_end..got.request.end]) catch &.{};
+                    t.allocator.free(got.request.buf);
+                }
+            }
+            s.ms = nowMsMonotonic(t.io) - start;
+            s.done.store(true, .release);
+        }
+    }.run, .{ &conn, o.limit_ms, &st, t0 });
+    const sender = try std.Thread.spawn(.{}, FeedClient.run, .{&client});
+    var shut_at: i64 = 0;
+    var waited: u64 = 0;
+    while (!st.done.load(.acquire) and waited < o.wait_ms) : (waited += 5) {
+        std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
+        if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
+            server_state.shutdown_requested.store(true, .release);
+            server_state.wakeShutdown();
+            shut_at = nowMsMonotonic(t.io) - t0;
+        };
+    }
+    const returned = st.done.load(.acquire);
+    stop.store(true, .release);
+    sender.join();
+    const reply = try drainReply(t.allocator, sv[1]);
+    _ = std.c.close(sv[1]);
+    reader.join();
+    server_state.shutdown_requested.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
+    conn.close();
+    return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .outcome = if (st.outcome) |x| std.meta.activeTag(x) else null, .len = st.len, .reply = reply, .body = st.body };
+}
+
+fn freeRead(r: ReadResult) void {
+    std.testing.allocator.free(r.reply);
+    if (r.body.len > 0) std.testing.allocator.free(r.body);
+}
+
+/// `WsConnT.readMessage` in a loop (pings and pongs are messages) over a `Conn`, against a `ReadOpts` client.
+const WsReadResult = struct { returned: bool, ms: i64, err: ?anyerror, messages: usize };
+
+/// `readMessage` in a loop (pings and pongs are messages) until it fails, against a client that sends `o.sent` whole
+/// and then stalls, drips or floods; the shutdown flag set after `shutdown_after_ms`.
+fn wsReadAgainst(o: ReadOpts) !WsReadResult {
+    const t = std.testing;
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    var stop = std.atomic.Value(bool).init(false);
+    var client: FeedClient = .{ .fd = sv[1], .o = o, .stop = &stop };
+    const State = struct { done: std.atomic.Value(bool) = .init(false), err: ?anyerror = null, ms: i64 = 0, messages: usize = 0 };
+    var st: State = .{};
+    var limit = std.atomic.Value(usize).init(o.ws_limit);
+    if (o.shutdown_first) {
+        _ = std.c.send(sv[1], o.sent.ptr, o.sent.len, 0);
+        server_state.shutdown_requested.store(true, .release);
+    }
+    const t0 = nowMsMonotonic(t.io);
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, lim: *std.atomic.Value(usize), frame_limit: ?i64, s: *State, start: i64) void {
+            var ws = WsConnT.init(c, lim);
+            ws.frame_limit_ms = frame_limit;
+            defer ws.deinit(t.allocator);
+            while (true) {
+                const m = ws.readMessage(t.allocator) catch |e| {
+                    s.err = e;
+                    break;
+                };
+                t.allocator.free(m.payload);
+                s.messages += 1;
+            }
+            s.ms = nowMsMonotonic(t.io) - start;
+            s.done.store(true, .release);
+        }
+    }.run, .{ &conn, &limit, o.ws_frame_limit_ms, &st, t0 });
+    const sender = try std.Thread.spawn(.{}, FeedClient.run, .{&client});
+    var shut_at: i64 = 0;
+    var waited: u64 = 0;
+    while (!st.done.load(.acquire) and waited < o.wait_ms) : (waited += 5) {
+        std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
+        if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
+            server_state.shutdown_requested.store(true, .release);
+            server_state.wakeShutdown();
+            shut_at = nowMsMonotonic(t.io) - t0;
+        };
+    }
+    const returned = st.done.load(.acquire);
+    stop.store(true, .release);
+    sender.join();
+    _ = std.c.close(sv[1]);
+    reader.join();
+    server_state.shutdown_requested.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
+    conn.close();
+    return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .err = st.err, .messages = st.messages };
+}
+
+/// A masked client frame with a zero mask.
+fn clientFrame(comptime b0: u8, comptime payload: []const u8) []const u8 {
+    if (payload.len < 126) return &[_]u8{ b0, 0x80 | @as(u8, payload.len), 0, 0, 0, 0 } ++ payload;
+    return &[_]u8{ b0, 0x80 | 126, @as(u8, payload.len >> 8), @as(u8, payload.len & 0xff), 0, 0, 0, 0 } ++ payload;
+}
+
+const chunked_head = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+test "read: a shutdown answers a request still arriving with the shutdown error, never reads it on" {
+    // The whole request is waiting: a reader that takes waiting bytes before the flag would read it to its end.
+    const r = try readAgainst(.{ .sent = chunked_head ++ "4e20\r\n" ++ @as([20_000]u8, @splat('a')) ++ "\r\n0\r\n\r\n", .limit_ms = 30_000, .shutdown_first = true });
+    defer freeRead(r);
+    if (!r.returned or r.len != null or !std.mem.startsWith(u8, r.reply, "HTTP/1.1 503 ") or std.mem.indexOf(u8, r.reply, http.shutting_down_type) == null) {
+        std.debug.print("a request waiting at a shutdown: returned={any} len={?d} reply '{s}'\n", .{ r.returned, r.len, r.reply[0..@min(r.reply.len, 120)] });
+        return error.ReadOnPastShutdown;
+    }
+}
+
+test "read: a chunked body of carriage returns alone stops at the request cap" {
+    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const r = try readAgainst(.{ .sent = chunked_head, .flood = "\r", .limit_ms = 30_000, .wait_ms = 3000 });
+    defer freeRead(r);
+    if (!r.returned or r.len != null or !(std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ") or std.mem.startsWith(u8, r.reply, "HTTP/1.1 413 "))) {
+        std.debug.print("a CR flood under a 4 KB cap: returned={any} reply '{s}'\n", .{ r.returned, r.reply[0..@min(r.reply.len, 60)] });
+        return error.UncappedRead;
+    }
+}
+
+test "ws: a shutdown ends a fragmented message whose empty continuation frames are already waiting" {
+    const a = std.testing.allocator;
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(a);
+    try frames.appendSlice(a, comptime clientFrame(0x01, "{"));
+    for (0..1000) |_| try frames.appendSlice(a, comptime clientFrame(0x00, ""));
+    try frames.appendSlice(a, comptime clientFrame(0x80, "}"));
+    const r = try wsReadAgainst(.{ .sent = frames.items, .limit_ms = 0, .shutdown_first = true });
+    if (!r.returned or r.messages != 0 or r.err == null or r.err.? != error.Shutdown) {
+        std.debug.print("a fragmented message waiting at a shutdown: returned={any} messages={d} err={s}\n", .{ r.returned, r.messages, if (r.err) |e| @errorName(e) else "none" });
+        return error.ReadOnPastShutdown;
+    }
+}
+
+test "ws: empty continuation frames end at the framing allowance" {
+    const r = try wsReadAgainst(.{ .sent = comptime clientFrame(0x01, "{"), .flood = comptime clientFrame(0x00, ""), .limit_ms = 0, .wait_ms = 3000, .ws_limit = 4096 });
+    if (!r.returned or r.err == null or r.err.? != error.WsFraming) {
+        std.debug.print("an empty-continuation flood under a 4 KB cap: returned={any} err={s}\n", .{ r.returned, if (r.err) |e| @errorName(e) else "none" });
+        return error.UncappedMessage;
+    }
+}
+
+test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader or in the socket" {
+    const t = std.testing;
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    // The peer goes first, so the close does not wait for it.
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+    const sent: [64]u8 = @splat('x');
+    _ = std.c.send(sv[1], &sent, sent.len, 0);
+    // The first read takes 8 bytes and leaves the rest held by the reader.
+    var buf: [8]u8 = undefined;
+    try t.expectEqual(@as(usize, 8), try conn.read(&buf, null));
+    try t.expect(conn.reader().bufferedLen() > 0);
+    server_state.shutdown_requested.store(true, .release);
+    defer server_state.shutdown_requested.store(false, .release);
+    try t.expectError(error.Shutdown, conn.read(&buf, null));
+    // Bytes in the socket and none held.
+    conn.reader().tossBuffered();
+    _ = std.c.send(sv[1], &sent, sent.len, 0);
+    try t.expectError(error.Shutdown, conn.read(&buf, 1000));
+}
+
+test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
+    const t = std.testing;
+    try t.expect(server_state.ensureShutdownWake() >= 0);
+    const prev = server_state.shutdown_requested.swap(false, .acq_rel);
+    defer {
+        server_state.shutdown_requested.store(prev, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+
+    const State = struct { err: ?anyerror = null, done: std.atomic.Value(bool) = .init(false) };
+    var st: State = .{};
+    const before = Conn.awaitingReaders();
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, s: *State) void {
+            var b: [8]u8 = undefined;
+            _ = c.read(&b, null) catch |e| {
+                s.err = e;
+            };
+            s.done.store(true, .release);
+        }
+    }.run, .{ &conn, &st });
+    var wait: @import("test_wait.zig").Bounded = .{ .what = "unbounded Conn.read to park" };
+    while (Conn.awaitingReaders() <= before) try wait.tick();
+    server_state.shutdown_requested.store(true, .release);
+    server_state.wakeShutdown();
+    reader.join();
+    try t.expect(st.done.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.Shutdown), st.err);
+}
+
+test "read: a head over 16 KB is answered 431, never closed bare" {
+    const r = try readAgainst(.{ .sent = "GET /health HTTP/1.1\r\nX-Pad: " ++ @as([17_000]u8, @splat('p')) ++ "\r\n\r\n", .limit_ms = 1000 });
+    defer freeRead(r);
+    if (r.outcome != .head_too_large or !std.mem.startsWith(u8, r.reply, "HTTP/1.1 431 Request Header Fields Too Large\r\n") or std.mem.indexOf(u8, r.reply, "16 KB") == null) {
+        std.debug.print("a 17 KB head: outcome={?} {d}-byte answer '{s}'\n", .{ r.outcome, r.reply.len, r.reply[0..@min(r.reply.len, 80)] });
+        return error.HeadOverLimitUnanswered;
+    }
+}
+
+test "read: a body cut short by the client's EOF is dropped, by length or chunked, never routed truncated" {
+    var bad: usize = 0;
     for ([_][]const u8{
-        "GET /health HTTP/1.1\r\n\r\n",
-        "GET /v1/models HTTP/1.1\r\n\r\n",
-        "GET /nope HTTP/1.1\r\n\r\n",
-        "POST /v1/downloads HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
-        "OPTIONS /v1/models HTTP/1.1\r\n\r\n",
-        "POST /v1/downloads HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
-    }) |request| {
-        const response = try serveOneForTest(request);
-        defer t.allocator.free(response);
-        const head = response[0 .. std.mem.indexOf(u8, response, "\r\n\r\n") orelse response.len];
-        try t.expect(std.mem.indexOf(u8, head, "\r\nConnection: close") != null);
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length: 100\r\n\r\n{\"model\":\"tiny\"}",
+        chunked_head ++ "40\r\n{\"model\":\"tiny\"}",
+    }) |sent| {
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 2000, .half_close = true });
+        defer freeRead(r);
+        if (!r.returned or r.outcome != .cut_short) {
+            std.debug.print("EOF mid-body ({s}): returned={any} outcome={?} body='{s}'\n", .{ sent[0..20], r.returned, r.outcome, r.body });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: a Content-Length the reader does not take whole (no space, a tab, junk, two values) is never routed with its body dropped" {
+    var bad: usize = 0;
+    for ([_][]const u8{
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length:16\r\n\r\n{\"model\":\"tiny\"}",
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length:\t16\r\n\r\n{\"model\":\"tiny\"}",
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length: 16\t\r\n\r\n{\"model\":\"tiny\"}",
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length: 1_6\r\n\r\n{\"model\":\"tiny\"}",
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 16\r\n\r\n{\"model\":\"tiny\"}",
+    }) |sent| {
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 500 });
+        defer freeRead(r);
+        // The contract: routed with its whole body, or refused (400). Never routed with the body left behind.
+        const whole = r.outcome == .request and std.mem.eql(u8, r.body, "{\"model\":\"tiny\"}");
+        const refused = r.outcome == .bad_framing and std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ");
+        if (!whole and !refused) {
+            const hl = std.mem.indexOf(u8, sent, "Content-Length") orelse 0;
+            std.debug.print("'{s}': outcome={s} routed body='{s}' ({d} B)\n", .{ sent[hl .. std.mem.indexOf(u8, sent, "\r\n\r\n") orelse sent.len], if (r.outcome) |x| @tagName(x) else "none", r.body, r.body.len });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+/// A request head of exactly `total` bytes: `line`, one pad header, the blank line.
+fn headOfSize(a: std.mem.Allocator, line: []const u8, extra: []const u8, total: usize) ![]u8 {
+    const fixed = line.len + "X-Pad: ".len + "\r\n".len + extra.len + "\r\n".len;
+    const pad = total - fixed;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, line);
+    try out.appendSlice(a, "X-Pad: ");
+    try out.appendNTimes(a, 'p', pad);
+    try out.appendSlice(a, "\r\n");
+    try out.appendSlice(a, extra);
+    try out.appendSlice(a, "\r\n");
+    std.debug.assert(out.items.len == total);
+    return out.toOwnedSlice(a);
+}
+
+test "read: a HEAD refused by the reader (431, 413, 503 at a shutdown) carries no body" {
+    const a = std.testing.allocator;
+    var bad: usize = 0;
+    const big = try headOfSize(a, "HEAD /health HTTP/1.1\r\n", "", 17_000);
+    defer a.free(big);
+    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    for ([_]struct { what: []const u8, o: ReadOpts }{
+        .{ .what = "431", .o = .{ .sent = big, .limit_ms = 1000 } },
+        .{ .what = "413", .o = .{ .sent = "HEAD /v1/models HTTP/1.1\r\nContent-Length: 999999\r\n\r\n", .limit_ms = 1000 } },
+        .{ .what = "503 shutdown", .o = .{ .sent = "HEAD /v1/models HTTP/1.1\r\nHost: x\r\n\r\n", .limit_ms = 1000, .shutdown_first = true } },
+    }) |c| {
+        const r = try readAgainst(c.o);
+        defer freeRead(r);
+        const body = http.responseBody(r.reply);
+        if (!std.mem.startsWith(u8, r.reply, "HTTP/1.1 ") or body.len != 0) {
+            std.debug.print("HEAD {s}: outcome={s} {d}-byte body: '{s}'\n", .{ c.what, if (r.outcome) |x| @tagName(x) else "none", body.len, body[0..@min(body.len, 120)] });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "ws: a message of exactly the cap, its last fragment empty, is read, never refused as over it" {
+    const a = std.testing.allocator;
+    const pay: [4096]u8 = @splat('m');
+    var bad: usize = 0;
+    for ([_][]const []const u8{
+        // 4096 bytes, then an empty final continuation.
+        &.{ comptime clientFrame(0x01, &pay), comptime clientFrame(0x80, "") },
+        // An empty first fragment, then 4096 bytes.
+        &.{ comptime clientFrame(0x01, ""), comptime clientFrame(0x80, &pay) },
+        // Control: 4096 bytes in two halves.
+        &.{ comptime clientFrame(0x01, pay[0..2048]), comptime clientFrame(0x80, pay[2048..]) },
+    }, 0..) |frames, i| {
+        const sent = try std.mem.concat(a, u8, frames);
+        defer a.free(sent);
+        const r = try wsReadAgainst(.{ .sent = sent, .limit_ms = 0, .ws_limit = 4096, .half_close = true, .wait_ms = 2000 });
+        if (r.messages != 1) {
+            std.debug.print("ws exact-cap message {d}: messages={d} err={s}\n", .{ i, r.messages, if (r.err) |e| @errorName(e) else "none" });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: chunk-size lines (extensions) count toward the request cap, so raw bytes stop near it" {
+    const a = std.testing.allocator;
+    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    // Each chunk: an 80-byte size line (1 data byte and an extension), its byte, CRLF: 85 raw bytes per decoded byte.
+    const chunk = "1;" ++ @as([78]u8, @splat('e')) ++ "\r\nA\r\n";
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(a);
+    try sent.appendSlice(a, chunked_head);
+    // 200 decoded bytes, far under the 4 KB cap, in 17 KB of raw bytes: 4x the cap.
+    for (0..200) |_| try sent.appendSlice(a, chunk);
+    try sent.appendSlice(a, "0\r\n\r\n");
+    const r = try readAgainst(.{ .sent = sent.items, .limit_ms = 1000 });
+    defer freeRead(r);
+    if (r.outcome == .request) {
+        std.debug.print("chunk extensions: {d} raw bytes under a 4096 B cap routed as a request of {d} B (body {d} B)\n", .{ sent.items.len, r.len orelse 0, r.body.len });
+        return error.RawBytesUncapped;
+    }
+}
+
+fn statusLineOf(reply: []const u8) []const u8 {
+    return reply[0..@min(reply.len, std.mem.indexOf(u8, reply, "\r\n") orelse reply.len)];
+}
+
+test "read: a field name with whitespace before its colon, a folded line or a bare LF is a 400, never a body dropped" {
+    // RFC 9112 §5.1: whitespace between a field name and its colon MUST be a 400. §5.2: an obs-fold MUST be a 400 or
+    // read as SP ("1 6" is then no number, a 400). §2.2: a bare LF may end a line (then Content-Length is 16) or be
+    // refused. The contract of the h15-1 test: routed with its whole body, or refused 400; never routed with it dropped.
+    const body = "{\"model\":\"tiny\"}";
+    var bad: usize = 0;
+    for ([_][]const u8{
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length : 16\r\n\r\n" ++ body,
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length\t: 16\r\n\r\n" ++ body,
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length: 1\r\n 6\r\n\r\n" ++ body,
+        "POST /v1/load-model HTTP/1.1\r\nContent-Length: 1\r\n\t6\r\n\r\n" ++ body,
+        "POST /v1/load-model HTTP/1.1\r\nHost: x\nContent-Length: 16\r\n\r\n" ++ body,
+        "POST /v1/load-model HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n10\r\n" ++ body ++ "\r\n0\r\n\r\n",
+        "POST /v1/load-model HTTP/1.1\r\nHost: x\nTransfer-Encoding: chunked\r\n\r\n10\r\n" ++ body ++ "\r\n0\r\n\r\n",
+    }) |sent| {
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 500 });
+        defer freeRead(r);
+        const whole = r.outcome == .request and std.mem.eql(u8, r.body, body);
+        const refused = std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ");
+        if (!whole and !refused) {
+            const he = std.mem.indexOf(u8, sent, "\r\n\r\n").?;
+            std.debug.print("head '{f}': outcome={s} routed body='{s}' ({d} B) reply='{s}'\n", .{ std.zig.fmtString(sent[30..he]), if (r.outcome) |x| @tagName(x) else "none", r.body, r.body.len, statusLineOf(r.reply) });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: Content-Length without space after colon is accepted and malformed Content-Length headers are 400, never dropped" {
+    const body = "{\"model\":\"tiny2\"}";
+    const ok = try readAgainst(.{
+        .sent = "POST /v1/unload-model HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length:17\r\n\r\n" ++ body,
+        .limit_ms = 500,
+    });
+    defer freeRead(ok);
+    try std.testing.expect(ok.outcome == .request and std.mem.eql(u8, ok.body, body));
+    var bad: usize = 0;
+    for ([_][]const u8{
+        "Content-Length : 17\r\n",
+        "Content-Length\t:17\r\n",
+        "Content-Length: 1\r\n 7\r\n",
+        "X-A: b\nContent-Length: 17\r\n",
+    }) |field| {
+        const sent = try std.mem.concat(std.testing.allocator, u8, &.{ "POST /v1/unload-model HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n", field, "\r\n", body });
+        defer std.testing.allocator.free(sent);
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 500 });
+        defer freeRead(r);
+        const whole = r.outcome == .request and std.mem.eql(u8, r.body, body);
+        const refused = std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ");
+        if (!whole and !refused) bad += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: a chunk size is hex digits alone: a sign, an underscore or a negative zero is a 400" {
+    // RFC 9112 §7.1: chunk-size = 1*HEXDIG. The sibling rule http_head took for Content-Length ("1_6" and "+16" are a
+    // 400, its own test): Zig's parseInt also reads '+', '_' and "-0".
+    const body = "{\"model\":\"tiny\"}";
+    var bad: usize = 0;
+    for ([_][]const u8{
+        "+10\r\n" ++ body ++ "\r\n0\r\n\r\n",
+        "1_0\r\n" ++ body ++ "\r\n0\r\n\r\n",
+        "10\r\n" ++ body ++ "\r\n-0\r\n\r\n",
+        "10\r\n" ++ body ++ "\r\n+0\r\n\r\n",
+        "0_10\r\n" ++ body ++ "\r\n0\r\n\r\n",
+    }) |chunks| {
+        const whole = try std.mem.concat(std.testing.allocator, u8, &.{ chunked_head, chunks });
+        defer std.testing.allocator.free(whole);
+        const r = try readAgainst(.{ .sent = whole, .limit_ms = 500 });
+        defer freeRead(r);
+        if (!std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ")) {
+            std.debug.print("chunks '{f}': outcome={s} routed body='{s}' reply='{s}'\n", .{ std.zig.fmtString(chunks[0..@min(chunks.len, 8)]), if (r.outcome) |x| @tagName(x) else "none", r.body, statusLineOf(r.reply) });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: a HEAD whose request line alone runs past 16 KB gets its 431 without a body" {
+    // docs/server-http-apis.md: "a HEAD gets every refusal (431, 413, 501, 417, 400, the shutdown 503) without a body".
+    const a = std.testing.allocator;
+    const line = try std.mem.concat(a, u8, &.{ "HEAD /health?x=", &@as([17_000]u8, @splat('q')), " HTTP/1.1\r\n\r\n" });
+    defer a.free(line);
+    const r = try readAgainst(.{ .sent = line, .limit_ms = 1000 });
+    defer freeRead(r);
+    const body = http.responseBody(r.reply);
+    if (!std.mem.startsWith(u8, r.reply, "HTTP/1.1 431 ") or body.len != 0) {
+        std.debug.print("HEAD with a 17 KB target: outcome={s} reply='{s}' {d}-byte body: '{s}'\n", .{ if (r.outcome) |x| @tagName(x) else "none", statusLineOf(r.reply), body.len, body[0..@min(body.len, 120)] });
+        return error.HeadBodySent;
+    }
+}
+
+fn chunkedBodyOf(a: std.mem.Allocator, head: []const u8, payload: usize, chunk: usize) ![]u8 {
+    var sent: std.ArrayList(u8) = .empty;
+    errdefer sent.deinit(a);
+    try sent.appendSlice(a, head);
+    var left = payload;
+    while (left > 0) {
+        const n = @min(chunk, left);
+        var size_buf: [20]u8 = undefined;
+        try sent.appendSlice(a, try std.fmt.bufPrint(&size_buf, "{x}\r\n", .{n}));
+        try sent.appendNTimes(a, 'b', n);
+        try sent.appendSlice(a, "\r\n");
+        left -= n;
+    }
+    try sent.appendSlice(a, "0\r\n\r\n");
+    return sent.toOwnedSlice(a);
+}
+
+test "read: a chunked body of exactly the cap is read whatever its chunk size" {
+    // docs/server-lifecycle.md: ByteBudget "charges decoded payload against the cap (a message of exactly the cap is
+    // read)"; docs/server-http-apis.md: the cap includes "headers and the decoded chunked body". 1 MiB is the
+    // smallest server.max_request_mb.
+    const a = std.testing.allocator;
+    const cap: usize = 1 << 20;
+    const previous = server_state.max_request_bytes.swap(cap, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    var bad: usize = 0;
+    for ([_]usize{ 4096, 128, 64, 32, 16, 1 }) |chunk| {
+        const sent = try chunkedBodyOf(a, chunked_head, cap - chunked_head.len, chunk);
+        defer a.free(sent);
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 2000, .wait_ms = 10_000 });
+        defer freeRead(r);
+        if (r.outcome != .request or r.body.len != cap - chunked_head.len) {
+            std.debug.print("exact-cap chunked body in {d}-byte chunks ({d} raw B): outcome={s} reply='{s}'\n", .{ chunk, sent.len, if (r.outcome) |x| @tagName(x) else "none", statusLineOf(r.reply) });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: a small chunked body in 1-byte chunks, far under the cap, is read" {
+    // A 1 KiB body under a 4 KiB cap: the cap is on the decoded body (docs/server-http-apis.md).
+    const a = std.testing.allocator;
+    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
+    defer server_state.max_request_bytes.store(previous, .monotonic);
+    var bad: usize = 0;
+    for ([_]usize{ 1024, 2048 }) |n| {
+        const sent = try chunkedBodyOf(a, chunked_head, n, 1);
+        defer a.free(sent);
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 1000 });
+        defer freeRead(r);
+        if (r.outcome != .request or r.body.len != n) {
+            std.debug.print("{d}-byte body in 1-byte chunks under a 4096 B cap: outcome={s} reply='{s}'\n", .{ n, if (r.outcome) |x| @tagName(x) else "none", statusLineOf(r.reply) });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+fn wsFragmentsOf(a: std.mem.Allocator, payload: usize, frag: usize) ![]u8 {
+    var sent: std.ArrayList(u8) = .empty;
+    errdefer sent.deinit(a);
+    var left = payload;
+    var first = true;
+    while (left > 0) {
+        const n = @min(frag, left);
+        const fin: u8 = if (n == left) 0x80 else 0;
+        const op: u8 = if (first) 0x01 else 0x00;
+        first = false;
+        if (n < 126) {
+            try sent.appendSlice(a, &.{ fin | op, 0x80 | @as(u8, @intCast(n)), 0, 0, 0, 0 });
+        } else {
+            try sent.appendSlice(a, &.{ fin | op, 0x80 | 126, @as(u8, @intCast(n >> 8)), @as(u8, @intCast(n & 0xff)), 0, 0, 0, 0 });
+        }
+        try sent.appendNTimes(a, 'm', n);
+        left -= n;
+    }
+    return sent.toOwnedSlice(a);
+}
+
+test "ws: a message of exactly the cap is read whatever its fragment size" {
+    // docs/server-lifecycle.md: "a message of exactly the cap is read"; docs/server-http-apis.md: a WebSocket message
+    // over the limit closes with 1009, so one at it must not.
+    const a = std.testing.allocator;
+    const cap: usize = 1 << 20;
+    var bad: usize = 0;
+    for ([_]usize{ 4096, 128, 64, 32, 1 }) |frag| {
+        const sent = try wsFragmentsOf(a, cap, frag);
+        defer a.free(sent);
+        const r = try wsReadAgainst(.{ .sent = sent, .limit_ms = 0, .ws_limit = cap, .half_close = true, .wait_ms = 10_000 });
+        if (r.messages != 1) {
+            std.debug.print("ws exact-cap message in {d}-byte fragments ({d} raw B): messages={d} err={s}\n", .{ frag, sent.len, r.messages, if (r.err) |e| @errorName(e) else "none" });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "read: bytes sent past a request in the same write are kept for the connection, never dropped" {
+    const frame = comptime clientFrame(0x89, "hi");
+    for ([_][]const u8{
+        "GET /v1/responses HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+        chunked_head ++ "2\r\n{}\r\n0\r\n\r\n",
+    }) |head| {
+        const t = std.testing;
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+        const sent = try std.mem.concat(t.allocator, u8, &.{ head, frame });
+        defer t.allocator.free(sent);
+        _ = std.c.send(sv[1], sent.ptr, sent.len, 0);
+        const got = try readRequestWithin(t.allocator, &conn, 1000);
+        try t.expect(got == .request);
+        defer t.allocator.free(got.request.buf);
+        try t.expectEqualStrings(frame, got.request.buf[got.request.end..]);
+    }
+}
+
+test "ws: a frame stalled mid-payload is dropped at the frame read limit" {
+    const r = try wsReadAgainst(.{ .sent = comptime clientFrame(0x81, &@as([20_000]u8, @splat('w')))[0..18_000], .limit_ms = 0, .ws_frame_limit_ms = 200, .wait_ms = 3000 });
+    if (!r.returned or r.err == null or r.err.? != error.ReadStalled) {
+        std.debug.print("a half frame under a 200 ms frame limit: returned={any} err={s}\n", .{ r.returned, if (r.err) |e| @errorName(e) else "none" });
+        return error.HalfFrameHeld;
+    }
+}
+
+test "read: RFC 9112 framing statuses: chunked not last is a 400, Transfer-Encoding on HTTP/1.0 is faulty" {
+    // RFC 9112 §6.3 (4): Transfer-Encoding whose final coding is not chunked: MUST 400 and close. §6.1: Transfer-Encoding
+    // in an HTTP/1.0 request MUST be treated as faulty framing.
+    var bad: usize = 0;
+    for ([_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n{}",
+        "POST /v1/completions HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+    }) |sent| {
+        const r = try readAgainst(.{ .sent = sent, .limit_ms = 500 });
+        defer freeRead(r);
+        if (!std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ")) {
+            const he = std.mem.indexOf(u8, sent, "\r\n\r\n").?;
+            std.debug.print("'{f}': outcome={s} reply='{s}'\n", .{ std.zig.fmtString(sent[0..he]), if (r.outcome) |x| @tagName(x) else "none", statusLineOf(r.reply) });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
+    const fl = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+    if (fl < 0) return;
+    const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
+    _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock);
+    defer _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(usize, @intCast(fl)));
+    var fill: [1024]u8 = @splat('x');
+    for (0..256) |_| {
+        if (std.c.send(fd, &fill, fill.len, 0) <= 0) break;
+    }
+}
+
+test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and close does not wait out a second send limit" {
+    const t = std.testing;
+    const prev_limit = send_limit_ms;
+    send_limit_ms = 2000;
+    defer send_limit_ms = prev_limit;
+    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    defer {
+        server_state.shutdown_requested.store(prev_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    _ = server_state.ensureShutdownWake();
+    server_state.drainShutdownWakeIfNotRequested();
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[1]);
+    const small: c_int = 2048;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    fillSocketNonBlocking(sv[0]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    const State = struct {
+        conn: *Conn,
+        peer: std.posix.fd_t,
+        started: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        write_err: ?anyerror = null,
+        flushes_in_close: u32 = 0,
+        watchdog_fired: std.atomic.Value(bool) = .init(false),
+        fn run(s: *@This()) void {
+            var chunk: [4096]u8 = @splat('y');
+            s.started.set(s.conn.io);
+            s.conn.writeAll(&chunk) catch |e| {
+                s.write_err = e;
+            };
+            const before = Conn.close_flushes_for_test.load(.acquire);
+            s.conn.close();
+            s.flushes_in_close = Conn.close_flushes_for_test.load(.acquire) - before;
+            s.done.set(s.conn.io);
+        }
+        fn watch(s: *@This()) void {
+            s.done.waitTimeout(s.conn.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } }) catch {
+                s.watchdog_fired.store(true, .release);
+                _ = std.c.shutdown(s.peer, std.posix.SHUT.RDWR);
+            };
+        }
+    };
+    var st: State = .{ .conn = &conn, .peer = sv[1] };
+    const th = try std.Thread.spawn(.{}, State.run, .{&st});
+    const wd = try std.Thread.spawn(.{}, State.watch, .{&st});
+    st.started.waitUncancelable(t.io);
+    server_state.shutdown_requested.store(true, .release);
+    server_state.wakeShutdown();
+    th.join();
+    wd.join();
+    if (st.watchdog_fired.load(.acquire)) {
+        std.debug.print("SocketWriter writeAll/close waiting on shutdown did not return within 10000 ms\n", .{});
+        return error.WriteOutlivedShutdown;
+    }
+    try t.expectEqual(@as(?anyerror, error.WriteFailed), st.write_err);
+    try t.expectEqual(@as(?anyerror, error.Shutdown), conn.write_state.err);
+    try t.expectEqual(@as(u32, 0), st.flushes_in_close);
+}
+
+test "Conn.close does not wait out a second send limit after a write fails" {
+    const t = std.testing;
+    const prev_limit = send_limit_ms;
+    send_limit_ms = 300;
+    defer send_limit_ms = prev_limit;
+    const prev_linger = Conn.linger_ms;
+    Conn.linger_ms = 10;
+    defer Conn.linger_ms = prev_linger;
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[1]);
+    const small: c_int = 2048;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    fillSocketNonBlocking(sv[0]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    conn.length_framed = true;
+    var chunk: [4096]u8 = @splat('y');
+    try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+    const Watch = struct {
+        io: std.Io,
+        peer: std.posix.fd_t,
+        done: std.Io.Event = .unset,
+        fired: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } }) catch {
+                w.fired.store(true, .release);
+                _ = std.c.shutdown(w.peer, std.posix.SHUT.RDWR);
+            };
+        }
+    };
+    var watch: Watch = .{ .io = t.io, .peer = sv[1] };
+    const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+    const flushes_before = Conn.close_flushes_for_test.load(.acquire);
+    conn.close();
+    watch.done.set(t.io);
+    wd.join();
+    if (watch.fired.load(.acquire)) {
+        std.debug.print("Conn.close after write failure did not return within 10000 ms\n", .{});
+        return error.CloseWaitedSecondSendLimit;
+    }
+    try t.expectEqual(flushes_before, Conn.close_flushes_for_test.load(.acquire));
+}
+
+test "readRequest: a client that drips a Content-Length or chunked body past the absolute deadline is dropped" {
+    const head = "POST /v1/chat/completions HTTP/1.1\r\n";
+    // Each body needs 500 bytes, dripped at 1 byte per 10 ms under a 60 ms limit: without an absolute
+    // body deadline, every 10 ms drip would reset the 60 ms per-read timeout and hold the socket open.
+    try std.testing.expect(try readerGivesUp(head ++ "Content-Length: 500\r\n\r\n{}", 60, 10));
+    try std.testing.expect(try readerGivesUp(head ++ "Transfer-Encoding: chunked\r\n\r\n1f4\r\n{}", 60, 10));
+}
+
+test "chunked decoder: an unterminated trailer line trips FramingOverAllowance at the framing cap" {
+    const t = std.testing;
+    var d: ChunkDecoder = .{};
+    var budget = ByteBudget.init(1024);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+
+    _ = try d.feed(t.allocator, &out, "0\r\n", &budget);
+    try t.expect(d.state == .trailer);
+    var junk: [9000]u8 = undefined;
+    @memset(&junk, 'a');
+    try t.expectError(error.FramingOverAllowance, d.feed(t.allocator, &out, &junk, &budget));
+}
+
+test "readRequest: chunked head exceeding max_request_bytes is refused 413 and expired head deadline stalls immediately" {
+    const t = std.testing;
+    const prev_max = server_state.max_request_bytes.swap(32, .monotonic);
+    defer _ = server_state.max_request_bytes.swap(prev_max, .monotonic);
+
+    // Chunked head > max_request_bytes (32) must be refused 413 even for an empty 0-byte body.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        const req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        _ = std.c.send(sv[1], req.ptr, req.len, 0);
+        const got = try readRequestWithin(t.allocator, &conn, 1000);
+        try t.expect(got == .refused);
+        var resp: [64]u8 = undefined;
+        const rn = std.c.recv(sv[1], &resp, resp.len, 0);
+        try t.expect(rn > 0);
+        try t.expect(std.mem.startsWith(u8, resp[0..@intCast(rn)], "HTTP/1.1 413 "));
+    }
+
+    // Expired header deadline (limit_ms = 0) must return .stalled immediately even when bytes are readable.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        const partial = "POST /v1/chat/completions HTTP/1.1\r\n";
+        _ = std.c.send(sv[1], partial.ptr, partial.len, 0);
+        const got = try readRequestWithin(t.allocator, &conn, 0);
+        try t.expect(got == .stalled);
+    }
+}
+
+test "L-25: CORS headers allow Anthropic and OpenAI SDK headers and DELETE on open routes while keeping restricted routes excluded" {
+    const t = std.testing;
+    // Open route response (e.g. OPTIONS preflight on /v1/messages or /v1/chat/completions).
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.cors_restricted = false;
+        try sendResponse(&conn, "204 No Content", "text/plain", "");
+        _ = std.c.close(sv[0]);
+        var buf: [2048]u8 = undefined;
+        const raw = readAllFromPair(sv[1], &buf);
+        try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Origin: *\r\n") != null);
+        try t.expect(std.mem.indexOf(u8, raw, "DELETE") != null);
+        for ([_][]const u8{
+            "Content-Type",
+            "Authorization",
+            "x-api-key",
+            "anthropic-version",
+            "anthropic-dangerous-direct-browser-access",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-runtime",
+        }) |hdr| {
+            try t.expect(std.mem.indexOf(u8, raw, hdr) != null);
+        }
+    }
+    // Restricted route (e.g. /v1/responses/{id}, /v1/responses/compact, /v1/tools) must still omit wildcard CORS.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.cors_restricted = true;
+        try sendResponse(&conn, "204 No Content", "text/plain", "");
+        _ = std.c.close(sv[0]);
+        var buf: [2048]u8 = undefined;
+        const raw = readAllFromPair(sv[1], &buf);
+        try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Origin:") == null);
+        try t.expect(std.mem.indexOf(u8, raw, "Access-Control-Allow-Headers:") == null);
+    }
+}
+
+test "M-48: readHeadWithin parses headers with zero heap allocation and defers body read to readBodyWithin" {
+    const t = std.testing;
+    // 1. Valid head with a multi-MB Content-Length and no body bytes sent: readHeadWithin
+    //    succeeds immediately under failing_allocator (zero heap allocations) without waiting for body bytes.
+    {
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        const head_wire = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554432\r\n\r\n";
+        _ = std.c.send(sv[1], head_wire.ptr, head_wire.len, 0);
+
+        var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+        const out = try readHeadWithin(t.failing_allocator, &conn, &hdr_buf, 1000);
+        try t.expect(out == .head);
+        try t.expectEqualStrings(head_wire, out.head.head());
+        try t.expectEqual(@as(usize, 0), out.head.leftover().len);
+        try t.expectEqual(http.Api.anthropic, conn.api);
+    }
+
+    // 2. Head + partial/full body arriving in one write: readHeadWithin preserves leftover bytes
+    //    and readBodyWithin assembles the complete body (both Content-Length and chunked).
+    for ([_]struct { wire: []const u8, body: []const u8 }{
+        .{ .wire = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 13\r\n\r\n{\"ok\":true,1}", .body = "{\"ok\":true,1}" },
+        .{ .wire = chunked_head ++ "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", .body = "hello world" },
+    }) |case| {
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        _ = std.c.send(sv[1], case.wire.ptr, case.wire.len, 0);
+        var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+        const head_out = try readHeadWithin(t.failing_allocator, &conn, &hdr_buf, 1000);
+        try t.expect(head_out == .head);
+        try t.expect(head_out.head.leftover().len > 0);
+
+        const body_out = try readBodyWithin(t.allocator, &conn, head_out.head, 1000);
+        try t.expect(body_out == .request);
+        defer t.allocator.free(body_out.request.buf);
+        try t.expectEqualStrings(case.body, body_out.request.buf[body_out.request.header_end..body_out.request.end]);
+    }
+}
+
+test "ChunkDecoder rejects bare LF in Transfer-Encoding: chunked (RFC 9112 §7.1)" {
+    const t = std.testing;
+    // Bare LF on size line, chunk-data terminator, or final trailer terminator must all be refused (400).
+    for ([_][]const u8{
+        chunked_head ++ "5\nhello\n0\n\n",
+        chunked_head ++ "5\r\nhello\n0\r\n\r\n",
+        chunked_head ++ "5\r\nhello\r\n0\r\n\n",
+        chunked_head ++ "5\r\nhello\r\n0\r\nX-Trail: 1\n\r\n",
+    }) |wire| {
+        const sv = try widePair();
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+
+        _ = std.c.send(sv[1], wire.ptr, wire.len, 0);
+        _ = std.c.shutdown(sv[1], std.c.SHUT.WR);
+
+        const out = try readRequestWithin(t.allocator, &conn, 1000);
+        if (out == .request) t.allocator.free(out.request.buf);
+        try t.expectEqual(std.meta.Tag(ReadOutcome).refused, std.meta.activeTag(out));
     }
 }

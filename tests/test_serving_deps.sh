@@ -49,6 +49,12 @@ else
   ok "no non-system dylib beyond libmlxc and libwebp"
 fi
 
+if echo "$LINKED" | grep -q "IOReport"; then
+  fail "libIOReport is linked: it is an undocumented library, bound at run time by energy.zig so a macOS without it still runs"
+else
+  ok "libIOReport is not linked (bound at run time)"
+fi
+
 if echo "$LINKED" | grep -q "libmlxc"; then
   ok "libmlxc still linked (self-built MLX)"
 else
@@ -95,6 +101,10 @@ check_flag --expert-cache-gb 60
 check_flag --embedding-max-length 512
 check_flag --reasoning-budget 4
 check_flag --logit-bias-file bias.json
+check_flag --think-penalty 2
+check_flag --mtp-typical 0.2
+check_flag --mtp-tokenv3 0.95
+check_flag --mtp-greedy-tail
 
 echo "== unsupported checkpoint format refused by name =="
 TMP=$(mktemp -d)

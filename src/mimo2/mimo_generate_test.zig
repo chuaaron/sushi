@@ -2,22 +2,24 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
 const mimo_forward = @import("mimo_forward.zig");
-const tokenizer_mod = @import("../tokenizer.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
 const model_mod = @import("../model.zig");
+const model_parse = @import("../model_parse.zig");
+const model_weights = @import("../model_weights.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const mtp_mod = @import("../mtp.zig");
 const mimo_mtp = @import("mimo_mtp.zig");
 const mimo_drafter = @import("mimo2_drafter.zig");
-const think_penalty = @import("../think_penalty.zig");
-const logit_bias = @import("../logit_bias.zig");
 const Trunk = trunk_mod.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const ThinkPenalty = think_penalty.ThinkPenalty;
 const testing = std.testing;
 const sampler = @import("../sampler.zig");
 const SamplingParams = sampler.SamplingParams;
 const generate = @import("../generate.zig");
 const mtp_policy = @import("../mtp_policy.zig");
+const mtp_round = @import("../mtp_round.zig");
+const prefill_job = @import("../prefill_job.zig");
+const spec_types = @import("../spec_types.zig");
 const Generator = generate.Generator;
 const MtpHeadRef = generate.MtpHeadRef;
 const MtpCacheRef = generate.MtpCacheRef;
@@ -28,13 +30,13 @@ test "mtpForcedWidth: a forced MiMo round never plans past the verify row budget
     // A 5..8 forced depth would hand the forward 6..9 rows, which the decode-shaped
     // verify cannot serve: the forward would silently take the prefill arm.
     for ([_]u32{ 1, 3, 5, 6, 8 }) |forced| {
-        const mimo_max = Generator.mtpVerifyDraftsMax(&mimo_config);
-        try testing.expectEqual(@min(forced, mimo_max), Generator.mtpForcedWidth(forced, mimo_max));
+        const mimo_max = mtp_policy.mtpVerifyDraftsMax(&mimo_config);
+        try testing.expectEqual(@min(forced, mimo_max), mtp_policy.mtpForcedWidth(forced, mimo_max));
     }
     // Another arch's rows are row-identical at any width the lever can name.
     for ([_]u32{ 1, 4, 5, 8 }) |forced| {
-        const max = Generator.mtpVerifyDraftsMax(&other_config);
-        try testing.expectEqual(forced, Generator.mtpForcedWidth(forced, max));
+        const max = mtp_policy.mtpVerifyDraftsMax(&other_config);
+        try testing.expectEqual(forced, mtp_policy.mtpForcedWidth(forced, max));
     }
 }
 
@@ -42,10 +44,10 @@ test "mtpEvPlanFor: MiMo's surface drafts one on prose and three on code, where 
     // Conditional per-index acceptance measured with the three heads (forced depth 3).
     const prose = [_]f32{ 0.59, 0.53, 0.42, 0, 0, 0, 0, 0 };
     const code = [_]f32{ 1.0, 0.91, 0.89, 0, 0, 0, 0, 0 };
-    const mimo = Generator.mtpEvCostsForProfile(.mimo_exl3);
-    try testing.expectEqual(@as(u32, 1), Generator.mtpEvPlanFor(&prose, 3, mimo, 3).m_lo);
-    try testing.expectEqual(@as(u32, 3), Generator.mtpEvPlanFor(&code, 3, mimo, 3).m_lo);
-    try testing.expect(Generator.mtpEvPlanFor(&prose, 3, mtp_policy.MTP_EV_DEFAULT_COSTS, 3).m_lo > 1);
+    const mimo = mimo_drafter.MTP_EV_MIMO_EXL3_COSTS;
+    try testing.expectEqual(@as(u32, 1), mtp_policy.mtpEvPlanFor(&prose, 3, mimo, 3).m_lo);
+    try testing.expectEqual(@as(u32, 3), mtp_policy.mtpEvPlanFor(&code, 3, mimo, 3).m_lo);
+    try testing.expect(mtp_policy.mtpEvPlanFor(&prose, 3, spec_types.MTP_EV_DEFAULT_COSTS, 3).m_lo > 1);
 }
 
 test "the MiMo EXL3 round-cost surface serves every KV width, kv6 included, and other layouts stay generic" {
@@ -54,10 +56,10 @@ test "the MiMo EXL3 round-cost surface serves every KV width, kv6 included, and 
     const kv = trunk_mod.KVQuantConfig;
     xfm.config = .{ .expert_layout = .exl3_k4 };
     for ([_]kv{ kv.dense, kv.affine(4), kv.affine(6), kv.affine(8) }) |width| {
-        try testing.expectEqual(mtp_mod.MtpCostProfile.mimo_exl3, head.costProfile(&xfm, width));
+        try testing.expectEqual(mimo_drafter.MIMO_EXL3_SURFACE, head.costSurface(&xfm, width));
     }
     xfm.config = .{ .expert_layout = .quantized_split };
-    try testing.expectEqual(mtp_mod.MtpCostProfile.generic, head.costProfile(&xfm, kv.affine(6)));
+    try testing.expectEqual(spec_types.MtpCostSurface.generic, head.costSurface(&xfm, kv.affine(6)));
 }
 
 /// Do two caches hold the same first `rows` rows in every stored buffer of `layer`?
@@ -65,9 +67,9 @@ fn kvRowsEqual(x: *Trunk, y: *Trunk, layer: usize, rows: usize) !bool {
     const ex = &x.cache.entries[layer];
     const ey = &y.cache.entries[layer];
     const pairs = [_][2]mlx.mlx_array{
-        .{ ex.keys, ey.keys },                   .{ ex.values, ey.values },
-        .{ ex.keys_scales, ey.keys_scales },     .{ ex.keys_biases, ey.keys_biases },
-        .{ ex.values_scales, ey.values_scales }, .{ ex.values_biases, ey.values_biases },
+        .{ ex.keys.array, ey.keys.array },                   .{ ex.values.array, ey.values.array },
+        .{ ex.keys_scales.array, ey.keys_scales.array },     .{ ex.keys_biases.array, ey.keys_biases.array },
+        .{ ex.values_scales.array, ey.values_scales.array }, .{ ex.values_biases.array, ey.values_biases.array },
     };
     const s = x.s;
     for (pairs) |p| {
@@ -115,12 +117,12 @@ test "mimo ring marks leave the prefill's logits, cache and greedy tokens unchan
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    var config = try model_parse.parseConfig(io, a, std.mem.span(model_dir));
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, std.mem.span(model_dir), &config, false);
     defer weights.deinit();
     try mimo_forward.stackMimoFixtureExperts(&weights, config, mlx.gpuStream());
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var tok_dummy: Tokenizer = undefined;
     const greedy = SamplingParams{ .temperature = 0.0 };
     // 512-row chunks: the first mark falls in a chunk that does not compact the ring, the others in ones that do.
@@ -128,9 +130,13 @@ test "mimo ring marks leave the prefill's logits, cache and greedy tokens unchan
     for (&prompt, 0..) |*v, i| v.* = @intCast((i * 7) % config.vocab_size);
     const at = [_]usize{ 300, 700, 1100 };
     for ([_]trunk_mod.KVQuantConfig{ trunk_mod.KVQuantConfig.dense, trunk_mod.KVQuantConfig.affine(8) }) |kv| {
-        var plain = try pldTestTransformer(io, config, &weights, kv);
+        var plain_weights = try @import("../test_support.zig").cloneWeightHandles(a, &weights);
+        defer plain_weights.deinit();
+        var plain = try pldTestTransformer(io, config, &plain_weights, kv);
         defer plain.deinit();
-        var marked = try pldTestTransformer(io, config, &weights, kv);
+        var marked_weights = try @import("../test_support.zig").cloneWeightHandles(a, &weights);
+        defer marked_weights.deinit();
+        var marked = try pldTestTransformer(io, config, &marked_weights, kv);
         defer marked.deinit();
         var marks: [at.len]trunk_mod.KVCacheSnapshot = undefined;
         var n: usize = 0;
@@ -139,15 +145,15 @@ test "mimo ring marks leave the prefill's logits, cache and greedy tokens unchan
             marks[n] = try marked.cache.ringMark(p);
             n += 1;
         }
-        var plain_gen = try Generator.initWithOptions(io, a, &plain, &tok_dummy, &prompt, 24, greedy, &.{}, .{ .pinned_prefill_chunk = 512 });
+        var plain_gen = try prefill_job.initWithOptions(io, a, &plain, &tok_dummy, &prompt, 24, greedy, &.{}, .{ .pinned_prefill_chunk = 512 });
         defer plain_gen.deinit(a);
         marked.cache.ring_marks = &marks;
-        var marked_gen = try Generator.initWithOptions(io, a, &marked, &tok_dummy, &prompt, 24, greedy, &.{}, .{ .pinned_prefill_chunk = 512 });
+        var marked_gen = try prefill_job.initWithOptions(io, a, &marked, &tok_dummy, &prompt, 24, greedy, &.{}, .{ .pinned_prefill_chunk = 512 });
         defer marked_gen.deinit(a);
         marked.cache.ring_marks = &.{};
 
         for (&marks) |*m| try testing.expect(marked.cache.ringMarkComplete(m));
-        try testing.expect(try arraysBitEqual(plain_gen.pending_logits, marked_gen.pending_logits, plain.s));
+        try testing.expect(try arraysBitEqual(plain_gen.pending.?.logits, marked_gen.pending.?.logits, plain.s));
         for (plain.cache.entries, 0..) |e, li| {
             try testing.expectEqual(e.offset, marked.cache.entries[li].offset);
             try testing.expect(try kvRowsEqual(&plain, &marked, li, e.offset));
@@ -165,51 +171,44 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = std.mem.span(model_dir);
-    var config = try model_mod.parseConfig(io, a, dir);
+    var config = try model_parse.parseConfig(io, a, dir);
     defer if (config.ngram_table_path) |p| a.free(p);
-    var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
+    var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     try mimo_forward.stackMimoFixtureExperts(&weights, config, mlx.gpuStream());
-    model_mod.resolveWeightPrefix(&config, &weights);
+    model_weights.resolveWeightPrefix(&config, &weights);
     var mtp_weights = try @import("mimo_source.zig").loadMtpWeights(io, a, dir);
     defer mtp_weights.deinit();
     var head = (try mimo_mtp.Head.load(a, mlx.gpuStream(), &config, &mtp_weights)) orelse return error.SkipZigTest;
     defer head.deinit();
-    var tok = Tokenizer.initEmptyForTests(a);
+    var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     const want: usize = 64;
     const kv = trunk_mod.KVQuantConfig.affine(8);
     var prompt: [168]u32 = undefined;
     for (&prompt, 0..) |*v, i| v.* = @intCast((i * 7) % config.vocab_size);
 
-    const entries = [_]logit_bias.Bias{
-        .{ .id = 1, .delta = 2, .scope = .reasoning },
-        .{ .id = 2, .delta = -1, .scope = .answer },
-        .{ .id = 3, .delta = -2, .scope = .all },
-    };
-    const penalties = [_]ThinkPenalty{
-        .{},
-        .{ .biases = &entries, .phase = .inside, .closer_id = std.math.maxInt(u32) },
-        .{ .biases = &entries, .phase = .after },
-    };
-    for (penalties) |penalty| {
-    const greedy = SamplingParams{ .temperature = 0, .think_penalty = penalty };
-    var serial_xfm = try pldTestTransformer(io, config, &weights, kv);
-    defer serial_xfm.deinit();
-    var serial_gen = try Generator.initWithOptions(io, a, &serial_xfm, &tok, &prompt, want + 16, greedy, &.{}, .{ .skip_lazy_preforward = true });
-    defer serial_gen.deinit(a);
+    const greedy = SamplingParams{ .temperature = 0 };
     var serial: [want]u32 = undefined;
-    for (&serial) |*t| t.* = (try serial_gen.next(a)) orelse return error.ShortSerial;
+    {
+        var serial_weights = try @import("../test_support.zig").cloneWeightHandles(a, &weights);
+        defer serial_weights.deinit();
+        var serial_xfm = try pldTestTransformer(io, config, &serial_weights, kv);
+        defer serial_xfm.deinit();
+        var serial_gen = try prefill_job.initWithOptions(io, a, &serial_xfm, &tok, &prompt, want + 16, greedy, &.{}, .{ .skip_lazy_preforward = true });
+        defer serial_gen.deinit(a);
+        for (&serial) |*t| t.* = (try serial_gen.next(a)) orelse return error.ShortSerial;
+    }
 
     var xfm = try pldTestTransformer(io, config, &weights, kv);
     defer xfm.deinit();
     head.target = &xfm;
-    xfm.mtp_depth_free = Generator.mtpVerifyDraftsMax(&mimo_config);
-    var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, want + 16, greedy, &.{}, .{
+    xfm.spec.mtp_depth_free = mtp_policy.mtpVerifyDraftsMax(&mimo_config);
+    var gen = try prefill_job.initWithOptions(io, a, &xfm, &tok, &prompt, want + 16, greedy, &.{}, .{
         .mtp_enabled = true,
         .mtp = MtpHeadRef.of("mimo2", &head),
         .model_has_mtp = true,
-        .mtp_depth = Generator.mtpVerifyDraftsMax(&mimo_config),
+        .mtp_depth = mtp_policy.mtpVerifyDraftsMax(&mimo_config),
     });
     defer gen.deinit(a);
     // The index ends on the prompt, so the round opens on its tail: an earlier copy of that
@@ -226,16 +225,16 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     copy[20] = (copy[20] + 1) % @as(u32, @intCast(config.vocab_size));
     try idx.extend(&copy, Lines{});
     try idx.extend(&prompt, Lines{});
-    gen.mtp_lookup_idx = idx;
-    gen.mtp_lookup_gen = 0;
+    gen.mtp_lookup.idx = idx;
+    gen.mtp_lookup.gen = 0;
 
     var got: [want]u32 = undefined;
     var n: usize = 0;
     var first_round_lookup = false;
     while (n < want) {
-        const r = (try gen.nextMtp(a)) orelse break;
+        const r = (try mtp_round.nextMtp(&gen, a)) orelse break;
         defer a.free(r.tokens);
-        if (n == 0) first_round_lookup = gen.mtp_lookup_rounds == 1;
+        if (n == 0) first_round_lookup = gen.mtp_lookup.rounds == 1;
         for (r.tokens) |t| {
             if (n == want) break;
             got[n] = t;
@@ -250,12 +249,11 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     defer _ = mlx.mlx_vector_array_free(eval);
     gen.mtp_cache.?.appendEvalArrays(eval);
     try mlx.check(mlx.mlx_eval(eval));
-    }
 }
 
 test "mtpLookupDraftCap: a MiMo lookup drafts no wider than its verify keeps decode rows" {
-    try testing.expectEqual(Generator.mtpVerifyDraftsMax(&mimo_config), Generator.mtpLookupDraftCap(&mimo_config));
-    try testing.expectEqual(mtp_lookup.MAX_DRAFT_STRONG, Generator.mtpLookupDraftCap(&other_config));
+    try testing.expectEqual(mtp_policy.mtpVerifyDraftsMax(&mimo_config), mtp_policy.mtpLookupDraftCap(&mimo_config));
+    try testing.expectEqual(mtp_lookup.MAX_DRAFT_STRONG, mtp_policy.mtpLookupDraftCap(&other_config));
     var idx = mtp_lookup.Index.init(testing.allocator);
     defer idx.deinit();
     const Lines = struct {
@@ -266,10 +264,10 @@ test "mtpLookupDraftCap: a MiMo lookup drafts no wider than its verify keeps dec
     var text: [80]u32 = undefined;
     for (&text, 0..) |*t, i| t.* = @intCast(1 + i % 40);
     try idx.extend(&text, Lines{});
-    const got = idx.match(1, Generator.mtpLookupDraftCap(&mimo_config)) orelse return error.NoMatch;
-    var free = Generator.mtpLookupCostsFor(mtp_policy.MtpCostSource.init(mtp_policy.MTP_EV_DEFAULT_COSTS, 1000, null), 3);
+    const got = idx.match(1, mtp_policy.mtpLookupDraftCap(&mimo_config)) orelse return error.NoMatch;
+    var free = mtp_round.mtpLookupCostsFor(mtp_policy.MtpCostSource.init(spec_types.MTP_EV_DEFAULT_COSTS, 1000, null), 3);
     for (&free.lookup) |*c| c.* = 0.01;
-    try testing.expectEqual(Generator.mtpVerifyDraftsMax(&mimo_config), mtp_lookup.gate(got, 1000, 8, 0, true, free));
+    try testing.expectEqual(mtp_policy.mtpVerifyDraftsMax(&mimo_config), mtp_lookup.gate(got, 1000, 8, 0, true, free));
 }
 
 /// Records what `mimoStepOut` frees instead of freeing it, so a double free is a count, not a crash.
@@ -365,7 +363,7 @@ test "MTP detaching a pre-draft preserves the committed head boundary" {
             };
             defer if (gen.mtp_pre_draft) |*draft| draft.deinit(allocator);
             const committed = gen.mtpCommittedHistoryLen();
-            try gen.mtpDetachHead(allocator, apply_stash);
+            try mtp_round.mtpDetachHead(&gen, allocator, apply_stash);
             try testing.expect(gen.mtp_pre_draft == null);
             try testing.expectEqual(@as(usize, 6), committed);
             try testing.expectEqual(if (owned) committed else @as(usize, 9), gen.mtpCommittedHistoryLen());

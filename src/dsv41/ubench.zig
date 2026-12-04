@@ -10,10 +10,14 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
-const model = @import("dsv41_model.zig");
+const w_mod = @import("dsv41_weights.zig");
+const mla = @import("dsv41_mla.zig");
+const store_mod = @import("dsv41_store.zig");
 const exl3_ubench = @import("sushi_exl3_ubench").ubench;
 
-pub const benches = [_]report.Bench{ index_decode, index_peak, index_block_peak, rows_growth, attn_span, attn_decode, picks_span, attn_epilogue, picks_glue, topk, hc_expand, hc_expand_decode, hc_stages, launch_fusions, reduce_expand, settle_redo };
+const ubench_joined = @import("ubench_joined.zig");
+
+pub const benches = [_]report.Bench{ index_decode, index_peak, index_block_peak, rows_growth, attn_span, attn_decode, picks_span, attn_epilogue, picks_glue, topk, hc_expand, hc_expand_decode, hc_stages, launch_fusions, markov_chain, reduce_expand, settle_redo, ubench_joined.bench, ubench_joined.shape_bench, @import("ubench_experts.zig").bench };
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -26,11 +30,6 @@ const neg_inf = -std.math.inf(f32);
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
-}
-
-fn fakeModel(m: *model.Model) void {
-    m.fused = true;
-    m.trace = null;
 }
 
 fn axisInts(run: *const report.Run, name: []const u8, out: []usize) ![]const usize {
@@ -56,6 +55,7 @@ const Range = struct {
     }
 
     fn metrics(r: Range, run: *report.Run, arm: []const u8, name: []const u8) !void {
+        if (!run.hasArm(arm)) return;
         const lo = try std.fmt.allocPrint(run.a, "{s} min", .{name});
         const hi = try std.fmt.allocPrint(run.a, "{s} max", .{name});
         try run.metric(arm, lo, "MB", mb(r.lo));
@@ -108,7 +108,6 @@ const IndexStage = enum { scores, scores_nax, gather, gather_nax, mask, topk, ca
 
 const IndexDecode = struct {
     gpu: mlx.mlx_stream,
-    fake: *const model.Model,
     nb: usize,
     L: usize,
     q: A,
@@ -138,11 +137,11 @@ fn sampleIndexDecode(c: *const IndexDecode, arm: usize) anyerror!f64 {
             const rep = try t.res(mlx.mlx_repeat_axis(&o, c.mask, 8, -1, t.s), &o);
             try evalAll(&.{try t.where(try t.slice(rep, -1, 0, c.nb), c.full, try t.f(neg_inf))});
         },
-        .topk => try evalAll(&.{try model.topkRows(&t, c.fake, c.masked, 512)}),
-        .cand => try evalAll(&.{try model.candidateBlocks(&t, c.fake, 0, c.full, c.lens, 8, 2048)}),
+        .topk => try evalAll(&.{try w_mod.topkRows(&t, true, c.masked, 512)}),
+        .cand => try evalAll(&.{try mla.candidateBlocks(&t, true, null, 0, c.full, c.lens, 8, 2048)}),
         .scores_topk => {
             const scores = try kernels.indexScoresPacked(&t, c.q, c.codes, c.scl, c.w, 0.01, c.nb - c.L, 1, c.mode, c.group);
-            try evalAll(&.{try model.topkRows(&t, c.fake, scores, 512)});
+            try evalAll(&.{try w_mod.topkRows(&t, true, scores, 512)});
         },
     }
     return @floatFromInt(sw.read());
@@ -150,30 +149,28 @@ fn sampleIndexDecode(c: *const IndexDecode, arm: usize) anyerror!f64 {
 
 fn runIndexDecode(run: *report.Run) anyerror!void {
     const gpu = mlx.gpuStream();
-    var fake: model.Model = undefined;
-    fakeModel(&fake);
     var keys_buf: [8]usize = undefined;
     var rows_buf: [8]usize = undefined;
     for (try axisInts(run, "keys", &keys_buf)) |nb| {
         var sc = Scope.plain(alloc, gpu);
         defer sc.deinit();
-        var rows = try model.streamKeys(&sc, nb, 4096, 0x4d0);
+        var rows = try mla.streamKeys(&sc, nb, 4096, 0x4d0);
         defer rows.deinit();
         const pk = rows.pack.?;
         for (try axisInts(run, "rows", &rows_buf)) |L| {
             if (!kernels.indexNaxFits(pk.mode, pk.group, 32, 128)) return error.NoMatrixUnits;
-            const q = try qat_mod.qat(&sc, try sc.astype(try model.sc_mod_randn(&sc, &.{ ci(L), 32, 128 }, 0x5d0), .float32), pk.mode, pk.group);
-            const w = try sc.astype(try model.sc_mod_randn(&sc, &.{ ci(L), 32 }, 0x6d0), .bfloat16);
+            const q = try qat_mod.qat(&sc, try sc.astype(try mla.sc_mod_randn(&sc, &.{ ci(L), 32, 128 }, 0x5d0), .float32), pk.mode, pk.group);
+            const w = try sc.astype(try mla.sc_mod_randn(&sc, &.{ ci(L), 32 }, 0x6d0), .bfloat16);
             const lens_h = try alloc.alloc(i32, L);
             defer alloc.free(lens_h);
             for (lens_h, 0..) |*v, i| v.* = @intCast(nb - L + i + 1);
             const lens = try sc.ints(lens_h, &.{ ci(L), 1 });
-            const codes = try sc.slice(rows.buf, 0, 0, nb);
-            const scl = try sc.slice(rows.sbuf, 0, 0, nb);
+            const codes = try sc.slice(rows.buf.array, 0, 0, nb);
+            const scl = try sc.slice(rows.sbuf.array, 0, 0, nb);
             const full = try kernels.indexScoresPacked(&sc, q, codes, scl, w, 0.01, nb - L, 1, pk.mode, pk.group);
-            const mask = try model.candidateBlocks(&sc, &fake, 0, full, lens, 8, 2048);
+            const mask = try mla.candidateBlocks(&sc, true, null, 0, full, lens, 8, 2048);
             if (mask.ctx == null) return error.KeysUnderTheCandidateBlocks;
-            const ids = try model.candidateBlockIds(&sc, &fake, 0, full, lens, 8, 2048);
+            const ids = try mla.candidateBlockIds(&sc, true, null, 0, full, lens, 8, 2048);
             const nax = try kernels.indexScoresPackedNax(&sc, q, codes, scl, w, 0.01, nb - L, 1, pk.mode, pk.group);
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(try sc_mod.hostF32(full)), std.mem.sliceAsBytes(try sc_mod.hostF32(nax)))) return error.NaxScoresDiffer;
             const gather = try kernels.indexScoresGather(&sc, q, codes, scl, w, 0.01, nb - L, 1, pk.mode, pk.group, ids, 8);
@@ -183,7 +180,7 @@ fn runIndexDecode(run: *report.Run) anyerror!void {
             const rep = try sc.res(mlx.mlx_repeat_axis(&o, mask, 8, -1, sc.s), &o);
             const masked = try sc.where(try sc.slice(rep, -1, 0, nb), full, try sc.f(neg_inf));
             try evalAll(&.{ q, w, lens, codes, scl, ids, full, mask, masked });
-            const c: IndexDecode = .{ .gpu = gpu, .fake = &fake, .nb = nb, .L = L, .q = q, .w = w, .lens = lens, .codes = codes, .scl = scl, .ids = ids, .mode = pk.mode, .group = pk.group, .full = full, .mask = mask, .masked = masked };
+            const c: IndexDecode = .{ .gpu = gpu, .nb = nb, .L = L, .q = q, .w = w, .lens = lens, .codes = codes, .scl = scl, .ids = ids, .mode = pk.mode, .group = pk.group, .full = full, .mask = mask, .masked = masked };
             const label = try std.fmt.allocPrint(run.a, "keys {d} rows {d}", .{ nb, L });
             try run.interleave(label, &c, sampleIndexDecode);
         }
@@ -207,13 +204,11 @@ pub const index_peak: report.Bench = .{
     .run = runIndexPeak,
 };
 
-const SpanArgs = struct { rows: *const model.Rows, nb: usize, q: A, w: A, wscale: f32, p0: usize, r: usize, k: usize, bs: usize, with_blocks: bool, lens: A };
+const SpanArgs = struct { rows: *const store_mod.Rows, nb: usize, q: A, w: A, wscale: f32, p0: usize, r: usize, k: usize, bs: usize, with_blocks: bool, lens: A };
 
 const SpanSample = struct { gpu: mlx.mlx_stream, a: SpanArgs, tile: usize, peak: [2]Range = @splat(.{}) };
 
 fn sampleSpan(c: *SpanSample, arm: usize) anyerror!f64 {
-    var fake: model.Model = undefined;
-    fakeModel(&fake);
     const p = Peak.begin(c.gpu);
     var t = Scope.plain(alloc, c.gpu);
     defer t.deinit();
@@ -221,11 +216,11 @@ fn sampleSpan(c: *SpanSample, arm: usize) anyerror!f64 {
     var sw = io_util.Stopwatch.init(io());
     if (arm == 0) {
         const keys = try a.rows.rows(&t, a.nb);
-        const scores = try model.indexScores(&t, &fake, a.q, keys, a.w, a.wscale, a.p0, a.r);
-        const idx = try model.topkRows(&t, &fake, scores, a.k);
-        try evalAll(&.{ idx, if (a.with_blocks) try model.candidateBlocks(&t, &fake, 0, scores, a.lens, a.bs, 2048) else idx });
+        const scores = try mla.indexScores(&t, true, a.q, keys, a.w, a.wscale, a.p0, a.r);
+        const idx = try w_mod.topkRows(&t, true, scores, a.k);
+        try evalAll(&.{ idx, if (a.with_blocks) try mla.candidateBlocks(&t, true, null, 0, scores, a.lens, a.bs, 2048) else idx });
     } else {
-        const got = try model.indexStream(&t, a.rows, a.nb, a.q, a.w, a.wscale, a.p0, a.r, a.k, c.tile, none, a.bs, if (a.with_blocks) 2048 else 0, a.lens);
+        const got = try mla.indexStream(&t, a.rows, a.nb, a.q, a.w, a.wscale, a.p0, a.r, a.k, c.tile, none, a.bs, if (a.with_blocks) 2048 else 0, a.lens);
         try evalAll(&.{ got.idx, if (a.with_blocks) got.cand else got.idx });
     }
     const ns = sw.read();
@@ -245,15 +240,15 @@ fn runIndexPeak(run: *report.Run) anyerror!void {
             const nb = ctx / g.r;
             var sc = Scope.plain(alloc, gpu);
             defer sc.deinit();
-            var rows = try model.streamKeys(&sc, nb, 4096, 0x4d0);
+            var rows = try mla.streamKeys(&sc, nb, 4096, 0x4d0);
             defer rows.deinit();
-            const q = try sc.astype(try model.sc_mod_randn(&sc, &.{ ci(g.L), 32, 128 }, 0x5d0), .float32);
-            const w = try sc.astype(try model.sc_mod_randn(&sc, &.{ ci(g.L), 32 }, 0x6d0), .bfloat16);
+            const q = try sc.astype(try mla.sc_mod_randn(&sc, &.{ ci(g.L), 32, 128 }, 0x5d0), .float32);
+            const w = try sc.astype(try mla.sc_mod_randn(&sc, &.{ ci(g.L), 32 }, 0x6d0), .bfloat16);
             const lens_h = try alloc.alloc(i32, g.L);
             defer alloc.free(lens_h);
             for (lens_h, 0..) |*v, i| v.* = @intCast((ctx - g.L + i + 1) / g.r);
             const lens = try sc.ints(lens_h, &.{ ci(g.L), 1 });
-            try evalAll(&.{ q, w, rows.buf, rows.sbuf, lens });
+            try evalAll(&.{ q, w, rows.buf.array, rows.sbuf.array, lens });
             const a: SpanArgs = .{ .rows = &rows, .nb = nb, .q = q, .w = w, .wscale = 0.01, .p0 = ctx - g.L, .r = g.r, .k = 512, .bs = 8, .with_blocks = nb / 8 > 2048, .lens = lens };
             var c: SpanSample = .{ .gpu = gpu, .a = a, .tile = tile };
             const label = try std.fmt.allocPrint(run.a, "{s} ctx {d}", .{ g.name, ctx });
@@ -283,21 +278,19 @@ const block_rows = 16;
 const BlockSample = struct { gpu: mlx.mlx_stream, a: SpanArgs, mask: A, peak: [2]Range = @splat(.{}) };
 
 fn sampleBlock(c: *BlockSample, arm: usize) anyerror!f64 {
-    var fake: model.Model = undefined;
-    fakeModel(&fake);
     const p = Peak.begin(c.gpu);
     var t = Scope.plain(alloc, c.gpu);
     defer t.deinit();
     const a = c.a;
     const pk = a.rows.pack.?;
     var sw = io_util.Stopwatch.init(io());
-    var scores = try kernels.indexScoresPacked(&t, a.q, try t.slice(a.rows.buf, 0, 0, a.nb), try t.slice(a.rows.sbuf, 0, 0, a.nb), a.w, a.wscale, a.p0, a.r, pk.mode, pk.group);
+    var scores = try kernels.indexScoresPacked(&t, a.q, try t.slice(a.rows.buf.array, 0, 0, a.nb), try t.slice(a.rows.sbuf.array, 0, 0, a.nb), a.w, a.wscale, a.p0, a.r, pk.mode, pk.group);
     if (arm == 1) {
         var o = mlx.mlx_array_new();
         const rep = try t.res(mlx.mlx_repeat_axis(&o, c.mask, ci(a.bs), -1, t.s), &o);
         scores = try t.where(try t.slice(rep, -1, 0, a.nb), scores, try t.f(neg_inf));
     }
-    try evalAll(&.{try model.topkRows(&t, &fake, scores, a.k)});
+    try evalAll(&.{try w_mod.topkRows(&t, true, scores, a.k)});
     const ns = sw.read();
     c.peak[arm].add(p.end());
     return @floatFromInt(ns);
@@ -305,25 +298,23 @@ fn sampleBlock(c: *BlockSample, arm: usize) anyerror!f64 {
 
 fn runIndexBlockPeak(run: *report.Run) anyerror!void {
     const gpu = mlx.gpuStream();
-    var fake: model.Model = undefined;
-    fakeModel(&fake);
     var ctx_buf: [8]usize = undefined;
     for (try axisInts(run, "ctx", &ctx_buf)) |ctx| {
         var sc = Scope.plain(alloc, gpu);
         defer sc.deinit();
         const L = block_rows;
-        var rows = try model.streamKeys(&sc, ctx, 4096, 0x4d0);
+        var rows = try mla.streamKeys(&sc, ctx, 4096, 0x4d0);
         defer rows.deinit();
-        const q = try sc.astype(try model.sc_mod_randn(&sc, &.{ L, 32, 128 }, 0x5d0), .float32);
-        const w = try sc.astype(try model.sc_mod_randn(&sc, &.{ L, 32 }, 0x6d0), .bfloat16);
+        const q = try sc.astype(try mla.sc_mod_randn(&sc, &.{ L, 32, 128 }, 0x5d0), .float32);
+        const w = try sc.astype(try mla.sc_mod_randn(&sc, &.{ L, 32 }, 0x6d0), .bfloat16);
         var lens_h: [L]i32 = undefined;
         for (&lens_h, 0..) |*v, i| v.* = @intCast(ctx - L + i + 1);
         const lens = try sc.ints(&lens_h, &.{ L, 1 });
         const pk = rows.pack.?;
-        const full = try kernels.indexScoresPacked(&sc, q, try sc.slice(rows.buf, 0, 0, ctx), try sc.slice(rows.sbuf, 0, 0, ctx), w, 0.01, ctx - L, 1, pk.mode, pk.group);
-        const mask = try model.candidateBlocks(&sc, &fake, 0, full, lens, 8, 2048);
+        const full = try kernels.indexScoresPacked(&sc, q, try sc.slice(rows.buf.array, 0, 0, ctx), try sc.slice(rows.sbuf.array, 0, 0, ctx), w, 0.01, ctx - L, 1, pk.mode, pk.group);
+        const mask = try mla.candidateBlocks(&sc, true, null, 0, full, lens, 8, 2048);
         if (mask.ctx == null) return error.KeysUnderTheCandidateBlocks;
-        try evalAll(&.{ q, w, rows.buf, rows.sbuf, lens, mask });
+        try evalAll(&.{ q, w, rows.buf.array, rows.sbuf.array, lens, mask });
         const a: SpanArgs = .{ .rows = &rows, .nb = ctx, .q = q, .w = w, .wscale = 0.01, .p0 = ctx - L, .r = 1, .k = 512, .bs = 8, .with_blocks = false, .lens = lens };
         var c: BlockSample = .{ .gpu = gpu, .a = a, .mask = mask };
         const label = try std.fmt.allocPrint(run.a, "ctx {d}", .{ctx});
@@ -350,22 +341,20 @@ pub const rows_growth: report.Bench = .{
     .run = runRowsGrowth,
 };
 
-const GrowSample = struct { gpu: mlx.mlx_stream, base: *const model.Rows, chunk: A, peak: Range = .{} };
+const GrowSample = struct { gpu: mlx.mlx_stream, base: *const store_mod.Rows, chunk: A, peak: Range = .{} };
 
 /// The store's rows are shared, not copied: growing frees only the copy's own handles.
 fn sampleGrow(c: *GrowSample, _: usize) anyerror!f64 {
     var rows = c.base.*;
-    rows.buf = mlx.mlx_array_new();
-    rows.sbuf = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_array_set(&rows.buf, c.base.buf));
-    try mlx.check(mlx.mlx_array_set(&rows.sbuf, c.base.sbuf));
+    rows.buf = c.base.buf.share();
+    rows.sbuf = c.base.sbuf.share();
     defer rows.deinit();
     const p = Peak.begin(c.gpu);
     var t = Scope.plain(alloc, c.gpu);
     defer t.deinit();
     var sw = io_util.Stopwatch.init(io());
     try rows.append(&t, c.chunk);
-    try evalAll(&.{ rows.buf, rows.sbuf });
+    try evalAll(&.{ rows.buf.array, rows.sbuf.array });
     const ns = sw.read();
     c.peak.add(p.end());
     return @floatFromInt(ns);
@@ -380,13 +369,13 @@ fn runRowsGrowth(run: *report.Run) anyerror!void {
         for (try axisInts(run, "used", &used_buf)) |n| {
             var sc = Scope.plain(alloc, gpu);
             defer sc.deinit();
-            var rows: model.Rows = .{ .width = g.width, .dtype = .bfloat16, .pack = .{ .mode = g.mode, .group = g.group } };
+            var rows: store_mod.Rows = .{ .width = g.width, .dtype = .bfloat16, .pack = .{ .mode = g.mode, .group = g.group } };
             defer rows.deinit();
-            const base = try sc.astype(try model.sc_mod_randn(&sc, &.{ 4096, ci(g.width) }, 0x7d0), .bfloat16);
+            const base = try sc.astype(try mla.sc_mod_randn(&sc, &.{ 4096, ci(g.width) }, 0x7d0), .bfloat16);
             const full = try sc.broadcast(try sc.expand(base, 0), &.{ ci(n / 4096), 4096, ci(g.width) });
             try rows.append(&sc, try sc.reshape(full, &.{ ci(n), ci(g.width) }));
             const chunk = try sc.slice(base, 0, 0, 2048);
-            try evalAll(&.{ rows.buf, rows.sbuf, chunk });
+            try evalAll(&.{ rows.buf.array, rows.sbuf.array, chunk });
             var c: GrowSample = .{ .gpu = gpu, .base = &rows, .chunk = chunk };
             const label = try std.fmt.allocPrint(run.a, "{s} used {d}", .{ g.name, n });
             try run.interleave(label, &c, sampleGrow);
@@ -412,7 +401,7 @@ pub const attn_span: report.Bench = .{
 
 const AttnArm = enum { core, wide, fused, nax };
 
-const AttnSample = struct { gpu: mlx.mlx_stream, d: model.AttnData, c: model.AttnCase, peak: [4]Range = @splat(.{}) };
+const AttnSample = struct { gpu: mlx.mlx_stream, d: mla.AttnData, c: mla.AttnCase, peak: [4]Range = @splat(.{}) };
 
 fn sampleAttn(s: *AttnSample, arm: usize) anyerror!f64 {
     const scale = 1.0 / @sqrt(@as(f32, 512));
@@ -424,7 +413,7 @@ fn sampleAttn(s: *AttnSample, arm: usize) anyerror!f64 {
     var sw = io_util.Stopwatch.init(io());
     if (arm == @backingInt(AttnArm.nax) and !kernels.attnNaxFits(c.H, c.hd)) return error.NaxUnavailable;
     const y = try switch (@as(AttnArm, @fromBackingInt(@intCast(arm)))) {
-        .core => model.attnCore(&sc, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .bfloat16),
+        .core => mla.attnCore(&sc, d.sink, d.q, d.keys, d.band, d.comp, d.topk, scale, .bfloat16),
         .wide => kernels.attnWide(&sc, d.sink, d.q, d.keys, c.wp, c.window, d.comp, d.topk, scale, .bfloat16),
         .fused => kernels.attnFused(&sc, d.sink, d.q, d.keys, c.wp, c.window, d.comp, d.topk, scale, .bfloat16, null, false),
         .nax => kernels.attnFused(&sc, d.sink, d.q, d.keys, c.wp, c.window, d.comp, d.topk, scale, .bfloat16, null, true),
@@ -437,7 +426,7 @@ fn sampleAttn(s: *AttnSample, arm: usize) anyerror!f64 {
 
 fn runAttnSpan(run: *report.Run) anyerror!void {
     const gpu = mlx.gpuStream();
-    const Case = struct { name: []const u8, c: model.AttnCase };
+    const Case = struct { name: []const u8, c: mla.AttnCase };
     const cases = [_]Case{
         .{ .name = "256k512", .c = .{ .L = 256, .wp = 127, .K = 512, .nc = 4096, .holes = false } },
         .{ .name = "128k512", .c = .{ .L = 128, .wp = 127, .K = 512, .nc = 4096, .holes = false } },
@@ -447,7 +436,7 @@ fn runAttnSpan(run: *report.Run) anyerror!void {
         if (!listed(run.axis("span"), cs.name)) continue;
         var base = Scope.plain(alloc, gpu);
         defer base.deinit();
-        const d = try model.attnCaseData(&base, cs.c, 0xa77);
+        const d = try mla.attnCaseData(&base, cs.c, 0xa77);
         try evalAll(&.{ d.q, d.keys, d.band, d.sink });
         if (cs.c.K > 0) try evalAll(&.{ d.comp, d.topk });
         var s: AttnSample = .{ .gpu = gpu, .d = d, .c = cs.c };
@@ -547,7 +536,7 @@ pub const attn_epilogue: report.Bench = .{
 const epi_pos0: usize = 30720;
 const epi_groups = 8;
 
-const EpiSample = struct { gpu: mlx.mlx_stream, d: model.AttnData, c: model.AttnCase, rows: ?*const model.Rows, freqs: A, pos: A, peak: [2]Range = @splat(.{}) };
+const EpiSample = struct { gpu: mlx.mlx_stream, d: mla.AttnData, c: mla.AttnCase, rows: ?*const store_mod.Rows, freqs: A, pos: A, peak: [2]Range = @splat(.{}) };
 
 fn sampleEpilogue(s: *EpiSample, arm: usize) anyerror!f64 {
     const scale = 1.0 / @sqrt(@as(f32, 512));
@@ -556,12 +545,12 @@ fn sampleEpilogue(s: *EpiSample, arm: usize) anyerror!f64 {
     defer sc.deinit();
     const p = Peak.begin(s.gpu);
     var sw = io_util.Stopwatch.init(io());
-    const picks: model.Picks = if (s.rows) |r| try model.packedPicks(&sc, r, s.d.topk, true) else .{};
+    const picks: mla.Picks = if (s.rows) |r| try mla.packedPicks(&sc, r, s.d.topk, true) else .{};
     const epi: kernels.Epilogue = .{ .freqs = s.freqs, .rd = 64, .pos0 = epi_pos0, .qat = true, .og = epi_groups };
     const y = if (arm == 1)
-        try model.fusedHeads(&sc, s.d.sink, s.d.q, s.d.keys, c.wp, c.window, picks, scale, .bfloat16, epi, false)
+        try mla.fusedHeads(&sc, s.d.sink, s.d.q, s.d.keys, c.wp, c.window, picks, scale, .bfloat16, epi, false)
     else blk: {
-        const heads = try model.fusedHeads(&sc, s.d.sink, s.d.q, s.d.keys, c.wp, c.window, picks, scale, .bfloat16, null, false);
+        const heads = try mla.fusedHeads(&sc, s.d.sink, s.d.q, s.d.keys, c.wp, c.window, picks, scale, .bfloat16, null, false);
         const rot = try kernels.ropeTail(&sc, heads, s.freqs, s.pos, 64, true, .none, null);
         const grouped = try sc.reshape(rot, &.{ ci(c.L), epi_groups, ci(c.H * c.hd / epi_groups) });
         break :blk try sc.transpose(try qat_mod.qat(&sc, grouped, .fp8_ue8m0, 32), &.{ 1, 0, 2 });
@@ -574,7 +563,7 @@ fn sampleEpilogue(s: *EpiSample, arm: usize) anyerror!f64 {
 
 fn runAttnEpilogue(run: *report.Run) anyerror!void {
     const gpu = mlx.gpuStream();
-    const Case = struct { name: []const u8, c: model.AttnCase };
+    const Case = struct { name: []const u8, c: mla.AttnCase };
     const cases = [_]Case{
         .{ .name = "256k512", .c = .{ .L = 256, .wp = 127, .K = 512, .nc = 4096, .holes = false } },
         .{ .name = "128k512", .c = .{ .L = 128, .wp = 127, .K = 512, .nc = 4096, .holes = false } },
@@ -586,13 +575,13 @@ fn runAttnEpilogue(run: *report.Run) anyerror!void {
         if (!listed(run.axis("span"), cs.name)) continue;
         var base = Scope.plain(alloc, gpu);
         defer base.deinit();
-        const d = try model.attnCaseData(&base, cs.c, 0xa77);
-        var store: ?model.Rows = if (cs.c.K > 0) try model.packedStore(&base, d.comp) else null;
+        const d = try mla.attnCaseData(&base, cs.c, 0xa77);
+        var store: ?store_mod.Rows = if (cs.c.K > 0) try mla.packedStore(&base, d.comp) else null;
         defer if (store) |*r| r.deinit();
         const freqs = try base.floats(&f, &.{32});
-        const pos = try model.posArray(&base, epi_pos0, cs.c.L, 1);
+        const pos = try w_mod.posArray(&base, epi_pos0, cs.c.L, 1);
         try evalAll(&.{ d.q, d.keys, d.sink, freqs, pos });
-        if (store) |r| try evalAll(&.{ d.topk, r.buf, r.sbuf });
+        if (store) |r| try evalAll(&.{ d.topk, r.buf.array, r.sbuf.array });
         var s: EpiSample = .{ .gpu = gpu, .d = d, .c = cs.c, .rows = if (store) |*r| r else null, .freqs = freqs, .pos = pos };
         const label = try std.fmt.allocPrint(run.a, "span {d} K {d}", .{ cs.c.L, cs.c.K });
         try run.interleave(label, &s, sampleEpilogue);
@@ -606,19 +595,19 @@ fn runAttnEpilogue(run: *report.Run) anyerror!void {
 pub const picks_span: report.Bench = .{
     .name = "dsv41.picks_span",
     .scope = .dsv41,
-    .what = "one prefill span's compressed picks and fused attention at the release geometry: the picked rows unpacked and gathered first, against the kernel decoding them from the packed store, on the SIMD or the matrix units (NAX GPUs); MLX peak beyond the inputs",
+    .what = "one prefill span's compressed picks and fused attention at the release geometry: the picked rows unpacked and gathered first, against the kernel reading packed rows or pre-unpacked values, on the SIMD or the matrix units (NAX GPUs); MLX peak beyond the inputs",
     .unit = .ms,
     .steps = 1,
     .axes = &.{
         .{ .name = "span", .values = &.{ "256k512", "128k512" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "8192", "262144" } },
     },
-    .arms = &.{ "gather", "packed", "packed_nax" },
+    .arms = &.{ "gather", "packed", "packed_nax", "unpacked_nax" },
     .ref = "gather",
     .run = runPicksSpan,
 };
 
-const PicksSample = struct { gpu: mlx.mlx_stream, d: model.AttnData, c: model.AttnCase, rows: *const model.Rows, peak: [3]Range = @splat(.{}) };
+const PicksSample = struct { gpu: mlx.mlx_stream, d: mla.AttnData, c: mla.AttnCase, rows: *const store_mod.Rows, unpacked: mlx.mlx_array, peak: [4]Range = @splat(.{}) };
 
 fn samplePicks(s: *PicksSample, arm: usize) anyerror!f64 {
     const scale = 1.0 / @sqrt(@as(f32, 512));
@@ -626,10 +615,13 @@ fn samplePicks(s: *PicksSample, arm: usize) anyerror!f64 {
     defer sc.deinit();
     const p = Peak.begin(s.gpu);
     var sw = io_util.Stopwatch.init(io());
-    const nax = arm == 2;
+    const nax = arm >= 2;
     if (nax and !kernels.attnNaxFits(s.c.H, s.c.hd)) return error.NaxUnavailable;
-    const picks = try model.packedPicks(&sc, s.rows, s.d.topk, arm >= 1);
-    const y = try model.fusedHeads(&sc, s.d.sink, s.d.q, s.d.keys, s.c.wp, s.c.window, picks, scale, .bfloat16, null, nax);
+    const picks: mla.Picks = if (arm == 3)
+        .{ .topk = s.d.topk, .comp_rows = s.unpacked }
+    else
+        try mla.packedPicks(&sc, s.rows, s.d.topk, arm >= 1);
+    const y = try mla.fusedHeads(&sc, s.d.sink, s.d.q, s.d.keys, s.c.wp, s.c.window, picks, scale, .bfloat16, null, nax);
     try mlx.check(mlx.mlx_array_eval(y));
     const ns = sw.read();
     s.peak[arm].add(p.end());
@@ -643,19 +635,25 @@ fn runPicksSpan(run: *report.Run) anyerror!void {
     for ([_]Case{ .{ .name = "256k512", .L = 256 }, .{ .name = "128k512", .L = 128 } }) |cs| {
         if (!listed(run.axis("span"), cs.name)) continue;
         for (try axisInts(run, "rows", &rows_buf)) |nc| {
-            const c: model.AttnCase = .{ .L = cs.L, .wp = 127, .K = 512, .nc = nc, .holes = false };
+            const c: mla.AttnCase = .{ .L = cs.L, .wp = 127, .K = 512, .nc = nc, .holes = false };
             var base = Scope.plain(alloc, gpu);
             defer base.deinit();
-            const d = try model.attnCaseData(&base, c, 0xa77);
-            var store = try model.packedStore(&base, d.comp);
+            const d = try mla.attnCaseData(&base, c, 0xa77);
+            var store = try mla.packedStore(&base, d.comp);
             defer store.deinit();
-            try evalAll(&.{ d.q, d.keys, d.sink, d.topk, store.buf, store.sbuf });
-            var s: PicksSample = .{ .gpu = gpu, .d = d, .c = c, .rows = &store };
+            try evalAll(&.{ d.q, d.keys, d.sink, d.topk, store.buf.array, store.sbuf.array });
+            const unpacked = if (run.hasArm("unpacked_nax")) blk: {
+                const values = try store.rows(&base, nc);
+                try mlx.check(mlx.mlx_array_eval(values));
+                break :blk values;
+            } else mlx.mlx_array{ .ctx = null };
+            var s: PicksSample = .{ .gpu = gpu, .d = d, .c = c, .rows = &store, .unpacked = unpacked };
             const label = try std.fmt.allocPrint(run.a, "span {d} rows {d}", .{ cs.L, nc });
             try run.interleave(label, &s, samplePicks);
             try s.peak[0].metrics(run, "gather", "peak");
             try s.peak[1].metrics(run, "packed", "peak");
             try s.peak[2].metrics(run, "packed_nax", "peak");
+            try s.peak[3].metrics(run, "unpacked_nax", "peak");
         }
     }
 }
@@ -677,7 +675,7 @@ pub const picks_glue: report.Bench = .{
     .run = runPicksGlue,
 };
 
-const LINK_SOURCE: [:0]const u8 =
+pub const LINK_SOURCE: [:0]const u8 =
     \\const uint i = thread_position_in_grid.x;
     \\if (i >= uint(topk_shape[0]) * uint(topk_shape[1])) return;
     \\out[i] = topk[i];
@@ -701,21 +699,21 @@ fn picksLink(sc: *Scope, prev: A, rows: A, ids: A) !A {
     return o[0];
 }
 
-const PicksGlueSample = struct { gpu: mlx.mlx_stream, rows: *const model.Rows, topk: A, steps: usize };
+const PicksGlueSample = struct { gpu: mlx.mlx_stream, rows: *const store_mod.Rows, topk: A, steps: usize };
 
 fn samplePicksGlue(s: *PicksGlueSample, arm: usize) anyerror!f64 {
     var sc = Scope.plain(alloc, s.gpu);
     defer sc.deinit();
     const pk = s.rows.pack.?;
-    const fixed = try qat_mod.unpackPicks(&sc, s.rows.buf, s.rows.sbuf, s.topk, pk.mode, pk.group, s.rows.dtype);
+    const fixed = try qat_mod.unpackPicks(&sc, s.rows.buf.array, s.rows.sbuf.array, s.topk, pk.mode, pk.group, s.rows.dtype);
     try evalAll(&.{ fixed.rows, fixed.ids });
     var x = s.topk;
     var sw = io_util.Stopwatch.init(io());
     for (0..s.steps) |_| {
-        const p: model.Picks = switch (arm) {
-            0 => try model.packedPicksOps(&sc, s.rows, x),
+        const p: mla.Picks = switch (arm) {
+            0 => try mla.packedPicksOps(&sc, s.rows, x),
             1 => blk: {
-                const u = try qat_mod.unpackPicks(&sc, s.rows.buf, s.rows.sbuf, x, pk.mode, pk.group, s.rows.dtype);
+                const u = try qat_mod.unpackPicks(&sc, s.rows.buf.array, s.rows.sbuf.array, x, pk.mode, pk.group, s.rows.dtype);
                 break :blk .{ .topk = u.ids, .comp_rows = u.rows };
             },
             else => .{ .topk = fixed.ids, .comp_rows = fixed.rows },
@@ -731,16 +729,16 @@ fn runPicksGlue(run: *report.Run) anyerror!void {
     var rows_buf: [8]usize = undefined;
     var l_buf: [8]usize = undefined;
     for (try axisInts(run, "rows", &rows_buf)) |nc| for (try axisInts(run, "L", &l_buf)) |L| {
-        const c: model.AttnCase = .{ .L = L, .wp = 127, .K = 512, .nc = nc };
+        const c: mla.AttnCase = .{ .L = L, .wp = 127, .K = 512, .nc = nc };
         var base = Scope.plain(alloc, gpu);
         defer base.deinit();
-        const d = try model.attnCaseData(&base, c, 0xa77);
-        var store = try model.packedStore(&base, d.comp);
+        const d = try mla.attnCaseData(&base, c, 0xa77);
+        var store = try mla.packedStore(&base, d.comp);
         defer store.deinit();
-        try evalAll(&.{ d.topk, store.buf, store.sbuf });
+        try evalAll(&.{ d.topk, store.buf.array, store.sbuf.array });
         const pk = store.pack.?;
-        const want = try model.packedPicksOps(&base, &store, d.topk);
-        const got = try qat_mod.unpackPicks(&base, store.buf, store.sbuf, d.topk, pk.mode, pk.group, store.dtype);
+        const want = try mla.packedPicksOps(&base, &store, d.topk);
+        const got = try qat_mod.unpackPicks(&base, store.buf.array, store.sbuf.array, d.topk, pk.mode, pk.group, store.dtype);
         const wr = try sc_mod.hostF32(try base.astype(want.comp_rows, .float32));
         const gr = try sc_mod.hostF32(try base.astype(got.rows, .float32));
         const wi = try sc_mod.hostI32(want.topk);
@@ -841,7 +839,7 @@ fn sampleHcExpand(s: *HcExpandSample, arm: usize) anyerror!f64 {
     var sc = Scope.plain(alloc, s.gpu);
     defer sc.deinit();
     var sw = io_util.Stopwatch.init(io());
-    const x1 = if (arm == 0) try model.hcExpandOps(&sc, d.x, d.y, d.post, d.comb) else try kernels.hcExpandFused(&sc, d.x, d.y, d.post, d.comb);
+    const x1 = if (arm == 0) try w_mod.hcExpandOps(&sc, d.x, d.y, d.post, d.comb) else try kernels.hcExpandFused(&sc, d.x, d.y, d.post, d.comb);
     var ev: [2]A = .{ x1, x1 };
     if (s.ffn) {
         const n = try kernels.hcNorm(&sc, try kernels.hcMix(&sc, x1, d.hw, d.eps), x1, d.cpre, d.w, 20, d.eps);
@@ -873,7 +871,7 @@ fn runHcExpand(run: *report.Run) anyerror!void {
             .eps = try kernels.hcEps(&sc, 1e-6, 1e-6),
         };
         try evalAll(&.{ d.x, d.y, d.post, d.comb, d.cpre, d.w, d.hw.fn_w, d.hw.scale, d.hw.base, d.eps });
-        const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(&sc, d.x, d.y, d.post, d.comb), f32t));
+        const want = try sc_mod.hostF32(try sc.astype(try w_mod.hcExpandOps(&sc, d.x, d.y, d.post, d.comb), f32t));
         const got = try sc_mod.hostF32(try sc.astype(try kernels.hcExpandFused(&sc, d.x, d.y, d.post, d.comb), f32t));
         if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) run.invalid("the fused expand's bytes differ from the chain's");
         for ([_][]const u8{ "expand", "ffn" }) |stage| {
@@ -955,27 +953,29 @@ fn runHcExpandDecode(run: *report.Run) anyerror!void {
 pub const hc_stages: report.Bench = .{
     .name = "dsv41.hc_stages",
     .scope = .dsv41,
-    .what = "the wide chunk's hyper-connection dispatches one by one (hc 4 x 5120, bf16 stream): mix, norm, split, expand, the attention stage (mix + norm) and the FFN stage (expand + mix + norm), against a copy of the stream; the arms are the mix kernel's row x mix tile",
+    .what = "the wide chunk's hyper-connection dispatches one by one (hc 4 x 5120, bf16 stream): mix, norm, split, expand, the attention stage (mix + norm) and the FFN stage (expand + mix + norm), against a copy of the stream; the arms are the mix kernel, on the ALUs or on the matrix units",
     .unit = .ms,
     .steps = 1,
     .axes = &.{
         .{ .name = "rows", .values = &.{ "512", "2048" } },
         .{ .name = "stage", .values = &.{ "copy", "mix", "norm", "split", "expand", "attn", "ffn" }, .numeric = false },
     },
-    .arms = &.{ "r4m6", "r2m12" },
-    .ref = "r4m6",
+    .arms = &.{ "alu", "nax" },
+    .ref = "alu",
     .run = runHcStages,
 };
 
 const hc_stage_names = [_][]const u8{ "copy", "mix", "norm", "split", "expand", "attn", "ffn" };
-const hc_tiles = [_]kernels.HcMixTile{ .{ .rows = 4, .cols = 6 }, .{ .rows = 2, .cols = 12 } };
 const hc_reps = 8;
+
+fn hcStagesMix(sc: *Scope, x: A, d: HcExpandData, arm: usize) !A {
+    return if (arm == 1) kernels.hcMixNax(sc, x, d.hw, d.eps) else kernels.hcMix(sc, x, d.hw, d.eps);
+}
 
 const HcStagesSample = struct { gpu: mlx.mlx_stream, d: HcExpandData, z: A, stage: []const u8 };
 
 fn sampleHcStages(s: *HcStagesSample, arm: usize) anyerror!f64 {
     const d = s.d;
-    const tile = hc_tiles[arm];
     var sc = Scope.plain(alloc, s.gpu);
     defer sc.deinit();
     var ev: [hc_reps]A = undefined;
@@ -984,7 +984,7 @@ fn sampleHcStages(s: *HcStagesSample, arm: usize) anyerror!f64 {
         if (std.mem.eql(u8, s.stage, "copy")) {
             e.* = try sc.add(d.x, try sc.astype(try sc.f(1.0), .bfloat16));
         } else if (std.mem.eql(u8, s.stage, "mix")) {
-            e.* = try kernels.hcMixTiled(&sc, d.x, d.hw, d.eps, tile);
+            e.* = try hcStagesMix(&sc, d.x, d, arm);
         } else if (std.mem.eql(u8, s.stage, "norm")) {
             e.* = (try kernels.hcNorm(&sc, s.z, d.x, d.cpre, d.w, 20, d.eps)).h;
         } else if (std.mem.eql(u8, s.stage, "split")) {
@@ -993,7 +993,7 @@ fn sampleHcStages(s: *HcStagesSample, arm: usize) anyerror!f64 {
             e.* = try kernels.hcExpandFused(&sc, d.x, d.y, d.post, d.comb);
         } else {
             const x1 = if (std.mem.eql(u8, s.stage, "ffn")) try kernels.hcExpandFused(&sc, d.x, d.y, d.post, d.comb) else d.x;
-            e.* = (try kernels.hcNorm(&sc, try kernels.hcMixTiled(&sc, x1, d.hw, d.eps, tile), x1, d.cpre, d.w, 20, d.eps)).h;
+            e.* = (try kernels.hcNorm(&sc, try hcStagesMix(&sc, x1, d, arm), x1, d.cpre, d.w, 20, d.eps)).h;
         }
     }
     try evalAll(&ev);
@@ -1005,6 +1005,7 @@ fn runHcStages(run: *report.Run) anyerror!void {
     const D = 5120;
     const mix = 24;
     try kernels.probeHc(alloc, gpu, 4, D, 20);
+    if (!try kernels.hcMixNaxTrial(alloc, gpu, 4, D, kernels.hc_mix_nax_bar)) run.invalid("the matrix-unit mix does not serve here, or is outside its bar of the ALU kernel");
     var rows_buf: [8]usize = undefined;
     for (try axisInts(run, "rows", &rows_buf)) |L| {
         var sc = Scope.plain(alloc, gpu);
@@ -1021,19 +1022,80 @@ fn runHcStages(run: *report.Run) anyerror!void {
             .hw = .{ .fn_w = try kernels.randn(&sc, &.{ mix, 4 * D }, f32t, 207, 0.02), .scale = try sc.floats(&.{ 0.3, 0.5, 0.7 }, &.{3}), .base = try kernels.randn(&sc, &.{mix}, f32t, 208, 0.5) },
             .eps = try kernels.hcEps(&sc, 1e-6, 1e-6),
         };
-        const z = try kernels.hcMixTiled(&sc, d.x, d.hw, d.eps, hc_tiles[0]);
+        const z = try kernels.hcMix(&sc, d.x, d.hw, d.eps);
         try evalAll(&.{ d.x, d.y, d.post, d.comb, d.cpre, d.w, d.hw.fn_w, d.hw.scale, d.hw.base, d.eps, z });
-        const zbytes = std.mem.sliceAsBytes(try sc_mod.hostF32(z));
-        for (hc_tiles[1..]) |tile| {
-            const got = try sc_mod.hostF32(try kernels.hcMixTiled(&sc, d.x, d.hw, d.eps, tile));
-            if (!std.mem.eql(u8, std.mem.sliceAsBytes(got), zbytes)) run.invalid("a mix tile's bytes differ from the first arm's");
-        }
         for (hc_stage_names) |stage| {
             if (!listed(run.axis("stage"), stage)) continue;
             var s: HcStagesSample = .{ .gpu = gpu, .d = d, .z = z, .stage = stage };
             const label = try std.fmt.allocPrint(run.a, "{s} rows {d}", .{ stage, L });
             try run.interleave(label, &s, sampleHcStages);
         }
+    }
+}
+
+// ── dsv41.markov_chain ──────────────────────────────────────────────────
+
+pub const markov_chain: report.Bench = .{
+    .name = "dsv41.markov_chain",
+    .scope = .dsv41,
+    .what = "a draft block's Markov chain at the release geometry (vocab 129280, rank 256, block 5, dim 5120): the op chain a token at a time over an f32 head (take, matmul, add, the confidence concat and matmul, argmax) against one kernel a token over the head as stored (bf16)",
+    .unit = .us,
+    .steps = 1,
+    .arms = &.{ "ops", "kernel" },
+    .ref = "ops",
+    .run = runMarkovChain,
+};
+
+const markov_block = 5;
+
+const MarkovSample = struct { gpu: mlx.mlx_stream, logits: A, head: A, head32: A, embed: A, hout: A, cw: A };
+
+fn sampleMarkov(c: *const MarkovSample, arm: usize) anyerror!f64 {
+    var t = Scope.plain(alloc, c.gpu);
+    defer t.deinit();
+    var outs: [2 * markov_block]A = undefined;
+    var sw = io_util.Stopwatch.init(io());
+    var cur = try t.ints(&.{11}, &.{1});
+    for (0..markov_block) |k| {
+        if (arm == 1) {
+            const step = try kernels.markovStep(&t, c.logits, c.head, c.embed, cur, c.hout, c.cw, k);
+            cur = step.pick;
+            outs[markov_block + k] = step.conf;
+        } else {
+            const me = try t.astype(try t.take(c.embed, cur, 0), .float32);
+            const row = try t.add(try t.slice(c.logits, 0, k, k + 1), try t.matmul(me, try t.t2(c.head32)));
+            outs[markov_block + k] = try t.matmul(try t.concat(&.{ try t.slice(try t.astype(c.hout, .float32), 0, k, k + 1), me }, -1), try t.t2(c.cw));
+            var am = mlx.mlx_array_new();
+            cur = try t.astype(try t.reshape(try t.res(mlx.mlx_argmax_axis(&am, row, -1, false, t.s), &am), &.{1}), .int32);
+        }
+        outs[k] = cur;
+    }
+    try evalAll(&outs);
+    return @floatFromInt(sw.read());
+}
+
+fn runMarkovChain(run: *report.Run) anyerror!void {
+    const gpu = mlx.gpuStream();
+    var sc = Scope.plain(alloc, gpu);
+    defer sc.deinit();
+    const vocab = 129280;
+    const rank = 256;
+    const width = 5120;
+    const head = try sc.astype(try kernels.randn(&sc, &.{ vocab, rank }, .float32, 171, 0.05), .bfloat16);
+    const c: MarkovSample = .{
+        .gpu = gpu,
+        .logits = try kernels.randn(&sc, &.{ markov_block, vocab }, .float32, 170, 2.0),
+        .head = head,
+        .head32 = try sc.astype(head, .float32),
+        .embed = try sc.astype(try kernels.randn(&sc, &.{ vocab, rank }, .float32, 172, 0.5), .bfloat16),
+        .hout = try sc.astype(try kernels.randn(&sc, &.{ markov_block, width }, .float32, 173, 1.0), .bfloat16),
+        .cw = try kernels.randn(&sc, &.{ 1, width + rank }, .float32, 174, 0.02),
+    };
+    try evalAll(&.{ c.logits, c.head, c.head32, c.embed, c.hout, c.cw });
+    try run.interleave("block of 5", &c, sampleMarkov);
+    for ([_][]const u8{ "ops", "kernel" }, [_]f64{ 4, 2 }) |arm, bytes_per| {
+        if (!listed(run.plan.bench.arms, arm)) continue;
+        try run.metric(arm, "head read", "MB", bytes_per * vocab * rank * markov_block / 1e6);
     }
 }
 
@@ -1054,7 +1116,7 @@ pub const launch_fusions: report.Bench = .{
     .run = runLaunchFusions,
 };
 
-const FUSION_LINK_SOURCE: [:0]const u8 =
+pub const FUSION_LINK_SOURCE: [:0]const u8 =
     \\const uint i = thread_position_in_grid.x;
     \\if (i >= uint(N)) return;
     \\out[i] = base[i];

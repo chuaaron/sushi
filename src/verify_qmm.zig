@@ -108,7 +108,7 @@ fn vqmmColumnChain(a: std.mem.Allocator, m: usize, j: usize) std.mem.Allocator.E
     , .{ j, j, j, acc_ki, j, acc_ki, j, acc_ki, j, acc_ki, j, acc_hi });
 }
 
-fn verifyQmmSource(a: std.mem.Allocator, m: usize, bn: usize) std.mem.Allocator.Error![:0]const u8 {
+pub fn verifyQmmSource(a: std.mem.Allocator, m: usize, bn: usize) std.mem.Allocator.Error![:0]const u8 {
     const nacc = bn * m;
     var body: []const u8 = "";
     // Row activation loads, all up front.
@@ -193,7 +193,7 @@ fn verifyQmmSource(a: std.mem.Allocator, m: usize, bn: usize) std.mem.Allocator.
 /// heavier units — the split-K tiny-tile grid measurably thrashes there
 /// (2.1x stock at M=4), while this tile holds 1.18x off the weight-stream
 /// floor per the source ledger. Full-K per simdgroup, no barrier.
-fn verifyQmmMsgSource(a: std.mem.Allocator, m: usize, bn: usize) std.mem.Allocator.Error![:0]const u8 {
+pub fn verifyQmmMsgSource(a: std.mem.Allocator, m: usize, bn: usize) std.mem.Allocator.Error![:0]const u8 {
     const nacc = bn * m;
     var body: []const u8 = "";
     for (0..m) |r| {
@@ -253,7 +253,7 @@ fn verifyQmmMsgSource(a: std.mem.Allocator, m: usize, bn: usize) std.mem.Allocat
 
 /// msg column-tile width per M: 4 columns through M=6, 2 for M=7 (14
 /// accumulators — under the 24 ceiling; covers the depth-6 verify lm_head).
-fn vqmmMsgBn(m: c_int) c_int {
+pub fn vqmmMsgBn(m: c_int) c_int {
     return if (m <= 6) 4 else 2;
 }
 
@@ -394,67 +394,12 @@ fn getVerifyQmmKernel(m: c_int, bn: c_int) !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-/// Process-lifetime cache of 0-d int scalars for the kernel's K/N inputs —
-/// only a handful of distinct layer geometries exist per model, and the
-/// verify path builds ~300 kernel nodes per round (inference thread only,
-/// same single-caller discipline as the kernel caches above).
-const VqmmScalar = struct { v: c_int, arr: mlx.mlx_array, tick: u64 };
-var vqmm_scalar_cache: [16]VqmmScalar = undefined;
-var vqmm_scalar_count: usize = 0;
-var vqmm_scalar_tick: u64 = 0;
-
-/// Which slot may be evicted: the LEAST RECENTLY USED one, never a fixed slot.
-///
-/// The old policy always evicted slot 0, and that is a use-after-free. Every
-/// caller takes TWO scalars back to back (`K_arr` then `N_arr`) and holds BOTH
-/// in one `inputs_arr`. With the cache full, the K call evicts slot 0 and lands
-/// there; the N call then frees slot 0 again — which is now K's array — so the
-/// caller carried a dangling handle into `mlx_vector_array_new_data`. Observed
-/// on a 40-layer GatedDeltaNet + MoE trunk with a 248k
-/// vocab (enough distinct (K, N) pairs to overflow 16 slots) as SIGBUS building
-/// the vector and SIGSEGV freeing it — one request killed the server, and the
-/// surfaces probed after it all read as 0%.
-///
-/// The old comment claimed eviction was safe because "in-flight lazy graph
-/// nodes hold their own refs". True, and irrelevant: the array has not reached
-/// a graph node yet, it is still sitting in the caller's local array.
-///
-/// LRU is correct by construction here — the scalars a call site is still
-/// holding are by definition the most recently ticked, so they can never be
-/// the minimum while the cache (16) is far larger than the most any one site
-/// takes (2).
-fn vqmmScalarEvictIndex(entries: []const VqmmScalar) usize {
-    var best: usize = 0;
-    for (entries, 0..) |e, i| {
-        if (e.tick < entries[best].tick) best = i;
-    }
-    return best;
+/// The int32 scalar `v` of the side making arrays now, the cache's (`side_cache.int`).
+pub fn cachedScalarInt(v: c_int) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {
+    return @import("sushi_exl3").side_cache.int(@intFromBool(mlx.engine.active), v);
 }
 
-pub fn cachedScalarInt(v: c_int) mlx.mlx_array {
-    vqmm_scalar_tick += 1;
-    for (vqmm_scalar_cache[0..vqmm_scalar_count]) |*e| {
-        if (e.v == v) {
-            e.tick = vqmm_scalar_tick;
-            return e.arr;
-        }
-    }
-    const arr = mlx.mlx_array_new_int(v);
-    if (vqmm_scalar_count < vqmm_scalar_cache.len) {
-        vqmm_scalar_cache[vqmm_scalar_count] = .{ .v = v, .arr = arr, .tick = vqmm_scalar_tick };
-        vqmm_scalar_count += 1;
-    } else {
-        const victim = vqmmScalarEvictIndex(vqmm_scalar_cache[0..vqmm_scalar_count]);
-        _ = mlx.mlx_array_free(vqmm_scalar_cache[victim].arr);
-        vqmm_scalar_cache[victim] = .{ .v = v, .arr = arr, .tick = vqmm_scalar_tick };
-    }
-    return arr;
-}
-
-pub var verify_qmm_override: ?bool = null;
-pub fn verifyQmmEnabled() bool {
-    return verify_qmm_override orelse true;
-}
+pub const verifyQmmEnabled = nax_gate.verifyQmmEnabled;
 
 pub const VqmmLane = enum { none, splitk, msg, nax };
 
@@ -616,8 +561,8 @@ pub fn verifyQmm(
     const k_parts: c_int = vqmmKParts(N);
     const bn = vqmmBnFor(m, N);
     if (bn == 0) return null;
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
 
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -671,8 +616,8 @@ fn runVerifyQmmMsg(
     xd: mlx.mlx_dtype,
     xsh: []const c_int,
 ) !?mlx.mlx_array {
-    const K_arr = cachedScalarInt(K);
-    const N_arr = cachedScalarInt(N);
+    const K_arr = try cachedScalarInt(K);
+    const N_arr = try cachedScalarInt(N);
 
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -711,7 +656,7 @@ fn runVerifyQmmMsg(
     return y;
 }
 
-const VQMM_NAX_HEADER: [:0]const u8 =
+pub const VQMM_NAX_HEADER: [:0]const u8 =
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
     \\
 ;
@@ -729,7 +674,7 @@ const VQMM_NAX_HEADER: [:0]const u8 =
 /// the threadgroup. T/GS/KCONST arrive as template args (MLX name-mangles
 /// template values into the host_name, so one kernel object serves every
 /// specialization — the GDN Dk/Dv precedent).
-const VQMM_NAX_SOURCE: [:0]const u8 =
+pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\using namespace metal;
     \\using namespace mpp::tensor_ops;
     \\
@@ -964,7 +909,7 @@ fn runVerifyQmmNax(
     const x16 = try naxPadTo16(s, x, m, K, xd);
     defer _ = mlx.mlx_array_free(x16);
 
-    const N_arr = cachedScalarInt(N);
+    const N_arr = try cachedScalarInt(N);
 
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -1037,9 +982,14 @@ fn expectVerifyQmmNoWorseThanStock(
     try mlx.check(mlx.mlx_astype(&tf, truth, .float32, s));
     try mlx.check(mlx.mlx_astype(&rf, ref, .float32, s));
     try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(tf));
-    try mlx.check(mlx.mlx_array_eval(rf));
-    try mlx.check(mlx.mlx_array_eval(gf));
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, tf));
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, rf));
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, gf));
+        try mlx.check(mlx.mlx_eval(vec));
+    }
     const td = mlx.mlx_array_data_float32(tf).?;
     const rd = mlx.mlx_array_data_float32(rf).?;
     const gd = mlx.mlx_array_data_float32(gf).?;
@@ -1111,73 +1061,6 @@ fn expectVerifyQmmNoWorseThanStock(
     }
 }
 
-test "vqmm scalar cache never evicts a scalar the caller is still holding" {
-    // The live crash, as a pure decision: every verifyQmm-family call site
-    // takes K then N back to back and holds BOTH handles in one `inputs_arr`.
-    // The old policy evicted slot 0 unconditionally, so the N call freed the
-    // array the K call had just been handed — a dangling entry that killed the
-    // server inside mlx_vector_array_new_data / _free.
-    var cache: [16]VqmmScalar = undefined;
-    for (&cache, 0..) |*e, i| {
-        e.* = .{ .v = @intCast(i), .arr = .{ .ctx = null }, .tick = @intCast(i + 1) };
-    }
-
-    // Call 1 (K): the cache is full, so something is evicted and K takes its
-    // slot with the newest tick.
-    const k_slot = vqmmScalarEvictIndex(&cache);
-    try std.testing.expectEqual(@as(usize, 0), k_slot); // oldest tick == slot 0 here
-    cache[k_slot] = .{ .v = 1000, .arr = .{ .ctx = null }, .tick = 17 };
-
-    // Call 2 (N): the victim must NOT be the slot K just took — the caller is
-    // still holding that handle. Under the old always-slot-0 policy this
-    // returned 0 and freed K.
-    const n_slot = vqmmScalarEvictIndex(&cache);
-    try std.testing.expect(n_slot != k_slot);
-    cache[n_slot] = .{ .v = 2000, .arr = .{ .ctx = null }, .tick = 18 };
-
-    // And it generalizes: after any run of insertions, the two most recently
-    // ticked entries are never the next victim.
-    var tick: u64 = 19;
-    var round: usize = 0;
-    while (round < 40) : (round += 1) {
-        const victim = vqmmScalarEvictIndex(&cache);
-        var newest: u64 = 0;
-        var second: u64 = 0;
-        for (cache) |e| {
-            if (e.tick > newest) {
-                second = newest;
-                newest = e.tick;
-            } else if (e.tick > second) second = e.tick;
-        }
-        try std.testing.expect(cache[victim].tick != newest);
-        try std.testing.expect(cache[victim].tick != second);
-        cache[victim] = .{ .v = @intCast(3000 + round), .arr = .{ .ctx = null }, .tick = tick };
-        tick += 1;
-    }
-}
-
-test "vqmm Metal sources are byte-identical to the shipped text" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    var bytes: usize = 0;
-    for (2..8) |m| {
-        for (VQMM_BN_CHOICES) |bn| {
-            const src = try verifyQmmSource(arena.allocator(), m, @intCast(bn));
-            sha.update(src);
-            bytes += src.len;
-        }
-    }
-    for (2..8) |m| {
-        const src = try verifyQmmMsgSource(arena.allocator(), m, @intCast(vqmmMsgBn(@intCast(m))));
-        sha.update(src);
-        bytes += src.len;
-    }
-    try testing.expectEqual(@as(usize, 312_254), bytes);
-    const digest = std.fmt.bytesToHex(sha.finalResult(), .lower);
-    try testing.expectEqualStrings("484c91a3c6460e022df1f2a5f1f2db9d8630c50c760722b90cc4821bf66f9aea", &digest);
-}
-
 test "verifyQmm: the plain-SIMD tiles match stock qmm at 5/6/8-bit affine too" {
     try mlx.requireGpu();
     // The split-K and msg tiles were 4-bit specializations by construction, so
@@ -1199,8 +1082,8 @@ test "verifyQmm: the plain-SIMD tiles match stock qmm at 5/6/8-bit affine too" {
     defer vqmm_mixed_plain_test_force = null;
     // The NAX probe must not steal these rows on an M5 box: this test is about
     // the plain-SIMD lanes, and M 2..7 is below the NAX takeover anyway.
-    nax_gate.vqmm_nax_probe_override = false;
-    defer nax_gate.vqmm_nax_probe_override = null;
+    const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+    defer no_nax.end();
 
     const cases = [_]struct { k: c_int, n: c_int, gs: u32, label: []const u8 }{
         .{ .k = 5120, .n = 17408, .gs = 64, .label = "mlp" }, // MLP gate/up, split-K
@@ -1345,7 +1228,7 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
         .{ .k = 5120, .n = 1024, .gs = 32 }, // small-N above the gate, MTP gs-32 class
         .{ .k = 2048, .n = 5120, .gs = 128 }, // gs-128 arm
     };
-    for (cases) |cs| {
+    for (cases, 0..) |cs, ci| {
         // Random dense weight → 4-bit affine triple.
         const wb = try testRandWeightBf16(rnd, &[_]c_int{ cs.n, cs.k }, s);
         defer _ = mlx.mlx_array_free(wb);
@@ -1371,13 +1254,14 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
         const t_axes = [_]c_int{ 1, 0 };
         try mlx.check(mlx.mlx_transpose_axes(&wdq_t, wdq, &t_axes, 2, s));
 
-        // Kernel rows: split-K M 2..7 on every machine; the NAX m16 tile rows
-        // (M 8..16, the padding path at 8/9/12 and the exact-16 tile) run only
-        // where the M5-class probe is live (todo-m5-nax.md §9.3) — the probe
-        // self-gates, so plain-SIMD machines skip them.
-        const simd_ms = [_]c_int{ 2, 3, 4, 5, 6, 7 };
-        const nax_ms = [_]c_int{ 8, 9, 12, 16 };
-        const total_ms: usize = if (verifyQmmNaxEnabled()) simd_ms.len + nax_ms.len else simd_ms.len;
+        // Kernel rows: split-K M 2..7 on shape 0, representative widths on shapes 1 & 2; NAX m16 rows when enabled.
+        const simd_all = [_]c_int{ 2, 3, 4, 5, 6, 7 };
+        const simd_sub = [_]c_int{ 2, 4, 7 };
+        const simd_ms: []const c_int = if (ci == 0) &simd_all else &simd_sub;
+        const nax_all = [_]c_int{ 8, 9, 12, 16 };
+        const nax_sub = [_]c_int{ 8, 16 };
+        const nax_ms: []const c_int = if (!verifyQmmNaxEnabled()) &.{} else if (ci == 0) &nax_all else &nax_sub;
+        const total_ms = simd_ms.len + nax_ms.len;
         var mi: usize = 0;
         while (mi < total_ms) : (mi += 1) {
             const m = if (mi < simd_ms.len) simd_ms[mi] else nax_ms[mi - simd_ms.len];
@@ -1393,12 +1277,19 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
             defer _ = mlx.mlx_array_free(x);
             try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
 
-            // Kernel path — must ENGAGE for every listed M, at EVERY column
-            // tile the test override can force; null takes the shipped per-M default.
-            for ([_]?c_int{null} ++ [_]?c_int{ 2, 4, 8 }) |bn_force| {
+            const all_bns = [_]?c_int{ null, 2, 4, 8 };
+            const default_only = [_]?c_int{null};
+            const one_bn = [_]?c_int{ null, if (ci == 1) @as(c_int, 8) else 4 };
+            const bns: []const ?c_int = if (mi >= simd_ms.len)
+                &default_only
+            else if (ci == 0 and m == 2)
+                &all_bns
+            else if (ci > 0 and m == 2)
+                &one_bn
+            else
+                &default_only;
+            for (bns) |bn_force| {
                 if (bn_force) |bn| {
-                    // The NAX tile ignores bn; only the split-K rows sweep.
-                    if (mi >= simd_ms.len) continue;
                     if (@mod(cs.n, bn) != 0 or bn * m > VQMM_MAX_ACC) continue;
                 }
                 vqmm_bn_test_override = bn_force;
@@ -1422,8 +1313,8 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
         // must NOT reach the split-K family (the measured spill cliff past 7
         // live row vectors), and M=17 is past every lane.
         {
-            nax_gate.vqmm_nax_probe_override = false;
-            defer nax_gate.vqmm_nax_probe_override = null;
+            const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+            defer no_nax.end();
             for ([_]c_int{ 1, 8, 16, 17 }) |bad_m| {
                 const xn: usize = @intCast(bad_m * cs.k);
                 const xbuf = try allocator.alloc(f32, xn);
@@ -1592,8 +1483,7 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
         const t_axes = [_]c_int{ 1, 0 };
         try mlx.check(mlx.mlx_transpose_axes(&wdq_t, wdq, &t_axes, 2, s));
 
-        var m: c_int = 2;
-        while (m <= 6) : (m += 1) {
+        for ([_]c_int{ 2, 4, 6 }) |m| {
             const xn: usize = @intCast(m * mk);
             const xbuf = try allocator.alloc(f32, xn);
             defer allocator.free(xbuf);

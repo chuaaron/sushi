@@ -1,21 +1,28 @@
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
+const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const model_mod = @import("model.zig");
+const model_parse = @import("model_parse.zig");
+const model_weights = @import("model_weights.zig");
 const chat_mod = @import("chat.zig");
-const tokenizer_mod = @import("tokenizer.zig");
+const tokenizer_mod = @import("text/tokenizer.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
-const expert_stream_mod = @import("expert_stream.zig");
-const model_load = @import("model_load.zig");
+const expert_plan = @import("expert_plan.zig");
+const load_settings = @import("model_load/settings.zig");
+const load_streaming = @import("model_load/streaming.zig");
+const load_weights = @import("model_load/weights.zig");
+const streaming_budget = @import("streaming_budget.zig");
+const bills_machine = @import("bills_machine.zig");
 const model_settings_mod = @import("model_settings.zig");
-const server_mod = @import("server.zig");
 const arch_flags = @import("arch/flags.zig");
-const arch_state = @import("arch/arch_state.zig");
 const server_state = @import("server_state.zig");
 const hidden_capture = @import("hidden_capture.zig");
 const fp8_block = @import("fp8_block.zig");
 const offline = @import("arch/offline.zig");
+const arch_config = @import("arch/config.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const cli_error = @import("cli_error.zig");
 const testing = std.testing;
@@ -38,14 +45,21 @@ pub const Options = struct {
     ctx_size: u32 = 0,
     /// Dense, not the serving default: the teacher adds no quantization of its own.
     kv_quant_config: trunk.KVQuantConfig = trunk.KVQuantConfig.dense,
+    /// `--kv-quant` was given: the launch refusals judge a width the user asked for, never the dense default.
+    kv_quant_given: bool = false,
     /// `--qwen-gdn 16` stores the GDN state in bf16, so a student arm can be scored against the f32 teacher.
     qwen_gdn_f32: bool = true,
     /// DeepSeek only, compare only: the student drops this many routed experts a layer by the pack's usage list.
     drop_expert: u16 = 0,
+    memory_budget_tenths: u32 = 0,
+    memory_budget_bytes: u64 = 0,
     ssd_budget_bytes: u64 = 0,
+    /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
+    ngram_bf16_dir: []const u8 = "",
     ssd_prefetch: ?u8 = null,
     pick_tolerance: f32 = 0,
-    wired_margin_bytes: u64 = 0,
+    cache_bias: f32 = 0,
+    wired_margin_bytes: ?u64 = null,
     /// `--mtp` / `--no-mtp`; null = not given (the head stays off).
     mtp: ?bool = null,
     /// `SUSHI_HIDDEN_OUT`: capture appends each prompt forward's block boundaries here.
@@ -73,6 +87,7 @@ pub const ArgError = error{
     MissingOut,
     MissingFixture,
     ConflictingFlags,
+    ConflictingBudgetFlags,
     TeacherMustBeLossless,
     LayerMajorFlagWithoutLayerMajor,
 };
@@ -91,9 +106,11 @@ const ValueFlag = enum {
     kv_quant,
     qwen_gdn,
     drop_expert,
+    memory_budget_gb,
     ssd_budget_gb,
     ssd_prefetch,
     expert_pick_tolerance,
+    expert_cache_bias,
     wired_margin_gib,
     batch_windows,
     imatrix_windows,
@@ -101,26 +118,28 @@ const ValueFlag = enum {
 };
 
 const value_flags = [_]struct { []const u8, ValueFlag }{
-        .{ "--model", .model },
-        .{ "--prompts", .prompts },
-        .{ "--out", .out },
-        .{ "--fixture", .fixture },
-        .{ "--json", .json },
-        .{ "--label", .label },
-        .{ "--tokens", .tokens },
-        .{ "--top-k", .top_k },
-        .{ "--limit", .limit },
-        .{ "--ctx-size", .ctx_size },
-        .{ "--kv-quant", .kv_quant },
-        .{ "--qwen-gdn", .qwen_gdn },
-        .{ "--drop-expert", .drop_expert },
-        .{ "--ssd-budget-gb", .ssd_budget_gb },
-        .{ "--ssd-prefetch", .ssd_prefetch },
-        .{ "--expert-pick-tolerance", .expert_pick_tolerance },
-        .{ "--wired-margin-gib", .wired_margin_gib },
-        .{ "--batch-windows", .batch_windows },
-        .{ "--imatrix-windows", .imatrix_windows },
-        .{ "--pause-file", .pause_file },
+    .{ "--model", .model },
+    .{ "--prompts", .prompts },
+    .{ "--out", .out },
+    .{ "--fixture", .fixture },
+    .{ "--json", .json },
+    .{ "--label", .label },
+    .{ "--tokens", .tokens },
+    .{ "--top-k", .top_k },
+    .{ "--limit", .limit },
+    .{ "--ctx-size", .ctx_size },
+    .{ "--kv-quant", .kv_quant },
+    .{ "--qwen-gdn", .qwen_gdn },
+    .{ "--drop-expert", .drop_expert },
+    .{ "--memory-budget-gb", .memory_budget_gb },
+    .{ "--ssd-budget-gb", .ssd_budget_gb },
+    .{ "--ssd-prefetch", .ssd_prefetch },
+    .{ "--expert-pick-tolerance", .expert_pick_tolerance },
+    .{ "--expert-cache-bias", .expert_cache_bias },
+    .{ "--wired-margin-gib", .wired_margin_gib },
+    .{ "--batch-windows", .batch_windows },
+    .{ "--imatrix-windows", .imatrix_windows },
+    .{ "--pause-file", .pause_file },
 };
 
 fn valueFlag(name: []const u8) ?ValueFlag {
@@ -173,13 +192,21 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .top_k => o.top_k = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .limit => o.limit = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .ctx_size => o.ctx_size = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
-                .kv_quant => o.kv_quant_config = trunk.KVQuantConfig.fromJsonValue(.{ .string = v }) orelse return error.BadFlagValue,
+                .kv_quant => {
+                    o.kv_quant_config = trunk.KVQuantConfig.fromJsonValue(.{ .string = v }) orelse return error.BadFlagValue;
+                    o.kv_quant_given = true;
+                },
                 .qwen_gdn => o.qwen_gdn_f32 = model_mod.parseQwenGdn(v) orelse return error.BadFlagValue,
                 .drop_expert => o.drop_expert = @import("expert_usage.zig").parseCount(v) orelse return error.BadFlagValue,
-                .ssd_budget_gb => o.ssd_budget_bytes = server_mod.parseSsdBudgetGb(v) catch return error.BadFlagValue,
+                .memory_budget_gb => {
+                    o.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
+                    o.memory_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
+                },
+                .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
-                .expert_pick_tolerance => o.pick_tolerance = expert_stream_mod.parsePickTolerance(v) catch return error.BadFlagValue,
-                .wired_margin_gib => o.wired_margin_bytes = server_mod.parseWiredMarginGib(v) catch return error.BadFlagValue,
+                .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
+                .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
+                .wired_margin_gib => o.wired_margin_bytes = bills_machine.parseWiredMarginGib(v) catch return error.BadFlagValue,
                 .batch_windows => o.batch_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .imatrix_windows => o.imatrix_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .pause_file => o.pause_file = v,
@@ -188,6 +215,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             return error.UnknownFlag;
         }
     }
+    if (o.memory_budget_tenths > 0 and o.ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
     if (o.tokens == 0) return error.BadFlagValue;
     if (!o.layer_major and (o.batch_windows != 0 or o.imatrix_windows != 0 or o.pause_file.len != 0)) return error.LayerMajorFlagWithoutLayerMajor;
     if (o.model_dir.len == 0) return error.MissingModel;
@@ -195,7 +223,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
         .capture => {
             if (o.prompts.len == 0) return error.MissingPrompts;
             if (o.out_dir.len == 0) return error.MissingOut;
-            if (o.pick_tolerance > 0 or o.drop_expert != 0) return error.TeacherMustBeLossless;
+            if (o.pick_tolerance > 0 or o.cache_bias > 0 or o.drop_expert != 0) return error.TeacherMustBeLossless;
         },
         .compare => {
             if (o.fixture.len == 0) return error.MissingFixture;
@@ -236,14 +264,21 @@ pub const USAGE =
     \\  --qwen-gdn <32|16>    Qwen only: bits of the GatedDeltaNet recurrent state (default 32 =
     \\                        f32; 16 = bf16, the decay gate is f32 either way). A student at 16 is
     \\                        scored against the f32 teacher. A GLM pack has no GDN arm and refuses it.
-    \\  --drop-expert <n>     compare only, DeepSeek-V4.1 only: drop the n least-used routed experts of every layer by
+    \\  --drop-expert <n>     compare only, on a pack with an expert usage list: drop the n least-used routed experts of every layer by
     \\                        the pack's expert_usage.json (a multiple of 8; 0 = off). The teacher is never pruned.
-    \\  --ssd-budget-gb <n>   expert streaming budget (GiB)
+    \\  --memory-budget-gb <n[.d]>  total RAM budget (GiB, up to 1 decimal digit) for expert streaming: weights, cache,
+    \\                        scratch and serving overhead all stay within <n[.d]> GiB. Optional, and it never changes
+    \\                        the KLD: without it the load takes model-settings, else serve's RAM default.
+    \\  --ssd-budget-gb <n>   [deprecated; removed in Sushi 2.0 — use --memory-budget-gb] weights-only expert streaming
+    \\                        budget (GiB). Cannot be combined with --memory-budget-gb.
     \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --wired-margin-gib <n>  headroom under iogpu.wired_limit_mb (integers 1..32)
+    \\  --expert-cache-bias <n>  compare only, LOSSY, DeepSeek-V4.1, Qwen3.8 and Hy4-Flash: score an uncached expert n lower at decode widths (0..2)
+    \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
+    \\                          integers
+++ std.fmt.comptimePrint(" {d}..{d})\n", .{ model_settings_mod.wired_margin_gib_min, model_settings_mod.wired_margin_gib_max }) ++
     \\  --layer-major         native GLM BF16 teacher or a streamed checkpoint's calibration capture, --tokens 1:
     \\                        batches of windows run layer by layer, each layer's experts read once per batch;
     \\                        resumable by rerunning
@@ -271,7 +306,7 @@ pub const Loaded = struct {
     config: model_mod.ModelConfig,
     tok: tokenizer_mod.Tokenizer,
     chat_config: chat_mod.ChatConfig,
-    weights: model_mod.Weights,
+    weights: model_weights.Weights,
     xfm: trunk.Trunk,
 
     pub fn deinit(self: *Loaded) void {
@@ -280,6 +315,7 @@ pub const Loaded = struct {
         self.weights.deinit();
         self.chat_config.deinit();
         self.tok.deinit();
+        offline.afterUnload(&self.config);
         self.config.deinit(allocator);
         allocator.destroy(self);
     }
@@ -294,47 +330,58 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     self.* = .{
         .allocator = allocator,
         .io = io,
-        .config = try model_mod.parseConfig(io, allocator, opts.model_dir),
+        .config = try model_parse.parseConfig(io, allocator, opts.model_dir),
         .tok = undefined,
         .chat_config = undefined,
         .weights = undefined,
         .xfm = undefined,
     };
     errdefer self.config.deinit(allocator);
+    if (opts.ngram_bf16_dir.len > 0 and arch_config.isOf(&self.config, "qwen4")) {
+        if (self.config.ngram_bf16_dir) |old| allocator.free(old);
+        self.config.ngram_bf16_dir = try allocator.dupe(u8, opts.ngram_bf16_dir);
+    }
     try offline.refuse(&self.config, opts);
     if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null })) |why| {
         log.err("{s}\n", .{why});
         return error.LaunchFlagUnsupported;
     }
-    model_load.applyModelSettings(&self.config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
-    self.config.ctx_override = model_settings_mod.contextPick(opts.ctx_size, self.config.ctx_override).value;
+    load_settings.applyModelSettings(&self.config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+    var launch_buf: [384]u8 = undefined;
+    if (load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtp_head_kv_quant_flag, .offline)) |r| {
+        log.err("{s}\n", .{r.line});
+        return r.err;
+    }
+    if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
+    self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
 
-    const kld_budget = model_load.resolveSsdBudget(opts.ssd_budget_bytes, self.config.ssd_budget_gb_override, self.config.supportsExpertStreaming());
-    if (expert_stream_mod.expertStreamingEngaged(
-        self.config.supportsExpertStreaming(),
-        self.config.expertStreamingRequired(),
-        kld_budget.bytes,
-    )) {
-        const budget = kld_budget;
-        if (budget.bytes == 0) return error.ExpertStreamingRequired;
-        const mtp = model_settings_mod.MtpChoice.resolve(opts.mtp, self.config.mtp_override, false);
-        switch (expert_stream_mod.mtpUnderStreaming(mtp.on, mtp.source == .model_settings, mtp.source == .default, false)) {
-            .keep, .refuse => {
-                log.err("[expert-stream] KLD scoring under expert streaming runs without the MTP head; drop --mtp\n", .{});
-                return error.ExpertStreamingMtpUnsupported;
-            },
-            .drop_settings => {
-                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
-                self.config.mtp_override = false;
-            },
-            .drop_default, .off => {},
-        }
-        const plan = try model_load.planExpertStreaming(io, allocator, &self.config, opts.model_dir, budget.bytes, false);
-        model_load.applyStreamingPlan(&self.config, plan, budget.bytes);
-        if (self.config.expert_source_dir == null) self.config.expert_source_dir = try allocator.dupe(u8, opts.model_dir);
+    const checked_budget = try streaming_budget.resolveBudgetChecked(
+        &self.config,
+        opts.memory_budget_tenths,
+        opts.ssd_budget_bytes,
+        null,
+        null,
+    );
+    try offline.beforeLoad(&self.config, opts);
+    errdefer offline.afterUnload(&self.config);
+    var cat_scope: load_settings.LoadCatalogScope = .{};
+    cat_scope.enter(io, allocator, opts.model_dir, &self.config, null);
+    defer cat_scope.deinit();
+
+    if (checked_budget.streamed) {
+        var settle: bills_machine.SettleBudget = .{};
+        const rs = try load_streaming.resolveStreamingBudgetPlan(io, allocator, .{
+            .profile = .kld,
+            .model_dir = opts.model_dir,
+            .config = &self.config,
+            .catalog = cat_scope.active,
+            .budget = checked_budget.budget,
+            .mtp_flag = opts.mtp,
+            .settle_budget = &settle,
+        });
         log.info("[kld] expert streaming: cache {d:.2} GB, {d} slots/layer\n", .{
-            @as(f64, @floatFromInt(plan.cache.cache_bytes)) / 1e9,
-            plan.cache.slots_per_layer,
+            @as(f64, @floatFromInt(rs.plan.cache.cache_bytes)) / 1e9,
+            rs.plan.cache.slots_per_layer,
         });
     }
 
@@ -348,25 +395,27 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
 
     self.tok = try tokenizer_mod.loadTokenizer(io, allocator, opts.model_dir);
     errdefer self.tok.deinit();
-    self.chat_config = try chat_mod.loadChatConfig(io, allocator, opts.model_dir);
+    self.chat_config = try chat_mod.loadChatConfig(io, allocator, opts.model_dir, self.config.model_type);
     errdefer self.chat_config.deinit();
 
-    self.weights = try model_mod.loadWeightsForConfig(io, allocator, opts.model_dir, &self.config, false);
-    errdefer self.weights.deinit();
-    model_mod.resolveWeightPrefix(&self.config, &self.weights);
-
-    self.xfm = try trunk.Trunk.init(io, allocator, self.config, &self.weights);
-    errdefer self.xfm.deinit();
-    if (opts.kv_quant_config.scheme != .off) {
-        try self.xfm.cache.reinit(self.config.num_hidden_layers, opts.kv_quant_config);
+    try load_weights.loadTrunkCore(io, allocator, .{
+        .profile = .kld,
+        .model_dir = opts.model_dir,
+        .config = &self.config,
+        .catalog = cat_scope.active,
+        .out_weights = &self.weights,
+        .out_xfm = &self.xfm,
+    });
+    errdefer {
+        self.xfm.deinit();
+        self.weights.deinit();
     }
-    _ = mlx.applyWiredPolicy();
-    if (self.config.hidden_act == .gelu_approx) {
-        self.xfm.compileGelu();
-        self.xfm.compileGeglu();
-    }
-    if (self.xfm.moe_layers != null) self.xfm.compileMoeRouting();
-    arch_state.compile(&self.xfm, .gates);
+    try load_weights.applyRuntimeSetup(.{
+        .profile = .kld,
+        .config = &self.config,
+        .xfm = &self.xfm,
+        .kv_quant = opts.kv_quant_config,
+    });
     try offline.afterLoad(&self.xfm, self.config, opts.kv_quant_config);
     return self;
 }
@@ -449,7 +498,7 @@ pub fn forwardPromptChunks(allocator: std.mem.Allocator, l: *Loaded, ctx: *model
     var start: usize = 0;
     while (start < ids.len) {
         const end = @min(ids.len, start + chunk);
-        const part = mlx.mlx_array_new_data(prompt_i32[start..end].ptr, &[_]c_int{ 1, @intCast(end - start) }, 2, .int32);
+        const part = try mlx.newData(prompt_i32[start..end].ptr, &[_]c_int{ 1, @intCast(end - start) }, .int32);
         defer _ = mlx.mlx_array_free(part);
         const next = try l.xfm.forwardWith(ctx, part);
         _ = mlx.mlx_array_free(logits);
@@ -485,20 +534,20 @@ fn forwardPromptCapture(allocator: std.mem.Allocator, l: *Loaded, ctx: *model_ha
 
 fn forwardOne(l: *Loaded, ctx: *model_handle.ForwardCtx, token: u32) !mlx.mlx_array {
     const data = [_]i32{@intCast(token)};
-    const input = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 1 }, 2, .int32);
+    const input = try mlx.newData(&data, &[_]c_int{ 1, 1 }, .int32);
     defer _ = mlx.mlx_array_free(input);
     return l.xfm.forwardWith(ctx, input);
 }
 
 /// The RoPE the loaded model runs under, as a capture stamps it and a compare reports it.
 pub fn ropeOf(config: *const model_mod.ModelConfig) fixture_mod.Rope {
-    const flag = model_mod.getConfigOverrides() != null;
+    const flag = model_parse.getConfigOverrides() != null;
     return .{
         .yarn = config.rope_yarn,
         .factor = if (config.rope_yarn) config.yarn_factor else 1,
         .original = if (config.rope_yarn) config.yarn_orig_max_pos else config.max_position_embeddings,
         .window = config.max_position_embeddings,
-        .source = if (config.yarn_factor_override != null) (if (flag) .both else .model_settings) else if (flag) .launch_flag else .none,
+        .source = if (config.overrides.yarn_factor != null) (if (flag) .both else .model_settings) else if (flag) .launch_flag else .none,
     };
 }
 
@@ -518,13 +567,34 @@ pub fn capturedSsdBudgetGb(config: *const model_mod.ModelConfig, flag_bytes: u64
     return flag_bytes >> 30;
 }
 
+/// Whether TF32 tiles are active on this process (`false` under `MLX_ENABLE_TF32=0` or on non-NAX GPUs).
+pub fn captureTf32Enabled() bool {
+    return @import("tensor/matmul.zig").tf32Units();
+}
+
+/// Atomically stamps `"tf32": <bool>` onto `<out_dir>/baseline.json` so teacher fixtures record TF32 state.
+pub fn stampBaselineTf32(allocator: std.mem.Allocator, io: std.Io, out_dir: []const u8, tf32_enabled: bool) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
+    defer dir.close(io);
+    const raw = try dir.readFileAlloc(io, "baseline.json", allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadBaselineJson;
+    try parsed.value.object.put(parsed.arena.allocator(), "tf32", .{ .bool = tf32_enabled });
+    const out_raw = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{ .whitespace = .indent_2 });
+    defer allocator.free(out_raw);
+    try dir.writeFile(io, .{ .sub_path = "baseline.json.tmp", .data = out_raw });
+    try dir.rename("baseline.json.tmp", dir, "baseline.json", io);
+}
+
 pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !void {
     fp8_block.reference_route = true;
     defer fp8_block.reference_route = false;
     var prompts = try fixture_mod.loadPrompts(allocator, io, opts.prompts, opts.limit);
     defer prompts.deinit();
     if (prompts.items.len == 0) return error.NoPromptsFound;
-    try std.Io.Dir.cwd().createDirPath(io, opts.out_dir);
+    try io_util.makeDirPath(io, opts.out_dir);
     ropeLine(out, "capture", ropeOf(&l.config));
     const hidden = if (opts.hidden_out.len > 0)
         try hidden_capture.Writer.open(allocator, io, opts.hidden_out, l.config.num_hidden_layers, offline.hiddenCaptureWidth(&l.config))
@@ -551,6 +621,8 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         var generated: std.ArrayList(u32) = .empty;
         defer generated.deinit(allocator);
 
+        // The prompt and the tokens it scores.
+        l.xfm.bindOwnRows(ids.len + (if (p.force) |f| f.len else opts.tokens));
         var ctx = l.xfm.defaultCtx();
         var logits = try forwardPromptCapture(allocator, l, &ctx, ids, hidden);
         defer _ = mlx.mlx_array_free(logits);
@@ -598,13 +670,13 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         .kv_cache_format = kvCacheFormat(opts.kv_quant_config),
         .inference_profile = "greedy",
         .prompt_set = opts.prompts,
-        .ssd_budget_gb = capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes),
+        .ssd_budget_gb = capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else opts.memory_budget_bytes),
         .tokens_per_prompt = opts.tokens,
         .top_k = opts.top_k,
         .elapsed_secs = elapsed_secs,
     }, records.items);
-    var peak_bytes: usize = 0;
-    try mlx.check(mlx.mlx_get_peak_memory(&peak_bytes));
+    try stampBaselineTf32(allocator, io, opts.out_dir, captureTf32Enabled());
+    const peak_bytes = gpu_mem.peakBytes();
     out.print("[kld] captured {d} prompts x {d} tokens into {s} in {d:.1}s (mean strict NLL {d:.9}, peak active {d:.2} GB)\n", .{
         records.items.len,
         opts.tokens,
@@ -654,8 +726,8 @@ fn writeMemoryReportFields(w: *std.Io.Writer, report: MemoryReport) !void {
 
 pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !void {
     var memory: MemoryReport = undefined;
-    try mlx.check(mlx.mlx_get_active_memory(&memory.model_active_bytes));
-    try mlx.check(mlx.mlx_reset_peak_memory());
+    memory.model_active_bytes = gpu_mem.activeBytes();
+    gpu_mem.resetPeak();
 
     var base = try fixture_mod.readBaseline(allocator, io, opts.fixture);
     defer base.deinit();
@@ -705,6 +777,8 @@ pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         const model_row = try allocator.alloc(f32, teacher.vocab);
         defer allocator.free(model_row);
 
+        // The prompt and the teacher's generated tokens it scores.
+        l.xfm.bindOwnRows(tokens.prompt.len + generated.len);
         var ctx = l.xfm.defaultCtx();
         var logits = try forwardPrompt(allocator, l, &ctx, tokens.prompt);
         defer _ = mlx.mlx_array_free(logits);
@@ -809,9 +883,9 @@ pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
     const mean_cosine_similarity_eos = total_cosine_similarity_eos / positions_eos_f;
     const mean_cosine_loss_eos = total_cosine_loss_eos / positions_eos_f;
     const mean_top1_eos = @as(f64, @floatFromInt(total_top1_eos)) / positions_eos_f;
-    try mlx.check(mlx.mlx_get_peak_memory(&memory.peak_active_bytes));
-    try mlx.check(mlx.mlx_get_active_memory(&memory.final_active_bytes));
-    try mlx.check(mlx.mlx_get_cache_memory(&memory.final_cache_bytes));
+    memory.peak_active_bytes = gpu_mem.peakBytes();
+    memory.final_active_bytes = gpu_mem.activeBytes();
+    memory.final_cache_bytes = gpu_mem.cacheBytes();
 
     out.print("{s:<48} {d:>14.9} {d:>6}/{d:<3} {d:>14.9}   to-eos {d:>12.9} {d:>3}/{d:<3} {d:>12.9}\n", .{ "mean", mean_kld, total_top1, total_positions, mean_nll, mean_kld_eos, total_top1_eos, total_positions_eos, mean_nll_eos });
     out.print("[kld] {s}: to-first-EOS mean KLD={d:.9} top1={d:.6} NLL={d:.9} cosine={d:.9} loss={d:.9} worst_loss={d:.9} over {d} positions\n", .{
@@ -855,6 +929,7 @@ pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         try w.writeAll(",\n  \"kv_cache_format\": ");
         try fixture_mod.writeJsonString(w, kvCacheFormat(opts.kv_quant_config));
         try w.print(",\n  \"expert_pick_tolerance\": {d}", .{opts.pick_tolerance});
+        try w.print(",\n  \"expert_cache_bias\": {d}", .{opts.cache_bias});
         try writeRopeField(w, "teacher_rope", base.rope);
         try writeRopeField(w, "student_rope", student_rope);
         try w.writeAll(",\n  ");
@@ -928,12 +1003,12 @@ fn inputRefusal(allocator: std.mem.Allocator, io: std.Io, opts: Options, buf: []
     switch (opts.command) {
         .compare => {
             var base = fixture_mod.readBaseline(allocator, io, opts.fixture) catch |err|
-                return std.fmt.bufPrint(buf, "--fixture {s}: {s}", .{ opts.fixture, cli_error.describe(err) orelse @errorName(err) }) catch "--fixture: unreadable";
+                return std.fmt.bufPrint(buf, "--fixture {s}: {s}", .{ opts.fixture, cli_error.describe(err) }) catch "--fixture: unreadable";
             base.deinit();
         },
         .capture => {
             var prompts = fixture_mod.loadPrompts(allocator, io, opts.prompts, opts.limit) catch |err|
-                return std.fmt.bufPrint(buf, "--prompts {s}: {s}", .{ opts.prompts, cli_error.describe(err) orelse @errorName(err) }) catch "--prompts: unreadable";
+                return std.fmt.bufPrint(buf, "--prompts {s}: {s}", .{ opts.prompts, cli_error.describe(err) }) catch "--prompts: unreadable";
             prompts.deinit();
         },
     }
@@ -943,13 +1018,14 @@ fn inputRefusal(allocator: std.mem.Allocator, io: std.Io, opts: Options, buf: []
 pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var out: Out = .{};
     var opts = parseArgs(args) catch |err| {
-        out.print("sushi kld: {s}\n\n{s}", .{ cli_error.describe(err) orelse @errorName(err), USAGE });
+        out.print("sushi kld: {s}\n\n{s}", .{ cli_error.describe(err), USAGE });
         std.process.exit(1);
     };
     if (opts.help) {
         out.print("{s}", .{USAGE});
         return;
     }
+    if (opts.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
     if (opts.command == .capture) if (hidden_capture.envPath()) |dir| {
         opts.hidden_out = dir;
         log.info("[kld] {s}: appending every prompt forward's block boundaries to {s}\n", .{ hidden_capture.ENV_VAR, dir });
@@ -964,8 +1040,14 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
     if (try offline.tryRun(allocator, io, opts, &out)) return;
     if (opts.layer_major) return error.LayerMajorNeedsNativeGlmTeacher;
-    expert_stream_mod.pick_tolerance = opts.pick_tolerance;
-    if (opts.wired_margin_bytes > 0) server_state.wired_limit_margin_bytes = opts.wired_margin_bytes;
+    expert_plan.pick_tolerance = opts.pick_tolerance;
+    if (opts.cache_bias > 0) @import("model_settings.zig").expert_cache_bias_flag = opts.cache_bias;
+    if (opts.wired_margin_bytes) |b| server_state.wired_margin_flag_bytes = b;
+    var margin_buf: [@import("bills_machine.zig").WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
+    if (@import("bills_machine.zig").wiredMarginRefusal(&margin_buf, @import("bills_machine.zig").ceilingNow())) |why| {
+        log.err("sushi kld: {s}\n", .{why});
+        std.process.exit(1);
+    }
     const loaded = try loadModel(io, allocator, opts);
     defer loaded.deinit();
     switch (opts.command) {
@@ -974,10 +1056,39 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
 }
 
+/// A teacher capture routes exactly: a lossy pick the model's settings carry is dropped, and the line says so.
+fn exactTeacherLine(command: Command, config: *model_mod.ModelConfig) ?[]const u8 {
+    if (command != .capture or (config.overrides.expert_cache_bias orelse 0) == 0) return null;
+    config.overrides.expert_cache_bias = null;
+    return "[kld] capture routes exactly: model-settings expert_cache_bias is ignored";
+}
+
+test "kld: a capture ignores the lossy pick a model's settings carry and says so, a compare keeps it" {
+    const saved = model_settings_mod.expert_cache_bias_flag;
+    defer model_settings_mod.expert_cache_bias_flag = saved;
+    model_settings_mod.expert_cache_bias_flag = null;
+    var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 } };
+    try testing.expectEqualStrings("[kld] capture routes exactly: model-settings expert_cache_bias is ignored", exactTeacherLine(.capture, &config).?);
+    try testing.expectEqual(@as(f32, 0), config.expertCacheBias());
+    try testing.expect(exactTeacherLine(.capture, &config) == null);
+    var student = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 } };
+    try testing.expect(exactTeacherLine(.compare, &student) == null);
+    try testing.expectEqual(@as(f32, 0.5), student.expertCacheBias());
+}
+
 test "kld: --help lists every flag the parser accepts" {
     for (value_flags) |row| try testing.expect(std.mem.indexOf(u8, USAGE, row[0]) != null);
     for ([_][]const u8{ "--no-template", "--mtp", "--no-mtp", "--layer-major" }) |name|
         try testing.expect(std.mem.indexOf(u8, USAGE, name) != null);
+}
+
+test "kld: --help states the wired margin range its parser takes" {
+    const lo = model_settings_mod.wired_margin_gib_min;
+    const hi = model_settings_mod.wired_margin_gib_max;
+    try testing.expect(std.mem.indexOf(u8, USAGE, std.fmt.comptimePrint("integers {d}..{d})", .{ lo, hi })) != null);
+    _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{lo}));
+    _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi}));
+    try testing.expectError(error.InvalidWiredMargin, bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
 }
 
 test "kld: compare memory report serializes aggregate MLX byte counters" {
@@ -1049,9 +1160,14 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
 
     const routed = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.3", "--wired-margin-gib", "5" });
     try testing.expectEqual(@as(f32, 0.3), routed.pick_tolerance);
-    try testing.expectEqual(@as(u64, 5) << 30, routed.wired_margin_bytes);
+    const biased = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "0.2" });
+    try testing.expectEqual(@as(f32, 0.2), biased.cache_bias);
+    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "2.5" }));
+    try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "0.2" }));
+    try testing.expectEqual(@as(?u64, 5 << 30), routed.wired_margin_bytes);
     try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.7" }));
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "0" }));
+    try testing.expectEqual(@as(?u64, 0), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "0" })).wired_margin_bytes);
+    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "33" }));
 
     try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0.3" }));
     const exact_capture = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0" });
@@ -1127,6 +1243,28 @@ test "kld records the budget that shaped the load, never the raw flag" {
     try testing.expectEqual(@as(u64, 48), capturedSsdBudgetGb(&q4, 48 * GiB));
 }
 
+test "kld: a streamed load with no flag and no setting takes serve's RAM default on every tier" {
+    const fixture = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const io = testing.io;
+    var cfg = try model_parse.parseConfig(io, testing.allocator, fixture);
+    defer cfg.deinit(testing.allocator);
+    try testing.expect(cfg.expertStreamingRequired());
+    const none = streaming_budget.resolveSsdBudget(0, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    for (std.enums.values(streaming_budget.RamTier)) |tier| {
+        var serve_wait: bills_machine.SettleBudget = .{};
+        var got_wait: bills_machine.SettleBudget = .{};
+        const serve = load_streaming.ramDefaultFor(io, testing.allocator, &cfg, fixture, tier, false, 0, &serve_wait);
+        const got = try load_streaming.withRamDefault(io, testing.allocator, &cfg, fixture, none, tier, false, 0, &got_wait);
+        try testing.expectEqual(streaming_budget.SsdBudgetOrigin.ram_default, got.origin);
+        try testing.expectEqual(serve.bytes, got.bytes);
+        try testing.expectEqual(serve.wired_limit_mb, got.wired_limit_mb);
+        // A big tier is resident unless this box's own limits stepped it down, which the default says.
+        if (tier != .gb96 and tier != .gb128) try testing.expect(serve.resident or serve.bound_by.len > 0);
+    }
+    var none_wait: bills_machine.SettleBudget = .{};
+    try testing.expectError(error.ExpertStreamingRequired, load_streaming.withRamDefault(io, testing.allocator, &cfg, fixture, none, null, false, 0, &none_wait));
+}
+
 test {
     _ = offline;
 }
@@ -1146,8 +1284,8 @@ test "kld: a missing fixture or prompt source is found before any model loads" {
 }
 
 test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
-    defer model_mod.setConfigOverrides(null);
-    var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .yarn_factor_override = 2 };
+    defer model_parse.setConfigOverrides(null);
+    var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .overrides = .{ .yarn_factor = 2 } };
     const native = model_mod.ModelConfig{ .max_position_embeddings = 262_144 };
 
     const stamped = ropeOf(&yarn);
@@ -1163,7 +1301,185 @@ test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
     try testing.expectEqual(@as(u32, 262_144), plain.original);
     try testing.expectEqual(fixture_mod.Rope.Source.none, plain.source);
 
-    model_mod.setConfigOverrides("{}");
+    model_parse.setConfigOverrides("{}");
     try testing.expectEqual(fixture_mod.Rope.Source.both, ropeOf(&yarn).source);
     try testing.expectEqual(fixture_mod.Rope.Source.launch_flag, ropeOf(&native).source);
+}
+
+test "kld: a capture and a compare run on the cut Qwen pack, each pass bound at the rows it writes (QWEN4_TEST_MODEL)" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
+    // Earlier tests in the shared `test-load` binary may already have latched MLX's process-wide TF32 flag;
+    // isolate this test's `MLX_ENABLE_TF32` and Cooler TF32 reading so capture runs with TF32 off and restores state.
+    const matmul = @import("tensor/matmul.zig");
+    const saved_env = if (std.c.getenv("MLX_ENABLE_TF32")) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_env) |v| {
+        _ = setenv("MLX_ENABLE_TF32", v, 1);
+        t.allocator.free(v);
+    } else {
+        _ = unsetenv("MLX_ENABLE_TF32");
+    };
+    const saved_tf32 = matmul.tf32_known;
+    const saved_test_tf32 = matmul.mlx_tf32_for_test;
+    defer {
+        matmul.mlx_tf32_for_test = saved_test_tf32;
+        matmul.cacheTf32ForTest(saved_tf32);
+    }
+    _ = unsetenv("MLX_ENABLE_TF32");
+    matmul.mlx_tf32_for_test = false;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const base = try std.fmt.allocPrint(t.allocator, "{s}/base", .{root});
+    defer t.allocator.free(base);
+    const cmp = try std.fmt.allocPrint(t.allocator, "{s}/cmp", .{root});
+    defer t.allocator.free(cmp);
+    var out = Out{ .silent = true };
+    {
+        const opts = Options{ .model_dir = dir, .prompts = "standard4", .out_dir = base, .tokens = 4, .limit = 1 };
+        const l = try loadModel(t.io, t.allocator, opts);
+        defer l.deinit();
+        try runCapture(t.io, t.allocator, l, opts, &out);
+    }
+    {
+        const opts = Options{ .command = .compare, .model_dir = dir, .fixture = base, .out_dir = cmp, .limit = 1 };
+        const l = try loadModel(t.io, t.allocator, opts);
+        defer l.deinit();
+        try runCompare(t.io, t.allocator, l, opts, &out);
+    }
+}
+
+test "kld load: an --ctx-size above the model's window is refused by name before anything loads" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .ctx_size = 100_000_000 };
+    try t.expectError(error.ContextSizeAboveWindow, loadModel(io, t.allocator, opts));
+}
+
+// refused by name, ArchitectureUnsupported). A config-only folder shows which question the load asks first.
+test "kld load: an unserved architecture is refused by name before anything loads" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = @embedFile("fixtures/model-configs/qwen4_exp.json");
+    const body = try std.mem.replaceOwned(u8, t.allocator, src, "qwen4_exp", "llama");
+    defer t.allocator.free(body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = body });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out" };
+    try t.expectError(error.ArchitectureUnsupported, loadModel(io, t.allocator, opts));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "kld load: an --ctx-size above a saved max_kv_tokens is refused by name before anything loads" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const home = try std.fmt.allocPrint(t.allocator, "{s}/home", .{root});
+    defer t.allocator.free(home);
+    const settings_dir = try std.fmt.allocPrint(t.allocator, "{s}/.sushi", .{home});
+    defer t.allocator.free(settings_dir);
+    try io_util.makeDirPath(io, settings_dir);
+    const settings = try std.fmt.allocPrint(t.allocator, "{{\"{s}\":{{\"max_kv_tokens\":1024}}}}", .{root});
+    defer t.allocator.free(settings);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/model-settings.json", .data = settings });
+
+    var old_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const old = std.c.getenv("HOME");
+    var had_home = false;
+    if (old) |v| {
+        const s = std.mem.span(v);
+        @memcpy(old_buf[0..s.len], s);
+        old_buf[s.len] = 0;
+        had_home = true;
+    }
+    const home_z = try t.allocator.allocSentinel(u8, home.len, 0);
+    defer t.allocator.free(home_z);
+    @memcpy(home_z[0..home.len], home);
+    _ = setenv("HOME", home_z.ptr, 1);
+    defer if (had_home) {
+        _ = setenv("HOME", @ptrCast(&old_buf), 1);
+    } else {
+        _ = unsetenv("HOME");
+    };
+
+    const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .ctx_size = 4096 };
+    try t.expectError(error.ContextSizeAboveKvTokens, loadModel(io, t.allocator, opts));
+}
+
+test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination with --ssd-budget-gb" {
+    const GiB: u64 = 1 << 30;
+    const o1 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46" });
+    try testing.expectEqual(@as(u32, 460), o1.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 46) * GiB, o1.memory_budget_bytes);
+    const o2 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "45.5" });
+    try testing.expectEqual(@as(u32, 455), o2.memory_budget_tenths);
+    try testing.expectEqual((@as(u64, 455) * GiB) / 10, o2.memory_budget_bytes);
+    const o3 = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--memory-budget-gb", "0.5" });
+    try testing.expectEqual(@as(u32, 5), o3.memory_budget_tenths);
+    const o4 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "512.0" });
+    try testing.expectEqual(@as(u32, 5120), o4.memory_budget_tenths);
+
+    for ([_][]const u8{ "0", "0.0", "45.25", "45.", ".5", "-1", "512.1", "abc" }) |bad| {
+        try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", bad }));
+    }
+    try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--ssd-budget-gb", "41" }));
+    try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" }));
+}
+
+test "kld: stampBaselineTf32 records tf32 state in baseline.json and preserves readBaseline" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try fixture_mod.writeBaseline(a, io, root, .{
+        .label = "teacher",
+        .model = "/m",
+        .run = "teacher",
+        .kv_cache_format = "bf16",
+        .inference_profile = "greedy",
+        .prompt_set = "standard4",
+        .ssd_budget_gb = 0,
+        .tokens_per_prompt = 4,
+        .top_k = 10,
+        .elapsed_secs = 0.1,
+    }, &.{});
+    try stampBaselineTf32(a, io, root, false);
+    {
+        const raw = try tmp.dir.readFileAlloc(io, "baseline.json", a, .limited(1 << 20));
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(false, parsed.value.object.get("tf32").?.bool);
+    }
+    var base = try fixture_mod.readBaseline(a, io, root);
+    defer base.deinit();
+    try testing.expectEqualStrings("teacher", base.label);
+    try testing.expectEqualStrings("bf16", base.kv_cache_format);
+
+    try stampBaselineTf32(a, io, root, true);
+    {
+        const raw = try tmp.dir.readFileAlloc(io, "baseline.json", a, .limited(1 << 20));
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(true, parsed.value.object.get("tf32").?.bool);
+    }
 }

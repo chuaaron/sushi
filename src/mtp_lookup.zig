@@ -10,7 +10,7 @@ pub const NGRAM: usize = 4;
 pub const MIN_SUFFIX: u32 = 8;
 pub const MAX_DRAFT: u32 = 7;
 /// Nine verify rows: the widest verify whose rows match the decode tick and whose history
-/// stash fits `MtpHistStash` (upstream drafts 14 here).
+/// stash fits `MtpHistStash` (upstream drafts 14 here); `mtpLookupDraftCap` lowers it per arch.
 pub const MAX_DRAFT_STRONG: u32 = 8;
 pub const STRONG_SUFFIX: u32 = 32;
 const SUFFIX_CAP: u32 = 64;
@@ -93,36 +93,71 @@ pub const Index = struct {
         if (toks.len < NGRAM - 1 or max_draft == 0) return null;
         const t = toks[toks.len - (NGRAM - 1) ..];
         const p: usize = self.next.get(key(t[0], t[1], t[2], t1)) orelse return null;
-        return self.matchAt(p, t1, max_draft);
+        return self.matchAt(p, &.{t1}, max_draft);
     }
 
     /// `match`, but of the last `CANDIDATES` occurrences the one that agrees furthest back (the latest among equals): an
     /// edit that left the latest occurrence on the wrong copy still finds the right one.
     pub fn matchBest(self: *const Index, t1: u32, max_draft: u32) ?Match {
-        const toks = self.toks.items;
-        if (toks.len < NGRAM - 1 or max_draft == 0) return null;
-        const t = toks[toks.len - (NGRAM - 1) ..];
-        var p: usize = self.next.get(key(t[0], t[1], t[2], t1)) orelse return null;
-        var best = self.matchAt(p, t1, max_draft);
+        return self.matchTail(&.{t1}, max_draft);
+    }
+
+    pub fn matchTail(self: *const Index, tail: []const u32, max_draft: u32) ?Match {
+        const total = self.toks.items.len + tail.len;
+        if (tail.len == 0 or total < NGRAM or max_draft == 0) return null;
+        var gram: [NGRAM]u32 = undefined;
+        for (&gram, total - NGRAM..) |*v, i| v.* = self.at(tail, i);
+        var p: usize = self.next.get(key(gram[0], gram[1], gram[2], gram[3])) orelse return null;
+        var best = self.matchAt(p, tail, max_draft);
         var seen: u32 = 1;
         while (seen < CANDIDATES and best.suffix < SUFFIX_CAP and self.prev.items[p] != none) : (seen += 1) {
             p = self.prev.items[p];
-            const m = self.matchAt(p, t1, max_draft);
+            const m = self.matchAt(p, tail, max_draft);
             if (m.suffix > best.suffix) best = m;
         }
         return best;
     }
 
-    fn matchAt(self: *const Index, p: usize, t1: u32, max_draft: u32) Match {
+    fn at(self: *const Index, tail: []const u32, pos: usize) u32 {
+        const toks = self.toks.items;
+        return if (pos < toks.len) toks[pos] else tail[pos - toks.len];
+    }
+
+    /// How far past `block` the history backs `best`: as far as a second occurrence agrees, and no further than any
+    /// equally long match agrees (one-backed short copies kept 6 of 24 tokens, two-backed 20 of 20). 0: no copy.
+    pub fn copyAvailable(self: *const Index, t1: u32, best: Match, block: usize) usize {
+        if (best.draft.len <= block) return 0;
+        const toks = self.toks.items;
+        if (toks.len < NGRAM - 1) return 0;
+        const t = toks[toks.len - (NGRAM - 1) ..];
+        var pos = self.next.get(key(t[0], t[1], t[2], t1)) orelse return 0;
+        var supported = copyLen(best, best.draft.len, block, COPY_SUFFIX);
+        var unanimous = best.draft.len;
+        for (0..CANDIDATES) |_| {
+            const other = self.matchAt(pos, &.{t1}, @intCast(best.draft.len));
+            if (other.draft.ptr != best.draft.ptr and other.suffix >= @min(best.suffix, 6)) {
+                const shared = std.mem.findDiff(u32, best.draft, other.draft) orelse best.draft.len;
+                supported = @max(supported, shared);
+                if (other.suffix == best.suffix) unanimous = @min(unanimous, shared);
+                if (unanimous <= block) return 0;
+            }
+            pos = self.prev.items[pos];
+            if (pos == none) break;
+        }
+        const n = @min(supported, unanimous);
+        return if (n > block) n else 0;
+    }
+
+    fn matchAt(self: *const Index, p: usize, tail: []const u32, max_draft: u32) Match {
         const toks = self.toks.items;
         var suffix: u32 = 0;
         var crosses = false;
         var a: usize = p;
-        var b: usize = toks.len + 1;
+        var b: usize = toks.len + tail.len;
         while (suffix < SUFFIX_CAP and a > 0) : (suffix += 1) {
             a -= 1;
             b -= 1;
-            if (toks[a] != (if (b == toks.len) t1 else toks[b])) break;
+            if (toks[a] != self.at(tail, b)) break;
             // A break counts only with agreement after it: a line's last token (a code line
             // ends in e.g. `):\n`) agrees whatever the next line starts with.
             crosses = crosses or (suffix > 0 and self.breaks.items[a]);
@@ -155,18 +190,25 @@ pub const CopyBackoff = struct {
     /// Decayed ms a copy round saved against stage rounds for its tokens; negative while copies lose.
     edge: f32 = 0,
     stage_ms_per_token: f32 = 12,
-    /// Drafts kept per copy round, smoothed, and whether the last copy kept every draft.
+    /// Drafts kept per copy round, smoothed, and the copy rounds in a row that kept every draft.
     kept: f32 = 5,
-    streak: bool = false,
+    whole: u8 = 0,
+    /// Whole rounds in a row before one goes past the narrow width: doubled by a wide round that missed, back to 2 when
+    /// one lands whole.
+    wide_after: u8 = 2,
 
+    pub const max_wide_after: u8 = 16;
     pub const max_period: u32 = 16;
     const decay: f32 = 0.8;
 
-    /// Drafts the next copy round verifies, of `cap`: what copies have been landing plus 2, or the cap right after one
-    /// landed whole.
-    pub fn width(self: *const CopyBackoff, cap: usize) usize {
-        if (self.streak) return cap;
-        return @min(cap, @as(usize, @intFromFloat(@ceil(@max(self.kept, 0)))) + 2);
+    /// Drafts the next copy round verifies, of `cap`. Up to `narrow` (the widest pass at the cheapest schedule): what
+    /// copies have been landing plus 2, or all of them right after one landed whole. Past it only after `wide_after`
+    /// landed whole in a row: a wide pass saves one pass's fixed cost when it lands whole and loses about a narrow
+    /// pass when it misses.
+    pub fn width(self: *const CopyBackoff, cap: usize, narrow: usize) usize {
+        const near = @min(cap, narrow);
+        if (self.whole == 0) return @min(near, @as(usize, @intFromFloat(@ceil(@max(self.kept, 0)))) + 2);
+        return if (self.whole < self.wide_after) near else cap;
     }
 
     /// Whether to take a match worth copying.
@@ -182,10 +224,12 @@ pub const CopyBackoff = struct {
         self.stage_ms_per_token = decay * self.stage_ms_per_token + (1 - decay) * ms / @as(f32, @floatFromInt(tokens));
     }
 
-    /// A copy round that verified `drafted` copies, kept `kept` of them and took `ms`.
-    pub fn observeCopy(self: *CopyBackoff, drafted: usize, kept: usize, ms: f32) void {
+    /// A copy round that verified `drafted` copies, kept `kept` of them and took `ms`; `narrow` as `width` takes it.
+    pub fn observeCopy(self: *CopyBackoff, drafted: usize, kept: usize, ms: f32, narrow: usize) void {
         self.kept = emaStep(self.kept, @intCast(kept));
-        self.streak = kept == drafted;
+        const landed = kept == drafted;
+        self.whole = if (landed) self.whole +| 1 else 0;
+        if (drafted > narrow) self.wide_after = if (landed) 2 else @min(self.wide_after * 2, max_wide_after);
         if (!std.math.isFinite(ms) or ms <= 0) return;
         const saved = @as(f32, @floatFromInt(1 + kept)) * self.stage_ms_per_token - ms;
         self.edge = decay * self.edge + (1 - decay) * saved;
@@ -336,7 +380,7 @@ test "lookup best: the earlier site that agrees furthest back wins over a later 
     try testing.expect(tie.matchBest(9, 2) == null);
 }
 
-test "dspark copy: only a long agreement whose draft outruns the stage block is copied" {
+test "drafter copy: only a long agreement whose draft outruns the stage block is copied" {
     const draft: [15]u32 = @splat(0);
     try testing.expectEqual(@as(usize, 15), copyLen(.{ .draft = &draft, .suffix = COPY_SUFFIX }, 15, 5, COPY_SUFFIX));
     try testing.expectEqual(@as(usize, 9), copyLen(.{ .draft = &draft, .suffix = COPY_SUFFIX }, 9, 5, COPY_SUFFIX));
@@ -346,35 +390,90 @@ test "dspark copy: only a long agreement whose draft outruns the stage block is 
     try testing.expectEqual(@as(usize, 0), copyLen(.{ .draft = &draft, .suffix = COPY_SUFFIX }, 5, 5, COPY_SUFFIX));
 }
 
-test "dspark copy backoff: copies that lose to stage rounds are skipped for a doubling stretch; a winning copy clears it" {
+test "drafter copy backoff: copies that lose to stage rounds are skipped for a doubling stretch; a winning copy clears it" {
     var b = CopyBackoff{};
     for (0..10) |_| b.observeStage(3, 30);
     try testing.expect(b.take());
-    b.observeCopy(15, 2, 60);
+    b.observeCopy(15, 2, 60, 7);
     try testing.expectEqual(@as(u32, 1), b.owed);
     try testing.expect(!b.take());
     try testing.expect(b.take());
-    b.observeCopy(15, 2, 60);
+    b.observeCopy(15, 2, 60, 7);
     try testing.expectEqual(@as(u32, 2), b.owed);
     for (0..8) |_| {
         b.owed = 0;
-        b.observeCopy(15, 2, 60);
+        b.observeCopy(15, 2, 60, 7);
     }
     try testing.expectEqual(CopyBackoff.max_period, b.period);
     b.owed = 0;
-    for (0..4) |_| b.observeCopy(15, 15, 60);
+    for (0..4) |_| b.observeCopy(15, 15, 60, 7);
     try testing.expect(b.edge > 0);
     try testing.expectEqual(@as(u32, 1), b.period);
 }
 
-test "dspark copy backoff: a round verifies what copies have landed plus 2, the cap after one landed whole" {
+test "drafter copy backoff: a round verifies what copies have landed plus 2, a narrow pass after one landed whole, the cap after two" {
     var b = CopyBackoff{};
-    try testing.expectEqual(@as(usize, 7), b.width(15));
-    b.observeCopy(7, 7, 50);
-    try testing.expectEqual(@as(usize, 15), b.width(15));
-    b.observeCopy(15, 1, 50);
-    try testing.expectEqual(@as(usize, 7), b.width(15));
-    for (0..6) |_| b.observeCopy(7, 1, 50);
-    try testing.expect(b.width(15) <= 5);
-    try testing.expectEqual(@as(usize, 4), b.width(4));
+    try testing.expectEqual(@as(usize, 7), b.width(15, 7));
+    b.observeCopy(7, 7, 50, 7);
+    try testing.expectEqual(@as(usize, 7), b.width(15, 7));
+    b.observeCopy(7, 7, 50, 7);
+    try testing.expectEqual(@as(usize, 15), b.width(15, 7));
+    b.observeCopy(15, 1, 50, 7);
+    try testing.expectEqual(@as(usize, 7), b.width(15, 7));
+    for (0..6) |_| b.observeCopy(7, 1, 50, 7);
+    try testing.expect(b.width(15, 7) <= 5);
+    try testing.expectEqual(@as(usize, 4), b.width(4, 7));
+    // A cap inside the narrow pass is reached after one whole round, as before.
+    var c = CopyBackoff{};
+    c.observeCopy(5, 5, 40, 7);
+    try testing.expectEqual(@as(usize, 6), c.width(6, 7));
+}
+
+test "drafter copy backoff: a wide round that misses doubles the whole rounds the next one waits for, and one that lands whole takes them back to 2" {
+    var b = CopyBackoff{};
+    for (0..2) |_| b.observeCopy(7, 7, 60, 7);
+    try testing.expectEqual(@as(usize, 15), b.width(15, 7));
+    b.observeCopy(15, 6, 120, 7);
+    for (0..3) |_| {
+        b.observeCopy(7, 7, 60, 7);
+        try testing.expectEqual(@as(usize, 7), b.width(15, 7));
+    }
+    b.observeCopy(7, 7, 60, 7);
+    try testing.expectEqual(@as(usize, 15), b.width(15, 7));
+    // A wide round that lands whole keeps the next ones wide, and a narrow miss leaves the wait as it was.
+    b.observeCopy(15, 15, 120, 7);
+    try testing.expectEqual(@as(usize, 15), b.width(15, 7));
+    b.observeCopy(7, 3, 60, 7);
+    for (0..2) |_| b.observeCopy(7, 7, 60, 7);
+    try testing.expectEqual(@as(usize, 15), b.width(15, 7));
+    for (0..8) |_| b.observeCopy(15, 0, 120, 7);
+    try testing.expectEqual(CopyBackoff.max_wide_after, b.wide_after);
+}
+
+test "lookup tail: a proposed block keeps the longest preceding context and leaves the index at the committed token" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    try idx.extend(&.{ 20, 21, 7, 8, 9, 10, 11, 12, 100, 101, 102, 99, 88, 7, 8, 9, 10, 11, 12, 210, 211, 212, 20, 21 }, TestLines{});
+    const before = idx.toks.items.len;
+    const m = idx.matchTail(&.{ 7, 8, 9, 10, 11, 12 }, 3) orelse return error.NoMatch;
+    try testing.expectEqualSlices(u32, &.{ 100, 101, 102 }, m.draft);
+    try testing.expectEqual(@as(u32, 8), m.suffix);
+    try testing.expectEqual(before, idx.toks.items.len);
+    try testing.expect(idx.matchTail(&.{ 8, 9, 10, 13 }, 3) == null);
+}
+
+test "lookup copy: equally long contexts stop a copy at their first disagreement" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    var prefix: [22]u32 = undefined;
+    for (&prefix, 0..) |*token, i| token.* = @intCast(100 + i);
+    for ([_]u32{ 76, 77, 77 }) |variant| {
+        try idx.extend(&prefix, TestLines{});
+        try idx.extend(&.{ 31, 32, 33, 34, 35, 36, variant, 38, 39, 40, 41, 42 }, TestLines{});
+    }
+    try idx.extend(&.{999}, TestLines{});
+    try idx.extend(prefix[0 .. prefix.len - 1], TestLines{});
+    const last = prefix[prefix.len - 1];
+    const candidate = idx.matchBest(last, 12) orelse return error.NoMatch;
+    try testing.expectEqual(@as(usize, 6), idx.copyAvailable(last, candidate, 5));
 }
