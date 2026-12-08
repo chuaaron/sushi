@@ -64,6 +64,7 @@ a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs
 a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token
 an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths
 an unloaded qwen4 stub is text-only only when the checkpoint must stream
+applyFamilySamplingDefaults: dsv41 gets top_p 0.95 when null and preserves explicit generation_config values
 applyFamilySamplingDefaults: qwen family gets top_k 20 / top_p 0.95 when the checkpoint ships no generation_config
 arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp
 bf16 slab kernels hold parity at the Qwen3.8-Flash-Next expert geometry

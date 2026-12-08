@@ -1262,6 +1262,8 @@ pub fn handleConnection(
     }
     const lm = (try holdModel(allocator, stream, scheduler, requested_model_id, status_read)) orelse return;
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
+    stream.served_model = if (lm.config) |cfg| request_policy.servedModelId(lm, cfg) else if (lm.id.len > 0) lm.id else null;
+    defer stream.served_model = null;
 
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
     if (is_text_gen and is_post) {
@@ -1339,7 +1341,11 @@ fn routeModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, registry: *
     switch (http_conn.routeRequestModel(registry, requested, home)) {
         .entry => |id| return id,
         .default => return "",
-        .not_found => {
+        .not_found_id => {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            return null;
+        },
+        .not_found_path => {
             try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No model is registered at that path; POST /v1/load-model with the absolute path registers it", 404);
             return null;
         },
@@ -1493,6 +1499,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
             .ok => |doc| {
                 parsed_body = doc;
                 if (doc.object.get("model")) |m| {
+                    if (m != .string and m != .null) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'model' must be a string", 400);
                     if (m == .string) requested_id = m.string;
                 }
                 if (doc.object.get("default")) |d| {
