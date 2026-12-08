@@ -726,7 +726,7 @@ pub const NgramTable = struct {
     }
 
     fn decodeBf16Row(bytes: []const u8, out: []f32) void {
-        for (out, 0..) |*v, i| v.* = bf16ToF32(std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little));
+        ngram_store.decodeBf16Row(bytes, out);
     }
 
     fn copyBf16Words(bytes: []const u8, out: []u16) void {
@@ -3670,4 +3670,90 @@ test "qwen4 ngram wide bf16 batched RowCache insert populates cache across worke
     }
     try testing.expect(kept >= 6);
     try testing.expectEqual(@as(usize, 8) - admitted, kept);
+
+    // 4. Adversarial wide BF16 edge cases: empty ids, all-duplicate >64 ids, zero-cap override, and out-of-range id.
+    {
+        var empty_out: [0]u16 = .{};
+        try tbl.gatherBf16Checked(a, &.{}, &empty_out, 0);
+
+        var dup_ids: [80]i64 = @splat(17);
+        const dup_out = try a.alloc(u16, dup_ids.len * dim);
+        defer a.free(dup_out);
+        try tbl.gatherBf16Checked(a, &dup_ids, dup_out, 0);
+        for (0..dup_ids.len) |i| {
+            for (0..dim) |d| {
+                const want: u16 = @truncate(0x3F80 +% 17 *% 17 +% d *% 3);
+                try testing.expectEqual(want, dup_out[i * dim + d]);
+            }
+        }
+
+        // Invalid row id (negative or >= rows) in a wide BF16 batch returns NgramReadFailed cleanly without crashing.
+        var bad_ids: [70]i64 = undefined;
+        for (&bad_ids, 0..) |*r, i| r.* = @intCast(i);
+        bad_ids[35] = -1;
+        const bad_out = try a.alloc(u16, bad_ids.len * dim);
+        defer a.free(bad_out);
+        try testing.expectError(error.NgramReadFailed, tbl.gatherBf16Checked(a, &bad_ids, bad_out, 0));
+
+        // Zero-cap cache override disables row_cache identically in bill & runtime.
+        engram_store.cache_rows_override = 0;
+        defer engram_store.cache_rows_override = null;
+        var tbl_zero = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
+        defer tbl_zero.close();
+        try testing.expect(tbl_zero.row_cache == null);
+        try tbl_zero.gatherBf16Checked(a, &dup_ids, dup_out, 0);
+    }
+}
+
+test "qwen4 ngram decodeBf16Row matches scalar bf16ToF32 bit-for-bit across lengths, unaligned slices, and special values" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 128, 160, 256 };
+    const specials = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x3F80, // 1.0
+        0xBF80, // -1.0
+        0x0001, // min subnormal
+        0x7F7F, // max finite
+        0x7F80, // +Inf
+        0xFF80, // -Inf
+        0x7FC0, // qNaN
+        0x7F81, // sNaN
+        0xFFFF, // -NaN
+    };
+
+    var raw_backing: [256 * 2 + 4]u8 = undefined;
+    var out_backing: [256 + 2]f32 = undefined;
+    for (lengths) |len| {
+        for ([_]usize{ 0, 1, 3 }) |byte_align_off| {
+            const raw = raw_backing[byte_align_off .. byte_align_off + len * 2];
+            for (0..len) |j| {
+                const w: u16 = if (j < specials.len) specials[j] else @truncate(j *% 0x9E37 +% byte_align_off *% 31 +% 0x3C01);
+                std.mem.writeInt(u16, raw[j * 2 ..][0..2], w, .little);
+            }
+            for ([_]usize{ 0, 1 }) |out_off| {
+                const out = out_backing[out_off .. out_off + len];
+                @memset(out, @bitCast(@as(u32, 0xCAFEBABE)));
+                NgramTable.decodeBf16Row(raw, out);
+                for (0..len) |j| {
+                    const w = std.mem.readInt(u16, raw[j * 2 ..][0..2], .little);
+                    const expected_bits: u32 = @bitCast(bf16ToF32(w));
+                    const got_bits: u32 = @bitCast(out[j]);
+                    try testing.expectEqual(expected_bits, got_bits);
+                }
+            }
+        }
+    }
+
+    // Explicit special-value vector spanning >16 elements from an odd-address byte slice.
+    var special_raw_buf: [specials.len * 2 * 2 + 1]u8 = undefined;
+    const special_raw = special_raw_buf[1..];
+    var special_out: [specials.len * 2]f32 = undefined;
+    for (0..specials.len * 2) |j| {
+        std.mem.writeInt(u16, special_raw[j * 2 ..][0..2], specials[j % specials.len], .little);
+    }
+    NgramTable.decodeBf16Row(special_raw, &special_out);
+    for (0..specials.len * 2) |j| {
+        const expected_bits: u32 = @bitCast(bf16ToF32(specials[j % specials.len]));
+        try testing.expectEqual(expected_bits, @as(u32, @bitCast(special_out[j])));
+    }
 }
