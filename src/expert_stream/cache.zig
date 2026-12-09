@@ -193,10 +193,64 @@ pub const GroupCache = struct {
     }
 
     fn victim(self: *const GroupCache) u16 {
+        return victimSlot(self.slot_to_expert, self.ages);
+    }
+
+    fn victimSlot(slot_to_expert: []const u16, ages: []const u64) u16 {
+        const n = slot_to_expert.len;
+        std.debug.assert(ages.len == n);
+        if (n == 0) return 0;
+
+        // First scan for the lowest-index empty slot (`maxInt(u16)`), 8 lanes at a time.
+        const V8u16 = @Vector(8, u16);
+        const empty_v: V8u16 = @splat(std.math.maxInt(u16));
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const v: V8u16 = slot_to_expert[i..][0..8].*;
+            const eq = v == empty_v;
+            if (@reduce(.Or, eq)) return @intCast(i + std.simd.firstTrue(eq).?);
+        }
+        while (i < n) : (i += 1) {
+            if (slot_to_expert[i] == std.math.maxInt(u16)) return @intCast(i);
+        }
+
+        // All slots occupied: find lowest-index minimum age, 4 u64 lanes at a time.
+        if (n >= 4) {
+            const V4u64 = @Vector(4, u64);
+            const V4u32 = @Vector(4, u32);
+            const iota4: V4u32 = .{ 0, 1, 2, 3 };
+            var best_age_v: V4u64 = ages[0..4].*;
+            var best_idx_v: V4u32 = iota4;
+            var j: usize = 4;
+            while (j + 4 <= n) : (j += 4) {
+                const av: V4u64 = ages[j..][0..4].*;
+                const iv: V4u32 = @as(V4u32, @splat(@as(u32, @intCast(j)))) + iota4;
+                const lt = av < best_age_v;
+                best_age_v = @select(u64, lt, av, best_age_v);
+                best_idx_v = @select(u32, lt, iv, best_idx_v);
+            }
+            var best_age: u64 = best_age_v[0];
+            var best_idx: u32 = best_idx_v[0];
+            inline for (1..4) |lane| {
+                const a = best_age_v[lane];
+                const idx = best_idx_v[lane];
+                if (a < best_age or (a == best_age and idx < best_idx)) {
+                    best_age = a;
+                    best_idx = idx;
+                }
+            }
+            while (j < n) : (j += 1) {
+                if (ages[j] < best_age) {
+                    best_age = ages[j];
+                    best_idx = @intCast(j);
+                }
+            }
+            return @intCast(best_idx);
+        }
+
         var best: u16 = 0;
-        for (self.slot_to_expert, 0..) |expert, i| {
-            if (expert == std.math.maxInt(u16)) return @intCast(i);
-            if (self.ages[i] < self.ages[best]) best = @intCast(i);
+        for (1..n) |k| {
+            if (ages[k] < ages[best]) best = @intCast(k);
         }
         return best;
     }
@@ -912,7 +966,7 @@ pub fn visitWeightsFromSchedule(out: []u32, visit_layers: ?[]const u16) bool {
 /// Splits `total` cache bytes across routed layers using per-layer visit weights (`visits[i]` = times layer `i` runs
 /// per forward; e.g. `depth` for `--loop` core layers, `1` for prelude/coda).
 ///
-/// - When all `visits` are equal (`depth <= 1`): matches `expert_plan.profileAllot` when `counts != null`,
+/// - When all `visits` are equal (`depth <= 1`): the plain hits-per-byte greedy split when `counts != null`,
 ///   or returns `false` (uniform split) when `counts == null`.
 /// - When `visits` differ (`depth >= 2`):
 ///   1. Weights marginal hits/byte by `visits[i]` when `counts != null`, or water-fills proportionally to `visits[i]`
@@ -1028,6 +1082,7 @@ pub fn visitWeightedAllot(
     // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` when
     //    unspent slack + cooler layers' bytes above a safe reserve (`max(floor[j], uniform / 2)`) cover the gap.
     while (true) {
+        const slack = total - spent;
         var cand: ?usize = null;
         var cand_gap: u64 = std.math.maxInt(u64);
         var cand_v: u32 = 0;
@@ -1035,23 +1090,21 @@ pub fn visitWeightedAllot(
             const w = @max(v, 1);
             if (w <= min_v or o >= cap) continue;
             const gap = cap - o;
-            if (cand == null or gap < cand_gap or (gap == cand_gap and w > cand_v)) {
-                cand = i;
-                cand_gap = gap;
-                cand_v = w;
+            if (cand != null and (gap > cand_gap or (gap == cand_gap and w <= cand_v))) continue;
+            var avail: u64 = 0;
+            for (out, visits, floor, full) |do, dv, df, dcap| {
+                if (@max(dv, 1) >= w) continue;
+                const reserve = @min(@max(df, uniform / 2), dcap);
+                avail +|= do -| reserve;
             }
+            if (slack +| avail < gap) continue;
+            cand = i;
+            cand_gap = gap;
+            cand_v = w;
         }
         const ci = cand orelse break;
         const target_v = @max(visits[ci], 1);
         var need = full[ci] - out[ci];
-        const slack = total - spent;
-        var avail: u64 = 0;
-        for (out, visits, floor, full) |o, v, f, cap| {
-            if (@max(v, 1) >= target_v) continue;
-            const reserve = @min(@max(f, uniform / 2), cap);
-            avail +|= o -| reserve;
-        }
-        if (slack +| avail < need) break;
 
         const from_slack = @min(need, slack);
         spent += from_slack;
@@ -1119,7 +1172,7 @@ test "expert_stream profile visitWeightedAllot: depth <= 1 preserves exact non-l
     // Unprofiled depth <= 1 returns false (falls back to uniform).
     try t.expect(!visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 120));
 
-    // Profiled depth <= 1 matches standard profileAllot identically:
+    // Profiled depth <= 1 is the plain hits-per-byte greedy split:
     // floor = {10,10,10} starts every layer at slot 1 (10/10), so r1's next slot has hits=1 while r0 takes slots 1..4
     // (40,30,20,10) and r2 takes slots 1..7 (25 each) -> {50, 10, 80}.
     const r0 = [_]u64{ 50, 40, 30, 20, 10, 5, 1, 1, 0 };
@@ -1128,6 +1181,33 @@ test "expert_stream profile visitWeightedAllot: depth <= 1 preserves exact non-l
     const counts = [_][]const u64{ &r0, &r1, &r2 };
     try t.expect(visitWeightedAllot(&out, &counts, &visits, &mean, &full, &floor, 46, 140));
     try t.expectEqualSlices(u64, &.{ 50, 10, 80 }, &out);
+}
+
+test "expert_stream profile visitWeightedAllot: short rows are skipped and a near-maxInt budget cannot overflow" {
+    const t = std.testing;
+    const visits = [_]u32{ 1, 1, 1 };
+
+    // 0- and 1-element rows must be skipped cleanly instead of underflowing `row.len - 2`.
+    const empty_row = [_]u64{};
+    const one_row = [_]u64{100};
+    const good_row = [_]u64{ 50, 10, 1 };
+    const counts = [_][]const u64{ &empty_row, &one_row, &good_row };
+    var out = [_]u64{ 0, 0, 0 };
+    const mean = [_]u64{ 1024, 1024, 1024 };
+    const full = [_]u64{ 4096, 4096, 4096 };
+    const floor = [_]u64{ 0, 0, 0 };
+    try t.expect(visitWeightedAllot(&out, &counts, &visits, &mean, &full, &floor, 1024, 4096));
+    try t.expectEqualSlices(u64, &.{ 0, 0, 4096 }, &out);
+
+    // Near-maxInt(u64) budget must not overflow `spent + step`.
+    const visits_hi = [_]u32{1};
+    var out_hi = [_]u64{0};
+    const counts_hi = [_][]const u64{&good_row};
+    const mean_hi = [_]u64{100};
+    const full_hi = [_]u64{std.math.maxInt(u64)};
+    const floor_hi = [_]u64{std.math.maxInt(u64) - 50};
+    try t.expect(visitWeightedAllot(&out_hi, &counts_hi, &visits_hi, &mean_hi, &full_hi, &floor_hi, 100, std.math.maxInt(u64)));
+    try t.expectEqual(std.math.maxInt(u64), out_hi[0]);
 }
 
 test "expert_stream profile visitWeightedAllot: DSv4.1 Loop-3 [24..36) promotes core to full 384/384 within budget and floor" {
@@ -1262,5 +1342,81 @@ test "expert_stream: full-capacity GroupCache verifies non-identity slot mapping
         try t.expectEqual(@as(u16, @intCast(e)), cache.slot_to_expert[@intCast(slot)]);
         try t.expect(!seen_slots[@intCast(slot)]);
         seen_slots[@intCast(slot)] = true;
+    }
+}
+
+test "expert_stream profile visitWeightedAllot: unpromotable middle tier does not block hotter tier promotion" {
+    const t = std.testing;
+    const visits = [_]u32{ 1, 2, 3 };
+    const mean = [_]u64{ 10, 10, 10 };
+    const full = [_]u64{ 80, 70, 95 };
+    const floor = [_]u64{ 10, 10, 10 };
+    var out: [3]u64 = undefined;
+
+    // After Phase 1 (`total = 140`, `uniform = 40` -> reserve = 20): out = {20, 50, 70}.
+    // Tier-2 layer 1 has smaller gap (20) than tier-3 layer 2 (25), but tier-1 layer 0 has 0 spare above
+    // reserve so layer 1 cannot promote; tier-3 layer 2 CAN borrow 25 from layer 1 (spare 30) and reach full 95.
+    try t.expect(visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 140));
+    try t.expectEqual(@as(u64, 95), out[2]);
+    try t.expectEqual(@as(u64, 25), out[1]);
+    try t.expectEqual(@as(u64, 20), out[0]);
+}
+
+test "expert_stream GroupCache.victimSlot: SIMD matches scalar across empty, sub-vector, tails, lanes, and tie-breaks" {
+    const t = std.testing;
+    const scalar = struct {
+        fn run(slot_to_expert: []const u16, ages: []const u64) u16 {
+            var best: u16 = 0;
+            for (slot_to_expert, 0..) |expert, i| {
+                if (expert == std.math.maxInt(u16)) return @intCast(i);
+                if (ages[i] < ages[best]) best = @intCast(i);
+            }
+            return best;
+        }
+    }.run;
+
+    // Empty slice
+    try t.expectEqual(@as(u16, 0), GroupCache.victimSlot(&.{}, &.{}));
+
+    const lengths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 35, 64, 129 };
+    var prng = std.Random.DefaultPrng.init(0xCAC4_E001);
+    const rnd = prng.random();
+    for (lengths) |n| {
+        const s2e = try t.allocator.alloc(u16, n);
+        defer t.allocator.free(s2e);
+        const ages = try t.allocator.alloc(u64, n);
+        defer t.allocator.free(ages);
+
+        // 1. All occupied, random ages with ties + boundary values (0 and maxInt(u64)).
+        for (0..n) |i| {
+            s2e[i] = @intCast(i % 1000);
+            ages[i] = switch (i % 7) {
+                0 => std.math.maxInt(u64),
+                1 => 10,
+                2 => 10,
+                else => rnd.uintLessThan(u64, 50) + 1,
+            };
+        }
+        try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+
+        // 2. Place unique minimum at every lane position in first chunk and tail.
+        for (0..@min(n, 17)) |pos| {
+            @memset(ages, std.math.maxInt(u64));
+            ages[pos] = 0;
+            try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+            // Also test equal minimum tie-break with a later duplicate.
+            if (pos + 1 < n) {
+                ages[n - 1] = 0;
+                try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+            }
+        }
+
+        // 3. Place empty slot (`maxInt(u16)`) at every lane position (including tail & multiple empties).
+        for (0..@min(n, 17)) |pos| {
+            for (0..n) |i| s2e[i] = @intCast(i % 1000);
+            s2e[pos] = std.math.maxInt(u16);
+            if (pos + 3 < n) s2e[pos + 3] = std.math.maxInt(u16);
+            try t.expectEqual(scalar(s2e, ages), GroupCache.victimSlot(s2e, ages));
+        }
     }
 }

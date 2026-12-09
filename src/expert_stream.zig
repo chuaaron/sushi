@@ -953,12 +953,6 @@ pub const Engine = struct {
         return .{ .slots = layer.spec_slots, .raw = layer.spec_raw, .starved = layer.cache.swap_starved, .host = layer.spec_host, .operands = operands };
     }
 
-    /// `specRoute` resolved through the optional visit schedule (`visitLayer(visit)`).
-    pub fn specRouteVisit(self: *Engine, visit: usize) !?SpecRoute {
-        const layer = self.visitLayer(visit) orelse return null;
-        return self.specRoute(layer);
-    }
-
     pub const GroupedSpec = struct {
         /// int32 [experts]: the global slot per expert, 0 where the host map says -1.
         slots: mlx.mlx_array,
@@ -974,12 +968,6 @@ pub const Engine = struct {
         const layer = self.groupedLayer(layer_index) orelse return null;
         try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
         return .{ .slots = layer.spec_slots, .host = layer.spec_host, .bank = &layer.grouped.?.cache_ragged };
-    }
-
-    /// `specGrouped` resolved through the optional visit schedule (`visitLayer(visit)`).
-    pub fn specGroupedVisit(self: *Engine, visit: usize) !?GroupedSpec {
-        const layer = self.visitLayer(visit) orelse return null;
-        return self.specGrouped(layer);
     }
 
     fn touchCacheSlot(cache: *GroupCache, slot: u16) void {
@@ -1052,6 +1040,10 @@ pub const Engine = struct {
         layer.stats.union_members += distinct;
         layer.stats.hits += distinct;
         layer.stats.groups += 1;
+        // Mirror `prepareHost`'s pending-reader drain: callers only confirm a spec hit after waiting on
+        // this layer's router ids, so any deferred reader leases from an earlier missed layer are retired
+        // instead of lingering in `.leased` across a streak of hits and blocking `Prefetcher.fillJob`.
+        self.drainPendingReaders();
         return true;
     }
 
@@ -1399,6 +1391,11 @@ pub const Engine = struct {
         const count: usize = gl.groups.count;
         if (layer.slabs.len != n or self.grouped_union.len != n) return null;
         for (layer.slabs) |op| {
+            const slab = op.slab orelse return null;
+            const st = slab.stateOf();
+            if (st != .free and st != .reclaimable) return null;
+        }
+        for (self.grouped_union) |op| {
             const slab = op.slab orelse return null;
             const st = slab.stateOf();
             if (st != .free and st != .reclaimable) return null;
@@ -1933,6 +1930,7 @@ pub const Engine = struct {
     /// Installs or clears an optional visit-to-physical-layer schedule. Quiesces in-flight prefetch jobs first
     /// and allocates per-visit speculative pick storage only when `visit_layers != null`.
     pub fn setVisitSchedule(self: *Engine, visit_layers: ?[]const u16) !void {
+        if (self.async_task != null) return error.AsyncLoadActive;
         self.prefetchQuiesce();
         if (visit_layers) |vl| {
             if (vl.len > std.math.maxInt(u16) + 1) return error.InvalidVisitSchedule;
@@ -1951,22 +1949,6 @@ pub const Engine = struct {
         self.visit_spec.deinit(self.allocator);
     }
 
-    /// Lookahead visit and physical layer targeted `lead` visits ahead of `visit`.
-    pub fn prefetchLookaheadTarget(self: *const Engine, visit: usize, lead: usize) ?VisitTarget {
-        return self.visitSchedule().lookaheadTarget(visit, lead);
-    }
-
-    /// Records speculative ranked candidates for `visit` in the per-visit cache (no-op when no visit schedule is set).
-    pub fn recordVisitPicks(self: *Engine, visit: usize, cand: []const u16, score: []const f32, rows: usize, n: usize) void {
-        const layer = self.visitLayer(visit) orelse return;
-        self.visit_spec.record(visit, layer, cand, score, rows, n);
-    }
-
-    /// Returns the last recorded speculative candidates for `visit`, or null if none exist.
-    pub fn visitSpecPicks(self: *const Engine, visit: usize) ?*const VisitSpecCache.Entry {
-        return self.visit_spec.get(visit);
-    }
-
     /// Ranks speculative router predictions `pred_logits` on the host using `mode` + `bias` + optional
     /// cache-bias penalty and submits the resulting prefetch job for `pred_layer`. Best-effort: drops
     /// any newly latched MLX error on host readback.
@@ -1981,24 +1963,7 @@ pub const Engine = struct {
         prefetch_n: u8,
         prefetch_m: u8,
     ) void {
-        self.issueRankedPrefetchImpl(mode, s, pred_layer, null, pred_logits, bias, top_k, prefetch_n, prefetch_m);
-    }
-
-    /// `issueRankedPrefetch` addressed by logical `pred_visit` through the active visit schedule: resolves
-    /// `pred_visit -> physical_layer`, records the ranked picks under `pred_visit`, and queues the prefetch.
-    pub fn issueRankedPrefetchVisit(
-        self: *Engine,
-        comptime mode: PickScore,
-        s: mlx.mlx_stream,
-        pred_visit: usize,
-        pred_logits: mlx.mlx_array,
-        bias: []const f32,
-        top_k: usize,
-        prefetch_n: u8,
-        prefetch_m: u8,
-    ) void {
-        const pred_layer = self.visitLayer(pred_visit) orelse return;
-        self.issueRankedPrefetchImpl(mode, s, pred_layer, pred_visit, pred_logits, bias, top_k, prefetch_n, prefetch_m);
+        self.issueRankedPrefetchImpl(mode, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m);
     }
 
     fn issueRankedPrefetchImpl(
@@ -2006,7 +1971,6 @@ pub const Engine = struct {
         comptime mode: PickScore,
         s: mlx.mlx_stream,
         pred_layer: usize,
-        pred_visit: ?usize,
         pred_logits: mlx.mlx_array,
         bias: []const f32,
         top_k: usize,
@@ -2030,11 +1994,7 @@ pub const Engine = struct {
         var cand: [max_rows * cand_max]u16 = undefined;
         var score: [max_rows * cand_max]f32 = undefined;
         for (0..rows) |r| rankPicks(mode, logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
-        if (pred_visit) |visit| {
-            self.prefetchVisit(visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
-        } else {
-            self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
-        }
+        self.prefetch(@intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
     }
 
     fn stopPrefetch(self: *Engine) void {
@@ -2051,12 +2011,6 @@ pub const Engine = struct {
         const pf = self.prefetcher orelse return false;
         if (!self.prefetchable(layer)) return false;
         return pf.nextAffords();
-    }
-
-    /// `canPrefetch` resolved through the active visit schedule (`visitLayer(visit)`).
-    pub fn canPrefetchVisit(self: *const Engine, visit: usize) bool {
-        const layer = self.visitLayer(visit) orelse return false;
-        return self.canPrefetch(layer);
     }
 
     fn smallestExpertBytes(self: *const Engine) u64 {
@@ -2125,30 +2079,6 @@ pub const Engine = struct {
         pf.tryEnqueueForVisit(@intCast(visit), layer, cand, score, rows, n, m);
     }
 
-    /// Resolves `lookaheadTarget(visit, lead)` and submits `cand`/`score` for the target visit's physical layer,
-    /// returning that physical layer or `null` when no safe lookahead target exists.
-    pub fn prefetchLookahead(self: *Engine, visit: usize, lead: usize, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) ?u16 {
-        const target = self.prefetchLookaheadTarget(visit, lead) orelse return null;
-        self.prefetchVisit(target.visit, cand, score, rows, n, m);
-        return target.layer;
-    }
-
-    /// Submits a prefetch for the lookahead visit `visit + lead` using previously recorded per-visit speculative picks,
-    /// returning the target physical layer or `null` when no target or cached entry exists.
-    pub fn prefetchFromVisitCache(self: *Engine, visit: usize, lead: usize, m: usize) ?u16 {
-        const target = self.prefetchLookaheadTarget(visit, lead) orelse return null;
-        const entry = self.visit_spec.get(target.visit) orelse return null;
-        if (entry.layer != target.layer) return null;
-        if (!self.warm_cache_only) {
-            if (self.prefetcher) |pf| {
-                if (self.prefetchable(target.layer)) {
-                    pf.tryEnqueueForVisit(@intCast(target.visit), target.layer, entry.candidates(), entry.scores(), entry.rows, entry.n, m);
-                }
-            }
-        }
-        return target.layer;
-    }
-
     /// Blocks until no prefetch job reads or writes `layer`'s cache.
     pub fn prefetchPending(self: *const Engine, layer: u16) bool {
         const pf = self.prefetcher orelse return false;
@@ -2158,12 +2088,6 @@ pub const Engine = struct {
     pub fn prefetchWait(self: *Engine, layer: u16) void {
         const pf = self.prefetcher orelse return;
         pf.waitLayer(layer);
-    }
-
-    /// `prefetchWait` resolved through the active visit schedule (`visitLayer(visit)`).
-    pub fn prefetchWaitVisit(self: *Engine, visit: usize) void {
-        const layer = self.visitLayer(visit) orelse return;
-        self.prefetchWait(layer);
     }
 
     /// Blocks until every prefetch job is done.
@@ -6750,24 +6674,15 @@ test "expert stream: visit schedule isolates per-visit speculative picks and pre
     // With lead = 2 only visit 0 -> visit 2 (L2) avoids active-layer collision.
     try t.expectEqual(@as(usize, 1), eng.prefetchTargets(2));
 
-    // Record distinct speculative picks for L1 pass 0 (visit 1) vs L1 pass 1 (visit 3).
-    eng.recordVisitPicks(1, &.{0}, &.{0.9}, 1, 1);
-    eng.recordVisitPicks(3, &.{2}, &.{0.8}, 1, 1);
-    try t.expectEqualSlices(u16, &.{0}, eng.visitSpecPicks(1).?.candidates());
-    try t.expectEqualSlices(u16, &.{2}, eng.visitSpecPicks(3).?.candidates());
-
-    // Lookahead prefetch from visit 0 loads pass 0's pick (expert 0) into L1;
-    // lookahead from visit 2 loads pass 1's distinct pick (expert 2) into L1.
+    // Prefetch L1 pass 0 (visit 1) with expert 0, then L1 pass 1 (visit 3) with the distinct expert 2.
     try eng.startPrefetch(PrefetchCredit.unmetered);
-    const l_pass0 = eng.prefetchFromVisitCache(0, 1, 1);
-    try t.expectEqual(@as(?u16, 1), l_pass0);
-    eng.prefetchWaitVisit(1);
+    eng.prefetchVisit(1, &.{0}, &.{0.9}, 1, 1, 1);
+    eng.prefetchWait(1);
     const gl1 = eng.layers[1].grouped.?;
     try t.expect(gl1.caches[gl1.groups.groupOf(0)].expert_to_slot[0 - gl1.groups.base[gl1.groups.groupOf(0)]] >= 0);
 
-    const l_pass1 = eng.prefetchFromVisitCache(2, 1, 1);
-    try t.expectEqual(@as(?u16, 1), l_pass1);
-    eng.prefetchWaitVisit(3);
+    eng.prefetchVisit(3, &.{2}, &.{0.8}, 1, 1, 1);
+    eng.prefetchWait(1);
     try t.expect(gl1.caches[gl1.groups.groupOf(2)].expert_to_slot[2 - gl1.groups.base[gl1.groups.groupOf(2)]] >= 0);
 
     // Clearing the schedule frees visit_layers & visit_spec cleanly and restores 1:1 behavior.
@@ -7162,7 +7077,28 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
-    // 5. Borrowed layer returns false from tryConfirmSpecHit.
+    // 5. Confirmed spec hit drains deferred reader leases left by an earlier miss (so slabs return to
+    //    reclaimable and Prefetcher/tryBeginFill is never blocked by stale `.leased` leases) with 0 allocs.
+    {
+        var missed = try eng.prepareHost(1, &.{ 0, 2 });
+        missed.deinit();
+        try t.expect(eng.pendingReaders() > 0);
+        try t.expect(layer.slabs[0].slab.?.stateOf() == .leased);
+        var map02 = [_]i32{ -1, -1, -1, -1 };
+        map02[0] = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+        map02[2] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+        const allocs_pre = failing.alloc_index;
+        failing.fail_index = failing.alloc_index;
+        const ok = eng.tryConfirmSpecHit(1, &.{ 0, 2 }, &map02);
+        failing.fail_index = std.math.maxInt(usize);
+        try t.expect(ok);
+        try t.expectEqual(allocs_pre, failing.alloc_index);
+        try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+        try t.expect(layer.slabs[0].slab.?.stateOf() != .leased);
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    }
+
+    // 6. Borrowed layer returns false from tryConfirmSpecHit.
     _ = try eng.borrowLayer(1);
     try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
 }
@@ -7247,6 +7183,38 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
+    // Leased or filling slab in grouped_union also causes beginDecodeOverlap to return null cleanly
+    // (allowing applyScored to fall back to prepareHost on layer.slabs) instead of failing with SlabLeased.
+    {
+        const uslab = eng.grouped_union[0].slab.?;
+        _ = try uslab.tryBeginFill();
+        _ = try uslab.publish();
+        const lease = try uslab.lease();
+        defer {
+            uslab.release(lease) catch {};
+            uslab.retire() catch {};
+        }
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        // Non-overflowing prepareHost fallback on layer.slabs still succeeds while grouped_union is leased.
+        var fb = try eng.prepareHost(1, &.{ 0, 2 });
+        fb.deinit();
+        eng.drainPendingReaders();
+    }
+    {
+        // Re-warm {0, 3} so {0, 2} is a partial hit+miss again before testing grouped_union `.filling`.
+        var p = try eng.prepareHost(1, &.{ 0, 3 });
+        p.deinit();
+        eng.drainPendingReaders();
+        const uslab = eng.grouped_union[0].slab.?;
+        _ = try uslab.tryBeginFill();
+        defer {
+            _ = uslab.publish() catch {};
+            uslab.retire() catch {};
+        }
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
     // Abort before finishDecodeOverlap: joins background task, clears all fill_marks, and restores GroupCache.
     var snap0 = try CacheSnapshot.take(t.allocator, &gl.caches[0]);
     defer snap0.deinit(t.allocator);
@@ -7261,4 +7229,14 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     for (eng.grouped_union) |op| try t.expect(op.slab.?.stateOf() != .filling);
     for (layer.slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // setVisitSchedule must refuse concurrent mutation while an async bulk load/warm task is active.
+    var dummy_task: AsyncTask = undefined;
+    dummy_task.kind = .warm_cache;
+    eng.async_task = &dummy_task;
+    defer eng.async_task = null;
+    try t.expectError(error.AsyncLoadActive, eng.setVisitSchedule(&.{ 0, 1 }));
+    eng.async_task = null;
+    try eng.setVisitSchedule(&.{ 0, 1 });
+    try eng.setVisitSchedule(null);
 }

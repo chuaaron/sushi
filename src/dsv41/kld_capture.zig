@@ -441,7 +441,7 @@ fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         for (job.entries) |*e| {
             const span = try tensorSpan(parsed.value, e.name, body.len);
             if (span[1] - span[0] != e.data.len * 4) return error.Dsv41SumsCorrupt;
-            for (e.data, 0..) |*v, i| v.* += @bitCast(std.mem.readInt(u32, body[span[0] + i * 4 ..][0..4], .little));
+            foldAddF32Le(e.data, body[span[0]..span[1]]);
             var key_buf: [160]u8 = undefined;
             const rows = try tensorSpan(parsed.value, try std.fmt.bufPrint(&key_buf, "{s}.rows", .{e.name}), body.len);
             if (rows[1] - rows[0] != 8) return error.Dsv41SumsCorrupt;
@@ -488,6 +488,23 @@ fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
     try cwd.rename(tmp, cwd, final, io);
 }
 
+fn foldAddF32Le(dst: []f32, src: []const u8) void {
+    std.debug.assert(src.len >= dst.len * 4);
+    var i: usize = 0;
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        const V8f = @Vector(8, f32);
+        while (i + 8 <= dst.len) : (i += 8) {
+            const bytes: @Vector(32, u8) = src[i * 4 ..][0..32].*;
+            const sv: V8f = @bitCast(bytes);
+            const dv: V8f = dst[i..][0..8].*;
+            dst[i..][0..8].* = dv + sv;
+        }
+    }
+    while (i < dst.len) : (i += 1) {
+        dst[i] += @bitCast(std.mem.readInt(u32, src[i * 4 ..][0..4], .little));
+    }
+}
+
 /// Where tensor `name` sits in a safetensors body of `body_len` bytes, by its header `header`.
 fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
     if (header != .object) return error.Dsv41SumsCorrupt;
@@ -510,6 +527,8 @@ const Folder = struct {
     work: std.Io.Condition = .init,
     idle: std.Io.Condition = .init,
     queue: [2]?Job = .{ null, null },
+    head: u1 = 0,
+    count: u8 = 0,
     busy: bool = false,
     stopping: bool = false,
     failure: ?anyerror = null,
@@ -531,20 +550,23 @@ const Folder = struct {
             self.a.free(job.entries);
             slot.* = null;
         };
+        self.head = 0;
+        self.count = 0;
     }
 
     /// Takes the job's entries; waits while both slots are taken.
     fn submit(self: *Folder, job: Job) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and self.queue[0] != null and self.queue[1] != null) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and self.count == self.queue.len) self.idle.waitUncancelable(self.io, &self.mu);
         if (self.failure) |e| {
             for (job.entries) |*x| @constCast(x).deinit(self.a);
             self.a.free(job.entries);
             return e;
         }
-        const slot: usize = if (self.queue[0] == null) 0 else 1;
+        const slot: usize = (@as(usize, self.head) + self.count) & 1;
         self.queue[slot] = job;
+        self.count += 1;
         self.work.signal(self.io);
     }
 
@@ -552,19 +574,19 @@ const Folder = struct {
     fn drain(self: *Folder) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and (self.busy or self.queue[0] != null or self.queue[1] != null)) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and (self.busy or self.count != 0)) self.idle.waitUncancelable(self.io, &self.mu);
         if (self.failure) |e| return e;
     }
 
     fn loop(self: *Folder) void {
         while (true) {
             self.mu.lockUncancelable(self.io);
-            while (!self.stopping and self.queue[0] == null and self.queue[1] == null) self.work.waitUncancelable(self.io, &self.mu);
+            while (!self.stopping and self.count == 0) self.work.waitUncancelable(self.io, &self.mu);
             if (self.stopping) {
                 self.mu.unlock(self.io);
                 return;
             }
-            const slot: usize = if (self.queue[0] != null) 0 else 1;
+            const slot: usize = self.head;
             const job = self.queue[slot].?;
             self.busy = true;
             self.mu.unlock(self.io);
@@ -573,6 +595,8 @@ const Folder = struct {
             self.a.free(job.entries);
             self.mu.lockUncancelable(self.io);
             self.queue[slot] = null;
+            self.head ^= 1;
+            self.count -= 1;
             self.busy = false;
             if (result) |_| {} else |err| self.failure = err;
             self.idle.broadcast(self.io);
@@ -2565,4 +2589,85 @@ test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
         a.free(entries);
     }
     try testing.expectError(error.Dsv41SumsCorrupt, foldJob(a, root, .{ .layer = 0, .from = 1, .to = 2, .entries = entries }));
+}
+
+test "kld_capture Folder: executes chained same-layer jobs in strict FIFO order without slot-0 starvation" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var folder: Folder = .{ .a = a, .io = io, .dir = root };
+    try folder.start();
+    defer folder.stop();
+
+    // Submit 8 chained jobs on layer 0 (0->1, 1->2, ..., 7->8) without draining between submits.
+    // Under slot-0-first priority, job 3 can preempt job 2 (queued in slot 1) and fail with FileNotFound.
+    for (0..8) |step| {
+        const entries = try a.alloc(Entry, 1);
+        errdefer a.free(entries);
+        entries[0] = .{
+            .name = try a.dupe(u8, "w"),
+            .shape = try a.alloc(usize, 1),
+            .data = try a.alloc(f32, 1),
+            .rows = 1,
+        };
+        entries[0].shape[0] = 1;
+        entries[0].data[0] = @floatFromInt(step + 1);
+        try folder.submit(.{ .layer = 0, .from = step, .to = step + 1, .entries = entries });
+    }
+    try folder.drain();
+
+    var final_file = try SumsFile.open(a, io, root, "trunk-00.000008.safetensors", .{});
+    defer final_file.deinit(a);
+    const bytes = (try final_file.tensor("w")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 4), bytes.len);
+    const got: f32 = @bitCast(bytes[0..4].*);
+    // 1 + 2 + ... + 8 = 36.
+    try testing.expectApproxEqAbs(@as(f32, 36.0), got, 1e-6);
+}
+
+test "kld_capture: foldAddF32Le SIMD matches scalar bit-for-bit across lengths, unaligned bytes, and IEEE edge cases" {
+    const a = std.testing.allocator;
+    const edges = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x7F80_0000, // +Inf
+        0xFF80_0000, // -Inf
+        0x7FC0_0000, // qNaN
+        0x0000_0001, // min subnormal
+        0x7F7F_FFFF, // max finite
+    };
+    const lengths = [_]usize{ 0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 35 };
+    var prng = std.Random.DefaultPrng.init(0xF01D_F320);
+    const rnd = prng.random();
+    for (lengths) |n| {
+        const raw_buf = try a.alloc(u8, n * 4 + 3);
+        defer a.free(raw_buf);
+        const raw = raw_buf[1 .. 1 + n * 4]; // 1-byte misaligned
+        const want = try a.alloc(f32, n);
+        defer a.free(want);
+        const got = try a.alloc(f32, n);
+        defer a.free(got);
+        for (0..n) |i| {
+            const dst_v: f32 = if (i < edges.len) @bitCast(edges[i]) else (rnd.float(f32) - 0.5) * 20.0;
+            const src_v: f32 = if (i < edges.len) @bitCast(edges[(i * 3 + 1) % edges.len]) else (rnd.float(f32) - 0.5) * 20.0;
+            want[i] = dst_v;
+            got[i] = dst_v;
+            std.mem.writeInt(u32, raw[i * 4 ..][0..4], @bitCast(src_v), .little);
+        }
+        for (want, 0..) |*v, i| v.* += @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+        foldAddF32Le(got, raw);
+        for (want, got) |w, g| {
+            if (std.math.isNan(w)) {
+                try testing.expect(std.math.isNan(g));
+            } else {
+                try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+            }
+        }
+    }
 }

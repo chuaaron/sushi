@@ -113,12 +113,35 @@ const jinja2_tests = [_][]const u8{
     "lessthan", "<=",       "le",
 };
 
+fn staticSet(comptime names: []const []const u8) std.StaticStringMap(void) {
+    @setRuntimeSafety(true);
+    comptime {
+        @setEvalBranchQuota(20_000);
+        var kvs: [names.len]struct { []const u8 } = undefined;
+        for (names, 0..) |n, i| kvs[i] = .{n};
+        return std.StaticStringMap(void).initComptime(kvs);
+    }
+}
+
+const jinja2_filters_set = staticSet(&jinja2_filters);
+const jinja2_tests_set = staticSet(&jinja2_tests);
+
+const test_name_map = blk: {
+    @setEvalBranchQuota(20_000);
+    const aliases = [_]struct { []const u8, Test }{
+        .{ "==", .eq }, .{ "!=", .ne }, .{ ">", .gt }, .{ ">=", .ge }, .{ "<", .lt }, .{ "<=", .le },
+    };
+    const field_names = @typeInfo(Test).@"enum".field_names;
+    var entries: [aliases.len + field_names.len]struct { []const u8, Test } = undefined;
+    for (aliases, 0..) |a, i| entries[i] = a;
+    for (field_names, 0..) |name, i| entries[aliases.len + i] = .{ name, @field(Test, name) };
+    break :blk std.StaticStringMap(Test).initComptime(entries);
+};
+
 /// A test as `select` and friends name it, operator spellings included.
 fn testByName(name: []const u8) ?Test {
     @setRuntimeSafety(true);
-    const aliases = [_]struct { []const u8, Test }{ .{ "==", .eq }, .{ "!=", .ne }, .{ ">", .gt }, .{ ">=", .ge }, .{ "<", .lt }, .{ "<=", .le } };
-    for (aliases) |a| if (std.mem.eql(u8, a[0], name)) return a[1];
-    return std.meta.stringToEnum(Test, name);
+    return test_name_map.get(name);
 }
 
 // ── Arguments ──
@@ -281,17 +304,35 @@ fn filterTitle(r: *Renderer, s: []const u8) Failure![]const u8 {
 }
 
 /// Python `str.islower` / `str.isupper` over ASCII letters: at least one cased letter, all of the asked case.
-fn hasCase(r: *Renderer, s: []const u8, upper: bool) Failure!bool {
+fn hasCaseBytes(s: []const u8, comptime upper: bool) bool {
     @setRuntimeSafety(true);
-    try r.scan(s.len);
-    value.spend(s.len / 64 + 1);
     var cased = false;
-    for (s) |c| {
+    var i: usize = 0;
+    if (s.len >= 16) {
+        const V16 = @Vector(16, u8);
+        const lo_wrong: V16 = @splat(if (upper) 'a' else 'A');
+        const lo_right: V16 = @splat(if (upper) 'A' else 'a');
+        const span: V16 = @splat(26);
+        while (i + 16 <= s.len) : (i += 16) {
+            const v: V16 = s[i..][0..16].*;
+            if (@reduce(.Or, (v -% lo_wrong) < span)) return false;
+            if (!cased and @reduce(.Or, (v -% lo_right) < span)) cased = true;
+        }
+    }
+    for (s[i..]) |c| {
         if (!std.ascii.isAlphabetic(c)) continue;
         if (std.ascii.isUpper(c) != upper) return false;
         cased = true;
     }
     return cased;
+}
+
+/// Python `str.islower` / `str.isupper` over ASCII letters: at least one cased letter, all of the asked case.
+fn hasCase(r: *Renderer, s: []const u8, upper: bool) Failure!bool {
+    @setRuntimeSafety(true);
+    try r.scan(s.len);
+    value.spend(s.len / 64 + 1);
+    return if (upper) hasCaseBytes(s, true) else hasCaseBytes(s, false);
 }
 
 /// The code points `strip(chars)` removes: white space when `chars` is none.
@@ -1073,6 +1114,12 @@ const dict_dunders = [_][]const u8{
 };
 const list_mutators = [_][]const u8{ "append", "clear", "extend", "insert", "pop", "remove", "reverse", "sort" };
 
+const str_methods_unsupported_set = staticSet(&str_methods_unsupported);
+const dict_mutators_set = staticSet(&dict_mutators);
+const number_methods_set = staticSet(&number_methods);
+const dict_dunders_set = staticSet(&dict_dunders);
+const list_mutators_set = staticSet(&list_mutators);
+
 fn among(name: []const u8, set: []const []const u8) bool {
     @setRuntimeSafety(true);
     for (set) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -1084,10 +1131,10 @@ fn among(name: []const u8, set: []const []const u8) bool {
 pub fn attribute(r: *Renderer, obj: Value, name: []const u8) Failure!?Value {
     @setRuntimeSafety(true);
     if (std.mem.startsWith(u8, name, "__") and std.mem.endsWith(u8, name, "__"))
-        return if (obj == .dict and !among(name, &dict_dunders)) null else .{ .undefined = name };
+        return if (obj == .dict and !dict_dunders_set.has(name)) null else .{ .undefined = name };
     switch (obj) {
         .int, .boolean, .float, .bigint => {
-            if (among(name, &number_methods)) return r.fail("unsupported method '{s}.{s}'", .{ value.typeName(obj), name });
+            if (number_methods_set.has(name)) return r.fail("unsupported method '{s}.{s}'", .{ value.typeName(obj), name });
             const whole: Value = switch (obj) {
                 .boolean => |b| .{ .int = @intFromBool(b) },
                 else => obj,
@@ -1130,13 +1177,13 @@ pub fn attribute(r: *Renderer, obj: Value, name: []const u8) Failure!?Value {
         if (fits) return try r.function(.{ .method = .{ .receiver = obj, .method = m } });
     }
     switch (kind) {
-        .str => if (among(name, &str_methods_unsupported)) return r.fail("unsupported method 'str.{s}'", .{name}),
+        .str => if (str_methods_unsupported_set.has(name)) return r.fail("unsupported method 'str.{s}'", .{name}),
         .dict => {
-            if (among(name, &dict_mutators)) return .{ .undefined = name };
+            if (dict_mutators_set.has(name)) return .{ .undefined = name };
             if (among(name, &.{ "copy", "fromkeys" })) return r.fail("unsupported method 'dict.{s}'", .{name});
         },
         .list => {
-            if (obj.list.kind == .list and among(name, &list_mutators)) return .{ .undefined = name };
+            if (obj.list.kind == .list and list_mutators_set.has(name)) return .{ .undefined = name };
             if (among(name, &.{ "copy", "count", "index" })) return r.fail("unsupported method '{s}.{s}'", .{ @tagName(obj.list.kind), name });
         },
     }
@@ -1769,13 +1816,30 @@ fn parsePyFloat(text: []const u8) ?f64 {
 }
 
 /// Python `str.splitlines()`.
-fn splitLines(r: *Renderer, s: []const u8) Failure![]const []const u8 {
+fn splitLinesBuf(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const []const u8 {
     @setRuntimeSafety(true);
     var lines = std.ArrayList([]const u8).empty;
+    const I16 = @Vector(16, i8);
+    const sp16: I16 = @splat(0x20);
     var start: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        // Every byte in 0x20..0x7F (signed i8 >= 0x20) is single-byte ASCII and never a line break.
+        while (i + 16 <= s.len) {
+            const v: I16 = @bitCast(s[i..][0..16].*);
+            if (std.simd.firstTrue(v < sp16)) |lane| {
+                i += @as(usize, lane);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= s.len) break;
+        const b = s[i];
+        if (b >= 0x20 and b < 0x80) {
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(b) catch 1;
         const cp = decode(s[i..@min(s.len, i + len)]);
         const brk = switch (cp) {
             '\n', '\r', 0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029 => true,
@@ -1785,13 +1849,19 @@ fn splitLines(r: *Renderer, s: []const u8) Failure![]const []const u8 {
             i += len;
             continue;
         }
-        try lines.append(r.arena, s[start..i]);
+        try lines.append(arena, s[start..i]);
         i += len;
         if (cp == '\r' and i < s.len and s[i] == '\n') i += 1;
         start = i;
     }
-    if (start < s.len) try lines.append(r.arena, s[start..]);
+    if (start < s.len) try lines.append(arena, s[start..]);
     return lines.items;
+}
+
+/// Python `str.splitlines()`.
+fn splitLines(r: *Renderer, s: []const u8) Failure![]const []const u8 {
+    @setRuntimeSafety(true);
+    return splitLinesBuf(r.arena, s);
 }
 
 /// Python `len(v)`.
@@ -1885,7 +1955,7 @@ pub fn applyTest(r: *Renderer, t: Test, v: Value, args: []const Value, kws: []co
                 .dict, .namespace => return r.fail("unhashable type: '{s}'", .{value.typeName(v)}),
                 else => break :blk false,
             };
-            break :blk among(name, if (t == .filter) &jinja2_filters else &jinja2_tests);
+            break :blk if (t == .filter) jinja2_filters_set.has(name) else jinja2_tests_set.has(name);
         },
         .float => v == .float,
         .integer => v == .int or v == .bigint,
@@ -2664,4 +2734,109 @@ test "escapeHtml: vectorized HTML escaping matches scalar reference across lengt
         &diag,
     );
     try testing.expectEqualStrings("prefix:0123456789abcdef&lt;&amp;&gt;&#34;&#39;tail", got);
+}
+
+fn hasCaseScalarRef(s: []const u8, upper: bool) bool {
+    @setRuntimeSafety(true);
+    var cased = false;
+    for (s) |c| {
+        if (!std.ascii.isAlphabetic(c)) continue;
+        if (std.ascii.isUpper(c) != upper) return false;
+        cased = true;
+    }
+    return cased;
+}
+
+fn splitLinesScalarRef(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const []const u8 {
+    @setRuntimeSafety(true);
+    var lines = std.ArrayList([]const u8).empty;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const cp = decode(s[i..@min(s.len, i + len)]);
+        const brk = switch (cp) {
+            '\n', '\r', 0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029 => true,
+            else => false,
+        };
+        if (!brk) {
+            i += len;
+            continue;
+        }
+        try lines.append(arena, s[start..i]);
+        i += len;
+        if (cp == '\r' and i < s.len and s[i] == '\n') i += 1;
+        start = i;
+    }
+    if (start < s.len) try lines.append(arena, s[start..]);
+    return lines.items;
+}
+
+test "template builtins: SIMD hasCaseBytes matches scalar reference across lengths, all 256 bytes, and every lane" {
+    @setRuntimeSafety(true);
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [280]u8 = undefined;
+
+    for ([_]u8{ 'a', 'A', '5', ' ', 0x80 }) |fill| {
+        @memset(&buf, fill);
+        for (lengths) |len| {
+            try testing.expectEqual(hasCaseScalarRef(buf[0..len], false), hasCaseBytes(buf[0..len], false));
+            try testing.expectEqual(hasCaseScalarRef(buf[0..len], true), hasCaseBytes(buf[0..len], true));
+        }
+    }
+
+    // Every byte 0..255 at every lane 0..15, chunk 1, and tail in uncased / lower / upper baselines.
+    for ([_]u8{ '0', 'a', 'A' }) |base| {
+        for (0..256) |byte_val| {
+            const b: u8 = @intCast(byte_val);
+            for ([_]usize{ 0, 1, 7, 15, 16, 31, 32 }) |pos| {
+                @memset(buf[0..33], base);
+                buf[pos] = b;
+                try testing.expectEqual(hasCaseScalarRef(buf[0..33], false), hasCaseBytes(buf[0..33], false));
+                try testing.expectEqual(hasCaseScalarRef(buf[0..33], true), hasCaseBytes(buf[0..33], true));
+            }
+        }
+    }
+}
+
+test "template builtins: SIMD splitLinesBuf matches scalar reference across lengths, lanes, CRLF straddle, and Unicode breaks" {
+    @setRuntimeSafety(true);
+    const expectLines = struct {
+        fn run(s: []const u8) !void {
+            @setRuntimeSafety(true);
+            var arena_a = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_a.deinit();
+            var arena_b = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_b.deinit();
+            const want = try splitLinesScalarRef(arena_a.allocator(), s);
+            const got = try splitLinesBuf(arena_b.allocator(), s);
+            try testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+        }
+    }.run;
+
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [280]u8 = undefined;
+    for (&buf, 0..) |*b, idx| b.* = @intCast(0x20 + (idx % 0x60));
+    for (lengths) |len| try expectLines(buf[0..len]);
+
+    // All 256 byte values combined.
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, idx| b.* = @intCast(idx);
+    try expectLines(&all_bytes);
+
+    // Every line break (ASCII, CRLF, Unicode) and non-break control/UTF-8 at every lane 0..16 and chunk 1.
+    const breaks = [_][]const u8{
+        "\n",     "\r",     "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e",
+        "\xc2\x85", "\xe2\x80\xa8", "\xe2\x80\xa9",
+        "\x00",   "\t",     "\x1f", "\x7f", "\xc3\xa9", "\xe4\xb8\xad", "\x80", "\xff",
+    };
+    for (breaks) |brk| {
+        for (0..18) |lane| {
+            @memset(buf[0..40], 'x');
+            @memcpy(buf[lane..][0..brk.len], brk);
+            try expectLines(buf[0 .. lane + brk.len]);
+            try expectLines(buf[0..40]);
+        }
+    }
 }

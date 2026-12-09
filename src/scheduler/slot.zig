@@ -474,8 +474,15 @@ pub fn SlotFor(comptime Deps: type) type {
         const Self = @This();
         pub const ExecPhase = ExecPhaseType;
 
-        // ── Core handles & identity ──
-        allocator: std.mem.Allocator,
+        // ── Hot cross-thread synchronization fields (each on its own cache line) ──
+        // Isolated at `2 * cache_line` ahead of the `cache_line`-aligned `allocator` sentinel so
+        // Zig's unstable alignment sort can never place `out_mu` or `cancelled` last and pack
+        // unaligned slot fields onto their lines, while keeping inference-only stats compact in L1D.
+        out_mu: std.Io.Mutex align(2 * std.atomic.cache_line),
+        cancelled: std.atomic.Value(bool) align(2 * std.atomic.cache_line),
+
+        // ── Core handles & identity (trailing aligned sentinel for remaining slot state) ──
+        allocator: std.mem.Allocator align(std.atomic.cache_line),
         io: std.Io,
         model: *Deps.LoadedModel,
         /// Monotonic submit sequence stamped under `queue_mu`; immutable after assignment.
@@ -542,7 +549,6 @@ pub fn SlotFor(comptime Deps: type) type {
 
         // ── State + output channel ──
         state: sched_policy.SlotState,
-        out_mu: std.Io.Mutex,
         out_cond: std.Io.Condition,
         /// Wake signal for timed waits (`waitNextTimeout`), set alongside every `out_cond` broadcast.
         out_event: std.Io.Event,
@@ -563,7 +569,6 @@ pub fn SlotFor(comptime Deps: type) type {
         constraint_payload: ConstraintPayload = .{},
 
         // ── Teardown, cancellation, continuation & pass synchronization ──
-        cancelled: std.atomic.Value(bool),
         /// Server shutdown ended this slot: readers observe `.err`, never `.done`.
         shutdown_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none)),
@@ -1143,15 +1148,19 @@ pub fn SlotFor(comptime Deps: type) type {
             };
             // `takeLogprob` indexes `out_logprobs` by the delivered-token index, so every
             // pushed token must occupy a slot here whenever the slot collects logprobs —
-            // including unlogged tokens (forced, MTP handover, constrained decode).
+            // including unlogged tokens (forced, MTP handover, constrained decode) and
+            // unlogged tokens pushed before the first logged token when `top_logprobs == null`.
             if (lp_opt != null or self.top_logprobs != null) {
-                self.out_logprobs.append(self.allocator, lp_opt orelse emptyLogprob()) catch {
+                const pad = self.out_buf.items.len - self.out_logprobs.items.len;
+                self.out_logprobs.ensureUnusedCapacity(self.allocator, pad + 1) catch {
                     if (lp_opt) |lp| lp.deinit(self.allocator);
                     self.latchErrorLocked("OutOfMemory");
                     self.out_cond.broadcast(self.io);
                     self.out_event.set(self.io);
                     return;
                 };
+                for (0..pad) |_| self.out_logprobs.appendAssumeCapacity(emptyLogprob());
+                self.out_logprobs.appendAssumeCapacity(lp_opt orelse emptyLogprob());
             }
             self.out_buf.appendAssumeCapacity(t);
             self.out_cond.broadcast(self.io);
@@ -1812,6 +1821,14 @@ test "slot: out_logprobs stays index-aligned with out_buf across unlogged tokens
     defer plain.out_logprobs.deinit(testing.allocator);
     plain.pushToken(7);
     try testing.expectEqual(@as(usize, 0), plain.out_logprobs.items.len);
+    // Even with `top_logprobs == null`, a later logged token must backfill the gap so
+    // `takeLogprob(idx)` stays aligned with `out_buf[idx]`.
+    plain.pushTokenWithLogprob(8, .{ .token_id = 8, .logprob = -0.25, .top = &.{} });
+    try testing.expectEqual(@as(usize, 2), plain.out_logprobs.items.len);
+    try testing.expect((try plain.takeLogprob(0, testing.allocator)) == null);
+    const lp_plain = (try plain.takeLogprob(1, testing.allocator)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 8), lp_plain.token_id);
+    lp_plain.deinit(testing.allocator);
 }
 
 test "slot: CancelReason precedence, output channel draining, and finish/error latches" {
@@ -2228,4 +2245,18 @@ test "slot: installRespelledPrompt replaces prompt and media coordinates without
     try testing.expectEqual(@as(?usize, 6), slot.media_start);
     try testing.expectEqual(@as(u32, 8), slot.max_tokens);
     try testing.expectEqual(@as(u64, 14), slot.prefill_progress.total.load(.acquire));
+}
+
+test "Slot isolates output channel and cancellation atomics on distinct cache lines" {
+    const cl = std.atomic.cache_line;
+
+    try testing.expect(@alignOf(HostSlot) >= cl);
+    const out_line = @offsetOf(HostSlot, "out_mu") / cl;
+    const cancel_line = @offsetOf(HostSlot, "cancelled") / cl;
+    try testing.expect(out_line != cancel_line);
+    inline for (.{ "allocator", "out_buf", "stop_hit", "in_pass", "completion_tokens", "decode_ns", "prefill_progress", "state" }) |tail_field| {
+        const line = @offsetOf(HostSlot, tail_field) / cl;
+        try testing.expect(out_line != line);
+        try testing.expect(cancel_line != line);
+    }
 }
