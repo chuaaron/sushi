@@ -182,6 +182,14 @@ fn archSupportsLoopExit(comptime t: registry.Tag) bool {
     return comptime archSupportsLoop(t) and hasDecl(t, "supports_loop_exit") and flagsOf(t).supports_loop_exit;
 }
 
+fn archDefaultLoopDepth(comptime t: registry.Tag) u32 {
+    return if (comptime archSupportsLoop(t) and hasDecl(t, "default_loop_depth")) flagsOf(t).default_loop_depth else 0;
+}
+
+fn archDefaultLoopCdOmega(comptime t: registry.Tag) f32 {
+    return if (comptime archSupportsLoop(t) and hasDecl(t, "default_loop_cd_omega")) flagsOf(t).default_loop_cd_omega else 0;
+}
+
 /// True iff the named architecture declares looped-decoder support (`supports_loop = true`),
 /// ignoring runtime pack/Cooler eligibility.
 pub fn archDeclaresLoop(model_type: []const u8) bool {
@@ -221,6 +229,26 @@ pub fn supportsLoopExit(config: *const model.ModelConfig) bool {
     const tag = arch_config.tagOf(config) orelse return false;
     return switch (tag) {
         inline else => |t| comptime archSupportsLoopExit(t),
+    };
+}
+
+/// Architecture default loop pass depth when `--loop` / `loop: true` is enabled without an explicit
+/// `--loop-depth` or `loop_depth` (`0` = use the adapter export's trained pass count).
+pub fn defaultLoopDepth(config: *const model.ModelConfig) u32 {
+    if (!supportsLoop(config)) return 0;
+    const tag = arch_config.tagOf(config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| comptime archDefaultLoopDepth(t),
+    };
+}
+
+/// Architecture default LoopCD-Hidden omega when `--loop` / `loop: true` is enabled without an explicit
+/// `--loopcd-omega` / `loop_cd_omega` and the adapter manifest leaves `loop_cd_omega == 0`.
+pub fn defaultLoopCdOmega(config: *const model.ModelConfig) f32 {
+    if (!supportsLoop(config)) return 0;
+    const tag = arch_config.tagOf(config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| comptime archDefaultLoopCdOmega(t),
     };
 }
 
@@ -606,6 +634,25 @@ test "settingsFit: a latent-cache arch stores only the latent widths and serves 
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = 30 } };
     try testing.expect(!model_settings.applies("ssd_prefetch", settingsFit(&dsv41)));
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
+}
+
+test "settingsFit: arch borrows the config's model_type, so a row keeps its own copy" {
+    if (!built("qwen4_exp")) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // A loaded entry's config owns its model_type and frees it when the entry retires or reloads.
+    const model_type = try testing.allocator.dupe(u8, "qwen4_exp");
+    var cfg = model.ModelConfig{ .model_type = model_type };
+    var fit = settingsFit(&cfg);
+    try testing.expectEqualStrings(model_type, fit.arch);
+    // It borrows the config's slice: nothing of its own.
+    try testing.expectEqual(model_type.ptr, fit.arch.ptr);
+    // The settings row outlives the registry lock: it keeps its own copy of the arch.
+    fit.arch = try arena.allocator().dupe(u8, fit.arch);
+    try testing.expect(fit.arch.ptr != model_type.ptr);
+    testing.allocator.free(model_type);
+    try testing.expectEqualStrings("qwen4_exp", fit.arch);
+    try testing.expect(fit.serves_mtp and fit.kv_choices.len == 0);
 }
 
 test "--ssd-prefetch is refused where there is no expert prefetcher, before the weights load, and its model setting is ignored there" {

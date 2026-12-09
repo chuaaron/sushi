@@ -879,7 +879,7 @@ test "step5 media: preproc bounds overflow, squareSide has no 728 fallback, and 
     var huge_cfg = testConfig();
     huge_cfg.step5.?.vision_config.?.image_size = 70_000;
     const ovf_vp = preproc(&huge_cfg);
-    try testing.expectEqual(arch_media.Mode.gemma, ovf_vp.mode);
+    try testing.expectEqual(arch_media.Mode.none, ovf_vp.mode);
 
     // 2. squareSide returns 0 (no dead 728*728 fallback) when max_pixels is 0.
     const empty_vp: chat.VisionPreproc = .{ .mode = .step5, .patch = 14, .max_pixels = 0 };
@@ -1472,7 +1472,7 @@ test "step5 media: normalizeClipChw vectorized parity across tail sizes and extr
         for (0..plane) |p| {
             inline for (0..3) |c| {
                 const want = (@as(f32, @floatFromInt(rgb[p * 3 + c])) / 255.0 - clip_mean[c]) / clip_std[c];
-                try testing.expectApproxEqAbs(want, got[c * plane + p], 1e-6);
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[c * plane + p])));
             }
         }
     }

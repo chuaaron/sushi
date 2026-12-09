@@ -678,11 +678,11 @@ pub const FillPool = struct {
                         const p: usize = @intCast(st.piece);
                         const stride: usize = @intCast(st.stride);
                         for (0..st.outer) |o| {
-                            @memcpy(s1.dst[o * p ..][0..p], src_base[o * stride ..][0..p]);
+                            io_util.fastCopy(s1.dst[o * p ..][0..p], src_base[o * stride ..][0..p]);
                         }
                         if (s1.tile) |tile| {
                             const bytes = 2 * @as(usize, tile.n);
-                            @memcpy(target[head + written ..][0..sl], s1.dst[0..sl]);
+                            io_util.fastCopy(target[head + written ..][0..sl], s1.dst[0..sl]);
                             layout.tileMajor(u8, s1.dst[0..sl], target[head + written ..][0..sl], tile.it, tile.ot, bytes);
                             reshuffled += sl;
                         }
@@ -698,7 +698,7 @@ pub const FillPool = struct {
                     written += sl;
                     continue;
                 };
-                @memcpy(s1.dst[0..take], target[head + written .. head + written + take]);
+                io_util.fastCopy(s1.dst[0..take], target[head + written .. head + written + take]);
                 written += sl;
             }
         }
@@ -1617,11 +1617,15 @@ pub const IoPool = struct {
     pub const default_workers: usize = 8;
     pub const max_workers: usize = 8;
 
+    // Dedicated cache line for the contended work-stealing cursor (`fetchAdd` across all workers).
+    next: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
+
+    // Synchronization, read-mostly dispatch state, and lifecycle fields on separate cache lines.
+    mu: std.Io.Mutex align(std.atomic.cache_line) = .init,
+    cv: std.Io.Condition = .init,
     allocator: std.mem.Allocator,
     max_threads: usize,
     chunk_bytes: usize,
-    mu: std.Io.Mutex = .init,
-    cv: std.Io.Condition = .init,
     threads: [max_workers - 1]std.Thread = undefined,
     spawned: usize = 0,
     quit: bool = false,
@@ -1630,7 +1634,6 @@ pub const IoPool = struct {
     active_helpers: usize = 0,
     done_helpers: usize = 0,
     items: []const ReadOp = &.{},
-    next: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(bool) = .init(false),
     err: anyerror = error.FillReadFailed,
 
@@ -2439,4 +2442,24 @@ test "R4M-01: FileCache.get does not leave closed fd in cache after revalidation
 
     var st: std.c.Stat = undefined;
     try t.expectEqual(@as(c_int, 0), std.c.fstat(unrelated_fd, &st));
+}
+
+test "IoPool isolates contended next cursor on its own cache line" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    try t.expect(@alignOf(IoPool) >= cl);
+    const next_line = @offsetOf(IoPool, "next") / cl;
+    inline for (.{
+        "mu",
+        "cv",
+        "failed",
+        "items",
+        "generation",
+        "active_helpers",
+        "done_helpers",
+        "quit",
+    }) |field_name| {
+        try t.expect(next_line != @offsetOf(IoPool, field_name) / cl);
+    }
 }

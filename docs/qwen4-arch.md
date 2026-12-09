@@ -29,7 +29,7 @@ or chat template is missing from the checkpoint root, Sushi looks for that file 
 | `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_plan_exec.zig` / `qwen4_plan.zig` / `qwen4_hc.zig` / `qwen4_qsa*.zig` | Flash-Next trunk coordinator (`forwardQwen4With`, decode/verify/batched rows) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/standins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), plan execution handle (`qwen4_plan_exec.zig`, decoupling `qwen4_forward`/`qwen4_mtp` from `qwen4_plan.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and the 4-tier acyclic QSA DAG (`qwen4_qsa_state` -> `qwen4_qsa_select` / `qwen4_qsa_gather` -> `qwen4_qsa_attn` -> `qwen4_qsa`, with cross-tier tests in `qwen4_qsa_test.zig`) |
 | `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | shared `Trunk`, `ForwardCtx`, arch dispatch; EXL3 MoE = `moeExl3`; `KVCache` is in `src/kv_cache.zig`, the SSM cache in `src/ssm_cache.zig` |
 | `src/qwen4/qwen4_state.zig` | What Flash-Next keeps beside the trunk: `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts and pooled rope, GDN constants, compiled closures, persistent SSM group; loaded by `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture); the trunk ops shared code calls are `State` functions (`arch/arch_state.zig`) |
-| `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + the mmapped safetensors shard or `ngram_table.bin` row gather (2/3/4/5/6/8-bit or raw bf16) + `PrefetchPool`/`startWarm` |
+| `src/qwen4/qwen4_exp.zig` | Host side: n-gram hash (splitmix multipliers, per-head primes, eos-segment shifts) + direct `F_NOCACHE=1` `ngram_table.bin` / sharded BF16 row gather (2/3/4/5/6/8-bit or raw bf16) over shared `engram_store.BatchPool` and `RowCache`; includes optional control-vector state |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar INPUT, never a template) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trunk projections stored as trellis banks: the loader (`load`, `trunk_stq`), the one-launch stacking (`fuse`, `sharedProject`) and the matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
 | `src/mtp.zig` | Shared MTP machinery (depth caps, cost profiles, draft rerank); the head itself is `Qwen4Mtp` in `qwen4_mtp.zig`, its G17 cost profiles and pack fingerprint in `qwen4_cost_profile.zig`, see [engine-mtp](engine-mtp.md) |
@@ -162,22 +162,15 @@ or chat template is missing from the checkpoint root, Sushi looks for that file 
 - The loader reads original BF16 n-gram tensors from indexed safetensors shards. Converted packs can also carry a separate `ngram_table.bin`.
 - `mx.quantize` packs DENSELY (element i at bit offset `i*bits`, straddling words at 3/5/6 bits; `dequantRow` tested
   at every width) or raw bf16 (bits-16 arm).
-- A random read into a cold 32 GB mmap is a serial SSD fault, so `gather` rides a `PrefetchPool`
-  and `startWarm` preads the table at load (`SUSHI_NGRAM_WARM=0`).
-- A wide prefill gather walks a resident table serially below `PREFILL_PREFETCH_MIN_KV` (256k) and pools past it;
-  `QWEN4_PLE_PREFETCH_PREFILL=0|1` forces either arm, and the one-shot `PLE prefill gather:` line names the reason.
-- Which arm a wide gather takes is MEASURED on the table, not predicted from RAM: `calibrateArm` reads 128 random rows
-  both ways, on DISJOINT sets so neither arm warms the other's pages, before the warm thread faults the table in, and
-  takes the pool only when it wins by 20%; SSD and page-cache state determine the choice on each load.
-- A pool chosen on a cold table yields to the serial walk only while the table is RESIDENT: once the warm has read every
-  byte, each wide gather below the kv gate samples the OS page cache with `mincore` over the first page of each region of
-  256 of its own rows (`residentFraction`) and walks serially at or above `RESIDENT_MIN` (99%), else keeps the pool. A
-  table the OS evicts again (a 64 GB Mac: ~30 GB of table beside ~48 GB of weights) therefore keeps the pool. The
-  `PLE prefill gather:` line names the sampled residency when it decided and is printed again whenever the arm changes.
-- `SUSHI_NGRAM_WARM` preads the whole table, and the residency cap (`ngramCacheLimit` = half of RAM) declines any
-  table that cannot be held, bf16 or 4-bit (a 32 GB Mac reads the 4-bit table by row). Calibration and residency measurements: [perf-baselines](qwen4-perf.md#ngram-arm).
-- A table under the cap is a page-cache claim from `startWarm` to `close` (`page_cache_claim`), billed as GPU memory
-  by the hot cache's unnamed budget ([engine-prefix-cache](engine-prefix-cache.md#budget)): wired KV evicts it.
+- Opened tables (`NgramTable.open`, `NgramTable.openBf16`, `Bf16NgramStore.open`) open descriptors through
+  `engram_store.openUncachedFd` (`O_RDONLY` + Darwin `F_NOCACHE=1` + `F_RDAHEAD=0`, zero `mmap` VMA) and serve
+  gathers through the shared `engram_store.BatchPool` backed by a scan-resistant 8-way `engram_store.RowCache`
+  (headroom-tiered via `engram_store.default_single_table_tiers`: 0 rows under 32 GiB, 256K / 512K / 1M rows at
+  32 / 64 / 128+ GiB, overridable via `SUSHI_ENGRAM_CACHE_ROWS` and billed in `residentExtra`).
+- Because direct `F_NOCACHE=1` I/O bypasses the OS page cache with no `mmap`, there is no background page-cache
+  warming and zero OS page-cache claim, avoiding page-cache thrashing and kernel CPU overhead.
+- `QWEN4_PLE_PREFETCH_PREFILL=0` remains available as a serial `pread` opt-out (unset or `1` runs pooled
+  `BatchPool`); the one-shot `PLE prefill gather:` line names the active arm.
 - The n-gram hash's eos is the TEXT config's (`ngram_eos`).
 - `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` serves any pack with the ORIGINAL bf16 n-gram table, so `kld compare`
   isolates the PLE table's cost.

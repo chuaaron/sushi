@@ -407,14 +407,19 @@ pub const Tokenizer = struct {
 
     /// Ids of `segment`, text with no recognised special in it: a function of its bytes alone, so the cache
     /// answers for any segment it has seen.
-    fn appendSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), segment: []const u8) !void {
+    fn appendSegment(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        out: *std.ArrayList(u32),
+        segment: []const u8,
+    ) !void {
         const cache = if (segment.len >= segment_cache_mod.min_segment) self.segment_cache else null;
         if (cache) |c| if (try c.appendIds(allocator, out, segment)) return;
-        const ids = try self.encodeByteLevel(allocator, segment);
-        defer allocator.free(ids);
-        try out.appendSlice(allocator, ids);
+        const start = out.items.len;
+        try self.encodeByteLevelWithScratch(allocator, scratch, segment, out);
         // A segment the cache could not keep (no memory) is encoded again next time; the prompt is right either way.
-        if (cache) |c| c.put(segment, ids) catch {};
+        if (cache) |c| c.put(segment, out.items[start..]) catch {};
     }
 
     /// Builds the special-token matcher every encode reads.
@@ -709,6 +714,8 @@ pub const Tokenizer = struct {
         boundaries: ?*std.ArrayList(prompt_tok_cache_mod.Boundary),
     ) !void {
         const bytes = text.bytes;
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
         var run: usize = findRunIndex(text.runs, start_pos);
         var seg_run: usize = run;
         var pos: usize = start_pos;
@@ -726,7 +733,7 @@ pub const Tokenizer = struct {
                 continue;
             };
             const end = pos + m.bytes.len;
-            if (pos > seg_start) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, pos);
+            if (pos > seg_start) try self.appendSpanSegment(allocator, &scratch, result, text, &seg_run, seg_start, pos);
             try result.append(allocator, m.id);
             if (boundaries) |b_list| {
                 if (end <= std.math.maxInt(u32) and result.items.len <= std.math.maxInt(u32)) {
@@ -740,14 +747,23 @@ pub const Tokenizer = struct {
             pos = end;
             seg_start = pos;
         }
-        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, bytes.len);
+        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &scratch, result, text, &seg_run, seg_start, bytes.len);
     }
 
     /// `text`'s bytes `from..to` as one segment, each request-origin run of it in NFC when the tokenizer declares it.
     /// `seg_run` is a monotonic cursor into `text.runs` that advances with `from..to`.
-    fn appendSpanSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: template_engine.Str, seg_run: *usize, from: usize, to: usize) !void {
+    fn appendSpanSegment(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        out: *std.ArrayList(u32),
+        text: template_engine.Str,
+        seg_run: *usize,
+        from: usize,
+        to: usize,
+    ) !void {
         const segment = text.bytes[from..to];
-        if (!self.nfc_input) return self.appendSegment(allocator, out, segment);
+        if (!self.nfc_input) return self.appendSegment(allocator, scratch, out, segment);
         var composed = std.ArrayList(u8).empty;
         defer composed.deinit(allocator);
         var changed = false;
@@ -768,7 +784,7 @@ pub const Tokenizer = struct {
             try composed.appendSlice(allocator, normal orelse piece);
             at = end;
         }
-        try self.appendSegment(allocator, out, if (changed) composed.items else segment);
+        try self.appendSegment(allocator, scratch, out, if (changed) composed.items else segment);
     }
 
     /// The one origin of `text`'s bytes `from..to`, null when they straddle two. `run` is a cursor that only moves
@@ -821,37 +837,74 @@ pub const Tokenizer = struct {
     }
 
     fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine)
-        // The words are slices of `text`.
-        var words = std.ArrayList([]const u8).empty;
-        defer words.deinit(allocator);
-        if (self.pretok_style == .gpt2) {
-            try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &words);
-        } else try arch_chat.preTokenize(self.pretok_style, allocator, text, &words);
-
-        // For each word: map bytes to unicode chars, then BPE merge, then look up vocab
-        var all_ids = std.ArrayList(u32).empty;
+        var all_ids: std.ArrayList(u32) = .empty;
         errdefer all_ids.deinit(allocator);
-
-        for (words.items) |word| {
-            // Map each byte to its unicode character
-            var unicode_str = std.ArrayList(u8).empty;
-            defer unicode_str.deinit(allocator);
-
-            for (word) |byte| {
-                const cp = self.byte_to_unicode[byte];
-                var utf8_buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
-                try unicode_str.appendSlice(allocator, utf8_buf[0..len]);
-            }
-
-            // BPE merge on the unicode string
-            const ids = try self.bpeMerge(allocator, unicode_str.items);
-            defer allocator.free(ids);
-            try all_ids.appendSlice(allocator, ids);
-        }
-
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        try self.encodeByteLevelWithScratch(allocator, &scratch, text, &all_ids);
         return all_ids.toOwnedSlice(allocator);
+    }
+
+    fn encodeByteLevelWithScratch(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        text: []const u8,
+        all_ids: *std.ArrayList(u32),
+    ) !void {
+        if (text.len == 0) return;
+
+        // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine).
+        // The words are slices of `text` and are cleared on return so `scratch.words`
+        // never retains pointers past `text`'s lifetime.
+        scratch.words.clearRetainingCapacity();
+        defer scratch.words.clearRetainingCapacity();
+        if (self.pretok_style == .gpt2) {
+            try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &scratch.words);
+        } else try arch_chat.preTokenize(self.pretok_style, allocator, text, &scratch.words);
+
+        // Pre-size output conservatively: each pre-token produces at least one token ID.
+        try all_ids.ensureUnusedCapacity(allocator, scratch.words.items.len);
+
+        // For each word: map bytes to unicode chars via comptime LUT, then BPE merge directly into `all_ids`.
+        for (scratch.words.items) |word| {
+            scratch.unicode_str.clearRetainingCapacity();
+            try scratch.unicode_str.ensureTotalCapacity(allocator, word.len * 2);
+            const out_len = expandByteLevelWord(scratch.unicode_str.allocatedSlice(), word);
+            scratch.unicode_str.items.len = out_len;
+
+            try self.bpeMergeInto(allocator, scratch, scratch.unicode_str.items, all_ids);
+        }
+    }
+
+    /// Writes the GPT-2 byte-level expansion of `word` into `dst` (which must hold `word.len * 2`
+    /// bytes: every entry of `byte_to_utf8` is 1 or 2 bytes) and returns the bytes written.
+    fn expandByteLevelWord(dst: []u8, word: []const u8) usize {
+        var out_len: usize = 0;
+        var wi: usize = 0;
+        // A 16-byte block of printable ASCII (0x21..0x7E) is its own UTF-8 encoding, so it is
+        // copied whole; only a block holding a byte outside that range takes the LUT path.
+        while (wi + 16 <= word.len) {
+            const v: Vec16 = word[wi..][0..16].*;
+            if (isPrintableBlock(v)) {
+                dst[out_len..][0..16].* = word[wi..][0..16].*;
+                out_len += 16;
+                wi += 16;
+                continue;
+            }
+            const block_end = wi + 16;
+            while (wi < block_end) : (wi += 1) {
+                const entry = byte_to_utf8[word[wi]];
+                dst[out_len..][0..2].* = entry.buf;
+                out_len += entry.len;
+            }
+        }
+        while (wi < word.len) : (wi += 1) {
+            const entry = byte_to_utf8[word[wi]];
+            dst[out_len..][0..2].* = entry.buf;
+            out_len += entry.len;
+        }
+        return out_len;
     }
 
     /// Whether `id` is an added token: one the encoder writes only for its own text, never inside a text segment.
@@ -884,6 +937,15 @@ pub const Tokenizer = struct {
         const token = self.id_to_token.get(id) orelse return;
         var i: usize = 0;
         while (i < token.len) {
+            // A 16-byte block of printable ASCII is its own reverse-map decode: one append.
+            if (i + 16 <= token.len) {
+                const v: Vec16 = token[i..][0..16].*;
+                if (isPrintableBlock(v)) {
+                    try out.appendSlice(allocator, token[i..][0..16]);
+                    i += 16;
+                    continue;
+                }
+            }
             const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
             const end = @min(i + cp_len, token.len);
             const cp = utf8_seq.decode(token[i..end]) orelse {
@@ -1044,6 +1106,15 @@ pub const Tokenizer = struct {
 
         var i: usize = 0;
         while (i < token_str.items.len) {
+            // A 16-byte block of printable ASCII is its own reverse-map decode: one append.
+            if (i + 16 <= token_str.items.len) {
+                const v: Vec16 = token_str.items[i..][0..16].*;
+                if (isPrintableBlock(v)) {
+                    try output.appendSlice(allocator, token_str.items[i..][0..16]);
+                    i += 16;
+                    continue;
+                }
+            }
             const cp_len = std.unicode.utf8ByteSequenceLength(token_str.items[i]) catch 1;
             const end = @min(i + cp_len, token_str.items.len);
             const cp = utf8_seq.decode(token_str.items[i..end]) orelse {
@@ -1096,6 +1167,23 @@ pub const Tokenizer = struct {
 
     const BpeHeap = std.PriorityQueue(BpeCand, void, BpeCand.order);
 
+    /// Reusable per-encode scratch buffers for byte-level pre-tokenization and BPE merging.
+    /// Shared across words (and across segments in `encodeSpansRange`) so each encode pays
+    /// O(1) steady-state allocations instead of per-word heap round-trips.
+    const BpeScratch = struct {
+        words: std.ArrayList([]const u8) = .empty,
+        unicode_str: std.ArrayList(u8) = .empty,
+        nodes: std.ArrayList(BpeNode) = .empty,
+        heap: BpeHeap = .initContext({}),
+
+        fn deinit(self: *BpeScratch, allocator: std.mem.Allocator) void {
+            self.words.deinit(allocator);
+            self.unicode_str.deinit(allocator);
+            self.nodes.deinit(allocator);
+            self.heap.deinit(allocator);
+        }
+    };
+
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
         const pair = MergePair{
             .left = input[nodes[l].start..nodes[l].end],
@@ -1108,22 +1196,29 @@ pub const Tokenizer = struct {
 
     /// Greedy BPE: repeatedly merge the lowest-ranked adjacent pair
     /// (leftmost on ties) until no pair has a rank. Heap + linked-list, O(n log n).
-    fn bpeMerge(self: *const Tokenizer, allocator: std.mem.Allocator, input: []const u8) ![]u32 {
+    /// Reuses `scratch.nodes` and `scratch.heap` across words (`input` may alias
+    /// `scratch.unicode_str.items`) and appends merged token IDs directly into `out`.
+    fn bpeMergeInto(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        input: []const u8,
+        out: *std.ArrayList(u32),
+    ) !void {
         if (self.ignore_merges) if (self.vocab.get(input)) |id| {
-            const out = try allocator.alloc(u32, 1);
-            out[0] = id;
-            return out;
+            try out.append(allocator, id);
+            return;
         };
         // Split into individual UTF-8 characters.
-        var nodes: std.ArrayList(BpeNode) = .empty;
-        defer nodes.deinit(allocator);
+        scratch.nodes.clearRetainingCapacity();
+        try scratch.nodes.ensureTotalCapacity(allocator, input.len);
 
         var idx: usize = 0;
         while (idx < input.len) {
             const char_len = std.unicode.utf8ByteSequenceLength(input[idx]) catch 1;
             const end = @min(idx + char_len, input.len);
-            const i: i32 = @intCast(nodes.items.len);
-            try nodes.append(allocator, .{
+            const i: i32 = @intCast(scratch.nodes.items.len);
+            scratch.nodes.appendAssumeCapacity(.{
                 .start = @intCast(idx),
                 .end = @intCast(end),
                 .prev = i - 1,
@@ -1133,54 +1228,56 @@ pub const Tokenizer = struct {
             idx = end;
         }
 
-        var heap: BpeHeap = .initContext({});
-        defer heap.deinit(allocator);
+        if (scratch.nodes.items.len > 1) {
+            scratch.heap.clearRetainingCapacity();
+            for (0..scratch.nodes.items.len - 1) |j| {
+                try self.bpePushCand(allocator, &scratch.heap, scratch.nodes.items, input, @intCast(j), @intCast(j + 1));
+            }
 
-        if (nodes.items.len > 1) {
-            for (0..nodes.items.len - 1) |j| {
-                try self.bpePushCand(allocator, &heap, nodes.items, input, @intCast(j), @intCast(j + 1));
+            while (scratch.heap.pop()) |c| {
+                const ns = scratch.nodes.items;
+                if (ns[c.left].ver != c.lver or ns[c.right].ver != c.rver) continue;
+
+                // Merge right into left: extend range, unlink right, invalidate
+                // every candidate that referenced either node's old content.
+                ns[c.left].end = ns[c.right].end;
+                ns[c.left].ver += 1;
+                ns[c.right].ver += 1;
+                ns[c.left].next = ns[c.right].next;
+                if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
+
+                if (ns[c.left].prev >= 0) try self.bpePushCand(allocator, &scratch.heap, ns, input, @intCast(ns[c.left].prev), c.left);
+                if (ns[c.left].next >= 0) try self.bpePushCand(allocator, &scratch.heap, ns, input, c.left, @intCast(ns[c.left].next));
             }
         }
 
-        while (heap.pop()) |c| {
-            const ns = nodes.items;
-            if (ns[c.left].ver != c.lver or ns[c.right].ver != c.rver) continue;
-
-            // Merge right into left: extend range, unlink right, invalidate
-            // every candidate that referenced either node's old content.
-            ns[c.left].end = ns[c.right].end;
-            ns[c.left].ver += 1;
-            ns[c.right].ver += 1;
-            ns[c.left].next = ns[c.right].next;
-            if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
-
-            if (ns[c.left].prev >= 0) try self.bpePushCand(allocator, &heap, ns, input, @intCast(ns[c.left].prev), c.left);
-            if (ns[c.left].next >= 0) try self.bpePushCand(allocator, &heap, ns, input, c.left, @intCast(ns[c.left].next));
-        }
-
         // Map surviving symbols to vocab IDs.
-        var ids: std.ArrayList(u32) = .empty;
-        errdefer ids.deinit(allocator);
-
-        var cur: i32 = if (nodes.items.len > 0) 0 else -1;
-        while (cur >= 0) : (cur = nodes.items[@intCast(cur)].next) {
-            const n = nodes.items[@intCast(cur)];
+        var cur: i32 = if (scratch.nodes.items.len > 0) 0 else -1;
+        while (cur >= 0) : (cur = scratch.nodes.items[@intCast(cur)].next) {
+            const n = scratch.nodes.items[@intCast(cur)];
             const sym = input[n.start..n.end];
             if (self.vocab.get(sym)) |id| {
-                try ids.append(allocator, id);
+                try out.append(allocator, id);
             } else {
                 // Unknown token — try to encode individual bytes
                 for (sym) |byte| {
-                    var utf8_buf: [4]u8 = undefined;
-                    const cp = self.byte_to_unicode[byte];
-                    const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
-                    if (self.vocab.get(utf8_buf[0..len])) |id| {
-                        try ids.append(allocator, id);
+                    const entry = byte_to_utf8[byte];
+                    if (self.vocab.get(entry.slice())) |id| {
+                        try out.append(allocator, id);
                     }
                 }
             }
         }
+    }
 
+    /// Greedy BPE: repeatedly merge the lowest-ranked adjacent pair
+    /// (leftmost on ties) until no pair has a rank. Heap + linked-list, O(n log n).
+    fn bpeMerge(self: *const Tokenizer, allocator: std.mem.Allocator, input: []const u8) ![]u32 {
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(allocator);
+        try self.bpeMergeInto(allocator, &scratch, input, &ids);
         return ids.toOwnedSlice(allocator);
     }
 };
@@ -1255,18 +1352,15 @@ fn gpt2PreTokenizeRules(allocator: std.mem.Allocator, text: []const u8, digit_gr
         }
 
         // ── Pattern 3: `\p{N}` or `\p{N}{1,3}` — up to digit_group digits ──
-        if (decodeCodepoint(text, i)) |cp_info| {
-            if (ruleNumber(cp_info.cp, rules)) {
-                i += cp_info.len;
-                var taken: u8 = 1;
-                while (taken < digit_group) : (taken += 1) {
-                    const next = decodeCodepoint(text, i) orelse break;
-                    if (!ruleNumber(next.cp, rules)) break;
-                    i += next.len;
-                }
-                try words.append(allocator, text[start..i]);
-                continue;
+        if (numAt(text, i, rules)) {
+            i += cpLenAt(text, i);
+            var taken: u8 = 1;
+            while (taken < digit_group) : (taken += 1) {
+                if (i >= text.len or !numAt(text, i, rules)) break;
+                i += cpLenAt(text, i);
             }
+            try words.append(allocator, text[start..i]);
+            continue;
         }
 
         // ── Pattern 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` ──
@@ -1295,15 +1389,10 @@ fn gpt2PreTokenizeRules(allocator: std.mem.Allocator, text: []const u8, digit_gr
         }
 
         // ── Pattern 7: `\s+` — fallback whitespace ──
-        if (decodeCodepoint(text, i)) |first| {
-            if (ruleWhitespace(first.cp, rules)) {
-                while (decodeCodepoint(text, i)) |c| {
-                    if (!ruleWhitespace(c.cp, rules)) break;
-                    i += c.len;
-                }
-                try words.append(allocator, text[start..i]);
-                continue;
-            }
+        if (wsAt(text, i, rules)) {
+            i = wsRunEnd(text, i, rules);
+            try words.append(allocator, text[start..i]);
+            continue;
         }
 
         // Fallback: single byte (unreachable in well-formed UTF-8 input).
@@ -1316,37 +1405,18 @@ fn gpt2PreTokenizeRules(allocator: std.mem.Allocator, text: []const u8, digit_gr
 /// match, or null if no letters at the right place.
 fn matchOptionalNonLnnAndLetters(text: []const u8, start: usize, rules: WordRules) ?usize {
     if (start >= text.len) return null;
-    const cp_start = decodeCodepoint(text, start) orelse return null;
+    const b0 = text[start];
 
-    // Try with the optional non-LNN char consumed.
-    if (!ruleLetter(cp_start.cp, rules) and !ruleNumber(cp_start.cp, rules) and
-        cp_start.cp != '\r' and cp_start.cp != '\n')
-    {
-        const after_opt = start + cp_start.len;
-        if (after_opt < text.len) {
-            const next_cp = decodeCodepoint(text, after_opt);
-            if (next_cp != null and ruleWord(next_cp.?.cp, rules)) {
-                var i: usize = after_opt + next_cp.?.len;
-                while (i < text.len) {
-                    const c = decodeCodepoint(text, i) orelse break;
-                    if (!ruleWord(c.cp, rules)) break;
-                    i += c.len;
-                }
-                return i;
-            }
+    // Try with the optional non-LNN char consumed: it must be neither letter nor digit nor CR/LF.
+    if (!letterAt(text, start, rules) and !numAt(text, start, rules) and b0 != '\r' and b0 != '\n') {
+        const after_opt = start + cpLenAt(text, start);
+        if (after_opt < text.len and wordAt(text, after_opt, rules)) {
+            return wordRunEnd(text, after_opt + cpLenAt(text, after_opt), rules);
         }
     }
 
     // Try with 0-length optional: text[start] must itself be a letter/mark.
-    if (ruleWord(cp_start.cp, rules)) {
-        var i: usize = start + cp_start.len;
-        while (i < text.len) {
-            const c = decodeCodepoint(text, i) orelse break;
-            if (!ruleWord(c.cp, rules)) break;
-            i += c.len;
-        }
-        return i;
-    }
+    if (wordAt(text, start, rules)) return wordRunEnd(text, start + cpLenAt(text, start), rules);
 
     return null;
 }
@@ -1361,17 +1431,10 @@ fn matchOptionalSpaceAndPunct(text: []const u8, start: usize, rules: WordRules) 
     if (text[start] == ' ') p_start = start + 1;
 
     if (p_start >= text.len) return null;
-    const first_cp = decodeCodepoint(text, p_start) orelse return null;
     // Must be NOT whitespace, NOT letter, NOT mark, NOT digit.
-    if (ruleWhitespace(first_cp.cp, rules) or ruleLetter(first_cp.cp, rules) or
-        ruleMarkInWord(first_cp.cp, rules) or ruleNumber(first_cp.cp, rules)) return null;
+    if (wsAt(text, p_start, rules) or wordAt(text, p_start, rules) or numAt(text, p_start, rules)) return null;
 
-    var i: usize = p_start + first_cp.len;
-    while (i < text.len) {
-        const c = decodeCodepoint(text, i) orelse break;
-        if (ruleWhitespace(c.cp, rules) or ruleLetter(c.cp, rules) or ruleMarkInWord(c.cp, rules) or ruleNumber(c.cp, rules)) break;
-        i += c.len;
-    }
+    var i: usize = punctRunEnd(text, p_start + cpLenAt(text, p_start), rules);
     // Optional trailing \r\n.
     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
     return i;
@@ -1462,6 +1525,157 @@ fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C;
 }
 
+const Vec16 = @Vector(16, u8);
+/// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
+/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
+const Mask16 = u16;
+
+inline fn maskOf(v: @Vector(16, bool)) Mask16 {
+    return @bitCast(v);
+}
+
+/// Printable ASCII, 0x21..0x7E: the one range `byte_to_unicode` maps to itself, so a 16-byte
+/// block of it is its own UTF-8 encoding and its own reverse-map decode.
+inline fn printableMask(v: Vec16) Mask16 {
+    return maskOf(v >= @as(Vec16, @splat('!'))) & maskOf(v <= @as(Vec16, @splat('~')));
+}
+
+inline fn isPrintableBlock(v: Vec16) bool {
+    return printableMask(v) == 0xFFFF;
+}
+
+/// ASCII byte classes for the three predicates the pre-tokenizer asks per byte. For every
+/// `cp < 0x80` all three rule sets agree: `ruleWord` is `a-z`/`A-Z`, `ruleWhitespace` is
+/// `{09,0A,0B,0C,0D,20}` and `ruleNumber` is `0-9` (the test below proves it exhaustively),
+/// so a block of 16 ASCII bytes is classified with vector compares alone.
+const AsciiClass = packed struct(u8) {
+    word: bool = false,
+    ws: bool = false,
+    num: bool = false,
+    _pad: u5 = 0,
+};
+
+const ascii_class: [128]AsciiClass = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [128]AsciiClass = @splat(.{});
+    for (0..128) |b| t[b] = .{
+        .word = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z'),
+        .ws = b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C,
+        .num = b >= '0' and b <= '9',
+    };
+    break :blk t;
+};
+
+inline fn wordAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].word;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleWord(c.cp, rules);
+}
+
+inline fn wsAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].ws;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleWhitespace(c.cp, rules);
+}
+
+inline fn numAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].num;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleNumber(c.cp, rules);
+}
+
+/// `ruleLetter` only (a mark is not a letter), which is what pattern 2's optional char excludes.
+inline fn letterAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].word;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleLetter(c.cp, rules);
+}
+
+/// Length of the codepoint at `pos`, without decoding when it is ASCII.
+inline fn cpLenAt(text: []const u8, pos: usize) usize {
+    const b = text[pos];
+    if (b < 0x80) return 1;
+    return (decodeCodepoint(text, pos) orelse CpInfo{ .cp = b, .len = 1 }).len;
+}
+
+/// ASCII letters (`ruleWord` for `cp < 0x80`) as a mask.
+inline fn asciiAlphaMask(v: Vec16) Mask16 {
+    const lower = maskOf(v >= @as(Vec16, @splat('a'))) & maskOf(v <= @as(Vec16, @splat('z')));
+    const upper = maskOf(v >= @as(Vec16, @splat('A'))) & maskOf(v <= @as(Vec16, @splat('Z')));
+    return lower | upper;
+}
+
+/// ASCII whitespace (`ruleWhitespace` for `cp < 0x80`) as a mask.
+inline fn asciiWsMask(v: Vec16) Mask16 {
+    const sp = maskOf(v == @as(Vec16, @splat(' ')));
+    const tab = maskOf(v == @as(Vec16, @splat('\t')));
+    const nl = maskOf(v == @as(Vec16, @splat('\n')));
+    const cr = maskOf(v == @as(Vec16, @splat('\r')));
+    const vt = maskOf(v == @as(Vec16, @splat(0x0B)));
+    const ff = maskOf(v == @as(Vec16, @splat(0x0C)));
+    return sp | tab | nl | cr | vt | ff;
+}
+
+/// End of the `ruleWord` run starting at `start`. A 16-byte all-ASCII, all-letter block is a
+/// whole run; the block that ends it is resolved with one `@ctz`.
+fn wordRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const alpha = asciiAlphaMask(v);
+        if (alpha == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~alpha);
+    }
+    while (i < text.len and wordAt(text, i, rules)) i += cpLenAt(text, i);
+    return i;
+}
+
+/// End of the `!ws && !word && !num` run starting at `start` (pattern 4's punct body).
+fn punctRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const digit = maskOf(v >= @as(Vec16, @splat('0'))) & maskOf(v <= @as(Vec16, @splat('9')));
+        const punct = ~(asciiWsMask(v) | digit | asciiAlphaMask(v));
+        if (punct == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~punct);
+    }
+    while (i < text.len) {
+        if (wsAt(text, i, rules) or wordAt(text, i, rules) or numAt(text, i, rules)) break;
+        i += cpLenAt(text, i);
+    }
+    return i;
+}
+
+/// End of the `ruleWhitespace` run starting at `start` (pattern 7's fallback).
+fn wsRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const ws = asciiWsMask(v);
+        if (ws == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~ws);
+    }
+    while (i < text.len and wsAt(text, i, rules)) i += cpLenAt(text, i);
+    return i;
+}
+
 /// Build the GPT-2 bytes_to_unicode mapping (256 entries).
 fn buildBytesToUnicode() [256]u21 {
     var table: [256]u21 = undefined;
@@ -1483,6 +1697,35 @@ fn buildBytesToUnicode() [256]u21 {
     }
     return table;
 }
+
+/// Pre-encoded UTF-8 sequence for one GPT-2 byte-to-unicode mapping entry.
+/// Every codepoint from `buildBytesToUnicode()` is <= U+0143, so its UTF-8
+/// encoding is always 1 or 2 bytes (`len` fits in `u2`).
+const ByteUtf8 = struct {
+    buf: [2]u8,
+    len: u2,
+
+    inline fn slice(self: *const ByteUtf8) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Comptime GPT-2 byte -> UTF-8 lookup table built directly from `buildBytesToUnicode()`.
+const byte_to_utf8: [256]ByteUtf8 = blk: {
+    @setEvalBranchQuota(4000);
+    const cp_table = buildBytesToUnicode();
+    var table: [256]ByteUtf8 = undefined;
+    for (0..256) |b| {
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp_table[b], &tmp) catch unreachable;
+        if (n != 1 and n != 2) @compileError("GPT-2 byte_to_unicode codepoint must encode to 1 or 2 UTF-8 bytes");
+        table[b] = .{
+            .buf = .{ tmp[0], if (n == 2) tmp[1] else 0 },
+            .len = @intCast(n),
+        };
+    }
+    break :blk table;
+};
 
 /// Parse tokenizer.json (falling back to tokenizer-compat/tokenizer.json for checkpoints such as Qwen4
 /// that keep a fast BPE tokenizer in a compatibility subdirectory) and return a Tokenizer.
@@ -2569,10 +2812,10 @@ fn matchRuleNewline(text: []const u8, start: usize, rules: WordRules) ?usize {
     if (rules == .legacy) return matchWhitespaceWithNewline(text, start);
     var i = start;
     var last_newline: ?usize = null;
-    while (decodeCodepoint(text, i)) |c| {
-        if (!ruleWhitespace(c.cp, rules)) break;
-        i += c.len;
-        if (c.cp == '\r' or c.cp == '\n') last_newline = i;
+    while (i < text.len and wsAt(text, i, rules)) {
+        const b = text[i];
+        i += cpLenAt(text, i);
+        if (b == '\r' or b == '\n') last_newline = i;
     }
     return last_newline;
 }
@@ -2580,10 +2823,9 @@ fn matchRuleTrailingWhitespace(text: []const u8, start: usize, rules: WordRules)
     if (rules == .legacy) return matchTrailingWhitespace(text, start);
     var i = start;
     var previous = start;
-    while (decodeCodepoint(text, i)) |c| {
-        if (!ruleWhitespace(c.cp, rules)) break;
+    while (i < text.len and wsAt(text, i, rules)) {
         previous = i;
-        i += c.len;
+        i += cpLenAt(text, i);
     }
     if (i == start) return null;
     if (i == text.len) return i;
@@ -3594,5 +3836,583 @@ test "Tokenizer.utf8ReplaceAlloc SIMD ASCII scan matches scalar reference across
                 try testing.expectEqualSlices(u8, expected, got);
             }
         }
+    }
+}
+
+test "byte_to_utf8 comptime LUT matches buildBytesToUnicode for all 256 bytes" {
+    const cp_table = buildBytesToUnicode();
+    for (0..256) |b| {
+        var expected_buf: [4]u8 = undefined;
+        const expected_len = try std.unicode.utf8Encode(cp_table[b], &expected_buf);
+        try testing.expect(expected_len == 1 or expected_len == 2);
+        const entry = byte_to_utf8[b];
+        try testing.expectEqual(@as(usize, entry.len), expected_len);
+        try testing.expectEqualSlices(u8, expected_buf[0..expected_len], entry.slice());
+        if (entry.len == 1) try testing.expectEqual(@as(u8, 0), entry.buf[1]);
+    }
+}
+
+test "encodeByteLevel scratch reuse: bit-exact parity and dramatically lower allocation count" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        alloc_count: usize = 0,
+        remap_count: usize = 0,
+        free_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_count += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_count += 1;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.free_count += 1;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const NaiveRef = struct {
+        fn encodeByteLevel(tok: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+            var words = std.ArrayList([]const u8).empty;
+            defer words.deinit(allocator);
+            try gpt2PreTokenizeRules(allocator, text, tok.digit_group, tok.word_rules, &words);
+
+            var all_ids = std.ArrayList(u32).empty;
+            errdefer all_ids.deinit(allocator);
+
+            for (words.items) |word| {
+                var unicode_str = std.ArrayList(u8).empty;
+                defer unicode_str.deinit(allocator);
+                for (word) |byte| {
+                    const cp = tok.byte_to_unicode[byte];
+                    var utf8_buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
+                    try unicode_str.appendSlice(allocator, utf8_buf[0..len]);
+                }
+                const ids = try tok.bpeMerge(allocator, unicode_str.items);
+                defer allocator.free(ids);
+                try all_ids.appendSlice(allocator, ids);
+            }
+            return all_ids.toOwnedSlice(allocator);
+        }
+    };
+
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tok = try byteTokenizerForTests(a, arena, &.{ "<|im_start|>", "<|im_end|>" });
+    defer deinitTestTokenizer(&tok);
+
+    const g = "\u{0120}";
+    const merge_pairs = [_][2][]const u8{
+        .{ "h", "e" },
+        .{ "l", "l" },
+        .{ "he", "ll" },
+        .{ "hell", "o" },
+        .{ g, "h" },
+        .{ g ++ "h", "e" },
+        .{ g ++ "he", "ll" },
+        .{ g ++ "hell", "o" },
+        .{ "t", "h" },
+        .{ "th", "e" },
+        .{ g, "t" },
+        .{ g ++ "t", "h" },
+        .{ g ++ "th", "e" },
+        .{ "i", "n" },
+        .{ "in", "g" },
+        .{ "c", "o" },
+        .{ "co", "n" },
+        .{ "con", "s" },
+        .{ "cons", "t" },
+        .{ g, g },
+    };
+    var next_id: u32 = 300;
+    for (merge_pairs, 0..) |mp, rank| {
+        const l = try arena.dupe(u8, mp[0]);
+        const r = try arena.dupe(u8, mp[1]);
+        const merged = try std.mem.concat(arena, u8, &.{ l, r });
+        if (!tok.vocab.contains(merged)) {
+            try tok.vocab.put(merged, next_id);
+            try tok.id_to_token.put(next_id, merged);
+            next_id += 1;
+        }
+        try tok.merge_ranks.put(.{ .left = l, .right = r }, @intCast(rank));
+    }
+    // Add a whole-word vocab entry unreachable by merges to exercise `ignore_merges = true`.
+    const whole_word = try arena.dupe(u8, g ++ "world");
+    try tok.vocab.put(whole_word, next_id);
+    try tok.id_to_token.put(next_id, whole_word);
+
+    // 1. Empty input: exact parity and zero heap allocations.
+    {
+        var counter = CountingAllocator{ .child = a };
+        const got = try tok.encodeByteLevel(counter.allocator(), "");
+        defer counter.allocator().free(got);
+        try testing.expectEqual(@as(usize, 0), got.len);
+        try testing.expectEqual(@as(usize, 0), counter.alloc_count);
+    }
+
+    // 2. Single word, repeated words, and multi-KB prose/code/UTF-8 prompts.
+    var multi_kb: std.ArrayList(u8) = .empty;
+    defer multi_kb.deinit(a);
+    const sample_chunk =
+        \\The quick brown fox jumps over the lazy dog; hello world!
+        \\const value: usize = 123456; // café naïve résumé 日本語 🚀
+        \\fn encode(text: []const u8) ![]u32 { return testing_hello(text); }
+        \\
+    ;
+    while (multi_kb.items.len < 8192) {
+        try multi_kb.appendSlice(a, sample_chunk);
+    }
+
+    var repeated: std.ArrayList(u8) = .empty;
+    defer repeated.deinit(a);
+    for (0..300) |_| try repeated.appendSlice(a, " hello world");
+
+    const cases = [_][]const u8{
+        "hello",
+        repeated.items,
+        multi_kb.items,
+    };
+
+    for ([_]bool{ false, true }) |ignore_merges| {
+        tok.ignore_merges = ignore_merges;
+        for (cases) |input| {
+            var ref_counter = CountingAllocator{ .child = a };
+            const expected = try NaiveRef.encodeByteLevel(&tok, ref_counter.allocator(), input);
+            defer ref_counter.allocator().free(expected);
+
+            var opt_counter = CountingAllocator{ .child = a };
+            const got = try tok.encodeByteLevel(opt_counter.allocator(), input);
+            defer opt_counter.allocator().free(got);
+
+            try testing.expectEqualSlices(u32, expected, got);
+
+            // On multi-KB inputs, scratch reuse eliminates >95% of allocations.
+            if (input.len >= 4096) {
+                try testing.expect(ref_counter.alloc_count > 1000);
+                try testing.expect(opt_counter.alloc_count * 20 < ref_counter.alloc_count);
+            }
+        }
+    }
+    tok.ignore_merges = false;
+
+    // 3. Multi-segment `encode` with special tokens shares scratch across segments too.
+    {
+        var chat_prompt: std.ArrayList(u8) = .empty;
+        defer chat_prompt.deinit(a);
+        for (0..32) |_| {
+            try chat_prompt.appendSlice(a, "<|im_start|>user\n");
+            try chat_prompt.appendSlice(a, sample_chunk);
+            try chat_prompt.appendSlice(a, "<|im_end|>\n");
+        }
+        var counter = CountingAllocator{ .child = a };
+        const ids = try tok.encode(counter.allocator(), chat_prompt.items);
+        const allocs_before_free = counter.alloc_count;
+        counter.allocator().free(ids);
+        try testing.expectEqual(allocs_before_free, counter.free_count);
+        // 32 segments (~1,500+ words) should require only O(log N) total allocations.
+        try testing.expect(allocs_before_free <= 64);
+    }
+
+    // 4. Unknown-byte fallback inside `bpeMergeInto`: missing vocab symbol falls back via `byte_to_utf8`.
+    {
+        var vocab = std.StringHashMap(u32).init(a);
+        defer vocab.deinit();
+        try vocab.put("a", 1);
+        // Put the UTF-8 byte-mapped form of 0xC3 and 0xA9 (UTF-8 bytes of 'é'),
+        // while omitting 'é' itself so `bpeMergeInto` executes the byte fallback.
+        try vocab.put(byte_to_utf8[0xC3].slice(), 201);
+        try vocab.put(byte_to_utf8[0xA9].slice(), 202);
+
+        var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(a);
+        defer merge_ranks.deinit();
+        var id_to_token = std.AutoHashMap(u32, []const u8).init(a);
+        defer id_to_token.deinit();
+        var special_tokens = std.StringHashMap(u32).init(a);
+        defer special_tokens.deinit();
+
+        var unk_tok = makeBpeTestTokenizer(a, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+        defer unk_tok.unicode_to_byte.deinit();
+
+        const ids = try unk_tok.bpeMerge(a, "a\xc3\xa9");
+        defer a.free(ids);
+        try testing.expectEqualSlices(u32, &[_]u32{ 1, 201, 202 }, ids);
+    }
+}
+
+test "gpt2PreTokenizeRules: vector ASCII runs match the scalar reference across edge lengths and adversarial input" {
+    const a = testing.allocator;
+    const Scalar = struct {
+        fn scalarMatchOptionalNonLnnAndLetters(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (start >= text.len) return null;
+            const cp_start = decodeCodepoint(text, start) orelse return null;
+            if (!ruleLetter(cp_start.cp, rules) and !ruleNumber(cp_start.cp, rules) and
+                cp_start.cp != '\r' and cp_start.cp != '\n')
+            {
+                const after_opt = start + cp_start.len;
+                if (after_opt < text.len) {
+                    const next_cp = decodeCodepoint(text, after_opt);
+                    if (next_cp != null and ruleWord(next_cp.?.cp, rules)) {
+                        var i: usize = after_opt + next_cp.?.len;
+                        while (i < text.len) {
+                            const c = decodeCodepoint(text, i) orelse break;
+                            if (!ruleWord(c.cp, rules)) break;
+                            i += c.len;
+                        }
+                        return i;
+                    }
+                }
+            }
+            if (ruleWord(cp_start.cp, rules)) {
+                var i: usize = start + cp_start.len;
+                while (i < text.len) {
+                    const c = decodeCodepoint(text, i) orelse break;
+                    if (!ruleWord(c.cp, rules)) break;
+                    i += c.len;
+                }
+                return i;
+            }
+            return null;
+        }
+
+        fn scalarMatchOptionalSpaceAndPunct(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (start >= text.len) return null;
+            var p_start: usize = start;
+            if (text[start] == ' ') p_start = start + 1;
+            if (p_start >= text.len) return null;
+            const first_cp = decodeCodepoint(text, p_start) orelse return null;
+            if (ruleWhitespace(first_cp.cp, rules) or ruleLetter(first_cp.cp, rules) or
+                ruleMarkInWord(first_cp.cp, rules) or ruleNumber(first_cp.cp, rules)) return null;
+            var i: usize = p_start + first_cp.len;
+            while (i < text.len) {
+                const c = decodeCodepoint(text, i) orelse break;
+                if (ruleWhitespace(c.cp, rules) or ruleLetter(c.cp, rules) or ruleMarkInWord(c.cp, rules) or ruleNumber(c.cp, rules)) break;
+                i += c.len;
+            }
+            while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+            return i;
+        }
+
+        fn scalarMatchRuleNewline(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (rules == .legacy) return matchWhitespaceWithNewline(text, start);
+            var i = start;
+            var last_newline: ?usize = null;
+            while (decodeCodepoint(text, i)) |c| {
+                if (!ruleWhitespace(c.cp, rules)) break;
+                i += c.len;
+                if (c.cp == '\r' or c.cp == '\n') last_newline = i;
+            }
+            return last_newline;
+        }
+
+        fn scalarMatchRuleTrailingWhitespace(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (rules == .legacy) return matchTrailingWhitespace(text, start);
+            var i = start;
+            var previous = start;
+            while (decodeCodepoint(text, i)) |c| {
+                if (!ruleWhitespace(c.cp, rules)) break;
+                previous = i;
+                i += c.len;
+            }
+            if (i == start) return null;
+            if (i == text.len) return i;
+            return if (previous > start) previous else null;
+        }
+
+        fn preTokenize(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, rules: WordRules, words: *std.ArrayList([]const u8)) !void {
+            var i: usize = 0;
+            while (i < text.len) {
+                const start = i;
+                if (text[i] == '\'' and i + 1 < text.len) {
+                    const next = std.ascii.toLower(text[i + 1]);
+                    if (next == 's' or next == 't' or next == 'm' or next == 'd') {
+                        i += 2;
+                        try words.append(allocator, text[start..i]);
+                        continue;
+                    }
+                    if (i + 2 < text.len) {
+                        const next2 = std.ascii.toLower(text[i + 2]);
+                        if ((next == 'r' and next2 == 'e') or (next == 'v' and next2 == 'e') or (next == 'l' and next2 == 'l')) {
+                            i += 3;
+                            try words.append(allocator, text[start..i]);
+                            continue;
+                        }
+                    }
+                }
+                if (scalarMatchOptionalNonLnnAndLetters(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (decodeCodepoint(text, i)) |cp_info| {
+                    if (ruleNumber(cp_info.cp, rules)) {
+                        i += cp_info.len;
+                        var taken: u8 = 1;
+                        while (taken < digit_group) : (taken += 1) {
+                            const next = decodeCodepoint(text, i) orelse break;
+                            if (!ruleNumber(next.cp, rules)) break;
+                            i += next.len;
+                        }
+                        try words.append(allocator, text[start..i]);
+                        continue;
+                    }
+                }
+                if (scalarMatchOptionalSpaceAndPunct(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (scalarMatchRuleNewline(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (scalarMatchRuleTrailingWhitespace(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (decodeCodepoint(text, i)) |first| {
+                    if (ruleWhitespace(first.cp, rules)) {
+                        while (decodeCodepoint(text, i)) |c| {
+                            if (!ruleWhitespace(c.cp, rules)) break;
+                            i += c.len;
+                        }
+                        try words.append(allocator, text[start..i]);
+                        continue;
+                    }
+                }
+                i += 1;
+                try words.append(allocator, text[start..i]);
+            }
+        }
+    };
+
+    // 0. The ASCII class table is the exact answer for every ASCII byte, in all three rule sets.
+    for (0..128) |b| {
+        const cp: u21 = @intCast(b);
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+            try testing.expectEqual(ruleWord(cp, rules), ascii_class[b].word);
+            try testing.expectEqual(ruleWhitespace(cp, rules), ascii_class[b].ws);
+            try testing.expectEqual(ruleNumber(cp, rules), ascii_class[b].num);
+        }
+    }
+
+    const check = struct {
+        fn run(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, rules: WordRules) !void {
+            var want: std.ArrayList([]const u8) = .empty;
+            defer want.deinit(allocator);
+            var got: std.ArrayList([]const u8) = .empty;
+            defer got.deinit(allocator);
+            try Scalar.preTokenize(allocator, text, digit_group, rules, &want);
+            try gpt2PreTokenizeRules(allocator, text, digit_group, rules, &got);
+            try testing.expectEqual(want.items.len, got.items.len);
+            for (want.items, got.items) |x, y| try testing.expectEqualSlices(u8, x, y);
+        }
+    }.run;
+
+    // 1. Every 1- and 2-byte input, in every rule set.
+    var pair: [2]u8 = undefined;
+    for (0..256) |b0| {
+        pair[0] = @intCast(b0);
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+            try check(a, pair[0..1], 1, rules);
+            try check(a, pair[0..1], 3, rules);
+        }
+        // The 2-byte sweep runs the richest rule set only: it is the one that can disagree.
+        for (0..256) |b1| {
+            pair[1] = @intCast(b1);
+            try check(a, pair[0..2], 3, .letters_marks);
+        }
+    }
+
+    // 2. Random text over an alphabet that mixes ASCII classes with multi-byte UTF-8, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x7E57_0001);
+    const rnd = prng.random();
+    const alphabet = "abcXYZ019 \t\n\r.,;:!?'\"-_/\\<>{}[]()|@#$%^&*+=~`" ++
+        "\xc3\xa9\xce\xb1\xd0\xb0\xe4\xb8\xad\xe3\x81\x82\xea\xb0\x80\xcc\x80\xe0\xa4\x95\xd8\xa7\xf0\x9f\x98\x80";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256, 257 }) |n| {
+        for (0..16) |_| {
+            const text = try a.alloc(u8, n);
+            defer a.free(text);
+            for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+                for ([_]u8{ 1, 3 }) |dg| try check(a, text, dg, rules);
+            }
+        }
+    }
+
+    // 3. Adversarial: long single-class runs straddling every 16-byte boundary, and a run that
+    //    ends exactly on a boundary followed by a non-ASCII byte.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129 }) |n| {
+        const text = try a.alloc(u8, n);
+        defer a.free(text);
+        for ([_]u8{ 'a', 'Z', '!', ' ', '\n', '0' }) |fill| {
+            @memset(text, fill);
+            for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+        }
+        @memset(text, 'a');
+        text[n - 1] = 0xC3;
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+        @memset(text, '!');
+        text[n - 1] = 0xE4;
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+    }
+}
+
+test "Tokenizer.expandByteLevelWord: printable-ASCII block copy matches the per-byte expansion" {
+    const a = testing.allocator;
+    const expand = struct {
+        fn ref(allocator: std.mem.Allocator, table: *const [256]u21, word: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            for (word) |byte| {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(table[byte], &buf) catch 1;
+                try out.appendSlice(allocator, buf[0..n]);
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    }.ref;
+
+    const table = comptime buildBytesToUnicode();
+    const check = struct {
+        fn run(allocator: std.mem.Allocator, word: []const u8) !void {
+            const want = try expand(allocator, &table, word);
+            defer allocator.free(want);
+            const dst = try allocator.alloc(u8, word.len * 2);
+            defer allocator.free(dst);
+            const n = Tokenizer.expandByteLevelWord(dst, word);
+            try testing.expectEqual(want.len, n);
+            try testing.expectEqualSlices(u8, want, dst[0..n]);
+        }
+    }.run;
+
+    // Every byte value at every edge length, so each 16-byte block is exercised in every lane.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        const word = try a.alloc(u8, n);
+        defer a.free(word);
+        for (0..n) |k| word[k] = @intCast((k * 37 + n) % 256);
+        try check(a, word);
+    }
+
+    // Printable ASCII runs straddling 16-byte boundaries, and a block that ends exactly on one
+    // followed by a byte outside the identity range.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const word = try a.alloc(u8, n);
+        defer a.free(word);
+        @memset(word, 'q');
+        try check(a, word);
+        for ([_]u8{ '!', '~', 0x20, 0x7f, 0x80, 0xff, 0x00 }) |tail| {
+            @memset(word, 'q');
+            word[n - 1] = tail;
+            try check(a, word);
+        }
+    }
+}
+
+test "Tokenizer.decode/decodeAppend: printable-ASCII block copy matches the per-codepoint reverse map" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{});
+    defer deinitTestTokenizer(&tok);
+
+    const ref = struct {
+        fn append(allocator: std.mem.Allocator, t: *const Tokenizer, token: []const u8, out: *std.ArrayList(u8)) !void {
+            var i: usize = 0;
+            while (i < token.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
+                const end = @min(i + cp_len, token.len);
+                const cp = utf8_seq.decode(token[i..end]) orelse {
+                    try out.append(allocator, token[i]);
+                    i += 1;
+                    continue;
+                };
+                if (t.unicode_to_byte.get(cp)) |byte| {
+                    try out.append(allocator, byte);
+                } else {
+                    try out.appendSlice(allocator, token[i..end]);
+                }
+                i = end;
+            }
+        }
+    };
+
+    // The byte tokenizer's id_to_token holds exactly the reverse-map input for every byte.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        const ids = try a.alloc(u32, n);
+        defer a.free(ids);
+        for (0..n) |k| ids[k] = @intCast((k * 53 + n) % 256);
+
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(a);
+        for (ids) |id| try ref.append(a, &tok, tok.id_to_token.get(id).?, &want);
+
+        const got = try tok.decode(a, ids);
+        defer a.free(got);
+        try testing.expectEqualSlices(u8, want.items, got);
+
+        var got_append: std.ArrayList(u8) = .empty;
+        defer got_append.deinit(a);
+        for (ids) |id| try tok.decodeAppend(a, id, &got_append);
+        try testing.expectEqualSlices(u8, want.items, got_append.items);
+    }
+
+    // A token whose text is a >= 16-byte printable-ASCII run takes the vector path: register one
+    // per edge length (ids past the 256 byte ids) and decode it alone and in a stream.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 127, 128, 129 }) |n| {
+        const text = try arena_state.allocator().alloc(u8, n);
+        @memset(text, 'q');
+        const id: u32 = @intCast(256 + n);
+        try tok.id_to_token.put(id, text);
+
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(a);
+        try ref.append(a, &tok, text, &want);
+
+        const got = try tok.decode(a, &.{id});
+        defer a.free(got);
+        try testing.expectEqualSlices(u8, want.items, got);
+
+        var got_append: std.ArrayList(u8) = .empty;
+        defer got_append.deinit(a);
+        try tok.decodeAppend(a, id, &got_append);
+        try testing.expectEqualSlices(u8, want.items, got_append.items);
+
+        // The same long token between two short ones: the vector path must not swallow a neighbour.
+        const got_stream = try tok.decode(a, &.{ 'a', id, 'b' });
+        defer a.free(got_stream);
+        try testing.expectEqual(n + 2, got_stream.len);
+        try testing.expectEqual(@as(u8, 'a'), got_stream[0]);
+        try testing.expectEqual(@as(u8, 'b'), got_stream[n + 1]);
+        try testing.expectEqualSlices(u8, want.items, got_stream[1 .. n + 1]);
     }
 }

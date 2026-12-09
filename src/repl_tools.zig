@@ -317,6 +317,24 @@ const named_entities = [_]struct { []const u8, []const u8 }{
 
 const Entity = struct { bytes: [4]u8, len: u3, consumed: usize };
 
+/// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
+/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
+inline fn maskOf(v: @Vector(16, bool)) u16 {
+    return @bitCast(v);
+}
+
+/// ASCII whitespace as `std.ascii.isWhitespace` sees it: 0x09..0x0D is one contiguous range, plus 0x20.
+inline fn wsMask(v: Vec16) u16 {
+    const ctl = maskOf(v >= @as(Vec16, @splat(0x09))) & maskOf(v <= @as(Vec16, @splat(0x0D)));
+    return ctl | maskOf(v == @as(Vec16, @splat(' ')));
+}
+
+/// A byte the `TextSink.text` walk appends as itself: not '&' and, outside `pre`, not whitespace.
+inline fn ordinaryByte(b: u8, pre: bool) bool {
+    if (b == '&') return false;
+    return pre or !std.ascii.isWhitespace(b);
+}
+
 /// Decodes the entity at `s[0] == '&'`; null leaves the `&` literal. A
 /// non-breaking space decodes to a plain space so it collapses like one.
 fn decodeEntity(s: []const u8) ?Entity {
@@ -395,6 +413,31 @@ const TextSink = struct {
     fn text(t: *TextSink, s: []const u8, pre: bool) !void {
         var i: usize = 0;
         while (i < s.len and !t.full) {
+            // ── the ordinary run at `i`: neither '&' nor (outside `pre`) ASCII whitespace ──
+            var end = i;
+            while (end + 16 <= s.len) {
+                const v: Vec16 = s[end..][0..16].*;
+                const bits = if (pre) maskOf(v != @as(Vec16, @splat('&'))) else ~(wsMask(v) | maskOf(v == @as(Vec16, @splat('&'))));
+                if (bits == 0xFFFF) {
+                    end += 16;
+                    continue;
+                }
+                end += @ctz(~bits);
+                break;
+            }
+            while (end < s.len and ordinaryByte(s[end], pre)) end += 1;
+            if (end > i) {
+                // Inline `raw` for the whole run. The scalar walk appends one byte per `raw` call and
+                // stops as soon as the buffer passes `max`, so the run is capped at the byte that
+                // crosses it (and at one byte when `flush` has already crossed it).
+                try t.flush();
+                const take = @min(end - i, @max((t.max +| 1) -| t.out.items.len, 1));
+                try t.out.appendSlice(t.allocator, s[i..][0..take]);
+                if (t.out.items.len > t.max) t.full = true;
+                i += take;
+                continue;
+            }
+
             var ent: Entity = .{ .bytes = .{ s[i], 0, 0, 0 }, .len = 1, .consumed = 1 };
             if (s[i] == '&') ent = decodeEntity(s[i..]) orelse ent;
             i += ent.consumed;
@@ -938,14 +981,47 @@ fn boolArg(args: std.json.Value, key: []const u8) bool {
     return v == .bool and v.bool;
 }
 
+const Vec16 = @Vector(16, u8);
+
 /// Filters bytes bound for the user's terminal: text, `\n`, `\t` and valid UTF-8 pass; other control bytes, DEL, C1
 /// and whole ESC sequences are dropped. The state spans calls, so an ESC split across stream deltas is still caught.
 pub const TermFilter = struct {
     state: enum { text, esc, csi, string } = .text,
 
+    /// Bytes the `.text` state passes through as themselves: 0x20..0x7E (not 0x7F), plus `\n` and `\t`.
+    inline fn passMask(v: Vec16) u16 {
+        const printable = maskOf(v >= @as(Vec16, @splat(0x20))) & maskOf(v <= @as(Vec16, @splat(0x7E)));
+        return printable | maskOf(v == @as(Vec16, @splat('\n'))) | maskOf(v == @as(Vec16, @splat('\t')));
+    }
+
     pub fn write(f: *TermFilter, w: *std.Io.Writer, bytes: []const u8) !void {
         var i: usize = 0;
         while (i < bytes.len) {
+            // ── the pass-through run at `i` (only in `.text`) ──
+            if (f.state == .text) {
+                var end = i;
+                while (end + 16 <= bytes.len) {
+                    const v: Vec16 = bytes[end..][0..16].*;
+                    const m = passMask(v);
+                    if (m == 0xFFFF) {
+                        end += 16;
+                        continue;
+                    }
+                    end += @ctz(~m);
+                    break;
+                }
+                while (end < bytes.len) : (end += 1) {
+                    const b = bytes[end];
+                    if (b == 0x1b or b >= 0x80) break;
+                    if (!((b >= 0x20 and b != 0x7f) or b == '\n' or b == '\t')) break;
+                }
+                if (end > i) {
+                    try w.writeAll(bytes[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+
             const b = bytes[i];
             switch (f.state) {
                 .text => {
@@ -1300,6 +1376,30 @@ fn looksBinary(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, 8192)], 0) != null;
 }
 
+/// Opens `sub_path` in `dir` as a regular file without blocking. A FIFO or device would hang
+/// `open(2)` on the REPL thread forever, and `openat` retries `EINTR`, so Ctrl-C could not break it;
+/// the open is non-blocking and does not follow symlinks, and the descriptor's own kind decides:
+/// anything but a regular file is closed and refused.
+fn openRegularFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    const fd = try std.posix.openat(dir.handle, sub_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind == .directory) return error.IsDir;
+    if (st.kind != .file) return error.NotRegularFile;
+    return file;
+}
+
+/// The message for a path the file tools cannot open: a folder, or something that is not a regular
+/// file, else the open error.
+fn openRefusal(a: std.mem.Allocator, path: []const u8, err: anyerror, folder_hint: []const u8) ![]u8 {
+    return switch (err) {
+        error.IsDir => std.fmt.allocPrint(a, "error: {s} is a folder; {s}", .{ path, folder_hint }),
+        error.NotRegularFile => std.fmt.allocPrint(a, "refused: {s} is not a regular file; the file tools read regular files only", .{path}),
+        else => std.fmt.allocPrint(a, "error: cannot open {s} ({t})", .{ path, err }),
+    };
+}
+
 fn readFile(ctx: Context, path: []const u8) !Output {
     const a = ctx.allocator;
     const real = switch (try confinePath(a, ctx.io, ctx.root, path)) {
@@ -1307,10 +1407,9 @@ fn readFile(ctx: Context, path: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    const file = std.Io.Dir.openFileAbsolute(ctx.io, real, .{}) catch |err| return textOut(a, "error: cannot open {s} ({t})", .{ path, err });
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, path, err, "use list_dir") };
     defer file.close(ctx.io);
     const st = file.stat(ctx.io) catch |err| return textOut(a, "error: cannot stat {s} ({t})", .{ path, err });
-    if (st.kind == .directory) return textOut(a, "error: {s} is a folder; use list_dir", .{path});
     const want: usize = @intCast(@min(st.size, max_read_bytes));
     const buf = try a.alloc(u8, want);
     defer a.free(buf);
@@ -1412,7 +1511,11 @@ fn searchFiles(ctx: Context, pattern: []const u8, path: []const u8) !Output {
         }
         files += 1;
         if (files > max_search_files) break;
-        const data = entry.dir.readFileAlloc(ctx.io, entry.basename, a, .limited(max_search_file_bytes)) catch continue;
+        const file = openRegularFile(ctx.io, entry.dir, entry.basename) catch continue;
+        defer file.close(ctx.io);
+        var rbuf: [4096]u8 = undefined;
+        var fr = file.reader(ctx.io, &rbuf);
+        const data = fr.interface.allocRemaining(a, .limited(max_search_file_bytes)) catch continue;
         defer a.free(data);
         if (looksBinary(data)) continue;
         var lines = std.mem.splitScalar(u8, data, '\n');
@@ -1508,13 +1611,12 @@ fn replaceFileBytes(allocator: std.mem.Allocator, io: std.Io, real_target: []con
 /// or what is there is text, else the message for the model.
 fn blockedTextOverwrite(ctx: Context, path: []const u8, real: []const u8) !?[]u8 {
     const a = ctx.allocator;
-    var file = std.Io.Dir.openFileAbsolute(ctx.io, real, .{}) catch |err| switch (err) {
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| switch (err) {
         error.FileNotFound => return null,
-        else => return try std.fmt.allocPrint(a, "error: cannot open {s} ({t})", .{ path, err }),
+        else => return try openRefusal(a, path, err, "give a file name inside it"),
     };
     defer file.close(ctx.io);
     const st = file.stat(ctx.io) catch |err| return try std.fmt.allocPrint(a, "error: cannot stat {s} ({t})", .{ path, err });
-    if (st.kind == .directory) return try std.fmt.allocPrint(a, "error: {s} is a folder; give a file name inside it", .{path});
     const sniff: usize = @intCast(@min(st.size, 8192));
     if (sniff == 0) return null;
     const buf = try a.alloc(u8, sniff);
@@ -1552,11 +1654,8 @@ fn editFileTool(ctx: Context, path: []const u8, old_string: []const u8, new_stri
             textOut(a, "{s}", .{msg}),
     };
     defer a.free(real);
-    var file = std.Io.Dir.openFileAbsolute(ctx.io, real, .{}) catch |err|
-        return textOut(a, "error: cannot open {s} ({t})", .{ path, err });
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, path, err, "edit_file needs a text file") };
     defer file.close(ctx.io);
-    const st = file.stat(ctx.io) catch |err| return textOut(a, "error: cannot stat {s} ({t})", .{ path, err });
-    if (st.kind == .directory) return textOut(a, "error: {s} is a folder; edit_file needs a text file", .{path});
     var rbuf: [4096]u8 = undefined;
     var fr = file.reader(ctx.io, &rbuf);
     // Read to the end rather than to the size just stat'ed: a rewrite of a partial read would drop
@@ -1656,7 +1755,14 @@ pub fn loadUserImage(allocator: std.mem.Allocator, io: std.Io, root: []const u8,
         else if (std.mem.startsWith(u8, msg, "refused: ")) msg["refused: ".len..] else msg },
     };
     defer allocator.free(real);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, real, allocator, .limited(max_image_bytes)) catch |err| switch (err) {
+    const file = openRegularFile(io, .cwd(), real) catch |err| switch (err) {
+        error.IsDir, error.NotRegularFile => return .{ .refused = "not a regular file" },
+        else => return .{ .refused = "cannot read it" },
+    };
+    defer file.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = file.reader(io, &rbuf);
+    const bytes = fr.interface.allocRemaining(allocator, .limited(max_image_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .refused = std.fmt.comptimePrint("the image is larger than {d} MB", .{max_image_bytes / (1024 * 1024)}) },
         else => return .{ .refused = "cannot read it" },
@@ -1683,7 +1789,11 @@ fn viewImage(ctx: Context, src: []const u8) !Output {
         .ok => |p| p,
     };
     defer a.free(real);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, real, a, .limited(max_image_bytes)) catch |err| switch (err) {
+    const file = openRegularFile(ctx.io, .cwd(), real) catch |err| return .{ .text = try openRefusal(a, src, err, "view_image needs an image file") };
+    defer file.close(ctx.io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = file.reader(ctx.io, &rbuf);
+    const bytes = fr.interface.allocRemaining(a, .limited(max_image_bytes)) catch |err| switch (err) {
         error.StreamTooLong => return textOut(a, "error: {s} is larger than {d} MB", .{ src, max_image_bytes / (1024 * 1024) }),
         error.OutOfMemory => return error.OutOfMemory,
         else => return textOut(a, "error: cannot read {s} ({t})", .{ src, err }),
@@ -1957,6 +2067,47 @@ test "repl tools: file tools read, list and grep inside the folder only" {
     defer refused.deinit(allocator);
     try testing.expect(refused.image == null);
     try expectStartsWith("error: this model cannot see images", refused.text);
+}
+
+test "repl tools: a FIFO in the folder is refused at once, never opened" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "hello world\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const fifo = try std.fs.path.join(allocator, &.{ root, "pipe" });
+    defer allocator.free(fifo);
+    var fifo_z: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expect(fifo.len < fifo_z.len);
+    @memcpy(fifo_z[0..fifo.len], fifo);
+    fifo_z[fifo.len] = 0;
+    try testing.expectEqual(@as(c_int, 0), c.mkfifo(@ptrCast(&fifo_z), 0o600));
+    const ctx: Context = .{ .allocator = allocator, .io = io, .root = root, .vision = true, .writable = true };
+
+    // A blocking open(2) on the FIFO would hang the REPL thread forever, so each tool answers at once.
+    for ([_][2][]const u8{
+        .{ "read_file", "{\"path\":\"pipe\"}" },
+        .{ "write_file", "{\"path\":\"pipe\",\"content\":\"x\\n\"}" },
+        .{ "edit_file", "{\"path\":\"pipe\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+        .{ "view_image", "{\"path_or_url\":\"pipe\"}" },
+    }) |case| {
+        const text = try runForTest(ctx, case[0], case[1]);
+        defer allocator.free(text);
+        try expectContains("not a regular file", text, true);
+    }
+    // The `/image` command opens the same way, and answers at once too.
+    const loaded = try loadUserImage(allocator, io, root, "", "pipe");
+    try testing.expectEqualStrings("not a regular file", loaded.refused);
+    // search_files walks past the FIFO instead of opening it, and still reads the text file.
+    const found = try runForTest(ctx, "search_files", "{\"pattern\":\"hello\"}");
+    defer allocator.free(found);
+    try expectContains("notes.txt:1: hello world", found, true);
+    try expectContains("pipe", found, false);
 }
 
 test "repl tools: a path outside the folder tells the model the user can move it with /cd" {
@@ -2898,4 +3049,235 @@ test "utf8Floor, search_files, and read_file keep UTF-8 truncation aligned to co
     defer r_out.deinit(a);
     try std.testing.expect(std.unicode.utf8ValidateSlice(r_out.text));
     try std.testing.expect(std.mem.indexOf(u8, r_out.text, "[truncated: showing the first 262143 bytes of 262146]") != null);
+}
+
+test "repl tools: TermFilter.write 16-byte pass-through run matches the per-byte state machine" {
+    const allocator = testing.allocator;
+    const Scalar = struct {
+        const Filter = struct {
+            state: enum { text, esc, csi, string } = .text,
+
+            fn write(f: *Filter, w: *std.Io.Writer, bytes: []const u8) !void {
+                var i: usize = 0;
+                while (i < bytes.len) {
+                    const b = bytes[i];
+                    switch (f.state) {
+                        .text => {
+                            if (b == 0x1b) {
+                                f.state = .esc;
+                                i += 1;
+                            } else if (b < 0x80) {
+                                if ((b >= 0x20 and b != 0x7f) or b == '\n' or b == '\t') try w.writeByte(b);
+                                i += 1;
+                            } else {
+                                const n = std.unicode.utf8ByteSequenceLength(b) catch {
+                                    i += 1;
+                                    continue;
+                                };
+                                if (i + n > bytes.len or !std.unicode.utf8ValidateSlice(bytes[i..][0..n])) {
+                                    i += 1;
+                                    continue;
+                                }
+                                if (b != 0xC2 or bytes[i + 1] >= 0xA0) try w.writeAll(bytes[i..][0..n]);
+                                i += n;
+                            }
+                        },
+                        .esc => {
+                            if (b >= 0x20 and b <= 0x2f) {
+                                i += 1;
+                            } else if (b >= 0x30 and b <= 0x7e) {
+                                f.state = if (b == '[') .csi else if (std.mem.indexOfScalar(u8, "]PX^_", b) != null) .string else .text;
+                                i += 1;
+                            } else f.state = .text;
+                        },
+                        .csi => switch (b) {
+                            0x20...0x3f => i += 1,
+                            0x40...0x7e => {
+                                f.state = .text;
+                                i += 1;
+                            },
+                            else => f.state = .text,
+                        },
+                        .string => switch (b) {
+                            0x07 => {
+                                f.state = .text;
+                                i += 1;
+                            },
+                            0x1b => {
+                                f.state = .esc;
+                                i += 1;
+                            },
+                            '\n' => f.state = .text,
+                            else => i += 1,
+                        },
+                    }
+                }
+            }
+        };
+
+        fn run(a: std.mem.Allocator, chunks: []const []const u8) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            var f: Filter = .{};
+            for (chunks) |c| try f.write(&out.writer, c);
+            return out.toOwnedSlice();
+        }
+    };
+
+    const check = struct {
+        fn run(a: std.mem.Allocator, chunks: []const []const u8) !void {
+            const want = try Scalar.run(a, chunks);
+            defer a.free(want);
+            const got = try filterChunks(a, chunks);
+            defer a.free(got);
+            try testing.expectEqualSlices(u8, want, got);
+        }
+    }.run;
+
+    // 1. Every single byte, and every byte after an ESC (each state's entry byte).
+    for (0..256) |b| {
+        const one = [_]u8{@intCast(b)};
+        try check(allocator, &.{one[0..]});
+        const esc_then = [_]u8{ 0x1b, @intCast(b) };
+        try check(allocator, &.{esc_then[0..]});
+        const csi_then = [_]u8{ 0x1b, '[', @intCast(b) };
+        try check(allocator, &.{csi_then[0..]});
+        const str_then = [_]u8{ 0x1b, ']', @intCast(b) };
+        try check(allocator, &.{str_then[0..]});
+    }
+
+    // 2. Random text over printable bytes, controls, ESC and multi-byte UTF-8, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x7E_57_0002);
+    const rnd = prng.random();
+    const alphabet = "abcXYZ019 \t\n\r\x1b[];0123456789mK\x07\x00\x7f\xc3\xa9\xc2\x9b\xe6\x97\xa5\xf0\x9f\x98\x80\xff";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        for (0..16) |_| {
+            const text = try allocator.alloc(u8, n);
+            defer allocator.free(text);
+            for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            try check(allocator, &.{text});
+            // The same bytes split into two chunks: the state must span the call.
+            const mid = n / 2;
+            try check(allocator, &.{ text[0..mid], text[mid..] });
+        }
+    }
+
+    // 3. Adversarial: long printable runs straddling every 16-byte boundary, and a run that ends
+    //    exactly on a boundary followed by ESC, DEL and a non-ASCII byte.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const text = try allocator.alloc(u8, n);
+        defer allocator.free(text);
+        @memset(text, 'q');
+        try check(allocator, &.{text});
+        for ([_]u8{ 0x1b, 0x7f, 0x00, 0xc3, '\n', '\t' }) |tail| {
+            @memset(text, 'q');
+            text[n - 1] = tail;
+            try check(allocator, &.{text});
+        }
+    }
+}
+
+test "repl tools: TextSink.text 16-byte ordinary run matches the per-byte walk" {
+    const allocator = testing.allocator;
+    const Scalar = struct {
+        const Sink = struct {
+            allocator: std.mem.Allocator,
+            out: std.ArrayList(u8) = .empty,
+            pending_space: bool = false,
+            pending_breaks: u2 = 0,
+            max: usize,
+            full: bool = false,
+
+            fn flush(t: *Sink) !void {
+                if (t.out.items.len > 0) {
+                    if (t.pending_breaks > 0) {
+                        while (t.out.items.len > 0 and t.out.items[t.out.items.len - 1] == ' ') t.out.items.len -= 1;
+                        try t.out.appendNTimes(t.allocator, '\n', t.pending_breaks);
+                    } else if (t.pending_space) {
+                        const last = t.out.items[t.out.items.len - 1];
+                        if (last != ' ' and last != '\n') try t.out.append(t.allocator, ' ');
+                    }
+                }
+                t.pending_breaks = 0;
+                t.pending_space = false;
+            }
+
+            fn raw(t: *Sink, s: []const u8) !void {
+                if (t.full) return;
+                try t.flush();
+                try t.out.appendSlice(t.allocator, s);
+                if (t.out.items.len > t.max) t.full = true;
+            }
+
+            fn text(t: *Sink, s: []const u8, pre: bool) !void {
+                var i: usize = 0;
+                while (i < s.len and !t.full) {
+                    var ent: Entity = .{ .bytes = .{ s[i], 0, 0, 0 }, .len = 1, .consumed = 1 };
+                    if (s[i] == '&') ent = decodeEntity(s[i..]) orelse ent;
+                    i += ent.consumed;
+                    const piece = ent.bytes[0..ent.len];
+                    if (!pre and piece.len == 1 and std.ascii.isWhitespace(piece[0])) {
+                        if (t.pending_breaks == 0) t.pending_space = true;
+                        continue;
+                    }
+                    try t.raw(piece);
+                }
+            }
+        };
+
+        fn run(a: std.mem.Allocator, s: []const u8, pre: bool, max: usize) ![]u8 {
+            var t: Sink = .{ .allocator = a, .max = max };
+            defer t.out.deinit(a);
+            try t.text(s, pre);
+            return a.dupe(u8, t.out.items);
+        }
+    };
+
+    const check = struct {
+        fn run(a: std.mem.Allocator, s: []const u8, pre: bool, max: usize) !void {
+            const want = try Scalar.run(a, s, pre, max);
+            defer a.free(want);
+            var t: TextSink = .{ .allocator = a, .max = max };
+            defer t.out.deinit(a);
+            try t.text(s, pre);
+            try testing.expectEqualSlices(u8, want, t.out.items);
+        }
+    }.run;
+
+    // 1. Every single byte, with and without `pre`, and with a truncating `max`.
+    for (0..256) |b| {
+        const one = [_]u8{@intCast(b)};
+        for ([_]bool{ false, true }) |pre| {
+            for ([_]usize{ 0, 1, 2, 100 }) |max| try check(allocator, one[0..], pre, max);
+        }
+    }
+
+    // 2. Random text over ordinary bytes, whitespace, entities and multi-byte UTF-8, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x7E_57_0003);
+    const rnd = prng.random();
+    const alphabet = "abcXYZ019 \t\n\r&;ampnbsp#x41ltgt\xc3\xa9\xe6\x97\xa5\xf0\x9f\x98\x80";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        for (0..16) |_| {
+            const text = try allocator.alloc(u8, n);
+            defer allocator.free(text);
+            for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            for ([_]bool{ false, true }) |pre| {
+                for ([_]usize{ 0, 1, 5, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
+            }
+        }
+    }
+
+    // 3. Adversarial: long ordinary runs straddling every 16-byte boundary, and a run that ends
+    //    exactly on a boundary followed by '&', a space and a newline.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const text = try allocator.alloc(u8, n);
+        defer allocator.free(text);
+        @memset(text, 'q');
+        for ([_]bool{ false, true }) |pre| for ([_]usize{ 0, 1, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
+        for ([_]u8{ '&', ' ', '\n', '\t' }) |tail| {
+            @memset(text, 'q');
+            text[n - 1] = tail;
+            for ([_]bool{ false, true }) |pre| for ([_]usize{ 0, 1, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
+        }
+    }
 }

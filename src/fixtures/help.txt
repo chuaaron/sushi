@@ -45,8 +45,8 @@ Commands:
                       codex, hermes, zcode, grok, agy). `sushi launch <agent> -h`
                       for options
   mcp                 Run a workspace-confined stdio JSON-RPC 2.0 MCP server
-                      exposing Sushi chat/status tools and omp/pi RPC workers.
-                      `sushi mcp --help` for options
+                      exposing Sushi chat/status tools and built-in Sushi
+                      coding workers. `sushi mcp --help` for options
   kld capture|compare Write a teacher fixture (full-vocab logits at
                       every greedy position), or teacher-force one
                       through a model and report KLD / top-1 / NLL.
@@ -97,8 +97,9 @@ Options:
   --mcp-port <n>      Optional loopback HTTP MCP port on 127.0.0.1 (`POST /mcp`),
                         0..65535 (default: 0 = off; 12346 when enabled via
                         `server.mcp_port` in ~/.sushi/model-settings.json)
-  --mcp-root <dir>    Workspace root enabling confined file reads and omp/pi
-                        RPC agent tools on the HTTP MCP listener (off by default)
+  --mcp-root <dir>    Workspace root enabling confined file reads and
+                        built-in Sushi coding workers on the HTTP MCP
+                        listener (off by default)
   --ctx-size <n>      Maximum context length (default and 0: the model's max).
                         A value above the model's window is refused.
   --config-overrides <json>   JSON object deep-merged into EVERY
@@ -398,10 +399,20 @@ Options:
   --api-key-strict    Require the key from loopback too (localhost is
                         exempt by default). For embedders that want
                         "only the key holder drives inference" on a
-                        shared machine. No effect without --api-key.
+                        shared machine. No effect without --api-key
+                        or --admin-key.
   --api-key-env <VAR> Read the key from environment variable VAR
                         instead of argv (the process table is
                         world-readable). An unset or empty VAR exits
+                        with an error rather than start open.
+  --admin-key <token> Require this key on admin, settings, model-control,
+                        and download routes from non-loopback peers
+                        while keeping inference keyless (unless
+                        --api-key is also set). Also unlocks remote
+                        downloads. An empty key is refused.
+  --admin-key-env <VAR>
+                      Read the admin key from environment variable VAR
+                        instead of argv. An unset or empty VAR exits
                         with an error rather than start open.
   --log-level <lvl>   Log level: error, warn, info, debug (default: info)
   --log-file <path>   Persist the server log ("off" disables).

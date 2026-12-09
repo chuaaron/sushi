@@ -357,11 +357,8 @@ pub fn looseRepairToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const obj_start = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    _ = looseEmitObject(allocator, &out, trimmed, obj_start, 0) catch {
-        out.deinit(allocator);
-        return null;
-    };
+    defer out.deinit(allocator);
+    _ = looseEmitObject(allocator, &out, trimmed, obj_start, 0) catch return null;
     return out.toOwnedSlice(allocator) catch null;
 }
 
@@ -375,17 +372,27 @@ pub fn looseRepairContainer(allocator: std.mem.Allocator, text: []const u8) ?[]c
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] != '[' and trimmed[0] != '{')) return null;
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    _ = looseEmitValue(allocator, &out, trimmed, 0, 0, .object_value) catch {
-        out.deinit(allocator);
-        return null;
-    };
+    defer out.deinit(allocator);
+    _ = looseEmitValue(allocator, &out, trimmed, 0, 0, .object_value) catch return null;
     return out.toOwnedSlice(allocator) catch null;
 }
 
 const LooseStringCtx = enum { key, object_value, array_value };
 const LooseError = error{ Malformed, OutOfMemory };
 const loose_max_depth = 32;
+
+const Vec16 = @Vector(16, u8);
+
+/// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
+/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
+inline fn maskOf(v: @Vector(16, bool)) u16 {
+    return @bitCast(v);
+}
+
+/// Bytes `looseEmitString` copies as themselves: not `"`, not `\`, not a control byte.
+inline fn ordinaryMask(v: Vec16) u16 {
+    return ~(maskOf(v == @as(Vec16, @splat('"'))) | maskOf(v == @as(Vec16, @splat('\\'))) | maskOf(v < @as(Vec16, @splat(0x20))));
+}
 
 fn looseSkipWs(body: []const u8, start: usize) usize {
     var i = start;
@@ -522,6 +529,28 @@ fn looseEmitString(
     try out.append(allocator, '"');
     var i = start + 1;
     while (i < body.len) {
+        // ── the ordinary run at `i`: bytes the scalar walk copies as themselves ──
+        var end = i;
+        while (end + 16 <= body.len) {
+            const v: Vec16 = body[end..][0..16].*;
+            const m = ordinaryMask(v);
+            if (m == 0xFFFF) {
+                end += 16;
+                continue;
+            }
+            end += @ctz(~m);
+            break;
+        }
+        while (end < body.len) : (end += 1) {
+            const c = body[end];
+            if (c == '"' or c == '\\' or c < 0x20) break;
+        }
+        if (end > i) {
+            try out.appendSlice(allocator, body[i..end]);
+            i = end;
+            continue;
+        }
+
         const c = body[i];
         if (c == '\\') {
             if (i + 1 >= body.len) {
@@ -815,4 +844,189 @@ pub fn unwrapDoubleBraces(s: []const u8) []const u8 {
         return s[1 .. s.len - 1];
     }
     return s;
+}
+
+test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const Scalar = struct {
+        fn emit(allocator: std.mem.Allocator, out: *std.ArrayList(u8), body: []const u8, start: usize, ctx: LooseStringCtx) LooseError!usize {
+            try out.append(allocator, '"');
+            var i = start + 1;
+            while (i < body.len) {
+                const c = body[i];
+                if (c == '\\') {
+                    if (i + 1 >= body.len) {
+                        try out.appendSlice(allocator, "\\\\");
+                        i += 1;
+                        continue;
+                    }
+                    const n = body[i + 1];
+                    switch (n) {
+                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
+                            try out.append(allocator, '\\');
+                            try out.append(allocator, n);
+                            i += 2;
+                        },
+                        'u' => {
+                            if (i + 6 <= body.len and looseIsHex4(body[i + 2 .. i + 6])) {
+                                try out.appendSlice(allocator, body[i .. i + 6]);
+                                i += 6;
+                            } else {
+                                try out.appendSlice(allocator, "\\\\");
+                                i += 1;
+                            }
+                        },
+                        else => {
+                            try out.appendSlice(allocator, "\\\\");
+                            i += 1;
+                        },
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    const j = looseSkipWs(body, i + 1);
+                    const is_close = switch (ctx) {
+                        .key => j < body.len and body[j] == ':',
+                        .object_value => j >= body.len or body[j] == ',' or body[j] == '}',
+                        .array_value => j >= body.len or body[j] == ',' or body[j] == ']',
+                    };
+                    if (is_close) {
+                        try out.append(allocator, '"');
+                        return i + 1;
+                    }
+                    try out.appendSlice(allocator, "\\\"");
+                    i += 1;
+                    continue;
+                }
+                if (c < 0x20) {
+                    switch (c) {
+                        '\n' => try out.appendSlice(allocator, "\\n"),
+                        '\t' => try out.appendSlice(allocator, "\\t"),
+                        '\r' => try out.appendSlice(allocator, "\\r"),
+                        0x08 => try out.appendSlice(allocator, "\\b"),
+                        0x0c => try out.appendSlice(allocator, "\\f"),
+                        else => {
+                            var buf: [6]u8 = undefined;
+                            const esc = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                            try out.appendSlice(allocator, esc);
+                        },
+                    }
+                    i += 1;
+                    continue;
+                }
+                try out.append(allocator, c);
+                i += 1;
+            }
+            try out.append(allocator, '"');
+            return i;
+        }
+    }.emit;
+
+    const check = struct {
+        fn run(allocator: std.mem.Allocator, body: []const u8, ctx: LooseStringCtx) !void {
+            var want: std.ArrayList(u8) = .empty;
+            defer want.deinit(allocator);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(allocator);
+            const want_end = try Scalar(allocator, &want, body, 0, ctx);
+            const got_end = try looseEmitString(allocator, &got, body, 0, ctx);
+            try testing.expectEqual(want_end, got_end);
+            try testing.expectEqualSlices(u8, want.items, got.items);
+        }
+    }.run;
+
+    // 1. Every 1-byte body in every context, and every 2-byte payload in every context: the
+    //    opening quote is `body[0]`, so `body[1..]` sweeps both payload bytes.
+    var triple: [3]u8 = undefined;
+    for (0..256) |b0| {
+        triple[0] = '"';
+        triple[1] = @intCast(b0);
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..2], ctx);
+        for (0..256) |b1| {
+            triple[2] = @intCast(b1);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..3], ctx);
+        }
+    }
+
+    // 2. Random bodies over ordinary bytes, escapes, quotes and control bytes, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x10_57_0001);
+    const rnd = prng.random();
+    const alphabet = "abcdefXYZ019 \t\n\r\"\\/ubfnrtq{}[],:\x00\x01\x08\x0c\x7f\xc3\xa9\xf0\x9f\x98\x80";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        for (0..16) |_| {
+            const body = try a.alloc(u8, n);
+            defer a.free(body);
+            for (body) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+        }
+    }
+
+    // 3. Adversarial: long ordinary runs straddling every 16-byte boundary, and a run that ends
+    //    exactly on a boundary followed by a quote, a backslash and a control byte.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const body = try a.alloc(u8, n);
+        defer a.free(body);
+        @memset(body, 'q');
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+        for ([_]u8{ '"', '\\', 0x01, 0x7f, 0xc3 }) |tail| {
+            @memset(body, 'q');
+            body[n - 1] = tail;
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+        }
+    }
+}
+
+test "looseRepairToolCallJson and looseRepairContainer leak zero memory on OOM (including toOwnedSlice)" {
+    const testing = std.testing;
+    const NoInPlaceResize = struct {
+        backing: std.mem.Allocator,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+    var det_alloc: NoInPlaceResize = .{ .backing = testing.allocator };
+
+    const inputs = [_]struct { container: bool, raw: []const u8 }{
+        .{ .container = false, .raw = "{\"name\":\"edit\",\"arguments\":{\"path\":\"a\nb\"}}" },
+        .{ .container = true, .raw = "[{\"oldText\":\"a\nb\",\"newText\":\"c\"}]" },
+    };
+
+    for (inputs) |inp| {
+        const needed = blk: {
+            var fa = testing.FailingAllocator.init(det_alloc.allocator(), .{});
+            const repaired = (if (inp.container)
+                looseRepairContainer(fa.allocator(), inp.raw)
+            else
+                looseRepairToolCallJson(fa.allocator(), inp.raw)) orelse return error.ExpectedRepair;
+            fa.allocator().free(repaired);
+            break :blk fa.alloc_index;
+        };
+        try testing.expect(needed >= 2); // at least buffer grow + toOwnedSlice fallback
+        for (0..needed) |fail_index| {
+            var fa = testing.FailingAllocator.init(det_alloc.allocator(), .{ .fail_index = fail_index });
+            const repaired = if (inp.container)
+                looseRepairContainer(fa.allocator(), inp.raw)
+            else
+                looseRepairToolCallJson(fa.allocator(), inp.raw);
+            try testing.expect(repaired == null);
+            try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+    }
 }

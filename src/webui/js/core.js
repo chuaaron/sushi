@@ -145,15 +145,25 @@ function dropStore(key) {
    API + key
    ------------------------------------------------------------ */
 let apiKey = readStore("sushi-api-key") || "";
+let keyOverlayPath = null;
+const apiPathOnly = (path) => String(path).split("?")[0];
 async function api(path, options = {}) {
-  const headers = new Headers(options.headers ?? {}), sent = apiKey;
+  const { silentAuth = false, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers ?? {}), sent = apiKey;
   if (sent) headers.set("Authorization", `Bearer ${sent}`);
   // "omit": the server's 401 carries a Basic challenge that would open the browser's own login box.
-  const response = await fetch(path, { ...options, headers, credentials: "omit", cache: "no-store" });
+  const response = await fetch(path, { ...fetchOptions, headers, credentials: "omit", cache: "no-store" });
   // A 401 judges the key the request carried: when a key was entered since, it says nothing about the new one.
-  if (response.status === 401) { if (sent === apiKey) showKeyOverlay(apiKey ? "That key was not accepted. Check it and try again." : ""); }
+  if (response.status === 401) {
+    if (!silentAuth && sent === apiKey) {
+      keyOverlayPath = apiPathOnly(path);
+      showKeyOverlay(apiKey ? "That key was not accepted. Check it and try again." : "");
+    }
+  }
   // The server answered a request: whatever it asked for, it asks no more (it restarted without --api-key, or the key was taken).
-  else if (response.ok) hideKeyOverlay();
+  // Under --admin-key only, keyless polls (/v1/models, /props, /metrics.json) still answer 200 while an admin route
+  // awaits the admin key, so only an ok answer on the route that triggered the overlay dismisses it.
+  else if (response.ok && (keyOverlayPath === null || apiPathOnly(path) === keyOverlayPath)) hideKeyOverlay();
   return response;
 }
 async function apiJson(path, options = {}) {
@@ -162,8 +172,8 @@ async function apiJson(path, options = {}) {
   return response.json();
 }
 // A GET's body; a failed answer throws `${status} ${body}`, which `adminErrorText` words.
-async function apiText(path) {
-  const response = await api(path);
+async function apiText(path, options = {}) {
+  const response = await api(path, options);
   const body = await response.text();
   if (!response.ok) throw new Error(`${response.status} ${body}`);
   return body;
@@ -179,6 +189,7 @@ function showKeyOverlay(error) {
   $("keyInput").focus();
 }
 function hideKeyOverlay() {
+  keyOverlayPath = null;
   $("keyOverlay").hidden = true;
   $("appShell").inert = false;
 }
@@ -197,6 +208,8 @@ $("keyForm").addEventListener("submit", async (event) => {
   hideKeyOverlay();
   renderForgetKey();
   window.sushiAdmin?.refresh();
+  window.sushiAdmin?.refreshDownloads?.();
+  window.sushiBoard?.refresh();
   await refreshModels();
   loadVersion();
   if (location.pathname === "/chat" || location.pathname === "/") $("promptInput").focus();
@@ -273,12 +286,28 @@ class Store {
     return { mine, stale: false, changed, error, previous, value: this.value };
   }
 }
+const LAST_LOADED_KEY = "sushi-last-loaded";
 const modelStore = {
   store: new Store(), online: null, error: "", view: "chat", timer: null,
-  subs: new Set(), pending: new Map(), failed: new Map(),
+  subs: new Set(), pending: new Map(), failed: new Map(), seenReady: null, lastLoadedId: null,
   get list() { return this.store.value?.data ?? []; },
   get answered() { return this.store.value !== null; },
   byId(id) { return this.list.find((model) => model.id === id); },
+  lastLoaded() { return readStore(LAST_LOADED_KEY) || this.lastLoadedId || ""; },
+  rememberLoaded(id) {
+    if (!id) return false;
+    const prev = this.lastLoaded();
+    this.lastLoadedId = writeStore(LAST_LOADED_KEY, id) ? null : id;
+    return prev !== id;
+  },
+  // The model the server last reported loaded, remembered by this browser; shared by Chat and Models when nothing is loaded.
+  noteLoaded(list) {
+    const ready = list.filter((m) => (m.state ? m.state === "ready" || m.state === "loading" : !!m.loaded)).map((m) => m.id);
+    const prev = this.lastLoaded();
+    const fresh = this.seenReady ? ready.filter((id) => !this.seenReady.includes(id)) : ready.includes(prev) ? [] : ready.slice(0, 1);
+    this.seenReady = ready;
+    return fresh.length ? this.rememberLoaded(fresh.at(-1)) : false;
+  },
   subscribe(fn) { this.subs.add(fn); return () => this.subs.delete(fn); },
   emit() { for (const fn of this.subs) fn(this); },
   async refresh() {
@@ -298,6 +327,7 @@ const modelStore = {
     if (this.online === false && online) for (const [id, note] of this.failed) if (note.seq < read.mine && this.failed.delete(id)) changed = true;
     this.online = online;
     if (forgetAnsweredLoads(this.failed, this.list, read.mine)) changed = true;
+    if (this.answered && !read.error && this.noteLoaded(this.list)) changed = true;
     if (changed) this.emit();
     this.schedule();
   },
@@ -333,6 +363,7 @@ const modelStore = {
       this.failed.set(id, { message, seq: this.store.seq });
       if (!window.sushiAdmin?.shows(id)) toast(`${verbs[1]} failed: ${message}`, "err", { stay: true });
     }
+    if (done && kind !== "unload") this.rememberLoaded(id);
     this.pending.delete(id);
     // A reload empties the model's cache without changing who is loaded, and a load or unload changes what the models
     // run with: the models, their settings and the chat's cache meter are read again.

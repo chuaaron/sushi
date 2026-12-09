@@ -88,20 +88,47 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     }
     var joined = try Shared.init(gpa, 1);
     defer joined.deinit(gpa);
-    var rows: JoinedRows = .{};
+    var rows: JoinedRows = .{
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
     defer rows.deinit();
     prefetchJoinedEngram(m, passes, &rows, total_rows);
     try runLayersRows(m, passes, segs, &joined, &rows, total_rows);
-    _ = try settleLastRows(m, &rows);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
     if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
+        if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, passes, &joined, &rows, total_rows, 1);
+        // Mirror solo `preparePassHead`: queue `projectHead` (+ `allGatherVocab`) and submit BEFORE settling the
+        // last speculative layer so the GPU never drains before the LM head; discard and re-project on miss.
+        const queued = !rows.spec_ring.isEmpty();
+        var spec_out = none;
+        errdefer w_mod.freeHandle(&spec_out);
+        if (queued) {
+            try dsv41_model.ensureFrontSubmitted(m, &rows.spec_ring);
+            var qsc = m.scope();
+            defer qsc.deinit();
+            const local = try dsv41_model.projectHead(&qsc, m, rows.x, rows.pre);
+            const qout = if (m.vocabSharded()) try mla.allGatherVocab(&qsc, local, m.head_plan.?) else local;
+            spec_out = qsc.out(qout);
+            try w_mod.submit(spec_out);
+        }
+        const missed = try settleLastRows(m, passes, &joined, &rows, total_rows);
+        if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+            m.spec_history.record(&rows.spec_gate);
+        }
+        if (missed and queued) w_mod.freeHandle(&spec_out);
         var sc = m.scope();
         defer sc.deinit();
         if (!try commitMainJoined(&sc, m, passes)) {
             for (passes) |*p| try dsv41_model.advancePass(m, p);
         }
-        const local = try dsv41_model.projectHead(&sc, m, rows.x, rows.pre);
-        const out = if (m.vocabSharded()) try mla.allGatherVocab(&sc, local, m.head_plan.?) else local;
+        const out = if (spec_out.ctx != null) blk: {
+            const h = spec_out;
+            spec_out = none;
+            break :blk try sc.keep(h);
+        } else blk: {
+            const local = try dsv41_model.projectHead(&sc, m, rows.x, rows.pre);
+            break :blk if (m.vocabSharded()) try mla.allGatherVocab(&sc, local, m.head_plan.?) else local;
+        };
         if (m.defer_head) {
             try w_mod.submit(out);
             m.heads_deferred += 1;
@@ -110,6 +137,10 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
             try dsv41_model.waitHead(m, out, total_rows);
         }
         return sc.out(out);
+    }
+    _ = try settleLastRows(m, passes, &joined, &rows, total_rows);
+    if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+        m.spec_history.record(&rows.spec_gate);
     }
     try rows.split(m, passes);
     const heads = try gpa.alloc(A, n);
@@ -178,13 +209,34 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     };
 }
 
+const JoinedSpecEntry = struct {
+    u: Unresolved,
+    undos: [store_mod.max_joined_slots]Undo = undefined,
+    n_undo: usize = 0,
+    uses_fixed_undo: bool = false,
+    visit: usize = 0,
+    idx_submitted: bool = true,
+
+    pub fn dropUndo(self: *JoinedSpecEntry) void {
+        for (self.undos[0..self.n_undo]) |*un| un.deinit();
+        self.n_undo = 0;
+    }
+
+    pub fn deinit(self: *JoinedSpecEntry) void {
+        self.u.deinit();
+        self.dropUndo();
+    }
+};
+
+const JoinedSpecRing = moe_mod.SpecRing(JoinedSpecEntry);
+
 /// A joined forward's rows between layers: every request's rows in one array, split per request (`Pass.x`, `Pass.cpre`)
 /// only before a layer that takes a request's own input and after the last.
 const JoinedRows = struct {
     x: A = none,
     pre: A = none,
-    unresolved: ?Unresolved = null,
-    rollbacks: usize = 0,
+    spec_ring: JoinedSpecRing = .{},
+    spec_gate: moe_mod.SpecGate = .{},
     x_turn: u1 = 0,
     cpre_turn: u1 = 0,
     unres_turn: u1 = 0,
@@ -201,8 +253,7 @@ const JoinedRows = struct {
 
     fn deinit(self: *JoinedRows) void {
         self.deinitArrays();
-        if (self.unresolved) |*u| u.deinit();
-        self.unresolved = null;
+        self.spec_ring.deinit();
         if (self.engram_pf) |pf| pf.finish();
         self.engram_pf = null;
         for (&self.engram_rows) |*r| if (r.ctx != null) {
@@ -285,6 +336,9 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
         const raw_eng = if (plan_api.session.mode == .dry)
             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
         else if (rows.engram_pf) |pf| blk: {
+            // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
+            // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
+            if (mlx.engine.isStream(m.s) and !pf.isReady(0, ei, 0)) try mlx.engine.submit();
             const raw = try pf.take(0, ei, 0);
             defer raw.deinit(m.gpa);
             break :blk try e.table.dequantAs(raw, total_tokens * cols, m.act, m.s);
@@ -319,9 +373,9 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
     return try moe_mod.engramApply(sc, m.moeCtx(), e, x, rows.engram_rows[ei]);
 }
 
-/// Whether layer `li` of a joined forward queues its routed chain speculatively from the stream's cache map.
-fn specOnRows(m: *const Model, total_rows: usize, rollbacks: usize, li: usize) bool {
-    if (projection.any() or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX or moe_mod.specCapReached(rollbacks, m.route_spec_rebuilds, li)) return false;
+/// Whether layer `li` of a joined forward is statically eligible to queue its routed chain speculatively.
+fn specEligibleRows(m: *const Model, total_rows: usize, li: usize) bool {
+    if (projection.any() or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX) return false;
     if (m.trace != null or m.profile != null or m.tap != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -331,27 +385,120 @@ fn specOnRows(m: *const Model, total_rows: usize, rollbacks: usize, li: usize) b
     return sp.can(hk.ctx, li);
 }
 
-/// Settles the joined forward's last unresolved speculative routed layer, if any.
-fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
-    var u = rows.unresolved orelse return false;
-    rows.unresolved = null;
-    defer u.deinit();
-    const trailing = dsv41_model.bindTrailingCoda(m, u.li);
-    defer trailing.end();
+/// Settles all remaining unresolved speculative routed layers of a joined forward until `rows.spec_ring` is empty.
+fn settleLastRows(m: *Model, ps: []Pass, joined: *Shared, rows: *JoinedRows, total_rows: usize) !bool {
+    if (rows.spec_ring.isEmpty()) return false;
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
-    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
-    if (m.activePassFixed()) |pf| {
-        defer _ = mlx.mlx_array_free(exact);
-        const nxt = rows.x_turn ^ 1;
-        const fx = try store_mod.storeFixed(&pf.x[nxt], exact, pf.x_cap, dsv41_model.stateStream(m));
-        w_mod.freeHandle(&rows.x);
-        rows.x = fx;
-        rows.x_turn = nxt;
+    var any_missed = false;
+    while (!rows.spec_ring.isEmpty()) {
+        if (try settleOldestRows(m, ps, joined, rows, total_rows, false)) any_missed = true;
+    }
+    return any_missed;
+}
+
+/// Drains `rows.spec_ring` down to at most `keep` entries (preserving overlap when `keep == 1`).
+fn drainSpecRingRowsTo(m: *Model, ps: []Pass, joined: *Shared, rows: *JoinedRows, total_rows: usize, keep: usize) !void {
+    while (rows.spec_ring.len > keep) {
+        _ = try settleOldestRows(m, ps, joined, rows, total_rows, keep > 0);
+    }
+}
+
+/// Settles the oldest entry in `rows.spec_ring` (FIFO). On miss, restores every newer entry's per-pass `Undo`s
+/// in strict reverse LIFO order, adopts exact output, and replays those layers cleanly.
+fn settleOldestRows(m: *Model, ps: []Pass, joined: *Shared, rows: *JoinedRows, total_rows: usize, spec_last_replay: bool) !bool {
+    if (rows.spec_ring.isEmpty()) return false;
+    try dsv41_model.ensureFrontSubmitted(m, &rows.spec_ring);
+    var oldest = rows.spec_ring.popFront().?;
+    var oldest_alive = true;
+    defer if (oldest_alive) oldest.deinit();
+    const trailing = dsv41_model.bindTrailingCoda(m, oldest.u.li);
+    defer trailing.end();
+    const latest_visit: usize = if (rows.spec_ring.backConst()) |b| b.visit else oldest.visit;
+    var exact = try moe_mod.settleRecordAt(m.moeCtx(), &oldest.u, latest_visit) orelse {
+        rows.spec_gate.noteHit();
+        rows.spec_ring.dropFrontUndo();
+        return false;
+    };
+    errdefer if (exact.ctx != null) {
+        _ = mlx.mlx_array_free(exact);
+    };
+
+    var replay_lis: [JoinedSpecRing.cap]usize = undefined;
+    var replay_visits: [JoinedSpecRing.cap]usize = undefined;
+    var n_replay: usize = 0;
+    for (0..rows.spec_ring.len) |i| {
+        const e = rows.spec_ring.atConst(i);
+        replay_lis[n_replay] = e.u.li;
+        replay_visits[n_replay] = e.visit;
+        n_replay += 1;
+    }
+    while (rows.spec_ring.popBack()) |entry| {
+        var e = entry;
+        defer e.deinit();
+        for (e.undos[0..e.n_undo]) |*un| try un.restore();
+    }
+    if (n_replay > 0) for (ps) |*p| p.sh.clearUnpackedAll();
+
+    if (n_replay == 0) {
+        if (if (total_rows <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
+            const ex_take = exact;
+            exact = none;
+            defer _ = mlx.mlx_array_free(ex_take);
+            const nxt = rows.x_turn ^ 1;
+            const fx = try store_mod.storeFixed(&pf.x[nxt], ex_take, pf.x_cap, dsv41_model.stateStream(m));
+            w_mod.freeHandle(&rows.x);
+            rows.x = fx;
+            rows.x_turn = nxt;
+            oldest.deinit();
+            oldest_alive = false;
+            rows.spec_gate.noteMiss(m.route_spec_rebuilds);
+            return true;
+        }
+        if (rows.x.ctx != null) _ = mlx.mlx_array_free(rows.x);
+        rows.x = exact;
+        exact = none;
+        oldest.deinit();
+        oldest_alive = false;
+        rows.spec_gate.noteMiss(m.route_spec_rebuilds);
         return true;
     }
-    if (rows.x.ctx != null) _ = mlx.mlx_array_free(rows.x);
-    rows.x = exact;
+
+    rows.deinitArrays();
+    if (if (total_rows <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
+        const ex_take = exact;
+        exact = none;
+        try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(oldest.u.pre), dsv41_model.stateStream(m));
+    } else {
+        rows.x = exact;
+        exact = none;
+        rows.pre = w_mod.handle(oldest.u.pre);
+    }
+    oldest.deinit();
+    oldest_alive = false;
+    rows.spec_gate.noteMiss(m.route_spec_rebuilds);
+    try w_mod.submit(rows.x);
+
+    for (0..n_replay) |j| {
+        const rli = replay_lis[j];
+        const is_last = (j + 1 == n_replay);
+        const on = is_last and spec_last_replay and specEligibleRows(m, total_rows, rli) and rows.spec_gate.canSpec(m.route_spec_rebuilds);
+        joined.spec_on = on;
+        joined.spec_ride_cb = false;
+        joined.visit = replay_visits[j];
+        for (ps) |*p| p.sh.visit = joined.visit;
+        const built = try buildLayerRows(m, ps, joined, rli, rows);
+        if (built.unres) |u| {
+            rows.spec_ring.push(.{
+                .u = u,
+                .n_undo = 0,
+                .uses_fixed_undo = false,
+                .visit = joined.visit,
+                .idx_submitted = built.committed,
+            });
+            if (built.committed) rows.spec_ring.markAllSubmitted();
+        }
+    }
     return true;
 }
 
@@ -447,8 +594,10 @@ pub fn applyLoopCdRows(
 /// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
 /// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
 fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize) !void {
-    const lp = m.loop orelse {
+    const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
+    const lp = lp_active orelse {
         for (0..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
         return;
     };
     const cs: usize = lp.meta.core_start;
@@ -493,8 +642,14 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     var early_exited = false;
 
     for (0..lp.depth) |q| {
+        var pin_anchor: ?JoinedAnchorPin = null;
         if (q == 0 and lp.depth > 1) {
-            _ = try settleLastRows(m, rows);
+            // Drain older prelude entries down to at most 1 (layer `cs - 1`), leaving `sh.topk`/`sh.cand` exact
+            // without a hard queue-empty drain before resident core layer `cs`.
+            try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
+            if (!rows.spec_ring.isEmpty() and !moe_mod.residentLayer(m.moeCtx(), cs)) {
+                _ = try settleLastRows(m, ps, joined, rows, total_rows);
+            }
             if (pf_opt) |pf| {
                 anchor_x = try store_mod.pinFixedSlot(&pf.x[rows.x_turn], &pf.anchor_x, rows.x, pf.x_cap, s_state);
                 anchor_pre = try store_mod.pinFixedSlot(&pf.cpre[rows.cpre_turn], &pf.anchor_pre, rows.pre, pf.cpre_cap, s_state);
@@ -508,6 +663,7 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
                     sels_n += 1;
                 }
             }
+            if (!rows.spec_ring.isEmpty()) pin_anchor = .{ .x = &anchor_x, .pf = pf_opt, .s_state = s_state };
         } else if (q > 0) {
             const e = lp.entries[lp.meta.entryOf(q) - 1];
             try w_mod.applyEntryStream(pf_opt, &rows.x_turn, &rows.x, anchor_x, e, m.s, s_state);
@@ -540,10 +696,14 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
             joined.loop_window = 0;
             joined.clearTopkWindowed();
         };
-        for (cs..ce) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        for (cs..ce) |li| try passLayerRowsWithAnchor(m, ps, joined, li, rows, total_rows, if (li == cs) pin_anchor else null);
         // Settle core's last layer before `entryApply` / `cd_ref` capture / `loopCdHidden`; skip on the final pass
         // transitioning directly into coda with no LoopCD so coda layer `ce` overlaps route speculation cleanly.
-        if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= m.cfg.layers) _ = try settleLastRows(m, rows);
+        if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= m.cfg.layers) {
+            _ = try settleLastRows(m, ps, joined, rows, total_rows);
+        } else {
+            try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
+        }
         if (q == 0 and save_coda_sel) {
             for (ps) |*p| {
                 coda_sels[coda_sels_n] = try dsv41_model.Selection.takeFor(m, &p.sh, .coda);
@@ -617,61 +777,220 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     m.loop_pass = 0;
     dsv41_model.bindCodaPass(m, lp);
     for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+    // Drain older coda entries while coda weights remain bound, leaving at most the final layer for head overlap.
+    try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
 }
 
-/// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): submits
-/// layer `li` before settling layer `li - 1`'s streamed cache map, rolling back every pass's layer-`li` state on miss.
+const JoinedAnchorPin = struct {
+    x: *A,
+    pf: ?*store_mod.PassFixed,
+    s_state: mlx.mlx_stream,
+
+    fn release(self: JoinedAnchorPin) void {
+        w_mod.freeHandle(self.x);
+    }
+
+    fn repin(self: JoinedAnchorPin, live_x: A, x_turn: u1) !void {
+        if (self.pf) |pf| {
+            self.x.* = try store_mod.pinFixedSlot(&pf.x[x_turn], &pf.anchor_x, live_x, pf.x_cap, self.s_state);
+        } else {
+            self.x.* = w_mod.handle(live_x);
+        }
+    }
+};
+
+fn canNextSpecRows(m: *const Model, total_rows: usize, li: usize) bool {
+    const nxt = li + 1;
+    if (nxt >= m.cfg.layers) return false;
+    if (m.loop) |lp| {
+        if (nxt == lp.meta.core_start or nxt == lp.meta.core_end) return false;
+    }
+    if (dsv41_model.writesSelection(m, nxt)) return false;
+    if (moe_mod.residentLayer(m.moeCtx(), nxt)) return false;
+    return specEligibleRows(m, total_rows, nxt);
+}
+
+/// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): queues
+/// layer `li` into `rows.spec_ring` up to `SpecGate.targetDepth()` layers deep, rolling back all newer layers in
+/// reverse LIFO order on miss.
 fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
-    var on = specOnRows(m, total_rows, rows.rollbacks, li);
-    if (rows.unresolved != null and !on) _ = try settleLastRows(m, rows);
-    var prior = rows.unresolved;
-    rows.unresolved = null;
-    defer if (prior) |*u| u.deinit();
+    return passLayerRowsWithAnchor(m, ps, joined, li, rows, total_rows, null);
+}
+
+fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize, anchor_pin: ?JoinedAnchorPin) !void {
+    const mctx = m.moeCtx();
+    const eligible = specEligibleRows(m, total_rows, li);
+    const is_resident = moe_mod.residentLayer(mctx, li);
+    var on = eligible and rows.spec_gate.canSpec(m.route_spec_rebuilds);
+
+    if (dsv41_model.writesSelection(m, li) and rows.spec_ring.len > 1) {
+        try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
+        on = eligible and rows.spec_gate.canSpec(m.route_spec_rebuilds);
+    }
+
+    // Resident layer following unresolved streamed layer(s): queue resident `li` speculatively behind `li - 1`
+    // without draining the GPU queue, then settle `li - 1` (rebuilding `li` and re-pinning `anchor_x` on miss).
+    if (!on and is_resident and !rows.spec_ring.isEmpty()) {
+        if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
+        rows.spec_gate.noteResident();
+        if (rows.spec_ring.isEmpty()) {
+            joined.spec_on = false;
+            joined.spec_ride_cb = false;
+            joined.visit = dsv41_model.visitOf(m, rows.loop_q, li);
+            for (ps) |*p| p.sh.visit = joined.visit;
+            _ = try buildLayerRows(m, ps, joined, li, rows);
+            return;
+        }
+        try dsv41_model.ensureFrontSubmitted(m, &rows.spec_ring);
+        const use_fixed_undo = rows.spec_ring.acquireFixedUndo();
+        var undo_slot_held = use_fixed_undo;
+        defer if (undo_slot_held) rows.spec_ring.releaseFixedUndo(true);
+        var undos: [store_mod.max_joined_slots]Undo = undefined;
+        var n_undo: usize = 0;
+        defer for (undos[0..n_undo]) |*u| u.deinit();
+        for (ps) |*p| {
+            undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+            n_undo += 1;
+        }
+        joined.spec_on = false;
+        joined.spec_ride_cb = false;
+        joined.visit = dsv41_model.visitOf(m, rows.loop_q, li);
+        for (ps) |*p| p.sh.visit = joined.visit;
+        _ = try buildLayerRows(m, ps, joined, li, rows);
+
+        var prior = rows.spec_ring.popFront().?;
+        var prior_alive = true;
+        defer if (prior_alive) prior.deinit();
+        const trailing = dsv41_model.bindTrailingCoda(m, prior.u.li);
+        defer trailing.end();
+        var exact = try moe_mod.settleRecordAt(m.moeCtx(), &prior.u, joined.visit) orelse {
+            rows.spec_gate.noteHit();
+            return;
+        };
+        errdefer if (exact.ctx != null) {
+            _ = mlx.mlx_array_free(exact);
+        };
+        for (undos[0..n_undo]) |*un| {
+            try un.restore();
+            un.deinit();
+        }
+        n_undo = 0;
+        if (undo_slot_held) {
+            rows.spec_ring.releaseFixedUndo(true);
+            undo_slot_held = false;
+        }
+        for (ps) |*p| p.sh.clearUnpackedAll();
+        if (anchor_pin) |ap| ap.release();
+        rows.deinitArrays();
+        if (if (total_rows <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
+            const ex_take = exact;
+            exact = none;
+            try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(prior.u.pre), dsv41_model.stateStream(m));
+        } else {
+            rows.x = exact;
+            exact = none;
+            rows.pre = w_mod.handle(prior.u.pre);
+        }
+        if (anchor_pin) |ap| try ap.repin(rows.x, rows.x_turn);
+        prior.deinit();
+        prior_alive = false;
+        rows.spec_gate.noteMiss(m.route_spec_rebuilds);
+        try w_mod.submit(rows.x);
+        joined.spec_on = false;
+        joined.spec_ride_cb = false;
+        _ = try buildLayerRows(m, ps, joined, li, rows);
+        return;
+    }
+
+    if (!on) {
+        if (!rows.spec_ring.isEmpty()) _ = try settleLastRows(m, ps, joined, rows, total_rows);
+        if (eligible) {
+            rows.spec_gate.noteSkipped();
+        } else if (is_resident) {
+            rows.spec_gate.noteResident();
+        }
+        joined.spec_on = false;
+        joined.spec_ride_cb = false;
+        joined.visit = dsv41_model.visitOf(m, rows.loop_q, li);
+        for (ps) |*p| p.sh.visit = joined.visit;
+        _ = try buildLayerRows(m, ps, joined, li, rows);
+        return;
+    }
+
+    const max_depth = dsv41_model.maxSpecDepth(m);
+    var depth = @min(rows.spec_gate.targetDepth(), max_depth);
+    while (rows.spec_ring.len >= JoinedSpecRing.cap or (depth > 1 and rows.spec_ring.len >= depth)) {
+        _ = try settleOldestRows(m, ps, joined, rows, total_rows, true);
+        on = eligible and rows.spec_gate.canSpec(m.route_spec_rebuilds);
+        if (!on) {
+            if (!rows.spec_ring.isEmpty()) _ = try settleLastRows(m, ps, joined, rows, total_rows);
+            rows.spec_gate.noteSkipped();
+            joined.spec_on = false;
+            joined.spec_ride_cb = false;
+            joined.visit = dsv41_model.visitOf(m, rows.loop_q, li);
+            for (ps) |*p| p.sh.visit = joined.visit;
+            _ = try buildLayerRows(m, ps, joined, li, rows);
+            return;
+        }
+        depth = @min(rows.spec_gate.targetDepth(), max_depth);
+    }
+
+    const cb_stride = rows.spec_gate.cbStride(max_depth);
+    const ride_cb = moe_mod.shouldRideSpecCB(mlx.engine.isStream(m.s), cb_stride, rows.spec_ring.cb_batch_pos, canNextSpecRows(m, total_rows, li));
+
     var undos: [store_mod.max_joined_slots]Undo = undefined;
     var n_undo: usize = 0;
+    var use_fixed_undo = false;
+    var undo_slot_held = false;
     defer for (undos[0..n_undo]) |*u| u.deinit();
-    if (prior != null) {
+    defer if (undo_slot_held) rows.spec_ring.releaseFixedUndo(true);
+    if (!rows.spec_ring.isEmpty()) {
+        use_fixed_undo = rows.spec_ring.acquireFixedUndo();
+        undo_slot_held = use_fixed_undo;
         for (ps) |*p| {
-            undos[n_undo] = try Undo.take(&m.cfg, p.st, li, p.ids.len, m.s);
+            undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
             n_undo += 1;
         }
     }
-    joined.spec_on = on;
+
+    joined.spec_on = true;
+    joined.spec_ride_cb = ride_cb;
     joined.visit = dsv41_model.visitOf(m, rows.loop_q, li);
     for (ps) |*p| p.sh.visit = joined.visit;
-    try buildLayerRows(m, ps, joined, li, rows);
-    if (prior == null) return;
-    const u = &prior.?;
-    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse return;
-    errdefer if (exact.ctx != null) {
-        _ = mlx.mlx_array_free(exact);
-    };
-    if (rows.unresolved) |*next| next.deinit();
-    rows.unresolved = null;
-    for (undos[0..n_undo]) |*un| try un.restore();
-    for (ps) |*p| p.sh.clearUnpackedAll();
-    rows.deinitArrays();
-    if (if (total_rows <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
-        const ex_take = exact;
-        exact = none;
-        try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, w_mod.handle(u.pre), dsv41_model.stateStream(m));
-    } else {
-        rows.x = exact;
-        exact = none;
-        rows.pre = w_mod.handle(u.pre);
+    const built = try buildLayerRows(m, ps, joined, li, rows);
+    joined.spec_ride_cb = false;
+
+    if (built.unres) |u| {
+        var entry: JoinedSpecEntry = .{
+            .u = u,
+            .n_undo = n_undo,
+            .uses_fixed_undo = use_fixed_undo,
+            .visit = joined.visit,
+            .idx_submitted = built.committed,
+        };
+        @memcpy(entry.undos[0..n_undo], undos[0..n_undo]);
+        n_undo = 0;
+        undo_slot_held = false;
+        rows.spec_ring.push(entry);
+        if (built.committed) {
+            rows.spec_ring.markAllSubmitted();
+        } else {
+            rows.spec_ring.cb_batch_pos += 1;
+        }
     }
-    // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
-    u.deinit();
-    prior = null;
-    rows.rollbacks += 1;
-    try w_mod.submit(rows.x);
-    on = specOnRows(m, total_rows, rows.rollbacks, li);
-    joined.spec_on = on;
-    try buildLayerRows(m, ps, joined, li, rows);
+
+    while (rows.spec_ring.len > depth) {
+        _ = try settleOldestRows(m, ps, joined, rows, total_rows, true);
+    }
 }
 
+const JoinedBuildOut = struct {
+    unres: ?Unresolved = null,
+    committed: bool = true,
+};
+
 /// Layer `li` of a joined forward: each request's own input, then one block over all rows.
-fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows) !void {
+fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows) !JoinedBuildOut {
     const gpa = m.gpa;
     var sc = m.scope();
     defer sc.deinit();
@@ -712,29 +1031,47 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
     const out = try dsv41_model.block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
+    var new_unres = joined.spec;
+    joined.spec = null;
+    errdefer if (new_unres) |*u| u.deinit();
     if (if (dim(out.x, 0) <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
         try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
-        rows.unresolved = joined.spec;
-        joined.spec = null;
-        if (rows.unresolved) |*u| try w_mod.adoptFixedUnresolved(pf, &rows.unres_turn, u, sc.s);
+        if (new_unres) |*u| try w_mod.adoptFixedUnresolved(pf, &rows.unres_turn, u, sc.s);
     } else {
         rows.deinitArrays();
         rows.x = out.x;
         rows.pre = out.pre;
-        rows.unresolved = joined.spec;
-        joined.spec = null;
     }
-    if (rows.unresolved) |u| try ev.append(gpa, u.idx);
-    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(m.moeCtx(), li) and rows.unresolved == null) return;
+    if (new_unres) |u| try ev.append(gpa, u.idx);
+    // A run of consecutive resident layers (Loop-3 core `24..35` under `layerResident`) goes out as one command buffer,
+    // so the GPU gets one long uninterrupted burst per core pass instead of three fences through it. Streamed loads
+    // only (`residentRidesCB`): a full-resident pass keeps the 4-layer stride it was tuned to, and under TP the
+    // collective commits each layer.
+    const on_engine = mlx.engine.isStream(m.s);
+    const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
+    const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
+        return .{ .unres = null, .committed = false };
+    }
     try ev.append(gpa, rows.x);
     try ev.append(gpa, rows.pre);
     for (ps) |*p| {
         try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
         try w_mod.appendVerifyArrays(gpa, &ev, p.st, li);
     }
+    // On Cooler, skip the redundant trailing `asyncEval` when `queueOpaque` already submitted `idx + pred`
+    // (`early_submitted`) so MoE(li) coalesces directly into Undo(li+1) + Attn(li+1) + Router(li+1), or when
+    // this speculative layer rides an open multi-layer CB (`spec_ride_cb`).
+    if (on_engine) if (new_unres) |u| {
+        if (u.early_submitted or joined.spec_ride_cb) {
+            try w_mod.settleEngineArrays(ev.items);
+            return .{ .unres = new_unres, .committed = u.early_submitted };
+        }
+    };
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try w_mod.asyncEval(vec);
+    return .{ .unres = new_unres, .committed = true };
 }
 
 /// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows
@@ -754,7 +1091,17 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     try dsv41_model.flushMain(m, st);
     const hist0 = st.hist.items.len;
     errdefer st.hist.shrinkRetainingCapacity(hist0);
-    var pass: Pass = .{ .st = st, .ids = host, .p0 = st.n, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
+    var pass: Pass = .{
+        .st = st,
+        .ids = host,
+        .p0 = st.n,
+        .span = SPAN,
+        .rows = &.{},
+        .x = none,
+        .cpre = none,
+        .sh = try Shared.init(m.gpa, 1),
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
     defer pass.deinit(m.gpa);
     {
         var sc = m.scope();
@@ -763,6 +1110,9 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     }
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     try dsv41_model.passLayer(m, &pass, 0);
+    // Commit Layer 0 even if warm SpecHistory enabled K=2 CB riding so Layer 0 runs on GPU while the host waits on `id`
+    // and hashes/prefetches Engram rows.
+    try dsv41_model.ensureFrontSubmitted(m, &pass.spec_ring);
     // Wait only on the pass that wrote `id` so Layer 0 stays in flight on GPU while the host hashes Engram rows.
     if (mlx.engine.isOurs(id)) {
         try mlx.engine.waitWritten(id);

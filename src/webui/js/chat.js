@@ -259,18 +259,8 @@ function selectedModel() {
 const refreshModels = () => modelStore.refresh();
 modelStore.subscribe(() => {
   modelCatalog = modelStore.list.filter(isChatModel);
-  noteLoaded(modelCatalog);
   renderModelOptions();
 });
-const LAST_LOADED_KEY = "sushi-last-loaded";
-let seenReady = null;
-// The model the server last reported loaded, remembered by this browser; the picker's fallback when nothing is loaded.
-function noteLoaded(list) {
-  const ready = list.filter((m) => m.state === "ready" || m.state === "loading").map((m) => m.id);
-  const fresh = seenReady ? ready.filter((id) => !seenReady.includes(id)) : ready.includes(readStore(LAST_LOADED_KEY)) ? [] : ready.slice(0, 1);
-  seenReady = ready;
-  if (fresh.length) writeStore(LAST_LOADED_KEY, fresh.at(-1));
-}
 function noChatModel() {
   if (modelCatalog.length) {
     if (isMobileViewport()) setChatAside("right", true);
@@ -296,7 +286,7 @@ function renderModelOptions() {
   const isLoaded = (id) => { const m = modelCatalog.find((x) => x.id === id); return Boolean(m && (m.state ? m.state === "ready" || m.state === "loading" : m.loaded)); };
   // A send to a model that is not loaded cold-loads it and evicts the loaded one, so the loaded model wins unless this session picked another.
   const wanted = [shown].filter((id) => id && ids.includes(id));
-  const last = readStore(LAST_LOADED_KEY);
+  const last = modelStore.lastLoaded();
   select.value = ids.includes(pickedModel) ? pickedModel : wanted.find(isLoaded) ?? ids.find(isLoaded) ?? (ids.includes(last) ? last : "");
   select.querySelector('option[value=""]')?.remove();
   if (!select.value) {
@@ -535,6 +525,8 @@ function mergeChatFromStorage(existing, incoming) {
 }
 // This tab's own deletions: another tab's older copy must not bring them back when the lists are merged.
 const deletedChatIds = new Set();
+// Ids this tab has seen in the store: one that is gone from it was removed by another tab, not held only here.
+let storedChatIds = new Set(chats.map((chat) => chat.id));
 let storageFullShown = false;
 function saveChats() {
   // Another tab may have saved since this one loaded: its conversations stay, this tab's win on a shared id.
@@ -556,9 +548,16 @@ function saveChats() {
     ...chat,
     messages: chat.messages.map(({ images, ...rest }) => (images?.length ? { ...rest, droppedImages: images.length } : rest)),
   }));
-  // A full store drops the oldest conversations from what is kept, never the newest.
+  // A full store drops the oldest conversations from what is kept, never the newest, and never the open one
+  // (pinned last above) while any other conversation is left to drop.
   let kept = slim;
-  while (kept && !writeStore(CHATS_KEY, JSON.stringify(kept))) kept = kept.length > 1 ? kept.slice(0, -1) : null;
+  while (kept && !writeStore(CHATS_KEY, JSON.stringify(kept))) {
+    // The oldest conversation that is not the open one; the open one is only given up when it is all that is left.
+    let at = -1;
+    for (let i = kept.length - 1; i >= 0; i -= 1) if (kept[i].id !== currentChat?.id) { at = i; break; }
+    kept = at >= 0 && kept.length > 1 ? kept.filter((_, i) => i !== at) : null;
+  }
+  if (kept) storedChatIds = new Set(kept.map((chat) => chat.id));
   if (kept === slim) {
     storageFullShown = false;
     if (pruned > 0) {
@@ -566,6 +565,7 @@ function saveChats() {
     }
   } else if (!storageFullShown) {
     storageFullShown = true;
+    // The drop walks past the open conversation, so only it is left when nothing else could go.
     toast(kept ? "Browser storage is full: the oldest conversations will not be kept after a reload." : "Browser storage is full: this conversation will not be kept after a reload.", "err");
   }
 }
@@ -581,6 +581,7 @@ window.addEventListener("storage", (event) => {
   const next = [];
   if (live) next.push(live);
   for (const incoming of loaded) {
+    storedChatIds.add(incoming.id);
     if (live && incoming.id === live.id) continue;
     const existing = existingById.get(incoming.id);
     if (existing) {
@@ -590,6 +591,14 @@ window.addEventListener("storage", (event) => {
     } else {
       next.push(incoming);
     }
+  }
+  // A conversation this tab never managed to store lives only here: another tab's write must not drop it.
+  const seen = new Set(next.map((chat) => chat.id));
+  for (const chat of chats) {
+    if (seen.has(chat.id) || deletedChatIds.has(chat.id)) continue;
+    if (storedChatIds.has(chat.id)) { storedChatIds.delete(chat.id); continue; }
+    seen.add(chat.id);
+    next.push(chat);
   }
   chats = next;
   if (!live && viewed) {

@@ -787,6 +787,7 @@ pub fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?MediaFault {
 
 /// `responses.ImageUrlDecoder`: decode into `list`, or say why not.
 pub fn decodeImageUrlInto(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), url: []const u8, vp: chat_mod.VisionPreproc) ?[]const u8 {
+    if (!arch_media.servesMode(vp.mode)) return "image_url is not supported by this model";
     return appendImageUrlContentWithReason(allocator, list, url, .auto, vp);
 }
 
@@ -960,11 +961,23 @@ const MediaPlacement = struct {
 /// How many image / video placeholders the rendered prompt holds: one pad
 /// token per block, which `placeMedia` expands.
 fn countMediaPlaceholders(ids: []const u32, config: *const model_mod.ModelConfig) struct { images: usize, videos: usize } {
+    const count_img = config.image_token_id > 0;
+    const count_vid = config.video_token_id > 0;
+    if (!count_img and !count_vid) return .{ .images = 0, .videos = 0 };
+    const V = @Vector(media_lanes, u32);
+    const img: V = @splat(config.image_token_id);
+    const vid: V = @splat(config.video_token_id);
     var images: usize = 0;
     var videos: usize = 0;
-    for (ids) |t| {
-        if (config.image_token_id > 0 and t == config.image_token_id) images += 1;
-        if (config.video_token_id > 0 and t == config.video_token_id) videos += 1;
+    var i: usize = 0;
+    while (i + media_lanes <= ids.len) : (i += media_lanes) {
+        const v: V = ids[i..][0..media_lanes].*;
+        if (count_img) images += @popCount(@as(u16, @bitCast(v == img)));
+        if (count_vid) videos += @popCount(@as(u16, @bitCast(v == vid)));
+    }
+    while (i < ids.len) : (i += 1) {
+        if (count_img and ids[i] == config.image_token_id) images += 1;
+        if (count_vid and ids[i] == config.video_token_id) videos += 1;
     }
     return .{ .images = images, .videos = videos };
 }
@@ -1086,13 +1099,39 @@ fn placeMedia(
     var next_image: usize = 0;
     var next_video: usize = 0;
     var rows_total: usize = 0;
-    for (ids) |t| {
-        const is_image_tok = config.image_token_id > 0 and t == config.image_token_id;
-        const is_video_tok = config.video_token_id > 0 and t == config.video_token_id;
-        if (!is_image_tok and !is_video_tok) {
-            try out.append(allocator, t);
-            continue;
+    var run: usize = 0; // start of the current placeholder-free run
+    const V = @Vector(media_lanes, u32);
+    const img: V = @splat(config.image_token_id);
+    const vid: V = @splat(config.video_token_id);
+    const has_img = config.image_token_id > 0;
+    const has_vid = config.video_token_id > 0;
+    var i: usize = 0;
+    while (i < ids.len) {
+        // The placeholder-free run up to the next placeholder is one bulk copy.
+        var hit: usize = ids.len;
+        while (i + media_lanes <= ids.len) : (i += media_lanes) {
+            const v: V = ids[i..][0..media_lanes].*;
+            var m: @Vector(media_lanes, u1) = @splat(0);
+            if (has_img) m |= @bitCast(v == img);
+            if (has_vid) m |= @bitCast(v == vid);
+            const mb: @Vector(media_lanes, bool) = @bitCast(m);
+            if (std.simd.firstTrue(mb)) |lane| {
+                hit = i + lane;
+                break;
+            }
         }
+        if (hit == ids.len) {
+            while (i < ids.len) : (i += 1) {
+                if ((has_img and ids[i] == config.image_token_id) or (has_vid and ids[i] == config.video_token_id)) {
+                    hit = i;
+                    break;
+                }
+            }
+        }
+        if (hit > run) try out.appendSlice(allocator, ids[run..hit]);
+        if (hit >= ids.len) break;
+        const t = ids[hit];
+        const is_video_tok = has_vid and t == config.video_token_id;
         const treat_as_video = is_video_tok or (shared_placeholder and blk: {
             const idx = next_image + next_video;
             if (idx < order.len) break :blk order[idx] == .video;
@@ -1105,12 +1144,12 @@ fn placeMedia(
             if (im.grid_h == 0) return error.MediaLayoutUnsupported;
             if (try archExpandImage(allocator, &out, &items, config, tokenizer, im, t)) |rows| {
                 rows_total += rows;
-                continue;
+            } else {
+                const rows = arch_media.imageRows(config, merge, im.grid_h, im.grid_w);
+                try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = rows, .token_len = rows });
+                try out.appendNTimes(allocator, t, rows);
+                rows_total += rows;
             }
-            const rows = arch_media.imageRows(config, merge, im.grid_h, im.grid_w);
-            try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = rows, .token_len = rows });
-            try out.appendNTimes(allocator, t, rows);
-            rows_total += rows;
         } else {
             const vd = videos[next_video];
             next_video += 1;
@@ -1120,6 +1159,8 @@ fn placeMedia(
             try items.append(allocator, .{ .kind = .video, .start = before, .rows = rows, .token_len = out.items.len - before });
             rows_total += rows;
         }
+        i = hit + 1;
+        run = i;
     }
     const owned_ids = try out.toOwnedSlice(allocator);
     errdefer allocator.free(owned_ids);
@@ -1340,8 +1381,8 @@ fn monotonicNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-/// Decode an `input_audio.data` payload into raw float32-LE PCM samples for the
-/// Gemma 4 12B unified audio embedder. Accepts a bare base64 string or a
+/// Decode an `input_audio.data` payload into raw float32-LE PCM samples for a
+/// unified audio embedder. Accepts a bare base64 string or a
 /// `data:audio/...;base64,...` URL. The decoded bytes are interpreted as
 /// little-endian float32 mono samples at 16 kHz (the client resamples). Returns
 /// null on decode failure or a non-multiple-of-4 byte length.
@@ -1357,10 +1398,7 @@ fn parseAudioContent(allocator: std.mem.Allocator, data: []const u8) ?chat_mod.A
     return .{ .samples = raw_buf };
 }
 
-/// Decode a JPEG/PNG/GIF/BMP image buffer to float32 CHW pixels, resized to target_size.
-/// Uses stb_image for decoding, then nearest-neighbor resize + CHW conversion.
-/// Decode an image content URL into preprocessed float32 CHW pixels. Supports:
-///   data:image/x-mlx-pixels;base64,... (already-preprocessed float32 CHW)
+/// Decode an image content URL into the processor's pixel buffer. Supports:
 ///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / libwebp)
 /// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params from the loaded model config.
@@ -1369,7 +1407,7 @@ pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.Vi
 }
 
 test "visionPreprocFromConfig threads each tower's processor bounds" {
-    try std.testing.expectEqual(.gemma, visionPreprocFromConfig(&.{}).mode);
+    try std.testing.expectEqual(.none, visionPreprocFromConfig(&.{}).mode);
 
     const qwen_config: model_mod.ModelConfig = .{
         .qwen_vision = true,
@@ -1415,20 +1453,17 @@ test "visionPreprocFromConfig threads each tower's processor bounds" {
     }
 }
 
-test "an x-mlx-pixels payload is refused by a patch-grid tower (it is a Gemma format)" {
-    // Live crash 2026-08-11: the app preprocesses images into Gemma's square
-    // `x-mlx-pixels` buffer unless it recognises the arch, so a patch-grid model got
+test "an x-mlx-pixels payload is refused by every served processor" {
+    // Live crash 2026-08-11: a client preprocessed images into a fixed-square
+    // `x-mlx-pixels` buffer unless it recognised the arch, so a patch-grid model got
     // one. That buffer carries NO patch grid, so the encode routed to the SigLIP
     // `forward` — whose weights are null sentinels on a patch-grid encoder —
     // and killed the server. The original image is unrecoverable from it (already
     // resized and normalized), so the only honest answer is to refuse the block.
     const url = "data:image/x-mlx-pixels;base64,AAAAAM3MzD3NzEw+mpmZPs3MzD4AAAA/mpkZPzMzMz/NzEw/ZmZmPwAAgD/NzIw/";
-    const gemma = parseImageUrlContent(std.testing.allocator, url, .{}) orelse return error.GemmaMustAccept;
-    defer std.testing.allocator.free(gemma.pixels);
-    try std.testing.expectEqual(@as(u32, 2), gemma.width);
-    try std.testing.expectEqual(@as(u32, 0), gemma.grid_h);
+    try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, .{}) == null);
 
-    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("mimo") orelse .gemma }, .{ .mode = arch_media.modeNamed("qwen") orelse .gemma } }) |vp| {
+    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("mimo") orelse .none }, .{ .mode = arch_media.modeNamed("qwen") orelse .none } }) |vp| {
         if (!arch_media.servesMode(vp.mode)) continue;
         try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, vp) == null);
     }
@@ -1700,40 +1735,17 @@ fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp:
 
     const mime = url[0..sep];
     if (std.mem.eql(u8, mime, "data:image/x-mlx-pixels")) {
-        // Already preprocessed float32 CHW pixels — a GEMMA format. It carries
-        // no patch grid and the source image cannot be recovered from it, so a
-        // patch-grid tower has to refuse rather than hand a gridless buffer to
-        // an encoder that has no SigLIP weights.
-        if (vp.mode != .gemma) {
-            log.warn("Dropping x-mlx-pixels image: {s} needs server-side preprocessing (send the encoded image instead)\n", .{@tagName(vp.mode)});
-            allocator.free(raw_buf);
-            return .unreadable;
-        }
-        if (raw_buf.len % 4 != 0) {
-            allocator.free(raw_buf);
-            return .unreadable;
-        }
-        const n_pixels = raw_buf.len / 4;
-        const per_channel = n_pixels / 3;
-        const side = std.math.sqrt(per_channel);
-        if (side > 0 and side * side == per_channel and n_pixels == 3 * side * side) {
-            if (side > MAX_IMAGE_EDGE or !imageDimsWithinCap(@intCast(side), @intCast(side))) {
-                allocator.free(raw_buf);
-                return .too_large;
-            }
-            return .{ .ok = .{
-                .pixels = raw_buf,
-                .width = @intCast(side),
-                .height = @intCast(side),
-            } };
-        }
+        // A retired client-side preprocessing format: float32 CHW pixels with no
+        // patch grid and no recoverable source image. No served processor takes
+        // it, so the block is refused by name rather than handed to an encoder.
+        log.warn("Dropping x-mlx-pixels image: {s} takes no preprocessed pixels (send the encoded image instead)\n", .{@tagName(vp.mode)});
         allocator.free(raw_buf);
         return .unreadable;
     }
 
     if (std.mem.startsWith(u8, mime, "data:image/")) {
         // JPEG/PNG/GIF/BMP/WebP — probe header before allocating decode buffers, then
-        // decode + resize + convert to float32 CHW (Gemma) or smart-resized patches.
+        // decode + resize + convert to the processor's pixel_values.
         defer allocator.free(raw_buf);
         switch (probeImageHeader(raw_buf)) {
             .too_large => return .too_large,
@@ -1813,7 +1825,7 @@ fn imageUrlContent(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.V
 }
 
 fn imageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat_mod.VisionPreproc) ImageUrlOutcome {
-    if (vp.mode != .gemma) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
+    if (vp.mode != .none) if (std.mem.indexOf(u8, url, ";base64,")) |sep| {
         if (isDecodedImageMime(url[0..sep])) return planEncodedImageResult(allocator, url[sep + 8 ..], vp);
     };
     return parseImageUrlContentResult(allocator, url, vp);
@@ -1915,6 +1927,10 @@ pub const RequestMedia = struct {
     pub fn addImageWithDetail(self: *RequestMedia, slot: usize, url: ?[]const u8, detail: chat_mod.ImageDetail, vp: chat_mod.VisionPreproc, pos: WirePos) bool {
         self.n_images += 1;
         if (self.n_images > chat_mod.MAX_REQUEST_IMAGES or self.fault != null) return false;
+        if (!arch_media.servesMode(vp.mode)) {
+            self.fault = MediaFault.init(false, "{s}[{d}]: image_url is not supported by this model", .{ pos.list, pos.index });
+            return false;
+        }
         const u = url orelse {
             self.fault = imageDecodeFault(pos, "the part carries no image URL or base64 data");
             return false;
@@ -2143,6 +2159,81 @@ const DecodedRgb = struct {
     }
 };
 
+/// Lanes per vector step in the media host fills below.
+const media_lanes = 16;
+
+/// Exact u16 `/ 255` by shift-add: `x / 255 == (x + 1 + (x >> 8)) >> 8` for
+/// every `x` in [0, 65025], which covers the composite's whole numerator range
+/// (`a*c + (255-a)*255 <= 255*255`).
+inline fn div255(x: u16) u16 {
+    return (x + 1 + (x >> 8)) >> 8;
+}
+
+inline fn div255v(x: @Vector(media_lanes, u16)) @Vector(media_lanes, u16) {
+    const one: @Vector(media_lanes, u16) = @splat(1);
+    const eight: @Vector(media_lanes, u4) = @splat(8);
+    return (x + one + (x >> eight)) >> eight;
+}
+
+// Deinterleave masks over one 64-byte block of 16 RGBA pixels.
+const rgba_r: [media_lanes]i32 = .{ 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60 };
+const rgba_g: [media_lanes]i32 = .{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61 };
+const rgba_b: [media_lanes]i32 = .{ 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62 };
+const rgba_a: [media_lanes]i32 = .{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63 };
+
+/// `rg = {R0,G0,R1,G1,...}` from the R and G lanes.
+const rgba_rg: [2 * media_lanes]i32 = blk: {
+    var m: [2 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[2 * i] = @intCast(i);
+        m[2 * i + 1] = ~@as(i32, @intCast(i));
+    }
+    break :blk m;
+};
+
+/// `{R0,G0,B0,R1,G1,B1,...}` from `rg` (lanes 0..31) and the B lanes (32..47).
+const rgba_out: [3 * media_lanes]i32 = blk: {
+    var m: [3 * media_lanes]i32 = undefined;
+    for (0..media_lanes) |i| {
+        m[3 * i] = @intCast(2 * i);
+        m[3 * i + 1] = @intCast(2 * i + 1);
+        m[3 * i + 2] = ~@as(i32, @intCast(i));
+    }
+    break :blk m;
+};
+
+/// RGBA8 -> RGB8 alpha composite onto white, 16 pixels per step. `rgb` holds
+/// `total_px * 3` bytes and `rgba` `total_px * 4`.
+fn compositeRgbaOntoWhite(rgb: []u8, rgba: []const u8, total_px: usize) void {
+    const V16u8 = @Vector(media_lanes, u8);
+    const V16u16 = @Vector(media_lanes, u16);
+    const V32u8 = @Vector(2 * media_lanes, u8);
+    const V48u8 = @Vector(3 * media_lanes, u8);
+    const c255: V16u16 = @splat(255);
+    var i: usize = 0;
+    while (i + media_lanes <= total_px) : (i += media_lanes) {
+        const block: @Vector(4 * media_lanes, u8) = rgba[i * 4 ..][0..4 * media_lanes].*;
+        const r: V16u16 = @shuffle(u8, block, undefined, rgba_r);
+        const g: V16u16 = @shuffle(u8, block, undefined, rgba_g);
+        const b: V16u16 = @shuffle(u8, block, undefined, rgba_b);
+        const a: V16u16 = @shuffle(u8, block, undefined, rgba_a);
+        const white = (c255 - a) * c255;
+        const ro: V16u8 = @intCast(div255v(a * r + white));
+        const go: V16u8 = @intCast(div255v(a * g + white));
+        const bo: V16u8 = @intCast(div255v(a * b + white));
+        const rg: V32u8 = @shuffle(u8, ro, go, rgba_rg);
+        const out: V48u8 = @shuffle(u8, rg, bo, rgba_out);
+        rgb[i * 3 ..][0..3 * media_lanes].* = out;
+    }
+    while (i < total_px) : (i += 1) {
+        const a = @as(u16, rgba[i * 4 + 3]);
+        const inv_a = 255 - a;
+        rgb[i * 3 + 0] = @intCast(div255(a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255));
+        rgb[i * 3 + 1] = @intCast(div255(a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255));
+        rgb[i * 3 + 2] = @intCast(div255(a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255));
+    }
+}
+
 fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb {
     // Probe dimensions and enforce edge + megapixel cap BEFORE allocating any decode buffers.
     const hdr = switch (probeImageHeader(encoded)) {
@@ -2168,13 +2259,7 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
             if (!imageDimsWithinCap(uw, uh)) return null;
             const total_px: usize = @intCast(@as(u64, uw) * @as(u64, uh));
             const rgb = allocator.alloc(u8, total_px * 3) catch return null;
-            for (0..total_px) |i| {
-                const a = @as(u16, rgba[i * 4 + 3]);
-                const inv_a = 255 - a;
-                rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
-                rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
-                rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
-            }
+            compositeRgbaOntoWhite(rgb, rgba[0 .. total_px * 4], total_px);
             return .{ .rgb = rgb, .w = uw, .h = uh };
         },
         .webp => {
@@ -2195,8 +2280,9 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
 }
 
 fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
+    // No enabled arch serves this processor: refuse before spending the decode.
+    if (!arch_media.servesMode(vp.mode)) return null;
     if (archDecodeTilePayload(allocator, encoded, vp)) |tile| return tile;
-    const target: u32 = 768; // Gemma 4 default for square images
 
     const src = decodeRgbOwned(allocator, encoded) orelse return null;
     defer src.deinit(allocator);
@@ -2210,61 +2296,28 @@ fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: ch
     // (x/255−0.5)/0.5 (both processors use mean/std 0.5), then emit that
     // processor's pixel_values. `grid_h/grid_w` carry the full patch grid;
     // token count = (gh/merge)·(gw/merge). Qwen bounds the PIXEL area.
-    if (vp.mode != .gemma) {
-        const plan = arch_media.planImage(vp, src_w, src_h) orelse return null;
-        const rh = plan.height;
-        const rw = plan.width;
-        const C: u32 = 3;
-        const gh = rh / vp.patch;
-        const gw = rw / vp.patch;
-        const n: usize = @as(usize, gh) * gw;
-        const feat: usize = @as(usize, C) * vp.tps * vp.patch * vp.patch;
-        const plane: usize = @as(usize, rh) * rw;
+    const plan = arch_media.planImage(vp, src_w, src_h) orelse return null;
+    const rh = plan.height;
+    const rw = plan.width;
+    const C: u32 = 3;
+    const gh = rh / vp.patch;
+    const gw = rw / vp.patch;
+    const n: usize = @as(usize, gh) * gw;
+    const feat: usize = @as(usize, C) * vp.tps * vp.patch * vp.patch;
+    const plane: usize = @as(usize, rh) * rw;
 
-        const chw = allocator.alloc(f32, @as(usize, C) * plane) catch return null;
-        defer allocator.free(chw);
-        const source_len: usize = @as(usize, src_h) * src_w * C;
-        arch_media.normalizeChw(allocator, vp, chw, px[0..source_len], src_h, src_w, rh, rw, vp.tps) catch return null;
+    const chw = allocator.alloc(f32, @as(usize, C) * plane) catch return null;
+    defer allocator.free(chw);
+    const source_len: usize = @as(usize, src_h) * src_w * C;
+    arch_media.normalizeChw(allocator, vp, chw, px[0..source_len], src_h, src_w, rh, rw, vp.tps) catch return null;
 
-        const pv_f32 = allocator.alloc(f32, n * feat) catch return null;
-        defer allocator.free(pv_f32);
-        vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
-        const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
-        @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
-        log.info("  Decoded {d}x{d} image → {s} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{ src_w, src_h, @tagName(vp.mode), gh, gw, n / (@as(usize, vp.merge) * vp.merge), rw, rh });
-        return .{ .pixels = pv_bytes, .width = rw, .height = rh, .grid_h = gh, .grid_w = gw };
-    }
-
-    // Allocate float32 CHW output: [3, target, target]
-    const out_size = 3 * target * target;
-    const out_buf = allocator.alloc(u8, out_size * 4) catch return null;
-
-    // Bilinear resize + HWC→CHW + rescale to [0,1]
-    for (0..target) |ty| {
-        for (0..target) |tx| {
-            // Map target pixel to source coordinates
-            const sx_f: f32 = @as(f32, @floatFromInt(tx)) * @as(f32, @floatFromInt(src_w)) / @as(f32, @floatFromInt(target));
-            const sy_f: f32 = @as(f32, @floatFromInt(ty)) * @as(f32, @floatFromInt(src_h)) / @as(f32, @floatFromInt(target));
-
-            // Nearest-neighbor for simplicity (bilinear adds complexity for marginal benefit here)
-            const sx: u32 = @min(@as(u32, @intFromFloat(sx_f)), src_w - 1);
-            const sy: u32 = @min(@as(u32, @intFromFloat(sy_f)), src_h - 1);
-
-            const src_idx = (sy * src_w + sx) * 3;
-            const dst_idx = ty * target + tx;
-
-            // CHW: channel 0 (R), channel 1 (G), channel 2 (B)
-            const r: f32 = @as(f32, @floatFromInt(px[src_idx + 0])) / 255.0;
-            const g: f32 = @as(f32, @floatFromInt(px[src_idx + 1])) / 255.0;
-            const b: f32 = @as(f32, @floatFromInt(px[src_idx + 2])) / 255.0;
-            @memcpy(out_buf[(0 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&r));
-            @memcpy(out_buf[(1 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&g));
-            @memcpy(out_buf[(2 * target * target + dst_idx) * 4 ..][0..4], std.mem.asBytes(&b));
-        }
-    }
-
-    log.info("  Decoded {d}x{d} image → {d}x{d} float32 CHW\n", .{ src_w, src_h, target, target });
-    return .{ .pixels = out_buf, .width = target, .height = target };
+    const pv_f32 = allocator.alloc(f32, n * feat) catch return null;
+    defer allocator.free(pv_f32);
+    vision_common.buildPixelValues(pv_f32, chw, C, rh, rw, vp.patch, vp.tps, vp.merge);
+    const pv_bytes = allocator.alloc(u8, n * feat * 4) catch return null;
+    @memcpy(pv_bytes, std.mem.sliceAsBytes(pv_f32));
+    log.info("  Decoded {d}x{d} image → {s} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{ src_w, src_h, @tagName(vp.mode), gh, gw, n / (@as(usize, vp.merge) * vp.merge), rw, rh });
+    return .{ .pixels = pv_bytes, .width = rw, .height = rh, .grid_h = gh, .grid_w = gw };
 }
 
 const VideoDecodeOutcome = union(enum) {
@@ -3209,8 +3262,8 @@ test "an image decodes to the pixels, size and grid each processor has always ma
         .{ .vp = procs.qwen, .url = test_png_1, .want = .{ 64, 64, 4, 4, 2194103195719558942 } },
         .{ .vp = procs.mimo, .url = test_png_0, .want = .{ 128, 96, 6, 8, 9862854407119173112 } },
         .{ .vp = procs.mimo, .url = test_png_1, .want = .{ 128, 96, 6, 8, 4374061203260551084 } },
-        .{ .vp = procs.glm5, .url = test_png_0, .want = .{ 140, 112, 8, 10, 5106878532303169288 } },
-        .{ .vp = procs.glm5, .url = test_png_1, .want = .{ 140, 112, 8, 10, 13315574616504384767 } },
+        .{ .vp = procs.glm5, .url = test_png_0, .want = .{ 140, 112, 8, 10, 5397997143288389027 } },
+        .{ .vp = procs.glm5, .url = test_png_1, .want = .{ 140, 112, 8, 10, 6535369521751602873 } },
         .{ .vp = procs.dsv41, .url = test_png_0, .want = .{ 630, 476, 34, 45, 15322854265658043389 } },
         .{ .vp = procs.dsv41, .url = test_png_1, .want = .{ 630, 476, 34, 45, 811190763718401708 } },
     };
@@ -3228,7 +3281,7 @@ test "a video decodes to the temporal groups its processor has always made, and 
     const rows = [_]struct { vp: ?chat_mod.VisionPreproc, want: ?[4]u64 }{
         .{ .vp = procs.qwen, .want = .{ 2, 4, 6, 9758287172417293698 } },
         .{ .vp = procs.mimo, .want = null },
-        .{ .vp = procs.glm5, .want = .{ 2, 6, 8, 16172933978579232372 } },
+        .{ .vp = procs.glm5, .want = .{ 2, 6, 8, 14908883078156105200 } },
         .{ .vp = procs.dsv41, .want = null },
     };
     for (rows) |r| {
@@ -4061,14 +4114,15 @@ test "R3A-02: image and video pixel decoders do not alignCast 1-byte-aligned buf
         }
     };
 
-    // Gemma image decode with shifted FixedBufferAllocator.
+    // Patch-grid image decode with shifted FixedBufferAllocator.
     {
         const backing = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
         defer std.testing.allocator.free(backing);
         var fba = std.heap.FixedBufferAllocator.init(backing);
         const a = fba.allocator();
         _ = try a.alloc(u8, 1);
-        const vp: chat_mod.VisionPreproc = .{ .mode = .gemma };
+        const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .merge = 2, .tps = 2 };
+        if (!arch_media.servesMode(vp.mode)) return error.SkipZigTest;
         const img = parseImageUrlContent(a, test_png_1x1, vp) orelse return error.DecodeFailed;
         try std.testing.expect(img.width > 0 and img.height > 0);
     }
@@ -4114,11 +4168,12 @@ test "R3A-02: image and video pixel decoders do not alignCast 1-byte-aligned buf
     }
 }
 
-test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
+test "R3A-07: x-mlx-pixels is refused whatever its byte length" {
     const a = std.testing.allocator;
-    const vp: chat_mod.VisionPreproc = .{ .mode = .gemma };
+    const vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none };
+    if (!arch_media.servesMode(vp.mode)) return error.SkipZigTest;
 
-    // 13 bytes = 3 f32 values (1x1x3 CHW) + 1 trailing corrupt byte -> must be rejected.
+    // 13 bytes = 3 f32 values (1x1x3 CHW) + 1 trailing corrupt byte -> rejected.
     {
         const raw: [13]u8 = @splat(0);
         const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
@@ -4131,7 +4186,8 @@ test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
         try std.testing.expect(got == null);
     }
 
-    // Exact 12 bytes (1x1x3 f32 CHW) -> accepted.
+    // Exact 12 bytes (1x1x3 f32 CHW) -> still rejected: the format is retired and
+    // carries no patch grid, so no served processor can take it.
     {
         const raw: [12]u8 = @splat(0);
         const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
@@ -4139,11 +4195,9 @@ test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
         _ = std.base64.standard.Encoder.encode(b64, &raw);
         const url = try std.fmt.allocPrint(a, "data:image/x-mlx-pixels;base64,{s}", .{b64});
         defer a.free(url);
-        const got = parseImageUrlContent(a, url, vp) orelse return error.ExpectedValidPixels;
-        defer a.free(got.pixels);
-        try std.testing.expectEqual(@as(u32, 1), got.width);
-        try std.testing.expectEqual(@as(u32, 1), got.height);
-        try std.testing.expectEqual(@as(usize, 12), got.pixels.len);
+        const got = parseImageUrlContent(a, url, vp);
+        defer if (got) |img| a.free(img.pixels);
+        try std.testing.expect(got == null);
     }
 }
 
@@ -4231,4 +4285,223 @@ test "isBase64PayloadValid vectorized parity across lengths, lanes, and boundary
 
 test {
     _ = arch_media;
+}
+
+/// Scalar reference for `compositeRgbaOntoWhite`, verbatim from the pre-vector
+/// `.stb` arm of `decodeRgbOwned`.
+fn scalarCompositeRgbaOntoWhite(rgb: []u8, rgba: []const u8, total_px: usize) void {
+    for (0..total_px) |i| {
+        const a = @as(u16, rgba[i * 4 + 3]);
+        const inv_a = 255 - a;
+        rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
+        rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
+        rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
+    }
+}
+
+test "compositeRgbaOntoWhite matches the scalar composite at every edge length and alpha corner" {
+    const a = std.testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 255, 1024 };
+    for (lens) |n| {
+        const rgba = try a.alloc(u8, n * 4);
+        defer a.free(rgba);
+        const want = try a.alloc(u8, n * 3);
+        defer a.free(want);
+        const got = try a.alloc(u8, n * 3);
+        defer a.free(got);
+        // Adversarial pixels: every alpha corner (0, 1, 128, 254, 255) against
+        // every channel corner (0, 1, 127, 128, 254, 255) plus a rolling mix.
+        for (rgba, 0..) |*p, idx| {
+            const px = idx / 4;
+            const c = idx % 4;
+            p.* = switch (c) {
+                3 => switch (px % 5) {
+                    0 => 0,
+                    1 => 255,
+                    2 => 128,
+                    3 => 1,
+                    else => 254,
+                },
+                else => switch ((px + c) % 7) {
+                    0 => 0,
+                    1 => 255,
+                    2 => 1,
+                    3 => 254,
+                    4 => 128,
+                    5 => 127,
+                    else => @truncate(px *% 37 +% c *% 91),
+                },
+            };
+        }
+        scalarCompositeRgbaOntoWhite(want, rgba, n);
+        compositeRgbaOntoWhite(got, rgba, n);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
+}
+
+test "compositeRgbaOntoWhite is opaque passthrough at alpha 255 and pure white at alpha 0" {
+    const a = std.testing.allocator;
+    const n = 33; // one full block plus a scalar tail
+    const rgba = try a.alloc(u8, n * 4);
+    defer a.free(rgba);
+    const got = try a.alloc(u8, n * 3);
+    defer a.free(got);
+    for (0..n) |i| {
+        rgba[i * 4 + 0] = @truncate(i *% 7);
+        rgba[i * 4 + 1] = @truncate(i *% 11);
+        rgba[i * 4 + 2] = @truncate(i *% 13);
+        rgba[i * 4 + 3] = 255;
+    }
+    compositeRgbaOntoWhite(got, rgba, n);
+    for (0..n) |i| {
+        try std.testing.expectEqual(rgba[i * 4 + 0], got[i * 3 + 0]);
+        try std.testing.expectEqual(rgba[i * 4 + 1], got[i * 3 + 1]);
+        try std.testing.expectEqual(rgba[i * 4 + 2], got[i * 3 + 2]);
+    }
+    for (0..n) |i| rgba[i * 4 + 3] = 0;
+    compositeRgbaOntoWhite(got, rgba, n);
+    for (got) |v| try std.testing.expectEqual(@as(u8, 255), v);
+}
+
+test "div255 is the exact u16 quotient over the composite's whole numerator range" {
+    // The composite's numerator is a*c + (255-a)*255 <= 255*255 = 65025, so the
+    // shift-add identity only has to hold there (it is 257 vs 256 at 65535).
+    var x: u32 = 0;
+    while (x <= 65025) : (x += 1) {
+        try std.testing.expectEqual(@as(u16, @intCast(x / 255)), div255(@intCast(x)));
+    }
+}
+
+test "countMediaPlaceholders matches the scalar count at every edge length and mix" {
+    const a = std.testing.allocator;
+    var config = model_mod.ModelConfig{};
+    config.image_token_id = 248056;
+    config.video_token_id = 248057;
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 255, 1024 }) |n| {
+        for ([_]usize{ 0, 1, 2, 5, 17 }) |ph| {
+            const ids = try a.alloc(u32, n);
+            defer a.free(ids);
+            for (ids, 0..) |*t, i| t.* = @truncate(i *% 7 +% 3);
+            if (ph > 0 and n > 0) {
+                var k: usize = 0;
+                while (k < ph) : (k += 1) ids[(k * n) / ph] = if (k % 2 == 0) config.image_token_id else config.video_token_id;
+            }
+            var want_images: usize = 0;
+            var want_videos: usize = 0;
+            for (ids) |t| {
+                if (config.image_token_id > 0 and t == config.image_token_id) want_images += 1;
+                if (config.video_token_id > 0 and t == config.video_token_id) want_videos += 1;
+            }
+            const got = countMediaPlaceholders(ids, &config);
+            try std.testing.expectEqual(want_images, got.images);
+            try std.testing.expectEqual(want_videos, got.videos);
+        }
+    }
+}
+
+test "countMediaPlaceholders counts nothing for a tower that names no placeholder id" {
+    const a = std.testing.allocator;
+    var config = model_mod.ModelConfig{};
+    config.image_token_id = 0;
+    config.video_token_id = 0;
+    const ids = try a.alloc(u32, 40);
+    defer a.free(ids);
+    @memset(ids, 0);
+    const got = countMediaPlaceholders(ids, &config);
+    try std.testing.expectEqual(@as(usize, 0), got.images);
+    try std.testing.expectEqual(@as(usize, 0), got.videos);
+}
+
+test "countMediaPlaceholders counts a shared image/video id on both axes and every lane" {
+    const a = std.testing.allocator;
+    // A tower that names one id for both modalities (shared placeholder): each
+    // match counts once on each axis, so a full 16-lane block of matches is 16/16.
+    var config = model_mod.ModelConfig{};
+    config.image_token_id = 9;
+    config.video_token_id = 9;
+    const ids = try a.alloc(u32, 32);
+    defer a.free(ids);
+    @memset(ids, 9);
+    const got = countMediaPlaceholders(ids, &config);
+    try std.testing.expectEqual(@as(usize, 32), got.images);
+    try std.testing.expectEqual(@as(usize, 32), got.videos);
+
+    // One full block of matches plus a scalar tail of non-matches.
+    @memset(ids, 1);
+    @memset(ids[0..16], 9);
+    const one_block = countMediaPlaceholders(ids, &config);
+    try std.testing.expectEqual(@as(usize, 16), one_block.images);
+    try std.testing.expectEqual(@as(usize, 16), one_block.videos);
+}
+
+test "placeMedia copies placeholder-free runs in bulk and expands each placeholder" {
+    var config = model_mod.ModelConfig{};
+    config.qwen_vision = true;
+    config.qv_merge = 2;
+    config.image_token_id = 9;
+    config.video_token_id = 8;
+    // Text runs of every length around a lane, with one image placeholder each.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 }) |text_len| {
+        const ids = try std.testing.allocator.alloc(u32, text_len * 2 + 1);
+        defer std.testing.allocator.free(ids);
+        for (ids[0..text_len]) |*t| t.* = 7;
+        ids[text_len] = 9;
+        for (ids[text_len + 1 ..]) |*t| t.* = 5;
+        const images = [_]chat_mod.ImageData{testGridImage(4, 4, "a")};
+        var placed = try placeMedia(std.testing.allocator, ids, &config, &images, &.{}, &.{}, null);
+        defer placed.deinit(std.testing.allocator);
+        try std.testing.expectEqual(text_len * 2 + 4, placed.ids.len);
+        for (placed.ids[0..text_len]) |t| try std.testing.expectEqual(@as(u32, 7), t);
+        for (placed.ids[text_len..][0..4]) |t| try std.testing.expectEqual(@as(u32, 9), t);
+        for (placed.ids[text_len + 4 ..]) |t| try std.testing.expectEqual(@as(u32, 5), t);
+        try std.testing.expectEqual(@as(usize, 1), placed.items.len);
+        try std.testing.expectEqual(text_len, placed.items[0].start);
+        try std.testing.expectEqual(@as(usize, 4), placed.items[0].rows);
+        try std.testing.expectEqual(@as(usize, 4), placed.rows);
+    }
+}
+
+test "placeMedia keeps a placeholder on the last id and back-to-back placeholders" {
+    var config = model_mod.ModelConfig{};
+    config.qwen_vision = true;
+    config.qv_merge = 2;
+    config.image_token_id = 9;
+    config.video_token_id = 8;
+    // 4x4 merges to 2x2 = 4 rows; 2x2 merges to 1x1 = 1 row. The row count is
+    // the tower's, not a constant, so read it from `arch_media.imageRows`.
+    const images = [_]chat_mod.ImageData{ testGridImage(4, 4, "a"), testGridImage(2, 2, "b") };
+    // A placeholder at the very end, two adjacent ones with no text between, and
+    // runs long enough to reach the 16-lane scan (at most one placeholder per
+    // image in `images`). Filler is 10, never 8: 8 is `video_token_id` and this
+    // test sends no videos.
+    const cases = [_][]const u32{
+        &.{ 1, 2, 9 },
+        &.{ 9, 9 },
+        &.{ 9 },
+        &.{ 1, 9, 9, 2 },
+        // 16 ids: the scan consumes exactly one full lane, placeholder at lane 0.
+        &.{ 9, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7 },
+        // 17 ids: one full lane then a scalar tail, placeholder in the tail.
+        &.{ 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 10, 9 },
+        // 32 ids: two full lanes, placeholder on the last lane.
+        &.{ 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 10, 1, 2, 3, 4, 5, 6, 7, 9 },
+    };
+    for (cases) |ids| {
+        var placed = try placeMedia(std.testing.allocator, ids, &config, &images, &.{}, &.{}, null);
+        defer placed.deinit(std.testing.allocator);
+        var want = std.ArrayList(u32).empty;
+        defer want.deinit(std.testing.allocator);
+        var img_idx: usize = 0;
+        for (ids) |t| {
+            if (t == config.image_token_id) {
+                const im = images[img_idx];
+                img_idx += 1;
+                const rows = arch_media.imageRows(&config, config.qv_merge, im.grid_h, im.grid_w);
+                try want.appendNTimes(std.testing.allocator, t, rows);
+            } else {
+                try want.append(std.testing.allocator, t);
+            }
+        }
+        try std.testing.expectEqualSlices(u32, want.items, placed.ids);
+    }
 }

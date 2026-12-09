@@ -70,20 +70,32 @@ fn validPrice(price: Price) bool {
         std.math.isFinite(price.variance) and price.variance >= 0;
 }
 
-fn consider(rows: []const Row, provider: anytype, widths: []const u8, base_ms_per_tok: f32, decision: *Decision) void {
+/// Relative rate improvement required to switch away from a valid, profitable incumbent speculative
+/// width vector to a different speculative vector (prevents tick-by-tick chatter on 0.1 tok/s noise).
+pub const SWITCH_HYSTERESIS: f32 = 0.04;
+
+fn considerWith(
+    rows: []const Row,
+    provider: anytype,
+    widths: []const u8,
+    base_ms_per_tok: f32,
+    margin: f32,
+    min_rate: f32,
+    decision: *Decision,
+) bool {
     var tokens: f32 = 0;
     var speculative = false;
     for (rows, widths) |row, width| {
-        if (width > row.cap or width > MAX_DEPTH) return;
+        if (width > row.cap or width > MAX_DEPTH) return false;
         if (width > 0) {
             speculative = true;
-            if (row.history.trials[width - 1] < MIN_SAMPLES) return;
+            if (row.history.trials[width - 1] < MIN_SAMPLES) return false;
         }
         tokens += row.history.expected(width);
     }
-    if (!speculative) return;
-    const price = provider.price(widths) orelse return;
-    if (!validPrice(price)) return;
+    if (!speculative) return false;
+    const price = provider.price(widths) orelse return false;
+    if (!validPrice(price)) return false;
     const upper = price.ms + 2 * @sqrt(price.variance);
     var stall_ceiling: f32 = std.math.inf(f32);
     for (rows) |row| stall_ceiling = @min(stall_ceiling, row.latency_ms);
@@ -93,16 +105,28 @@ fn consider(rows: []const Row, provider: anytype, widths: []const u8, base_ms_pe
         base_ms_per_tok,
         upper,
         stall_ceiling,
-        @floatCast(spec_cost_gate.DEFAULT_MARGIN),
-    )) return;
+        margin,
+    )) return false;
     const rate = 1000 * tokens / rate_ms;
-    if (rate <= decision.rate) return;
+    if (rate <= decision.rate or rate <= min_rate) return false;
     @memcpy(decision.widths[0..rows.len], widths);
     decision.rate = rate;
     decision.upper_ms = upper;
+    return true;
 }
 
 pub fn choose(rows: []const Row, provider: anytype) Decision {
+    return chooseWithIncumbent(rows, provider, null);
+}
+
+/// Like `choose`, with switching hysteresis around an incumbent non-plain width vector:
+/// - Staying on a valid, latency-safe `incumbent` requires only beating plain (`margin = 0`),
+///   preventing boundary thrash right around the 5% entry threshold while still bailing to plain
+///   immediately whenever the incumbent truly loses to plain.
+/// - Switching from a retained `incumbent` to a different speculative vector requires beating the
+///   incumbent's current rate by strictly more than `SWITCH_HYSTERESIS` (in addition to clearing
+///   the 5% plain entry margin).
+pub fn chooseWithIncumbent(rows: []const Row, provider: anytype, incumbent: ?[]const u8) Decision {
     if (rows.len == 0 or rows.len > MAX_ROWS) return .{};
     var decision = Decision{ .n = rows.len };
     for (rows) |row| if (!std.math.isFinite(row.latency_ms) or row.latency_ms <= 0) return decision;
@@ -114,17 +138,30 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
     decision.rate = decision.plain_rate;
     decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
     const base_ms_per_tok = lower / @as(f32, @floatFromInt(rows.len));
+    var retained_incumbent: ?[]const u8 = null;
+    var challenger_min_rate: f32 = 0;
+    if (incumbent) |inc| if (inc.len == rows.len) {
+        if (considerWith(rows, provider, inc, base_ms_per_tok, 0, 0, &decision)) {
+            retained_incumbent = inc;
+            challenger_min_rate = decision.rate * (1.0 + SWITCH_HYSTERESIS);
+        }
+    };
+    const entry_margin: f32 = @floatCast(spec_cost_gate.DEFAULT_MARGIN);
     var max_cap: u8 = 0;
     for (rows) |row| max_cap = @max(max_cap, row.cap);
-    for ([_]u8{ 1, 2, 4, 8, 16 }) |width| {
+    for ([_]u8{ 1, 2, 3, 4, 6, 8, 16 }) |width| {
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
-        consider(rows, provider, base[0..rows.len], base_ms_per_tok, &decision);
+        if (retained_incumbent == null or !std.mem.eql(u8, base[0..rows.len], retained_incumbent.?)) {
+            _ = considerWith(rows, provider, base[0..rows.len], base_ms_per_tok, entry_margin, challenger_min_rate, &decision);
+        }
         for (rows, 0..) |row, i| {
             for ([_]u8{ base[i] -| 1, @min(base[i] + 1, row.cap), 0 }) |near| {
                 var candidate = base;
                 candidate[i] = near;
-                consider(rows, provider, candidate[0..rows.len], base_ms_per_tok, &decision);
+                if (retained_incumbent == null or !std.mem.eql(u8, candidate[0..rows.len], retained_incumbent.?)) {
+                    _ = considerWith(rows, provider, candidate[0..rows.len], base_ms_per_tok, entry_margin, challenger_min_rate, &decision);
+                }
             }
         }
         for ([_]bool{ false, true }) |drop| {
@@ -142,7 +179,9 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
             var candidate = base;
             for (order[0 .. rows.len - 1]) |i| {
                 candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
-                consider(rows, provider, candidate[0..rows.len], base_ms_per_tok, &decision);
+                if (retained_incumbent == null or !std.mem.eql(u8, candidate[0..rows.len], retained_incumbent.?)) {
+                    _ = considerWith(rows, provider, candidate[0..rows.len], base_ms_per_tok, entry_margin, challenger_min_rate, &decision);
+                }
             }
         }
         if (width >= max_cap) break;
@@ -333,18 +372,42 @@ pub fn action(width: u8, hidden_stale: bool) Action {
     return if (width == 0) .plain else if (hidden_stale) .prime else .speculate;
 }
 
+/// Recorded probe count where stage-1 (width 2, anchoring depth-1/2 history and the grouped
+/// marginal row-cost slope) ends and stage-2 (wider depth 3..4 exploration) begins.
+pub const CALIBRATION_WIDE_START: u8 = MIN_SAMPLES;
 /// The probe count at which a row's calibration is over (`probeWidth`); a row whose probe a measured price refused
 /// is set to it.
-pub const CALIBRATION_DONE: u8 = 16;
+pub const CALIBRATION_DONE: u8 = 2 * MIN_SAMPLES;
 
 pub fn probeWidth(rounds: u8, remaining: u32, cap: u8) ?u8 {
-    if (remaining < 96 or rounds >= CALIBRATION_DONE) return null;
-    const width: u8 = if (rounds < 4) 1 else if (rounds < 12) 2 else 4;
-    return if (width <= cap) width else null;
+    if (remaining < 96 or rounds >= CALIBRATION_DONE or cap == 0) return null;
+    if (rounds < CALIBRATION_WIDE_START) return @min(@as(u8, 2), cap);
+    if (cap <= 2) return null;
+    return @min(@as(u8, 4), cap);
+}
+
+/// Narrow a latency-blocked calibration probe one step by reducing every row at the current
+/// maximum width by 1 (e.g. `{4,4,2,2} -> {3,3,2,2} -> {2,2,2,2} -> {1,1,1,1}`).
+/// Returns false once no narrower positive width exists (`max <= 1`).
+pub fn stepDownProbe(widths: []u8) bool {
+    var widest: u8 = 0;
+    for (widths) |w| widest = @max(widest, w);
+    if (widest <= 1) return false;
+    for (widths) |*w| {
+        if (w.* == widest) w.* -= 1;
+    }
+    return true;
 }
 
 pub fn shouldProbe(decision: Decision, rounds: u8) bool {
-    if (rounds < 12) return true;
+    if (rounds < CALIBRATION_WIDE_START) return true;
+    if (rounds < CALIBRATION_DONE) {
+        // Stage 2 (width 3..4): run when choose() is still plain or capped at <= 2 so
+        // high-acceptance rows can discover whether wider widths beat width 2.
+        for (decision.widths[0..decision.n]) |width| if (width > 2) return false;
+        return true;
+    }
+    // Past calibration: only plain decisions may trigger recovery probes.
     for (decision.widths[0..decision.n]) |width| if (width > 0) return false;
     return true;
 }
@@ -355,7 +418,7 @@ pub const Recovery = struct {
     burst: u8 = 0,
 
     pub fn width(self: Recovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
-        if (probes < 12 or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
+        if (probes < CALIBRATION_WIDE_START or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
         if (self.burst == 0 and completed -| self.last_spec_tokens < 48) return null;
         return @min(2, cap);
     }
@@ -376,59 +439,75 @@ test "zero dispatches plain and stale hidden must prime before speculation" {
 }
 
 test "calibration is bounded and declines near the token budget" {
-    try testing.expectEqual(@as(?u8, 1), probeWidth(0, 300, 4));
-    try testing.expectEqual(@as(?u8, 1), probeWidth(3, 300, 4));
-    try testing.expectEqual(@as(?u8, 2), probeWidth(4, 300, 4));
-    try testing.expectEqual(@as(?u8, 2), probeWidth(11, 300, 4));
-    try testing.expectEqual(@as(?u8, 4), probeWidth(12, 300, 4));
-    try testing.expect(probeWidth(16, 300, 4) == null);
+    try testing.expectEqual(@as(?u8, 2), probeWidth(0, 300, 4));
+    try testing.expectEqual(@as(?u8, 2), probeWidth(CALIBRATION_WIDE_START - 1, 300, 4));
+    try testing.expectEqual(@as(?u8, 4), probeWidth(CALIBRATION_WIDE_START, 300, 4));
+    try testing.expectEqual(@as(?u8, 3), probeWidth(CALIBRATION_WIDE_START, 300, 3));
+    try testing.expectEqual(@as(?u8, 1), probeWidth(0, 300, 1));
+    try testing.expect(probeWidth(CALIBRATION_DONE, 300, 4) == null);
     try testing.expect(probeWidth(0, 95, 4) == null);
-    try testing.expect(probeWidth(4, 300, 1) == null);
-    try testing.expect(probeWidth(12, 300, 2) == null);
+    try testing.expect(probeWidth(CALIBRATION_WIDE_START, 300, 1) == null);
+    try testing.expect(probeWidth(CALIBRATION_WIDE_START, 300, 2) == null);
 }
 
-test "calibration reaches width two then stops before a losing wider probe" {
+test "stepDownProbe narrows the widest rows step by step until width one" {
+    var w = [_]u8{ 4, 4, 2, 2 };
+    try testing.expect(stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 3, 3, 2, 2 }, &w);
+    try testing.expect(stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 2, 2 }, &w);
+    try testing.expect(stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, &w);
+    try testing.expect(!stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, &w);
+}
+
+test "calibration probes width two then wider widths until choose climbs or calibration finishes" {
     var decision = Decision{ .n = 4 };
-    try testing.expect(shouldProbe(decision, 3));
+    try testing.expect(shouldProbe(decision, 0));
+    try testing.expect(shouldProbe(decision, CALIBRATION_WIDE_START - 1));
     decision.widths[0] = 2;
-    try testing.expect(shouldProbe(decision, 11));
-    try testing.expect(!shouldProbe(decision, 12));
+    try testing.expect(shouldProbe(decision, CALIBRATION_WIDE_START));
+    try testing.expect(!shouldProbe(decision, CALIBRATION_DONE));
+    decision.widths[0] = 3;
+    try testing.expect(!shouldProbe(decision, CALIBRATION_WIDE_START));
     decision.widths[0] = 0;
-    try testing.expect(shouldProbe(decision, 12));
+    try testing.expect(shouldProbe(decision, CALIBRATION_WIDE_START));
+    try testing.expect(shouldProbe(decision, CALIBRATION_DONE));
 }
 
 test "group recovery retries narrow depths after ordinary output and bounds its work" {
     var recovery: Recovery = .{};
     recovery.observe(30, false);
-    try testing.expect(recovery.width(77, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(78, 200, 4, 12));
+    try testing.expect(recovery.width(77, 200, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(78, 200, 4, CALIBRATION_WIDE_START));
     for (0..4) |round| {
         const completed: u32 = 78 + @as(u32, @intCast(round)) * 2;
-        try testing.expectEqual(@as(?u8, 2), recovery.width(completed, 200, 4, 12));
+        try testing.expectEqual(@as(?u8, 2), recovery.width(completed, 200, 4, CALIBRATION_WIDE_START));
         recovery.observe(completed + 2, true);
     }
-    try testing.expect(recovery.width(86, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(134, 160, 4, 12));
+    try testing.expect(recovery.width(86, 200, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(134, 160, 4, CALIBRATION_WIDE_START));
     for (0..4) |round| recovery.observe(136 + @as(u32, @intCast(round)) * 2, true);
-    try testing.expect(recovery.width(200, 100, 4, 12) == null);
+    try testing.expect(recovery.width(200, 100, 4, CALIBRATION_WIDE_START) == null);
 }
 
 test "group recovery respects calibration caps and remaining output" {
     const recovery: Recovery = .{};
-    try testing.expect(recovery.width(100, 200, 4, 11) == null);
-    try testing.expect(recovery.width(100, 95, 4, 12) == null);
-    try testing.expect(recovery.width(100, 200, 0, 12) == null);
-    try testing.expectEqual(@as(?u8, 1), recovery.width(100, 96, 1, 12));
-    try testing.expectEqual(@as(?u8, 2), recovery.width(100, 96, 2, 12));
+    try testing.expect(recovery.width(100, 200, 4, CALIBRATION_WIDE_START - 1) == null);
+    try testing.expect(recovery.width(100, 95, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expect(recovery.width(100, 200, 0, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 1), recovery.width(100, 96, 1, CALIBRATION_WIDE_START));
+    try testing.expectEqual(@as(?u8, 2), recovery.width(100, 96, 2, CALIBRATION_WIDE_START));
 }
 
 test "sustained speculation ends a recovery burst and restarts the idle requirement" {
     var recovery: Recovery = .{};
     recovery.observe(100, true);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(101, 200, 4, 12));
+    try testing.expectEqual(@as(?u8, 2), recovery.width(101, 200, 4, CALIBRATION_WIDE_START));
     recovery.observe(103, false);
-    try testing.expect(recovery.width(104, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(151, 200, 4, 12));
+    try testing.expect(recovery.width(104, 200, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(151, 200, 4, CALIBRATION_WIDE_START));
     try testing.expectEqual(@as(u8, 1), recovery.rounds);
 }
 
@@ -501,4 +580,57 @@ test "entry drains a returning plain pipeline so new MTP rows can regroup" {
     try testing.expectEqual(Entry.wait_predraft, entry(false, true));
     try testing.expectEqual(Entry.wait_predraft, entry(true, true));
     try testing.expectEqual(Entry.choose, entry(false, false));
+}
+
+test "chooseWithIncumbent applies switching hysteresis and deadband while bailing out when losing to plain" {
+    const Provider = struct {
+        ms_11: f32 = 30.0,
+        ms_12: f32 = 36.7, // ~+2% faster than {1,1} with healthy() -> inside SWITCH_HYSTERESIS
+        ms_22: f32 = 55.0,
+        pub fn price(self: *@This(), widths: []const u8) ?Price {
+            if (std.mem.allEqual(u8, widths, 0)) return .{ .ms = 20, .samples = 100 };
+            if (std.mem.eql(u8, widths, &.{ 1, 1 })) return .{ .ms = self.ms_11, .samples = 100 };
+            if (std.mem.eql(u8, widths, &.{ 1, 2 })) return .{ .ms = self.ms_12, .samples = 100 };
+            if (std.mem.eql(u8, widths, &.{ 2, 2 })) return .{ .ms = self.ms_22, .samples = 100 };
+            return null;
+        }
+    };
+    const history = healthy();
+    // expected(1) ~= 1.985, expected(2) ~= 2.971 -> {1,1}=3.97 tok, {1,2}=4.956 tok, {2,2}=5.94 tok.
+    var rows = [_]Row{ .{ .history = &history, .cap = 2, .latency_ms = test_ceiling }, .{ .history = &history, .cap = 2, .latency_ms = test_ceiling } };
+    var provider: Provider = .{};
+
+    // 1. Fresh choose (no incumbent) picks the marginally faster {1,2} (~135.0 vs ~132.3 tok/s, +2%).
+    const fresh = choose(&rows, &provider);
+    try testing.expectEqualSlices(u8, &.{ 1, 2 }, fresh.widths[0..2]);
+
+    // 2. With incumbent {1,1}, a +2% challenger {1,2} is below SWITCH_HYSTERESIS (4%), so {1,1} holds.
+    const held = chooseWithIncumbent(&rows, &provider, &.{ 1, 1 });
+    try testing.expectEqualSlices(u8, &.{ 1, 1 }, held.widths[0..2]);
+
+    // 3. When {2,2} clearly beats {1,1} (> 4%), chooseWithIncumbent switches cleanly.
+    provider.ms_22 = 40.0; // 5.94 / 40ms = 148.5 tok/s (+12% over 132.3)
+    const switched = chooseWithIncumbent(&rows, &provider, &.{ 1, 1 });
+    try testing.expectEqualSlices(u8, &.{ 2, 2 }, switched.widths[0..2]);
+
+    // 4. Deadband around the 5% entry margin: {1,1} beats plain by ~+2.5% (< 5% entry, > 0% stay).
+    provider.ms_11 = 38.7; // 3.97 / 38.7ms = 102.6 tok/s vs plain 100 tok/s
+    provider.ms_12 = 100.0;
+    provider.ms_22 = 100.0;
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, choose(&rows, &provider).widths[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 1, 1 }, chooseWithIncumbent(&rows, &provider, &.{ 1, 1 }).widths[0..2]);
+
+    // 5. Once incumbent actually loses to plain (<= 100 tok/s), it bails out to plain immediately.
+    provider.ms_11 = 40.0; // 3.97 / 40ms = 99.25 tok/s < 100 tok/s
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, chooseWithIncumbent(&rows, &provider, &.{ 1, 1 }).widths[0..2]);
+
+    // 6. Latency violation on incumbent forces immediate bailout even if throughput beats plain.
+    provider.ms_11 = 30.0;
+    rows[0].latency_ms = 25.0;
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, chooseWithIncumbent(&rows, &provider, &.{ 1, 1 }).widths[0..2]);
+    rows[0].latency_ms = test_ceiling;
+
+    // 7. Infeasible incumbent (exceeds row.cap) falls back to normal search.
+    rows[1].cap = 1;
+    try testing.expectEqualSlices(u8, &.{ 1, 1 }, chooseWithIncumbent(&rows, &provider, &.{ 1, 2 }).widths[0..2]);
 }

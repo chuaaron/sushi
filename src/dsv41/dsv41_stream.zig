@@ -463,7 +463,7 @@ pub const StqStream = struct {
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -519,6 +519,11 @@ pub const StqStream = struct {
     fn allResident(ctx: *anyopaque) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.allResident();
+    }
+
+    fn layerResident(ctx: *anyopaque, layer: usize) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return self.engine.layerResident(@intCast(layer));
     }
 
     fn penaltyOpaque(ctx: *anyopaque, layer: usize) anyerror!?A {
@@ -588,6 +593,7 @@ pub const StqStream = struct {
                 if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped for lack of credit) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
+            if (self.engine.tryConfirmSpecHit(@intCast(layer), host, map)) return null;
             const p = try self.engine.prepareHost(@intCast(layer), host);
             if (expert_cache.specMatches(map, host, p.remapped, p.workspace)) {
                 var pd = p;
@@ -732,6 +738,68 @@ pub const StqStream = struct {
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
         const on_engine = mlx.engine.isStream(sc.s);
+        const can_overlap = !wide and self.overlap and shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly) and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer));
+        if (dry and can_overlap and plan_api.choose(@src(), bool, false)) {
+            var hit_prep = try self.engine.prepareDry(@intCast(layer), host, false);
+            defer hit_prep.deinit();
+            var miss_prep = try self.engine.prepareDry(@intCast(layer), host, true);
+            defer miss_prep.deinit();
+            const hit_slots = try self.fillSlots(gpa, hit_prep.remapped);
+            const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
+            var kept: exl3.rate_groups.Kept = .{};
+            defer kept.deinit();
+            _ = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared, &kept);
+            const miss_slots = try self.fillSlots(gpa, miss_prep.remapped);
+            const miss_local = try sc.ints(miss_slots, mlx.getShape(idx));
+            const bad = try scratch(u32, &self.bad, gpa, host.len);
+            const n_bad = host.len - 1;
+            for (bad[0..n_bad], 0..) |*b, bi| b.* = @intCast(bi);
+            const bounded = plan_api.bound(n_bad, host.len - 1);
+            if (kept.down.ctx != null) {
+                if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), miss_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, miss_local, miss_prep.remapped, wts, shared, kept, bad[0..bounded])) |out| {
+                    return out;
+                }
+            }
+            return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared);
+        }
+        if (!dry and can_overlap) {
+            if (try self.engine.beginDecodeOverlap(@intCast(layer), host)) |ov_val| {
+                var ov = ov_val;
+                defer ov.deinit();
+                errdefer _ = mlx.mlx_synchronize(sc.s);
+                const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
+                _ = clock.lap();
+                // Dispatch HITs + shared_expert on `gl.cache_ragged` (`layer.slabs` has zero `fill_marks`) while
+                // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs. Always submit the
+                // open pass before `finishDecodeOverlap` touches `layer.slabs` so no unsubmitted read can collide
+                // with `beginSlabs(layer.slabs, .all)`.
+                const hit_slots = try self.fillSlots(gpa, ov.hitSlots());
+                const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
+                var kept: exl3.rate_groups.Kept = .{};
+                defer kept.deinit();
+                const hit_out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, hit_local, wts, shared, &kept);
+                if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_out);
+                var prepared = try self.engine.finishDecodeOverlap(&ov);
+                defer prepared.deinit();
+                const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
+                if (kept.down.ctx != null) {
+                    const union_slots = try self.fillSlots(gpa, prepared.remapped);
+                    const union_local = try sc.ints(union_slots, mlx.getShape(idx));
+                    if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, union_local, prepared.remapped, wts, shared, kept, ov.missPositions())) |out| {
+                        const st_now = self.engine.layers[@intCast(layer)].stats;
+                        self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
+                        return out;
+                    }
+                }
+                // Fallback if `stqRoutedRedo` declined: all hits and newly admitted misses are ready in `cache_ragged`.
+                const cache_slots = try self.fillSlots(gpa, ov.cacheSlots());
+                const cache_local = try sc.ints(cache_slots, mlx.getShape(idx));
+                const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, cache_local, wts, shared);
+                const st_now = self.engine.layers[@intCast(layer)].stats;
+                self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
+                return out;
+            }
+        }
         const staged = wide and self.overlap and (!on_engine or self.stage_on_engine);
         const ranged = wide and self.overlap and on_engine and !self.stage_on_engine;
         if (!dry) self.mlx_order_routes += @intFromBool(staged);
@@ -4024,4 +4092,85 @@ test "dsv41 stream: drySplitOverflow matches live prepareSplit pool-for-pool on 
         for (c.slots, got) |s, ov| total += s + ov;
         try testing.expect(total <= max_e);
     }
+}
+
+test "dsv41 moe.residentLayer respects per-layer layer_resident hook and defaults cleanly to all_resident" {
+    const Mock = struct {
+        all: bool = false,
+        per_layer: [4]bool = .{ false, false, true, true },
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn allRes(ctx: *anyopaque) bool {
+            return @as(*const @This(), @ptrCast(@alignCast(ctx))).all;
+        }
+        fn layerRes(ctx: *anyopaque, li: usize) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return li < self.per_layer.len and self.per_layer[li];
+        }
+    };
+
+    var mock: Mock = .{};
+    var cfg = std.mem.zeroes(Config);
+    cfg.layers = 4;
+
+    // 1. Per-layer `layer_resident` distinguishes resident core layers (2..3) from streamed layers (0..1)
+    //    even while `all_resident` is false (`streamsExperts == true`).
+    var experts_per: w_mod.Experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = Mock.apply,
+        .lease = Mock.lease,
+        .release = Mock.release,
+        .all_resident = Mock.allRes,
+        .layer_resident = Mock.layerRes,
+    } };
+    const ctx_per: moe_mod.MoeCtx = .{
+        .gpa = testing.allocator,
+        .cfg = &cfg,
+        .layers = &.{},
+        .experts = &experts_per,
+        .dspark = null,
+        .s = mlx.gpuStream(),
+        .act = .bfloat16,
+        .fused = true,
+        .shared_fold = true,
+        .sync_layers = false,
+        .route_spec = true,
+        .route_spec_rebuilds = 4,
+        .pipe_depth = 0,
+        .rows = .{},
+        .prefill_int8 = false,
+        .prefetch_n = 0,
+        .prefetch_m = 0,
+        .prefetch_lead_rows = 0,
+        .profile = null,
+        .trace = null,
+        .tap = null,
+    };
+    try testing.expect(moe_mod.streamsExperts(&experts_per));
+    try testing.expect(!moe_mod.residentLayer(ctx_per, 0));
+    try testing.expect(!moe_mod.residentLayer(ctx_per, 1));
+    try testing.expect(moe_mod.residentLayer(ctx_per, 2));
+    try testing.expect(moe_mod.residentLayer(ctx_per, 3));
+    try testing.expect(!moe_mod.residentLayer(ctx_per, 4));
+
+    // 2. When `layer_resident` and `slot_map` are unset, `residentLayer` defaults cleanly to `all_resident`.
+    var experts_fallback: w_mod.Experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = Mock.apply,
+        .lease = Mock.lease,
+        .release = Mock.release,
+        .all_resident = Mock.allRes,
+    } };
+    var ctx_fb = ctx_per;
+    ctx_fb.experts = &experts_fallback;
+    mock.all = false;
+    try testing.expect(!moe_mod.residentLayer(ctx_fb, 2));
+    mock.all = true;
+    try testing.expect(moe_mod.residentLayer(ctx_fb, 0));
+    try testing.expect(moe_mod.residentLayer(ctx_fb, 2));
 }

@@ -18,6 +18,7 @@ const streaming_budget = @import("streaming_budget.zig");
 const bills_machine = @import("bills_machine.zig");
 const model_settings_mod = @import("model_settings.zig");
 const arch_flags = @import("arch/flags.zig");
+const prefix_arch = @import("arch/prefix.zig");
 const server_state = @import("server_state.zig");
 const hidden_capture = @import("hidden_capture.zig");
 const fp8_block = @import("fp8_block.zig");
@@ -26,6 +27,7 @@ const arch_config = @import("arch/config.zig");
 const cooler_side = @import("cooler_side.zig");
 const fixture_mod = @import("kld_fixture.zig");
 const cli_error = @import("cli_error.zig");
+const loop_spec = @import("loop_spec.zig");
 const testing = std.testing;
 
 pub const Command = enum { capture, compare };
@@ -79,6 +81,22 @@ pub const Options = struct {
     pause_file: []const u8 = "",
     /// Offline encoder capture opts out of Sushi Cooler when MLX linear taps (`trunk.Grams`) are armed.
     disable_cooler: bool = false,
+    /// Looped-reasoning launch flags (`--loop [<dir>|off]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`,
+    /// `--loopcd-ref`, `--loop-exit-cos`) shared with `sushi serve` (`cli_flags.LaunchArgs.loop`).
+    loop: loop_spec.LoopSpec = .{},
+    /// `--think` / `--no-think`: the thinking state both the rendered prompt and every scored forward carry.
+    /// Null = not given, which is `false` — the state every existing teacher fixture was captured in, so an
+    /// unflagged `kld` run stays bit-for-bit unchanged. `--think` turns it on so `--loopcd-omega > 0` fires.
+    think: ?bool = null,
+    /// `--no-logits` (capture only): skip writing `logits.f32` while still computing exact NLL, PPL, and entropy.
+    no_logits: bool = false,
+    /// Repeatable `--loop-sweep <spec>` specs (inline comma-separated arms or `@<file>`).
+    loop_sweep_buf: [64][]const u8 = undefined,
+    loop_sweep_len: usize = 0,
+
+    pub fn loopSweepSpecs(self: *const Options) []const []const u8 {
+        return self.loop_sweep_buf[0..self.loop_sweep_len];
+    }
 };
 
 pub const ArgError = error{
@@ -87,6 +105,9 @@ pub const ArgError = error{
     UnknownFlag,
     MissingFlagValue,
     BadFlagValue,
+    /// A `--loop [<dir|off>]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref` or `--loop-exit-cos` value
+    /// `loop_spec.parseOption` refuses (`sushi serve` prints the same words and exits 1).
+    BadLoopValue,
     MissingModel,
     MissingPrompts,
     MissingOut,
@@ -120,6 +141,7 @@ const ValueFlag = enum {
     batch_windows,
     imatrix_windows,
     pause_file,
+    loop_sweep,
 };
 
 const value_flags = [_]struct { []const u8, ValueFlag }{
@@ -145,6 +167,7 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
     .{ "--batch-windows", .batch_windows },
     .{ "--imatrix-windows", .imatrix_windows },
     .{ "--pause-file", .pause_file },
+    .{ "--loop-sweep", .loop_sweep },
 };
 
 fn valueFlag(name: []const u8) ?ValueFlag {
@@ -182,6 +205,19 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             o.mtp = true;
         } else if (std.mem.eql(u8, a, "--layer-major")) {
             o.layer_major = true;
+        } else if (std.mem.eql(u8, a, "--think")) {
+            // A plain switch: `--no-think` is the way back off, matching `--mtp` / `--no-mtp` below.
+            o.think = true;
+        } else if (std.mem.eql(u8, a, "--no-think")) {
+            o.think = false;
+        } else if (std.mem.eql(u8, a, "--no-logits")) {
+            o.no_logits = true;
+        } else if (loop_spec.parseOption(&o.loop, args, &i)) |parsed| {
+            switch (parsed) {
+                .applied => {},
+                // The shared serve parser's refusal words surface as the parser's own error code.
+                .refused => return error.BadLoopValue,
+            }
         } else if (valueFlag(a)) |flag| {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             i += 1;
@@ -215,6 +251,11 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .batch_windows => o.batch_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .imatrix_windows => o.imatrix_windows = std.fmt.parseInt(u32, v, 10) catch return error.BadFlagValue,
                 .pause_file => o.pause_file = v,
+                .loop_sweep => {
+                    if (o.loop_sweep_len >= o.loop_sweep_buf.len) return error.BadFlagValue;
+                    o.loop_sweep_buf[o.loop_sweep_len] = v;
+                    o.loop_sweep_len += 1;
+                },
             }
         } else {
             return error.UnknownFlag;
@@ -232,6 +273,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
         },
         .compare => {
             if (o.fixture.len == 0) return error.MissingFixture;
+            if (o.no_logits) return error.ConflictingFlags;
         },
     }
     return o;
@@ -290,6 +332,21 @@ pub const USAGE =
     \\  --imatrix-windows <n> layer-major: SUSHI_IMATRIX_OUT counts only the first n windows (0 = all)
     \\  --batch-windows <n>   windows per layer-major batch (default: from the budget, at most 32)
     \\  --pause-file <path>   layer-major: idle after the current batch while <path> exists (<path>.ack)
+    \\  --loop [<dir|off>]    load the hidden loop adapter: <dir>, or the baked <model-dir>/loop/ when bare;
+    \\                        'off' forces it off (default: off, or model-settings.json `loop`)
+    \\  --no-loop             force the loop adapter off, outranking model-settings.json `loop: true`
+    \\  --loop-depth <n>      recurrent pass count 1..8 (0/unset = the export's trained passes); >= 2 asks for looping
+    \\  --loopcd-omega <w>    LoopCD-Hidden extrapolation weight 0..4 (0 = off), applied at the final pass
+    \\  --loopcd-ref <r>      LoopCD-Hidden reference pass: 'prev' (T-2) or 'first' (0)
+    \\  --loop-exit-cos <c>   token-level adaptive early-exit cosine threshold 0.95..1 (1 = off)
+    \\  --loop-sweep <spec>   load the model once and run multiple loop arms in-place without reloading:
+    \\                        comma-separated arms (or @<file> with one arm per line), each 'stock' or
+    \\                        '[label:]d=<1..8>[:w=<0..4>][:ref=<first|prev>][:exit=<0.95..1>][:think=<0|1>]'
+    \\                        (repeatable; writes per-arm subdirs/JSON plus sweep.json and a summary table)
+    \\  --no-logits           capture only: omit logits.f32 while still recording strict NLL, PPL, entropy, and tokens
+    \\  --think / --no-think  score the prompt with thinking on or off: passes the same boolean to chat
+    \\                        templating and `ForwardCtx.enable_thinking`, so `--loopcd-omega > 0` fires
+    \\                        (on) or stays silent (off). Unset, scores off so existing fixtures stay unchanged.
     \\
 ;
 
@@ -326,6 +383,82 @@ pub const Loaded = struct {
     }
 };
 
+/// The thinking state a `kld` run scores with: `--think` / `--no-think` when given, else `false` — the state every
+/// existing teacher fixture was captured in, so an unflagged run stays bit-for-bit identical. The same value is
+/// passed to `chat_mod.formatChat` / `renderChatTemplate` (`promptIds` / `renderPrompt`) and stamped on
+/// `ForwardCtx.enable_thinking` (`scoringCtx`), so the rendered prompt and the forward never disagree:
+/// `loop_spec.cdApplies` then lets `--loopcd-omega > 0` fire exactly when `--think` asked for it.
+pub fn kldThinking(opts: Options) bool {
+    return opts.think orelse false;
+}
+
+/// `defaultCtx` for a scored forward, stamped with the thinking mode above.
+fn scoringCtx(l: *Loaded, opts: Options) model_handle.ForwardCtx {
+    var ctx = l.xfm.defaultCtx();
+    ctx.enable_thinking = kldThinking(opts);
+    return ctx;
+}
+
+/// An incompatible `--loop` / `--no-loop` / `--loop-depth` / `--loopcd-*` / `--loop-exit-cos` combination, named with
+/// the same words `qwen4_loop.refusal` / `dsv41_loop.refusal` use at load, so `cmdKld` can refuse it before it reads
+/// a prompt file or opens any weights (`archFlagRefusal` only covers what the arch itself cannot act on).
+fn loopComboRefusal(spec: loop_spec.LoopSpec) ?[]const u8 {
+    if (spec.no_loop) {
+        if (spec.depth) |d| if (d >= 2) return "--loop-depth >= 2 cannot be combined with --no-loop or --loop off";
+        if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop";
+        if (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) return "--loop-exit-cos cannot be combined with --no-loop";
+        return null;
+    }
+    if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) {
+        if (!spec.isRequested()) return "--loopcd-omega and --loopcd-ref need --loop";
+        if (spec.depth) |d| if (d < 2) return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
+    }
+    if ((spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) and !spec.isRequested()) return "--loop-exit-cos needs --loop";
+    return null;
+}
+
+/// Refuses flag combinations incompatible with `--loop-sweep` before loading any weights.
+fn loopSweepRefusal(opts: Options) ?[]const u8 {
+    if (opts.loop_sweep_len == 0) return null;
+    if (opts.layer_major) return "--loop-sweep cannot be combined with --layer-major";
+    if (opts.loop.no_loop) return "--loop-sweep cannot be combined with --no-loop or --loop off";
+    if (opts.loop.depth != null or opts.loop.cd_omega != 0 or opts.loop.cd_omega_given or opts.loop.cd_ref_given or opts.loop.exit_cos != loop_spec.default_exit_cos or opts.loop.exit_cos_given) {
+        return "--loop-sweep sets per-arm depth/cd_omega/cd_ref/exit_cos; drop --loop-depth, --loopcd-*, and --loop-exit-cos";
+    }
+    return null;
+}
+
+/// Builds the single-load `Options` used to boot a `--loop-sweep` session once at the sweep's max depth.
+fn sweepLoadOptions(opts: Options, sweep: *const loop_spec.SweepList) Options {
+    var load = opts;
+    if (sweep.needsLoopAdapter()) {
+        load.loop.enabled = true;
+        load.loop.loop_flag_given = true;
+        load.loop.no_loop = false;
+        load.loop.depth = sweep.maxDepth();
+        load.loop.cd_omega = 0;
+        load.loop.cd_omega_given = true;
+        load.loop.cd_ref = .prev;
+        load.loop.cd_ref_given = false;
+        load.loop.exit_cos = loop_spec.default_exit_cos;
+        load.loop.exit_cos_given = false;
+    } else {
+        load.loop = .{ .no_loop = true };
+    }
+    return load;
+}
+
+/// `applyModelSettings` -> `settings_resolve.resolveLoop` reads the process-global launch spec `server_state.loop_flag`,
+/// which only `sushi serve` sets at boot. kld's parse owns `opts.loop`, so scope the global to it for the resolve
+/// (save/restore, like `model_load/settings.zig:985`) and restore it after, so CLI > model-settings.json > default-off
+/// holds without ever leaking a mutated `server_state.loop_flag` across calls or tests.
+fn applyKldModelSettings(io: std.Io, allocator: std.mem.Allocator, config: *model_mod.ModelConfig, opts: Options) void {
+    const saved_loop_flag = server_state.loop_flag;
+    defer server_state.loop_flag = saved_loop_flag;
+    server_state.loop_flag = opts.loop;
+    load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+}
+
 pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Loaded {
     const self = try allocator.create(Loaded);
     errdefer allocator.destroy(self);
@@ -347,12 +480,19 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         self.config.ngram_bf16_dir = try allocator.dupe(u8, opts.ngram_bf16_dir);
     }
     try offline.refuse(&self.config, opts);
-    if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null })) |why| {
+    if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null, .loop = opts.loop })) |why| {
         log.err("{s}\n", .{why});
         return error.LaunchFlagUnsupported;
     }
-    load_settings.applyModelSettings(&self.config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
+    applyKldModelSettings(io, allocator, &self.config, opts);
     if (opts.disable_cooler) cooler_side.stamp(&self.config, false, true);
+    // `kld` runs on the Sushi Cooler engine (`qwen4_cooler`/`dsv41` `coolerGap` is null there), exactly like `serve`,
+    // so `arch_flags.supportsLoop` is true on a loop-capable arch and `applyModelSettings`'s
+    // `settings_resolve.resolveLoop` resolved `--loop`/`--no-loop`/`--loop-depth`/`--loopcd-*` against
+    // model-settings.json under the default-off invariant (CLI > model-settings.json > off). `stampLoopAvailability`
+    // then probes `<model-dir>/loop/` and its resident bytes so `loadTrunkCore` (`qwen4_loop.loadForConfig`, dsv41
+    // `kld.afterLoad`) can activate the adapter, mirroring `cli_serve.zig`/`model_lifecycle.zig`.
+    load_settings.stampLoopAvailability(io, &self.config, opts.model_dir);
     var launch_buf: [384]u8 = undefined;
     if (load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtp_head_kv_quant_flag, .offline)) |r| {
         log.err("{s}\n", .{r.line});
@@ -426,6 +566,18 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         .kv_quant = opts.kv_quant_config,
     });
     try offline.afterLoad(&self.xfm, self.config, opts.kv_quant_config);
+    // `loadTrunkCore` activated the adapter (`qwen4_loop.loadForConfig` / dsv41 `kld.afterLoad` stamp
+    // `config.loop.active`, `depth`, `cd_omega`, `cd_ref`), so say what the scored forwards will really run.
+    if (self.config.loop.active) {
+        if (self.config.loop.spec.isRequested()) log.info("[kld] loop: active depth={d} cd_omega={d} cd_ref={s}\n", .{
+            self.config.loop.depth,
+            self.config.loop.cd_omega,
+            @tagName(self.config.loop.cd_ref),
+        });
+        if (self.config.loop.exit_cos > 0 and self.config.loop.exit_cos < loop_spec.default_exit_cos) log.info("[kld] loop: early exit cos={d}\n", .{self.config.loop.exit_cos});
+    } else if (opts.loop.isRequested()) {
+        log.info("[kld] loop: requested but inactive (no baked <model-dir>/loop/ adapter, or --loop-depth 1)\n", .{});
+    }
     return self;
 }
 
@@ -475,7 +627,7 @@ fn promptIds(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixture
     const text = p.text;
     if (opts.no_template) return l.tok.encodeRequest(allocator, text);
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = text }};
-    return chat_mod.formatChat(allocator, &l.tok, &messages, &l.chat_config, null, null, false, null, false);
+    return chat_mod.formatChat(allocator, &l.tok, &messages, &l.chat_config, null, null, kldThinking(opts), null, false);
 }
 
 fn renderPrompt(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixture_mod.Prompt) ![]const u8 {
@@ -483,7 +635,7 @@ fn renderPrompt(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixt
     const text = p.text;
     if (opts.no_template) return allocator.dupe(u8, text);
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = text }};
-    return chat_mod.renderChatTemplate(allocator, &messages, &l.chat_config, null, null, false, null, false);
+    return chat_mod.renderChatTemplate(allocator, &messages, &l.chat_config, null, null, kldThinking(opts), null, false);
 }
 
 /// Prompts prefill in serving-width chunks, identically at capture and compare: the chunk width is part of
@@ -597,7 +749,20 @@ pub fn stampBaselineTf32(allocator: std.mem.Allocator, io: std.Io, out_dir: []co
     try dir.rename("baseline.json.tmp", dir, "baseline.json", io);
 }
 
+pub const CaptureSummary = struct {
+    prompts: usize,
+    positions: usize,
+    mean_nll: f64,
+    self_ppl: f64,
+    mean_entropy: f64,
+    elapsed_secs: f64,
+};
+
 pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !void {
+    _ = try runCaptureSummary(io, allocator, l, opts, out);
+}
+
+pub fn runCaptureSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !CaptureSummary {
     fp8_block.reference_route = true;
     defer fp8_block.reference_route = false;
     var prompts = try fixture_mod.loadPrompts(allocator, io, opts.prompts, opts.limit);
@@ -625,14 +790,16 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         defer allocator.free(ids);
         if (ids.len == 0) return error.EmptyPrompt;
 
-        var writer = try fixture_mod.PromptWriter.begin(allocator, io, opts.out_dir, index, p.id);
+        var writer = try fixture_mod.PromptWriter.beginWithLogits(allocator, io, opts.out_dir, index, p.id, !opts.no_logits);
         defer writer.deinit();
         var generated: std.ArrayList(u32) = .empty;
         defer generated.deinit(allocator);
 
         // The prompt and the tokens it scores.
-        l.xfm.bindOwnRows(ids.len + (if (p.force) |f| f.len else opts.tokens));
-        var ctx = l.xfm.defaultCtx();
+        const total_rows = ids.len + (if (p.force) |f| f.len else opts.tokens);
+        l.xfm.bindOwnRows(total_rows);
+        var ctx = scoringCtx(l, opts);
+        try prefix_arch.bindRows(&l.xfm, &ctx, total_rows);
         var logits = try forwardPromptCapture(allocator, l, &ctx, ids, hidden);
         defer _ = mlx.mlx_array_free(logits);
         const vocab = try logitsVocab(logits);
@@ -654,7 +821,7 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
 
         const record = try writer.finish(p.text, rendered, ids, generated.items);
         try records.append(allocator, record);
-        out.print("[kld] {d}/{d} {s}: prompt={d} tok, generated={d}, nll={d:.9}, ppl={d:.6}\n", .{
+        out.print("[kld] {d}/{d} {s}: prompt={d} tok, generated={d}, nll={d:.9}, ppl={d:.6}, H={d:.6}\n", .{
             index + 1,
             prompts.items.len,
             record.id,
@@ -662,14 +829,24 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
             record.generated_tokens,
             record.strict_nll_mean,
             record.strict_perplexity,
+            record.entropy_mean,
         });
     }
     const elapsed_ns: u64 = @intCast(started.untilNow(io, .awake).nanoseconds);
     const elapsed_secs = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
 
-    var nll_sum: f64 = 0;
-    for (records.items) |r| nll_sum += r.strict_nll_mean;
-    const mean_nll = nll_sum / @as(f64, @floatFromInt(records.items.len));
+    var nll_weighted: f64 = 0;
+    var ent_weighted: f64 = 0;
+    var total_positions: usize = 0;
+    for (records.items) |r| {
+        const w_pos: f64 = @floatFromInt(r.generated_tokens);
+        nll_weighted += r.strict_nll_mean * w_pos;
+        ent_weighted += r.entropy_mean * w_pos;
+        total_positions += r.generated_tokens;
+    }
+    const mean_nll = if (total_positions > 0) nll_weighted / @as(f64, @floatFromInt(total_positions)) else 0;
+    const mean_entropy = if (total_positions > 0) ent_weighted / @as(f64, @floatFromInt(total_positions)) else 0;
+    const self_ppl = @exp(mean_nll);
 
     try fixture_mod.writeBaseline(allocator, io, opts.out_dir, .{
         .rope = ropeOf(&l.config),
@@ -686,14 +863,24 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
     }, records.items);
     try stampBaselineTf32(allocator, io, opts.out_dir, captureTf32Enabled());
     const peak_bytes = gpu_mem.peakBytes();
-    out.print("[kld] captured {d} prompts x {d} tokens into {s} in {d:.1}s (mean strict NLL {d:.9}, peak active {d:.2} GB)\n", .{
+    out.print("[kld] captured {d} prompts x {d} tokens into {s} in {d:.1}s (mean strict NLL {d:.9}, self-PPL {d:.6}, entropy {d:.6} nats, peak active {d:.2} GB)\n", .{
         records.items.len,
         opts.tokens,
         opts.out_dir,
         elapsed_secs,
         mean_nll,
+        self_ppl,
+        mean_entropy,
         @as(f64, @floatFromInt(peak_bytes)) / 1e9,
     });
+    return .{
+        .prompts = records.items.len,
+        .positions = total_positions,
+        .mean_nll = mean_nll,
+        .self_ppl = self_ppl,
+        .mean_entropy = mean_entropy,
+        .elapsed_secs = elapsed_secs,
+    };
 }
 
 pub const PromptScore = struct {
@@ -733,7 +920,25 @@ fn writeMemoryReportFields(w: *std.Io.Writer, report: MemoryReport) !void {
     });
 }
 
+pub const CompareSummary = struct {
+    prompts: usize,
+    positions: usize,
+    mean_kld: f64,
+    mean_top1: f64,
+    mean_nll: f64,
+    mean_kld_eos: f64,
+    mean_top1_eos: f64,
+    mean_nll_eos: f64,
+    mean_cosine_similarity: f64,
+    elapsed_secs: f64,
+};
+
 pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !void {
+    _ = try runCompareSummary(io, allocator, l, opts, out);
+}
+
+pub fn runCompareSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Options, out: *Out) !CompareSummary {
+    const started = std.Io.Timestamp.now(io, .awake);
     var memory: MemoryReport = undefined;
     memory.model_active_bytes = gpu_mem.activeBytes();
     gpu_mem.resetPeak();
@@ -787,8 +992,10 @@ pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         defer allocator.free(model_row);
 
         // The prompt and the teacher's generated tokens it scores.
-        l.xfm.bindOwnRows(tokens.prompt.len + generated.len);
-        var ctx = l.xfm.defaultCtx();
+        const total_rows = tokens.prompt.len + generated.len;
+        l.xfm.bindOwnRows(total_rows);
+        var ctx = scoringCtx(l, opts);
+        try prefix_arch.bindRows(&l.xfm, &ctx, total_rows);
         var logits = try forwardPrompt(allocator, l, &ctx, tokens.prompt);
         defer _ = mlx.mlx_array_free(logits);
 
@@ -1005,6 +1212,229 @@ pub fn runCompare(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
             return error.NonFiniteKld;
         }
     }
+    const elapsed_ns: u64 = @intCast(started.untilNow(io, .awake).nanoseconds);
+    return .{
+        .prompts = scores.items.len,
+        .positions = total_positions,
+        .mean_kld = mean_kld,
+        .mean_top1 = mean_top1,
+        .mean_nll = mean_nll,
+        .mean_kld_eos = mean_kld_eos,
+        .mean_top1_eos = mean_top1_eos,
+        .mean_nll_eos = mean_nll_eos,
+        .mean_cosine_similarity = mean_cosine_similarity,
+        .elapsed_secs = @as(f64, @floatFromInt(elapsed_ns)) / 1e9,
+    };
+}
+
+const SweepCaptureRow = struct {
+    arm: loop_spec.SweepArm,
+    think: bool,
+    summary: CaptureSummary,
+};
+
+const SweepCompareRow = struct {
+    arm: loop_spec.SweepArm,
+    think: bool,
+    summary: CompareSummary,
+};
+
+fn writeCaptureSweepJson(io: std.Io, out_dir: []const u8, opts: Options, rows: []const SweepCaptureRow) !void {
+    try io_util.makeDirPath(io, out_dir);
+    var dir = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
+    defer dir.close(io);
+    var f = try dir.createFile(io, "sweep.json.tmp", .{});
+    var closed = false;
+    defer if (!closed) f.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var fw = f.writer(io, &buf);
+    const w = &fw.interface;
+    try w.writeAll("{\n  \"schema\": \"mlx-serve-kld-loop-sweep-v1\",\n  \"command\": \"capture\",\n  \"model\": ");
+    try fixture_mod.writeJsonString(w, opts.model_dir);
+    try w.writeAll(",\n  \"prompts\": ");
+    try fixture_mod.writeJsonString(w, opts.prompts);
+    try w.print(",\n  \"tokens\": {d},\n  \"no_logits\": {s},\n  \"arms\": [\n", .{
+        opts.tokens,
+        if (opts.no_logits) "true" else "false",
+    });
+    for (rows, 0..) |r, i| {
+        try w.writeAll("    {\"label\": ");
+        try fixture_mod.writeJsonString(w, r.arm.label);
+        try w.print(", \"depth\": {d}, \"cd_omega\": {d}, \"cd_ref\": ", .{ r.arm.depth, r.arm.cd_omega });
+        try fixture_mod.writeJsonString(w, @tagName(r.arm.cd_ref));
+        try w.print(", \"exit_cos\": {d}, \"think\": {s}, \"prompts\": {d}, \"positions\": {d}, \"self_ppl\": {d}, \"self_nll\": {d}, \"entropy_nats\": {d}, \"elapsed_secs\": {d}}}", .{
+            r.arm.exit_cos,
+            if (r.think) "true" else "false",
+            r.summary.prompts,
+            r.summary.positions,
+            r.summary.self_ppl,
+            r.summary.mean_nll,
+            r.summary.mean_entropy,
+            r.summary.elapsed_secs,
+        });
+        if (i + 1 < rows.len) try w.writeAll(",");
+        try w.writeAll("\n");
+    }
+    try w.writeAll("  ]\n}\n");
+    try w.flush();
+    f.close(io);
+    closed = true;
+    try dir.rename("sweep.json.tmp", dir, "sweep.json", io);
+}
+
+fn writeCompareSweepJson(io: std.Io, path: []const u8, opts: Options, rows: []const SweepCompareRow) !void {
+    if (std.fs.path.dirname(path)) |parent| if (parent.len > 0) try io_util.makeDirPath(io, parent);
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return error.KldPathTooLong;
+    var f = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+    var closed = false;
+    defer if (!closed) f.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var fw = f.writer(io, &buf);
+    const w = &fw.interface;
+    try w.writeAll("{\n  \"schema\": \"mlx-serve-kld-loop-sweep-v1\",\n  \"command\": \"compare\",\n  \"model\": ");
+    try fixture_mod.writeJsonString(w, opts.model_dir);
+    try w.writeAll(",\n  \"fixture\": ");
+    try fixture_mod.writeJsonString(w, opts.fixture);
+    try w.writeAll(",\n  \"arms\": [\n");
+    for (rows, 0..) |r, i| {
+        try w.writeAll("    {\"label\": ");
+        try fixture_mod.writeJsonString(w, r.arm.label);
+        try w.print(", \"depth\": {d}, \"cd_omega\": {d}, \"cd_ref\": ", .{ r.arm.depth, r.arm.cd_omega });
+        try fixture_mod.writeJsonString(w, @tagName(r.arm.cd_ref));
+        try w.print(", \"exit_cos\": {d}, \"think\": {s}, \"prompts\": {d}, \"positions\": {d}, \"mean_kld\": {d}, \"mean_top1\": {d}, \"mean_nll\": {d}, \"mean_kld_to_eos\": {d}, \"mean_top1_to_eos\": {d}, \"mean_nll_to_eos\": {d}, \"mean_cosine_similarity\": {d}, \"elapsed_secs\": {d}}}", .{
+            r.arm.exit_cos,
+            if (r.think) "true" else "false",
+            r.summary.prompts,
+            r.summary.positions,
+            r.summary.mean_kld,
+            r.summary.mean_top1,
+            r.summary.mean_nll,
+            r.summary.mean_kld_eos,
+            r.summary.mean_top1_eos,
+            r.summary.mean_nll_eos,
+            r.summary.mean_cosine_similarity,
+            r.summary.elapsed_secs,
+        });
+        if (i + 1 < rows.len) try w.writeAll(",");
+        try w.writeAll("\n");
+    }
+    try w.writeAll("  ]\n}\n");
+    try w.flush();
+    f.close(io);
+    closed = true;
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
+}
+
+pub fn runLoopSweep(io: std.Io, allocator: std.mem.Allocator, loaded: *Loaded, opts: Options, sweep: *const loop_spec.SweepList, out: *Out) !void {
+    switch (opts.command) {
+        .capture => {
+            var rows: std.ArrayList(SweepCaptureRow) = .empty;
+            defer rows.deinit(allocator);
+            for (sweep.items, 0..) |arm, idx| {
+                try offline.setLoopArm(allocator, &loaded.xfm, &loaded.config, arm);
+                var arm_opts = opts;
+                arm_opts.label = arm.label;
+                if (arm.think) |th| arm_opts.think = th;
+                const arm_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ opts.out_dir, arm.label });
+                defer allocator.free(arm_dir);
+                arm_opts.out_dir = arm_dir;
+                var arm_hidden: ?[]u8 = null;
+                defer if (arm_hidden) |p| allocator.free(p);
+                if (opts.hidden_out.len > 0) {
+                    arm_hidden = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ opts.hidden_out, arm.label });
+                    arm_opts.hidden_out = arm_hidden.?;
+                }
+                out.print("\n[kld] sweep {d}/{d} {s} (d={d}, cd_omega={d:.2}, cd_ref={s}, think={s})\n", .{
+                    idx + 1,
+                    sweep.items.len,
+                    arm.label,
+                    arm.depth,
+                    arm.cd_omega,
+                    @tagName(arm.cd_ref),
+                    if (kldThinking(arm_opts)) "on" else "off",
+                });
+                const summary = try runCaptureSummary(io, allocator, loaded, arm_opts, out);
+                try rows.append(allocator, .{ .arm = arm, .think = kldThinking(arm_opts), .summary = summary });
+                try writeCaptureSweepJson(io, opts.out_dir, opts, rows.items);
+            }
+            out.print("\n| {s:<22} | {s:>2} | {s:>8} | {s:<5} | {s:>10} | {s:>10} | {s:>14} | {s:>8} |\n", .{
+                "Arm", "d", "cd_omega", "ref", "Self-PPL", "Self-NLL", "Entropy (nats)", "Time (s)",
+            });
+            out.print("| {s:-<22} | {s:->2} | {s:->8} | {s:-<5} | {s:->10} | {s:->10} | {s:->14} | {s:->8} |\n", .{
+                "", "", "", "", "", "", "", "",
+            });
+            for (rows.items) |r| {
+                out.print("| {s:<22} | {d:>2} | {d:>8.2} | {s:<5} | {d:>10.5} | {d:>10.5} | {d:>14.5} | {d:>8.1} |\n", .{
+                    r.arm.label,
+                    r.arm.depth,
+                    r.arm.cd_omega,
+                    if (r.arm.depth >= 2 and r.arm.cd_omega > 0) @tagName(r.arm.cd_ref) else "-",
+                    r.summary.self_ppl,
+                    r.summary.mean_nll,
+                    r.summary.mean_entropy,
+                    r.summary.elapsed_secs,
+                });
+            }
+        },
+        .compare => {
+            var rows: std.ArrayList(SweepCompareRow) = .empty;
+            defer rows.deinit(allocator);
+            const sweep_json_path: ?[]u8 = if (opts.out_dir.len > 0)
+                try std.fmt.allocPrint(allocator, "{s}/sweep.json", .{opts.out_dir})
+            else if (opts.json_out.len > 0)
+                try allocator.dupe(u8, opts.json_out)
+            else
+                null;
+            defer if (sweep_json_path) |p| allocator.free(p);
+            if (opts.out_dir.len > 0) try io_util.makeDirPath(io, opts.out_dir);
+            for (sweep.items, 0..) |arm, idx| {
+                try offline.setLoopArm(allocator, &loaded.xfm, &loaded.config, arm);
+                var arm_opts = opts;
+                arm_opts.label = arm.label;
+                if (arm.think) |th| arm_opts.think = th;
+                var arm_json_buf: ?[]u8 = null;
+                defer if (arm_json_buf) |p| allocator.free(p);
+                if (opts.out_dir.len > 0) {
+                    arm_json_buf = try std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ opts.out_dir, arm.label });
+                    arm_opts.json_out = arm_json_buf.?;
+                } else {
+                    arm_opts.json_out = "";
+                }
+                out.print("\n[kld] sweep {d}/{d} {s} (d={d}, cd_omega={d:.2}, cd_ref={s}, think={s})\n", .{
+                    idx + 1,
+                    sweep.items.len,
+                    arm.label,
+                    arm.depth,
+                    arm.cd_omega,
+                    @tagName(arm.cd_ref),
+                    if (kldThinking(arm_opts)) "on" else "off",
+                });
+                const summary = try runCompareSummary(io, allocator, loaded, arm_opts, out);
+                try rows.append(allocator, .{ .arm = arm, .think = kldThinking(arm_opts), .summary = summary });
+                if (sweep_json_path) |p| try writeCompareSweepJson(io, p, opts, rows.items);
+            }
+            out.print("\n| {s:<22} | {s:>2} | {s:>8} | {s:<5} | {s:>10} | {s:>8} | {s:>10} | {s:>10} | {s:>8} |\n", .{
+                "Arm", "d", "cd_omega", "ref", "KLD", "top1", "NLL", "to-EOS KLD", "Time (s)",
+            });
+            out.print("| {s:-<22} | {s:->2} | {s:->8} | {s:-<5} | {s:->10} | {s:->8} | {s:->10} | {s:->10} | {s:->8} |\n", .{
+                "", "", "", "", "", "", "", "", "",
+            });
+            for (rows.items) |r| {
+                out.print("| {s:<22} | {d:>2} | {d:>8.2} | {s:<5} | {d:>10.6} | {d:>8.4} | {d:>10.6} | {d:>10.6} | {d:>8.1} |\n", .{
+                    r.arm.label,
+                    r.arm.depth,
+                    r.arm.cd_omega,
+                    if (r.arm.depth >= 2 and r.arm.cd_omega > 0) @tagName(r.arm.cd_ref) else "-",
+                    r.summary.mean_kld,
+                    r.summary.mean_top1,
+                    r.summary.mean_nll,
+                    r.summary.mean_kld_eos,
+                    r.summary.elapsed_secs,
+                });
+            }
+        },
+    }
 }
 
 /// What a bad --fixture (compare) or --prompts (capture) says, found before the model loads; null when both read.
@@ -1035,6 +1465,22 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return;
     }
     if (opts.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
+    if (loopComboRefusal(opts.loop)) |why| {
+        log.err("sushi kld: {s}\n", .{why});
+        std.process.exit(1);
+    }
+    if (loopSweepRefusal(opts)) |why| {
+        log.err("sushi kld: {s}\n", .{why});
+        std.process.exit(1);
+    }
+    var sweep_opt: ?loop_spec.SweepList = null;
+    defer if (sweep_opt) |*sw| sw.deinit();
+    if (opts.loop_sweep_len > 0) {
+        sweep_opt = loop_spec.loadSweepSpecs(allocator, io, opts.loopSweepSpecs()) catch |err| {
+            log.err("sushi kld: {s}\n", .{cli_error.describe(err)});
+            std.process.exit(1);
+        };
+    }
     if (opts.command == .capture) if (hidden_capture.envPath()) |dir| {
         opts.hidden_out = dir;
         log.info("[kld] {s}: appending every prompt forward's block boundaries to {s}\n", .{ hidden_capture.ENV_VAR, dir });
@@ -1057,8 +1503,13 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
     }
-    const loaded = try loadModel(io, allocator, opts);
+    const load_opts = if (sweep_opt) |*sw| sweepLoadOptions(opts, sw) else opts;
+    const loaded = try loadModel(io, allocator, load_opts);
     defer loaded.deinit();
+    if (sweep_opt) |*sw| {
+        try runLoopSweep(io, allocator, loaded, opts, sw, &out);
+        return;
+    }
     switch (opts.command) {
         .capture => try runCapture(io, allocator, loaded, opts, &out),
         .compare => try runCompare(io, allocator, loaded, opts, &out),
@@ -1087,8 +1538,47 @@ test "kld: a capture ignores the lossy pick a model's settings carry and says so
 
 test "kld: --help lists every flag the parser accepts" {
     for (value_flags) |row| try testing.expect(std.mem.indexOf(u8, USAGE, row[0]) != null);
-    for ([_][]const u8{ "--no-template", "--mtp", "--no-mtp", "--layer-major" }) |name|
+    for ([_][]const u8{ "--no-template", "--mtp", "--no-mtp", "--layer-major", "--loop", "--no-loop", "--loop-depth", "--loopcd-omega", "--loopcd-ref", "--loop-exit-cos", "--loop-sweep", "--no-logits", "--think", "--no-think" }) |name|
         try testing.expect(std.mem.indexOf(u8, USAGE, name) != null);
+}
+
+test "kld: --loop-sweep and --no-logits parsing, refusals, and single-load options" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cap = try parseArgs(&.{
+        "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--no-logits", "--think",
+        "--loop-sweep", "stock,loop2:d=2:w=0", "--loop-sweep", "loop3_cd015_first:d=3:w=0.15:ref=first",
+    });
+    try testing.expect(cap.no_logits);
+    try testing.expectEqual(@as(usize, 2), cap.loop_sweep_len);
+    try testing.expect(loopSweepRefusal(cap) == null);
+
+    var sw = try loop_spec.loadSweepSpecs(a, io, cap.loopSweepSpecs());
+    defer sw.deinit();
+    const load_opts = sweepLoadOptions(cap, &sw);
+    try testing.expect(load_opts.loop.enabled);
+    try testing.expect(!load_opts.loop.no_loop);
+    try testing.expectEqual(@as(?u32, 3), load_opts.loop.depth);
+    try testing.expectEqual(@as(f32, 0), load_opts.loop.cd_omega);
+
+    // --no-logits is refused on compare.
+    try testing.expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-logits" }));
+
+    // Incompatible single-arm loop knobs with --loop-sweep are refused before loading.
+    const bad_depth = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--loop-sweep", "stock,d=2", "--loop-depth", "2" });
+    try testing.expect(loopSweepRefusal(bad_depth) != null);
+    const bad_no_loop = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--loop-sweep", "stock,d=2", "--no-loop" });
+    try testing.expect(loopSweepRefusal(bad_no_loop) != null);
+    const bad_lm = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--layer-major", "--tokens", "1", "--loop-sweep", "stock" });
+    try testing.expect(loopSweepRefusal(bad_lm) != null);
+
+    // Stock-only sweep loads with no_loop=true so model-settings.json does not activate looping.
+    const stock_only = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--loop-sweep", "stock" });
+    var sw_stock = try loop_spec.loadSweepSpecs(a, io, stock_only.loopSweepSpecs());
+    defer sw_stock.deinit();
+    const stock_load = sweepLoadOptions(stock_only, &sw_stock);
+    try testing.expect(stock_load.loop.no_loop);
+    try testing.expect(!stock_load.loop.enabled);
 }
 
 test "kld: --help states the wired margin range its parser takes" {
@@ -1522,4 +2012,126 @@ test "kld: stampBaselineTf32 records tf32 state in baseline.json and preserves r
         defer parsed.deinit();
         try testing.expectEqual(true, parsed.value.object.get("tf32").?.bool);
     }
+}
+
+// ---- looped reasoning (--loop/--no-loop/--loop-depth/--loopcd-*/--loop-exit-cos/--think) ----
+
+test "kld parseArgs: every loop flag and --think/--no-think" {
+    const o = try parseArgs(&.{
+        "capture",
+        "--model",
+        "/m",
+        "--prompts",
+        "/p",
+        "--out",
+        "/o",
+        "--loop",
+        "/tmp/adapter",
+        "--loop-depth",
+        "3",
+        "--loopcd-omega",
+        "0.25",
+        "--loopcd-ref",
+        "first",
+        "--loop-exit-cos",
+        "0.999",
+        "--think",
+    });
+    try testing.expect(o.loop.enabled);
+    try testing.expectEqualStrings("/tmp/adapter", o.loop.dir.?);
+    try testing.expectEqual(@as(u32, 3), o.loop.depth.?);
+    try testing.expectEqual(@as(f32, 0.25), o.loop.cd_omega);
+    try testing.expect(o.loop.cd_omega_given);
+    try testing.expectEqual(loop_spec.CdRef.first, o.loop.cd_ref);
+    try testing.expect(o.loop.cd_ref_given);
+    try testing.expectEqual(@as(f32, 0.999), o.loop.exit_cos);
+    try testing.expect(o.loop.exit_cos_given);
+    try testing.expectEqual(@as(?bool, true), o.think);
+
+    // Bare `--loop` asks for the baked `<model-dir>/loop/` adapter; `--loop off` / `--no-loop` force it off.
+    const bare = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--loop" });
+    try testing.expect(bare.loop.enabled and bare.loop.dir == null and !bare.loop.no_loop);
+    const off = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--loop", "off" });
+    try testing.expect(off.loop.no_loop and !off.loop.enabled and off.loop.dir == null);
+    const nol = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-loop" });
+    try testing.expect(nol.loop.no_loop);
+    const nt = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-think" });
+    try testing.expectEqual(@as(?bool, false), nt.think);
+    // The last of `--think` / `--no-think` wins, as every other switch pair does.
+    const both = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--think", "--no-think" });
+    try testing.expectEqual(@as(?bool, false), both.think);
+    // Defaults: nothing given, loop off, thinking off (every existing fixture's state).
+    const def = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" });
+    try testing.expect(!def.loop.anyFlagGiven());
+    try testing.expectEqual(@as(?bool, null), def.think);
+    try testing.expect(!kldThinking(def));
+    try testing.expect(!kldThinking(both));
+}
+
+test "kld parseArgs: an out-of-range or malformed loop value refuses as BadLoopValue" {
+    for ([_][]const []const u8{
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-depth", "0" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-depth", "9" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-depth", "abc" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loopcd-omega", "-0.1" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loopcd-omega", "4.5" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loopcd-ref", "last" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-exit-cos", "0.94" },
+        &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-exit-cos", "0.9999" },
+    }) |argv| try testing.expectError(error.BadLoopValue, parseArgs(argv));
+}
+
+test "kld loopComboRefusal: the same incompatible combinations serve's load refuses, named the same way" {
+    try testing.expectEqualStrings("--loop-depth >= 2 cannot be combined with --no-loop or --loop off", loopComboRefusal(.{ .no_loop = true, .depth = 2 }).?);
+    try testing.expectEqualStrings("--loopcd-omega and --loopcd-ref cannot be combined with --no-loop", loopComboRefusal(.{ .no_loop = true, .cd_omega = 0.1 }).?);
+    try testing.expectEqualStrings("--loopcd-omega and --loopcd-ref cannot be combined with --no-loop", loopComboRefusal(.{ .no_loop = true, .cd_ref_given = true }).?);
+    try testing.expectEqualStrings("--loop-exit-cos cannot be combined with --no-loop", loopComboRefusal(.{ .no_loop = true, .exit_cos_given = true }).?);
+    try testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", loopComboRefusal(.{ .cd_omega = 0.2, .cd_omega_given = true }).?);
+    try testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", loopComboRefusal(.{ .enabled = true, .loop_flag_given = true, .depth = 1, .cd_omega = 0.2 }).?);
+    try testing.expectEqualStrings("--loop-exit-cos needs --loop", loopComboRefusal(.{ .exit_cos = 0.99, .exit_cos_given = true }).?);
+    // A coherent request, and a plain no-flag launch, are refused by nothing.
+    try testing.expect(loopComboRefusal(.{ .enabled = true, .loop_flag_given = true, .depth = 3, .cd_omega = 0.25, .cd_ref = .first, .cd_ref_given = true, .exit_cos = 0.999, .exit_cos_given = true }) == null);
+    try testing.expect(loopComboRefusal(.{}) == null);
+    try testing.expect(loopComboRefusal(.{ .no_loop = true, .depth = 1 }) == null);
+}
+
+test "kld archFlagRefusal: --loop on a non-loop arch, and --loop-exit-cos where the arch has no early exit" {
+    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .num_hidden_layers = 8 };
+    try testing.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&glm, .{ .loop = .{ .enabled = true, .loop_flag_given = true } }) orelse "", "does not support looped decoding") != null);
+    try testing.expect(arch_flags.archFlagRefusal(&glm, .{ .loop = .{} }) == null);
+    const dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
+    try testing.expect(arch_flags.archFlagRefusal(&dsv, .{ .loop = .{ .enabled = true, .loop_flag_given = true, .exit_cos = 0.99, .exit_cos_given = true } }) == null);
+}
+
+test "kld loadModel: --loop on an arch without looped decoding is refused before any weight opens, and the global never leaks" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/glm5_config.json") });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    // A loop flag an arch cannot act on fails cleanly, before `parseConfig`'s folder is opened for weights.
+    const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .loop = .{ .enabled = true, .loop_flag_given = true } };
+    const saved = server_state.loop_flag;
+    defer server_state.loop_flag = saved;
+    server_state.loop_flag = .{};
+    try t.expectError(error.LaunchFlagUnsupported, loadModel(io, t.allocator, opts));
+    // The refusal left the process-global launch spec exactly as it found it.
+    try t.expect(!server_state.loop_flag.enabled);
+    try t.expect(!server_state.loop_flag.loop_flag_given);
+}
+
+test "kld scoringCtx: the forward's enable_thinking matches the rendered prompt's" {
+    // `--think` on: `ctx.enable_thinking = true`, so `loop_spec.cdApplies` lets `--loopcd-omega > 0` fire;
+    // `--no-think` and an unflagged run score `false`, the state every teacher fixture was captured in.
+    const on = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--think" });
+    try testing.expect(loop_spec.cdApplies(kldThinking(on), true));
+    const off = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-think" });
+    try testing.expect(!loop_spec.cdApplies(kldThinking(off), true));
+    const def = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" });
+    try testing.expect(!loop_spec.cdApplies(kldThinking(def), true));
+    // A forward no request carries (a `null` ctx) always takes LoopCD, so an un-stamped trunk default never
+    // silently changes what a scored run extrapolates.
+    try testing.expect(loop_spec.cdApplies(false, false));
 }

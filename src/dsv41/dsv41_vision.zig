@@ -962,8 +962,7 @@ test "dsv41 vision: vectorized preprocess matches scalar reference across interi
                 const inside = y >= box.y and y < box.y + box.rh and x >= box.x and x < box.x + box.rw;
                 const want = if (inside) normalizePixel(content[((y - box.y) * box.rw + (x - box.x)) * 3 + c]) else fill;
                 const actual = got[row_base + (c * tc.patch + py) * tc.patch + px_i];
-                try testing.expectApproxEqAbs(want, actual, 1e-6);
-                try testing.expectEqual(bf16Round(want), bf16Round(actual));
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(actual)));
             };
         };
     }
@@ -1816,7 +1815,7 @@ test "a tower config without a vision block reserves the pixel-cap image, not a 
     var cfg = arch_media.testConfig("deepseek_v41") orelse return error.SkipZigTest;
     cfg.dsv41.?.vision = null;
     const vp = request_media.visionPreprocFromConfig(&cfg);
-    try std.testing.expectEqual(.gemma, vp.mode);
+    try std.testing.expectEqual(.none, vp.mode);
     const patches: u64 = common.effectivePixelBounds(vp.min_pixels, vp.max_pixels).max / (@as(u64, vp.patch) * vp.patch);
     const img = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 0, .height = 0, .grid_h = 1, .grid_w = @intCast(patches) }};
     const want = request_media.visionEncodeBill(&cfg, &img, &.{}, @intCast(patches / (vp.merge * vp.merge))).bytes;
