@@ -18,6 +18,7 @@ const repl_tools = @import("../repl_tools.zig");
 const json_text = @import("../text/json_text.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
+const pi_bridge = @import("pi_bridge.zig");
 const native_worker = @import("native_worker.zig");
 const worker_pool = @import("worker_pool.zig");
 
@@ -33,6 +34,8 @@ pub const McpOptions = struct {
     url: []const u8 = "http://127.0.0.1:12345",
     root: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    /// Explicitly selects the legacy external RPC worker backend.
+    agent: ?[]const u8 = null,
 };
 
 pub const Responder = struct {
@@ -122,6 +125,7 @@ pub const ServerCtx = struct {
     allow_files: bool = true,
     board: mcp_board.Board,
     pool: worker_pool.WorkerPool,
+    legacy_bridge: ?pi_bridge.Bridge = null,
 
     stdout_mu: std.Io.Mutex = .init,
     calls_mu: std.Io.Mutex = .init,
@@ -162,9 +166,11 @@ pub const ServerCtx = struct {
 
     pub fn deinit(self: *ServerCtx) void {
         self.cancelAll();
+        if (self.legacy_bridge) |*bridge| bridge.shutdownAll();
         self.board.shutdown();
         self.pool.shutdownAll();
         self.waitAllWorkers();
+        if (self.legacy_bridge) |*bridge| bridge.deinit();
         self.board.deinit();
         self.pool.deinit();
 
@@ -480,6 +486,43 @@ pub const builtin_tools = [_]ToolDef{
         .name = "agent_abort",
         .description = "Soft-abort a running Sushi worker's active turn, or permanently terminate and join the worker (terminate: true).",
         .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true, permanently stop and join the worker thread.\"}}}",
+        .handler = handleAgentAbort,
+    },
+};
+
+/// MCP tool surface used only when `--agent` explicitly selects a legacy RPC worker.
+pub const legacy_builtin_tools = [_]ToolDef{
+    builtin_tools[0],
+    builtin_tools[1],
+    builtin_tools[2],
+    .{
+        .name = "agent_spawn",
+        .description = "Spawn an omp or pi coding-agent worker in RPC mode pointed at the connected Sushi server and confined to a workspace cwd.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"]},\"cwd\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"system_prompt\":{\"type\":\"string\"},\"append_system_prompt\":{\"type\":\"string\"}}}",
+        .handler = handleAgentSpawn,
+    },
+    .{
+        .name = "agent_steer",
+        .description = "Send a live mid-turn steering message to an omp or pi RPC worker.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        .handler = handleAgentSteer,
+    },
+    .{
+        .name = "agent_follow_up",
+        .description = "Send a follow-up prompt to an omp or pi RPC worker.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        .handler = handleAgentFollowUp,
+    },
+    .{
+        .name = "agent_status",
+        .description = "Inspect an omp or pi RPC worker's state, turn and tool counters, recent events, and latest assistant text.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000},\"max_events\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64,\"default\":20}}}",
+        .handler = handleAgentStatus,
+    },
+    .{
+        .name = "agent_abort",
+        .description = "Send abort to an omp or pi RPC worker and optionally terminate and reap its subprocess.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false}}}",
         .handler = handleAgentAbort,
     },
 };
@@ -1402,6 +1445,27 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         return;
     }
 
+    if (ctx.legacy_bridge) |*bridge| {
+        const res_json = bridge.spawn(.{
+            .prompt = prompt,
+            .agent = getOptString(args, "agent"),
+            .cwd = getOptString(args, "cwd"),
+            .model = getOptString(args, "model"),
+            .tools = getOptString(args, "tools"),
+            .thinking = getOptString(args, "thinking"),
+            .system_prompt = getOptString(args, "system_prompt"),
+            .append_system_prompt = getOptString(args, "append_system_prompt"),
+        }, cancel_slot) catch |err| {
+            const msg = std.fmt.allocPrint(a, "agent_spawn failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
+
     var serr: std.ArrayList(u8) = .empty;
     defer serr.deinit(a);
     const sampling = parseSamplingParams(a, args, &serr) catch {
@@ -1463,6 +1527,21 @@ fn handleAgentSteer(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
             },
         }
     }
+    if (ctx.legacy_bridge) |*bridge| {
+        if (interrupt) {
+            resp_out.sendToolText("'interrupt' is only supported by built-in Sushi workers", true);
+            return;
+        }
+        const res_json = bridge.steer(wid, message) catch |err| {
+            const msg = std.fmt.allocPrint(a, "agent_steer failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
     const res_json = ctx.pool.steer(wid, message, interrupt) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_steer failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -1487,6 +1566,17 @@ fn handleAgentFollowUp(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json
         resp_out.sendToolText("'message' must be a string", true);
         return;
     };
+    if (ctx.legacy_bridge) |*bridge| {
+        const res_json = bridge.followUp(wid, message) catch |err| {
+            const msg = std.fmt.allocPrint(a, "agent_follow_up failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
     const res_json = ctx.pool.followUp(wid, message) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_follow_up failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -1559,6 +1649,17 @@ fn handleAgentStatus(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.O
         }
     }
 
+    if (ctx.legacy_bridge) |*bridge| {
+        const res_json = bridge.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
+            const msg = std.fmt.allocPrint(a, "agent_status failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
     const res_json = ctx.pool.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_status failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -1650,6 +1751,17 @@ fn handleAgentAbort(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         return;
     };
     const terminate = if (args.get("terminate")) |tv| (tv == .bool and tv.bool) else false;
+    if (ctx.legacy_bridge) |*bridge| {
+        const res_json = bridge.abort(wid, terminate) catch |err| {
+            const msg = std.fmt.allocPrint(a, "agent_abort failed: {s}", .{@errorName(err)}) catch return;
+            defer a.free(msg);
+            resp_out.sendToolText(msg, true);
+            return;
+        };
+        defer a.free(res_json);
+        resp_out.sendToolText(res_json, false);
+        return;
+    }
     const res_json = ctx.pool.abort(wid, terminate) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_abort failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -1862,6 +1974,11 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
             opts.api_key = args[i];
         } else if (splitFlagEq(a, "--api-key")) |v| {
             opts.api_key = v;
+        } else if (std.mem.eql(u8, a, "--agent") and i + 1 < args.len) {
+            i += 1;
+            opts.agent = args[i];
+        } else if (splitFlagEq(a, "--agent")) |v| {
+            opts.agent = v;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             return error.HelpRequested;
         } else {
@@ -1872,7 +1989,7 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
 }
 
 pub const usage_text =
-    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>]
+    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>] [--agent omp|pi|<path>]
     \\
     \\Runs a workspace-confined stdio JSON-RPC 2.0 MCP server backed by a running `sushi serve`
     \\instance (zero GPU wake).
@@ -1885,7 +2002,7 @@ pub const usage_text =
     \\  board_read        Read messages after a sequence number from the centralized board
     \\  board_wait        Zero-CPU long-poll for new board messages (optional @mention filter)
     \\  board_clear       Clear all board messages, reset head to 0, and wake board_wait listeners
-    \\  agent_spawn       Spawn a built-in Sushi 6-tool native coding worker pointed at --url
+    \\  agent_spawn       Spawn a built-in Sushi worker, or an omp/pi RPC worker when --agent is set
     \\  agent_steer       Send mid-turn steering (with optional interrupt: true) to a worker
     \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
     \\  agent_status      Poll worker state, counters, streaming_text, events, and latest assistant text
@@ -1929,7 +2046,11 @@ pub fn runWithFiles(
     const root_real = try std.Io.Dir.realPathFileAlloc(std.Io.Dir.cwd(), io, root_raw, allocator);
     defer allocator.free(root_real);
 
-    var ctx = try ServerCtx.init(allocator, io, opts.url, root_real, api_key, tools, true, stdout_file);
+    const selected_tools: []const ToolDef = if (opts.agent != null) &legacy_builtin_tools else tools;
+    var ctx = try ServerCtx.init(allocator, io, opts.url, root_real, api_key, selected_tools, true, stdout_file);
+    if (opts.agent) |agent| {
+        ctx.legacy_bridge = pi_bridge.Bridge.init(allocator, io, opts.url, root_real, api_key, agent);
+    }
     defer ctx.deinit();
     ctx.attachBoardHooks();
 
@@ -2140,7 +2261,7 @@ test "mcp_stdio: agent_spawn max_turns argument validation (0 and 257 rejected, 
     }
 }
 
-test "mcp_stdio: parseOptions supports space and equals flags and rejects removed --agent" {
+test "mcp_stdio: parseOptions preserves explicit --agent backend selection" {
     const argv1 = [_][]const u8{ "--url", "http://127.0.0.1:9090", "--root", "/tmp", "--api-key", "secret" };
     const opts1 = try parseOptions(&argv1);
     try std.testing.expectEqualStrings("http://127.0.0.1:9090", opts1.url);
@@ -2152,8 +2273,16 @@ test "mcp_stdio: parseOptions supports space and equals flags and rejects remove
     try std.testing.expectEqualStrings("http://127.0.0.1:7777", opts2.url);
     try std.testing.expectEqualStrings("/var/tmp", opts2.root.?);
 
-    const argv_removed = [_][]const u8{ "--agent", "omp" };
-    try std.testing.expectError(error.InvalidArgument, parseOptions(&argv_removed));
+    const argv_agent = [_][]const u8{ "--agent", "omp" };
+    try std.testing.expect(@hasField(McpOptions, "agent"));
+    if (comptime @hasField(McpOptions, "agent")) {
+        const opts_agent = try parseOptions(&argv_agent);
+        try std.testing.expectEqualStrings("omp", opts_agent.agent.?);
+
+        const argv_agent_eq = [_][]const u8{"--agent=/custom/bin/omp"};
+        const opts_agent_eq = try parseOptions(&argv_agent_eq);
+        try std.testing.expectEqualStrings("/custom/bin/omp", opts_agent_eq.agent.?);
+    }
 }
 
 test "mcp_stdio: unregisterCall by pointer isolates duplicate request ids and cancelCall cancels all matches" {
@@ -2220,7 +2349,7 @@ fn expectContains(haystack: []const u8, needle: []const u8, label: []const u8) !
     }
 }
 
-test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined files, JSON-RPC 2.0 notifications, cancellation, and EOF shutdown" {
+test "mcp_stdio: end-to-end loopback HTTP tools and legacy RPC bridge EOF shutdown" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2228,6 +2357,38 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     defer tmp.cleanup();
     const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root_real);
+
+    const agent_script_path = try std.fs.path.join(a, &.{ root_real, "fake_legacy_agent.py" });
+    defer a.free(agent_script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, agent_script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, sys
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    c = json.loads(raw)
+            \\    if c.get("type") == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "legacy-agent-ok:" + c["message"]}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif c.get("type") == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const agent_script_z = try a.dupeSentinel(u8, agent_script_path, 0);
+    defer a.free(agent_script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(agent_script_z.ptr, 0o700));
 
     // Create a workspace file for confined `files` testing.
     {
@@ -2240,7 +2401,7 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     }
 
     // Start a loopback mock Sushi HTTP server handling `/v1/models`, `/props`, `/metrics.json` (404),
-    // and `/v1/chat/completions` (both non-streaming `chat` and streaming native workers).
+    // and `/v1/chat/completions` (non-streaming chat and worker model discovery).
     const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
     try std.testing.expect(listen_raw >= 0);
     const listen_fd: posix.socket_t = @intCast(listen_raw);
@@ -2404,7 +2565,7 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     const srv_thread = try std.Thread.spawn(.{}, ServerRunner.run, .{ServerRunner{
         .alloc = a,
         .io = io,
-        .opts = .{ .url = url, .root = root_real },
+        .opts = .{ .url = url, .root = root_real, .agent = agent_script_path },
         .in_fd = in_fds[0],
         .out_fd = out_fds[1],
     }});
@@ -2427,8 +2588,11 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const r2 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r2);
-    for ([_][]const u8{ "list_models", "server_status", "chat", "board_post", "board_read", "board_wait", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
+    for ([_][]const u8{ "list_models", "server_status", "chat", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
         try expectContains(r2, tn, "tools/list");
+    }
+    for ([_][]const u8{ "board_post", "board_read", "board_wait", "board_clear", "agent_log" }) |tn| {
+        try std.testing.expect(std.mem.indexOf(u8, r2, tn) == null);
     }
 
     // Non-object `arguments` returns JSON-RPC -32602.
@@ -2514,19 +2678,26 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     try expectContains(r8, "Cancelled", "chat:cancelled");
     mock_http.release_slow.store(true, .release);
 
-    // 6. Spawn a native Sushi worker via MCP, poll `agent_status(wait_ms=3000)`, then close stdin EOF
-    //    to verify clean shutdown stops all workers with zero leaks!
+    // 6. Spawn the explicitly selected legacy RPC worker, poll its result, then close stdin EOF
+    //    to verify the external process is terminated and reaped.
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"hello-mcp\"}}}");
     const r9 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r9);
     try expectContains(r9, "\"isError\":false", "agent_spawn:ok");
     try expectContains(r9, "w1", "agent_spawn:w1");
-    try std.testing.expect(std.mem.indexOf(u8, r9, "\\\"pid\\\"") == null);
 
-    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"w1\",\"wait_ms\":3000}}}");
+    var spawn_response = try std.json.parseFromSlice(std.json.Value, a, r9, .{});
+    defer spawn_response.deinit();
+    const spawn_text = spawn_response.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+    var spawn_data = try std.json.parseFromSlice(std.json.Value, a, spawn_text, .{});
+    defer spawn_data.deinit();
+    const agent_pid: posix.pid_t = @intCast(spawn_data.value.object.get("pid").?.integer);
+
+    // Bound Python child startup under test-host load; status wakes as soon as the worker settles.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"w1\",\"wait_ms\":10000}}}");
     const r10 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r10);
-    try expectContains(r10, "agent-ok:hello-mcp", "agent_status:text");
+    try expectContains(r10, "legacy-agent-ok:hello-mcp", "agent_status:text");
     try expectContains(r10, "idle", "agent_status:idle");
 
     // Close stdin -> triggers EOF shutdown & cleanup of all workers.
@@ -2535,6 +2706,10 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     while (try readLineFromFd(a, out_fds[0])) |extra| a.free(extra);
     srv_thread.join();
     srv_joined = true;
+
+    const probe = std.c.kill(agent_pid, @fromBackingInt(@intCast(0)));
+    try std.testing.expect(probe != 0);
+    try std.testing.expectEqual(posix.E.SRCH, posix.errno(probe));
 }
 
 test "mcp_stdio: board_post, board_read, board_wait, cancel, agent_spawn(name) wake, and agent_steer(interrupt)" {

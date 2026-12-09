@@ -8,7 +8,7 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 
 **Reading the columns.** *default → effect* ends with the parse site. *who* is `user` (a tradeoff), `machine` (fits a Mac), `operator` (port, auth, paths, logging), `dev` (A/B, debug, bench), `test` (only a test needs it), `dead` (no effect left). *documented* names `help` (`sushi --help` or the subcommand's), `usage` (`docs/usage.md`), `README`, the topic docs, and how many `tests/` scripts pass it (`scripts/` counted apart); *hidden* means parsed but absent from `--help`. *recommendation* starts with `keep`, `cut`, `merge` (names the target) or `owner call` (the evidence that decides it is under [Owner calls](#owner-calls)).
 
-**Summary.** 155 rows: 63 shared by `run`, `serve` and the bare form, 92 in `list`, `run`, `launch`, `update`, `repack`, `kld`, `bench` and `convert`. By who: user 35, operator 42, machine 23, dev 55, dead 0. By recommendation: keep 147, cut 3, deprecated 2, owner call 3. Among the 63 shared rows: keep 57, cut 3, deprecated 1, owner call 2.
+**Summary.** 159 rows: 63 shared by `run`, `serve` and the bare form, 96 in `list`, `run`, `launch`, `mcp`, `update`, `repack`, `kld`, `bench` and `convert`. By who: user 35, operator 46, machine 23, dev 55, dead 0. By recommendation: keep 151, cut 3, deprecated 2, owner call 3. Among the 63 shared rows: keep 57, cut 3, deprecated 1, owner call 2.
 
 ## Serving, network and auth
 
@@ -121,10 +121,14 @@ The map is the code's: every argument the parsers accept, at `main` 488b7573 les
 
 ## Subcommands
 
-`pull <model>` takes no flags (`--help`/`-h` prints usage), `list` takes `--hf-cache` and `--include-fixtures` (`--help`/`-h` prints usage), `repack <pack>` takes `--help`/`-h` plus the four flags below, and `memory-bill <pack>` takes `--help`/`-h` plus the dry-load options below; each rejects any other argument (`HF_TOKEN` is read from the environment); `pull` accepts only the `beamster` org. `serve` and `run <model>` take every flag above.
+`pull <model>` takes no flags (`--help`/`-h` prints usage), `list` takes `--hf-cache` and `--include-fixtures` (`--help`/`-h` prints usage), `repack <pack>` takes `--help`/`-h` plus the four flags below, and `memory-bill <pack>` takes `--help`/`-h` plus the dry-load options below; each rejects any other argument (`HF_TOKEN` is read from the environment); `pull` accepts only the `beamster` org. `serve` and `run <model>` take every flag above. `mcp` takes its own transport and worker flags below.
 
 | flag | default → effect | who | documented | recommendation |
 |---|---|---|---|---|
+| `mcp`: `--url` | `http://127.0.0.1:12345` → base URL of the running Sushi server (`stdio.zig:parseOptions`) | operator | help, usage; parser and loopback tests | keep |
+| `mcp`: `--root` | current directory → workspace root for confined file reads and worker cwd (`stdio.zig:parseOptions`) | operator | help, usage; parser and loopback tests | keep |
+| `mcp`: `--api-key` | none → server request key; `SUSHI_API_KEY` is used when omitted (`stdio.zig:parseOptions`) | operator | help, usage | keep |
+| `mcp`: `--agent` | none → use the built-in Sushi worker; `omp`, `pi`, or an executable path explicitly selects the legacy external RPC bridge (`stdio.zig:parseOptions`) | operator | help, usage; parser and bridge lifecycle tests | keep: existing MCP clients can retain their OMP/Pi worker setup |
 | `list`: `--hf-cache` | off → also include models from the Hugging Face Hub cache (`cli.parseListArgs` at `cli.zig:237`, `cli_dispatch.zig:195`) | operator | help, usage, server-lifecycle | keep |
 | `list`: `--include-fixtures` | off → also include local test-fixture folders (`tiny-models`, `test-fixtures`) (`cli.parseListArgs` at `cli.zig:237`, `cli_dispatch.zig:195`) | dev | help, usage | keep |
 | `run`: `--think` | model default → reasoning effort, per model; outranks the effort table's default word (main.zig:416) | user | help, server-http-apis; 2 tests | keep |

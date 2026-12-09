@@ -339,6 +339,10 @@ launch script instead of running it.
 An agent brings its own tools and sushi returns every call the model writes, so no sushi setting turns them on: the tool
 button in the chat page and `sushi run --tool on` belong to sushi's own chat, never to an agent.
 
+For MCP clients, `sushi mcp` uses the built-in Sushi worker by default. To keep using the legacy external RPC bridge,
+select it explicitly with `--agent omp`, `--agent pi`, or `--agent <path-to-executable>`; the worker tools then use
+the selected OMP/Pi-compatible subprocess and the workspace supplied by `--root`.
+
 **Hermes Agent** by hand (`sushi launch hermes` does the same): `hermes model`, then "Custom endpoint (enter URL
 manually)", base URL `http://127.0.0.1:12345/v1`, a blank API key, Enter at each further question (auto-detect API mode,
 the detected model, the context read from the server). Its tools are on by default. Hermes refuses a context under
