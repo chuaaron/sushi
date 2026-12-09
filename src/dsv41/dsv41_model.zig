@@ -2902,11 +2902,6 @@ pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.Cd
     m.cfg.setLoopStats(@intCast(lp.extraLayers()), lp.resident_bytes);
 }
 
-/// Each layer from `first` on runs `set[li - first]` (null: stock layer).
-pub fn setLora(m: *Model, first: usize, set: ?[]const w_mod.LayerLora, n: usize) void {
-    for (first..first + n) |li| m.layers[li].lora = if (set) |s| &s[li - first] else null;
-}
-
 /// Restores all stock trunk slices and clears active LoRAs on every backbone layer.
 pub fn restoreLoopStock(m: *Model, lp: *const Loop) void {
     const cs: usize = lp.meta.core_start;
@@ -3010,14 +3005,6 @@ pub fn bindTrailingCoda(m: *Model, li: usize) TrailingCodaGuard {
     if (m.layers[li].lora != null) return .{ .m = m, .li = li };
     m.layers[li].lora = &lp.coda[j];
     return .{ .m = m, .li = li, .bound_lora = true };
-}
-
-/// Legacy bool helper retained for callers/tests checking live LoRA binding only.
-pub fn bindTrailingCodaLora(m: *Model, li: usize) bool {
-    const lp = m.loop orelse return false;
-    if (li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control) or m.layers[li].lora != null or m.layers[li].folded_active) return false;
-    m.layers[li].lora = &lp.coda[li - lp.meta.core_end];
-    return true;
 }
 
 /// Swaps the core layers' window rings with pass `q`'s `extra_rings` slots (`q >= 1`); pair with `defer` swap-back.
@@ -4010,7 +3997,11 @@ const AnchorPin = struct {
     }
 };
 
-fn canNextSpecSolo(m: *const Model, p: *const Pass, li: usize) bool {
+pub fn activeLoopCoreEnd(m: *const Model) usize {
+    return if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp.meta.core_end else 0) else 0;
+}
+
+pub fn canNextSpecSolo(m: *const Model, p: *const Pass, li: usize) bool {
     const nxt = li + 1;
     if (nxt >= m.cfg.layers) return false;
     if (m.loop) |lp| {
@@ -4355,7 +4346,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
-    const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
+    const core_end = activeLoopCoreEnd(m);
     if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }

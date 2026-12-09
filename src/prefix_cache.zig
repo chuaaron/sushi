@@ -13,7 +13,6 @@
 //! these "hot tier only" — meaning we keep the single-slot path for them.
 //! `HotPrefixCache.shouldUse(config)` returns false for those archs.
 
-
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const trunk_mod = @import("trunk.zig");
@@ -272,7 +271,7 @@ pub const HotPrefixCache = struct {
     lazy_flush_writes: u64 = 0,
     /// Dirty lazy entries evicted while `sch.queue_mu` was held (`evictOldestForTokensDeferringSpill`),
     /// awaiting spill + free outside the lock inside `arch_handle.turnFor` (`flushDeferredEvicts`).
-    deferred_evicts: std.ArrayList(Entry) = .empty,
+    deferred_evicts: std.Deque(Entry) = .empty,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
@@ -283,13 +282,6 @@ pub const HotPrefixCache = struct {
     }
 
     pub const takeCommitMeta = commit_ops.takeCommitMeta;
-
-    /// The chain the committer set for this call, which the cache no longer holds.
-    pub fn takeMediaChain(self: *HotPrefixCache) []const MediaSpan {
-        const chain = self.commit_media_chain;
-        self.commit_media_chain = &.{};
-        return chain;
-    }
 
     pub fn initWithMem(allocator: std.mem.Allocator, max_entries: u32, max_kv_bytes: u64) HotPrefixCache {
         return .{
@@ -309,8 +301,9 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
-        for (self.deferred_evicts.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
         }
         self.deferred_evicts.deinit(self.allocator);
         if (self.pending_disk) |*p| p.deinit(self.allocator);
@@ -321,7 +314,6 @@ pub const HotPrefixCache = struct {
     }
 
     pub const freeEntryOwnedState = prefix_cache_types.freeEntryOwnedState;
-
 
     /// Pure-attention archs are eligible by default. Hybrid recurrent-state
     /// archs are gated by `enable_ssm_checkpoints` (set by the scheduler
@@ -370,7 +362,7 @@ pub const HotPrefixCache = struct {
     /// True if any non-checked-out RAM entry holds unpersisted changes awaiting lazy spill or idle/shutdown flush.
     pub fn hasDirtyEntries(self: *const HotPrefixCache) bool {
         if (self.disk == null) return false;
-        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.items.len > 0) return true;
+        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.len > 0) return true;
         for (self.entries.items) |*e| {
             if (e.disk_dirty and e.checkout == null) return true;
         }
@@ -403,7 +395,6 @@ pub const HotPrefixCache = struct {
         prefix_cache_types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
     }
 
-
     /// Drop all entries. Called when the cache is suspect (pad-only generation, image-bearing
     /// prompt, tools toggle change).
     pub fn invalidateAll(self: *HotPrefixCache, reason: []const u8) void {
@@ -416,10 +407,10 @@ pub const HotPrefixCache = struct {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
-        for (self.deferred_evicts.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
         }
-        self.deferred_evicts.clearRetainingCapacity();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
         for (self.entries.items) |*e| {
@@ -476,10 +467,10 @@ pub const HotPrefixCache = struct {
         self.disk_only_written_seq = 0;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
-        for (self.deferred_evicts.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
         }
-        self.deferred_evicts.clearRetainingCapacity();
         for (self.entries.items) |*e| {
             e.disk_dirty = false;
             e.disk_restored = null;
@@ -487,80 +478,6 @@ pub const HotPrefixCache = struct {
         }
         self.last_restored_disk_id = null;
         self.last_restored_held = false;
-    }
-
-    fn newestDiskEntryId(d: *const kv_disk_cache.DiskTier) ?u64 {
-        if (d.entries.items.len == 0) return null;
-        var newest_id: u64 = d.entries.items[0].id;
-        var newest_used: u64 = 0;
-        for (d.entries.items) |*e| {
-            if (e.last_used >= newest_used) {
-                newest_used = e.last_used;
-                newest_id = e.id;
-            }
-        }
-        return newest_id;
-    }
-
-    /// Drop the most recently committed entry — used after a pad-only
-    /// generation: the entry we just wrote may have stale K/V from the bad
-    /// generation in tail positions. Other entries from prior healthy
-    /// requests remain untouched (improvement over the legacy nuke-everything).
-    pub fn invalidateLatest(self: *HotPrefixCache, reason: []const u8) void {
-        var invalidate_disk_id: ?u64 = null;
-        var dropped_ram_id: u64 = 0;
-        var dropped_ram_gen: u64 = 0;
-        const newest_idx_opt = if (self.entries.items.len > 0)
-            prefix_policy.newestIndex(Entry, self.entries.items, .last)
-        else
-            null;
-        const newest_ram_used: u64 = if (newest_idx_opt) |idx| self.entries.items[idx].last_used else 0;
-        // A disk-only or RAM-declined commit (`pending_disk.ram_entry_id == 0` or `disk_only_written_id != null`)
-        // may coexist with older healthy RAM entries; only treat it as the latest commit when it was captured
-        // strictly after the newest RAM entry (or when no RAM entries exist).
-        const pending_is_latest_disk_only = if (self.pending_disk) |p|
-            p.ram_entry_id == 0 and (newest_idx_opt == null or p.commit_seq > newest_ram_used)
-        else
-            false;
-        const flushed_is_latest_disk_only = self.disk_only_written_id != null and
-            (newest_idx_opt == null or self.disk_only_written_seq > newest_ram_used);
-        const latest_disk_only = pending_is_latest_disk_only or flushed_is_latest_disk_only;
-        if (!latest_disk_only and newest_idx_opt != null) {
-            var evicted = self.entries.swapRemove(newest_idx_opt.?);
-            dropped_ram_id = evicted.id;
-            dropped_ram_gen = evicted.snapshot_gen;
-            invalidate_disk_id = evicted.disk_written_id;
-            self.current_kv_bytes -|= evicted.kv_bytes;
-            freeEntryOwnedState(self.allocator, &evicted);
-            log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
-        } else {
-            if (flushed_is_latest_disk_only) {
-                invalidate_disk_id = self.disk_only_written_id;
-                self.disk_only_written_id = null;
-                self.disk_only_written_seq = 0;
-            }
-            if (latest_disk_only) {
-                log.info("  [hot-cache] invalidated latest disk-only entry: {s}\n", .{reason});
-            }
-        }
-        if (invalidate_disk_id) |target_id| {
-            if (self.disk) |*d| {
-                if (newestDiskEntryId(d) == target_id) {
-                    d.invalidateNewest();
-                }
-            }
-        }
-        if (self.pending_disk) |*p| {
-            if (pending_is_latest_disk_only or
-                (dropped_ram_id != 0 and p.ram_entry_id == dropped_ram_id and p.ram_snapshot_gen == dropped_ram_gen))
-            {
-                p.deinit(self.allocator);
-                self.pending_disk = null;
-                self.disk_dirty = false;
-            }
-        } else {
-            self.disk_dirty = false;
-        }
     }
 
     pub fn entryCount(self: *const HotPrefixCache) usize {
@@ -641,7 +558,6 @@ pub const HotPrefixCache = struct {
     pub const releaseCheckout = evict_ops.releaseCheckout;
     pub const releaseCheckoutMoved = evict_ops.releaseCheckoutMoved;
     pub const TruncateCheckpointsError = prefix_cache_evict.TruncateCheckpointsError;
-    pub const truncateCheckpoints = prefix_cache_evict.truncateCheckpoints;
     pub const truncateCheckpointsCap = prefix_cache_evict.truncateCheckpointsCap;
     pub const checkpointListBytes = prefix_cache_evict.checkpointListBytes;
     pub const rebillCheckpoints = evict_ops.rebillCheckpoints;
@@ -720,14 +636,12 @@ pub const HotPrefixCache = struct {
     pub const textCheckpoints = commit_ops.textCheckpoints;
     pub const cloneCheckpointsUpTo = prefix_cache_commit.cloneCheckpointsUpTo;
     pub const keepNewestCheckpointsCap = commit_ops.keepNewestCheckpointsCap;
-
 };
 
 /// The line every request logs once its prefix lookup is done; `sushi bench` parses it to take the restore out of the prefill time.
 pub fn restoreLogLine(buf: []u8, tag: []const u8, matched: usize, prompt_len: usize, tier: []const u8, restore_ms: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s} reused {d} of {d} prompt tokens from {s}, prefilling {d}; lookup and restore {d} ms", .{ tag, matched, prompt_len, tier, prompt_len - matched, restore_ms });
 }
-
 
 // ── Shared test helper re-exports (prefix_cache_helpers_test.zig) ──
 pub const testWriteCacheLayer = prefix_cache_helpers_test.testWriteCacheLayer;
@@ -982,4 +896,3 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     try testing.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
     try testing.expectEqual(@as(usize, 4), e.ssm_checkpoints_cap);
 }
-
