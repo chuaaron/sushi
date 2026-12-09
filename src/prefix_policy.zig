@@ -786,6 +786,64 @@ pub const BestMatch = struct {
     }
 };
 
+/// Stack histogram of eligible-entry counts per `cache_key`, so the workload-fair victim scan is
+/// two O(n) passes instead of the O(n²) rescan. `cache_key` is a 64-bit hash, so the table is a
+/// small open-addressing map; a list with more distinct keys than slots reports `overflow` and the
+/// caller falls back to the rescan (exact, and never allocates).
+const KeyHistogram = struct {
+    const slots = 256;
+
+    keys: [slots]u64 = @splat(0),
+    counts: [slots]u32 = @splat(0),
+    overflow: bool = false,
+
+    inline fn home(key: u64) usize {
+        // Fibonacci mixing: the low bits of a Wyhash key are already uniform, but a caller's
+        // hand-built key (a small constant) is not.
+        return @intCast((key *% 0x9E37_79B9_7F4A_7C15) >> 56);
+    }
+
+    fn bump(self: *KeyHistogram, key: u64) void {
+        var slot = home(key);
+        var probes: usize = 0;
+        while (probes < slots) : (probes += 1) {
+            if (self.counts[slot] == 0) {
+                self.keys[slot] = key;
+                self.counts[slot] = 1;
+                return;
+            }
+            if (self.keys[slot] == key) {
+                self.counts[slot] += 1;
+                return;
+            }
+            slot = (slot + 1) & (slots - 1);
+        }
+        // Every slot holds a different key: the caller falls back to the exact rescan.
+        self.overflow = true;
+    }
+
+    fn get(self: *const KeyHistogram, key: u64) u32 {
+        var slot = home(key);
+        var probes: usize = 0;
+        while (probes < slots) : (probes += 1) {
+            if (self.counts[slot] == 0) return 0;
+            if (self.keys[slot] == key) return self.counts[slot];
+            slot = (slot + 1) & (slots - 1);
+        }
+        return 0;
+    }
+};
+
+/// The victim scan's selection fold: `count` decides, the older `last_used` breaks a count tie, and
+/// the earlier index breaks a full one (strict comparisons, so the first candidate always wins).
+inline fn offerLru(best: *?usize, best_used: *u64, max_count: *usize, i: usize, count: usize, last_used: u64) void {
+    if (count > max_count.* or (count == max_count.* and last_used < best_used.*)) {
+        max_count.* = count;
+        best_used.* = last_used;
+        best.* = i;
+    }
+}
+
 /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`.
 /// Workload-fair: only entries of the `cache_key` holding the most eligible entries
 /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
@@ -793,6 +851,30 @@ pub const BestMatch = struct {
 /// `E` carries `checkout`, `cache_key` and `last_used`; a checked-out entry owns its buffers
 /// (evicting it frees nothing) and is never a candidate.
 pub fn lruIndexExcluding(comptime E: type, entries: []const E, protect: ?u64, incoming_key: ?u64) ?usize {
+    var hist: KeyHistogram = .{};
+    for (entries) |*e| {
+        if (e.checkout != null) continue;
+        if (protect) |p| if (e.last_used == p) continue;
+        hist.bump(e.cache_key);
+        if (hist.overflow) return lruIndexExcludingRescan(E, entries, protect, incoming_key);
+    }
+    var best: ?usize = null;
+    var best_used: u64 = std.math.maxInt(u64);
+    var max_count: usize = 0;
+    for (entries, 0..) |*e, i| {
+        if (e.checkout != null) continue;
+        if (protect) |p| if (e.last_used == p) continue;
+        var count: usize = hist.get(e.cache_key);
+        if (incoming_key) |k| if (k == e.cache_key) {
+            count += 1;
+        };
+        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
+    }
+    return best;
+}
+
+/// `lruIndexExcluding`'s original O(n²) rescan, kept for the histogram-overflow case.
+fn lruIndexExcludingRescan(comptime E: type, entries: []const E, protect: ?u64, incoming_key: ?u64) ?usize {
     var best: ?usize = null;
     var best_used: u64 = std.math.maxInt(u64);
     var max_count: usize = 0;
@@ -809,11 +891,7 @@ pub fn lruIndexExcluding(comptime E: type, entries: []const E, protect: ?u64, in
             }
             count += 1;
         }
-        if (count > max_count or (count == max_count and e.last_used < best_used)) {
-            max_count = count;
-            best_used = e.last_used;
-            best = i;
-        }
+        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
     }
     return best;
 }
@@ -822,6 +900,30 @@ pub fn lruIndexExcluding(comptime E: type, entries: []const E, protect: ?u64, in
 /// Workload-fair: only entries of the `cache_key` holding the most eligible entries (`incoming_key` counts as
 /// one more) are candidates. Checked-out entries are never candidates.
 pub fn lruIndexExcludingIds(comptime E: type, entries: []const E, protect_ids: []const u64, incoming_key: ?u64) ?usize {
+    var hist: KeyHistogram = .{};
+    for (entries) |*e| {
+        if (e.checkout != null) continue;
+        if (e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
+        hist.bump(e.cache_key);
+        if (hist.overflow) return lruIndexExcludingIdsRescan(E, entries, protect_ids, incoming_key);
+    }
+    var best: ?usize = null;
+    var best_used: u64 = std.math.maxInt(u64);
+    var max_count: usize = 0;
+    for (entries, 0..) |*e, i| {
+        if (e.checkout != null) continue;
+        if (e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
+        var count: usize = hist.get(e.cache_key);
+        if (incoming_key) |k| if (k == e.cache_key) {
+            count += 1;
+        };
+        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
+    }
+    return best;
+}
+
+/// `lruIndexExcludingIds`'s original O(n²) rescan, kept for the histogram-overflow case.
+fn lruIndexExcludingIdsRescan(comptime E: type, entries: []const E, protect_ids: []const u64, incoming_key: ?u64) ?usize {
     var best: ?usize = null;
     var best_used: u64 = std.math.maxInt(u64);
     var max_count: usize = 0;
@@ -834,11 +936,7 @@ pub fn lruIndexExcludingIds(comptime E: type, entries: []const E, protect_ids: [
             if (o.id != 0 and std.mem.indexOfScalar(u64, protect_ids, o.id) != null) continue;
             count += 1;
         }
-        if (count > max_count or (count == max_count and e.last_used < best_used)) {
-            max_count = count;
-            best_used = e.last_used;
-            best = i;
-        }
+        offerLru(&best, &best_used, &max_count, i, count, e.last_used);
     }
     return best;
 }
@@ -1310,6 +1408,73 @@ test "lruIndexExcludingIds protects every listed entry id regardless of last_use
     try testing.expectEqual(@as(?usize, null), lruIndexExcludingIds(IdStub, &entries, &.{ 10, 20, 30 }, null));
 }
 
+// The O(n) histogram victim scan must agree with the O(n²) rescan on every shape, including the
+// `want_count == 0` case (an eligible entry whose key has no other member still wins), full ties,
+// checked-out entries, and a key set wide enough to overflow the stack histogram.
+test "lruIndexExcluding: histogram scan matches the rescan over edge lengths and adversarial shapes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Stub = struct { checkout: ?u8 = null, cache_key: u64 = 0, last_used: u64 = 0, id: u64 = 0 };
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 512 };
+    var prng = std.Random.DefaultPrng.init(0x5eed_0f1e);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const entries = try a.alloc(Stub, n);
+        defer a.free(entries);
+        for (0..6) |shape| {
+            for (entries, 0..) |*e, i| {
+                e.* = switch (shape) {
+                    // one key: plain LRU
+                    0 => .{ .cache_key = 0, .last_used = i, .id = i + 1 },
+                    // every key distinct: every count is 0 or 1
+                    1 => .{ .cache_key = i, .last_used = i, .id = i + 1 },
+                    // two keys, all ties on last_used
+                    2 => .{ .cache_key = i % 2, .last_used = 0, .id = i + 1 },
+                    // descending last_used with a third of the entries checked out
+                    3 => .{ .checkout = if (i % 3 == 0) @as(u8, 1) else null, .cache_key = i % 3, .last_used = n - i, .id = i + 1 },
+                    // random keys and times, a non-zero id on every entry
+                    4 => .{ .checkout = if (rnd.boolean()) @as(u8, 1) else null, .cache_key = rnd.uintLessThan(u64, 4), .last_used = rnd.uintLessThan(u64, 4), .id = i + 1 },
+                    // more distinct keys than the histogram has slots
+                    else => .{ .cache_key = rnd.int(u64), .last_used = rnd.int(u64), .id = i + 1 },
+                };
+            }
+            for ([_]?u64{ null, 0, 1, 2, 3 }) |protect| {
+                for ([_]?u64{ null, 0, 1, 2 }) |incoming| {
+                    try t.expectEqual(
+                        lruIndexExcludingRescan(Stub, entries, protect, incoming),
+                        lruIndexExcluding(Stub, entries, protect, incoming),
+                    );
+                }
+            }
+            // Every entry carries a non-zero id, so `protect_ids` really filters.
+            for ([_]usize{ 0, 1, 4, 16 }) |plen| {
+                const pids = try a.alloc(u64, plen);
+                defer a.free(pids);
+                for (pids, 0..) |*v, i| v.* = i * 3 + 1;
+                for ([_]?u64{ null, 0, 1 }) |incoming| {
+                    try t.expectEqual(
+                        lruIndexExcludingIdsRescan(Stub, entries, pids, incoming),
+                        lruIndexExcludingIds(Stub, entries, pids, incoming),
+                    );
+                }
+            }
+        }
+    }
+}
+
+test "lruIndexExcluding: an entry whose key has no other member is still a candidate (want_count 0)" {
+    const Stub = struct { checkout: ?u8 = null, cache_key: u64 = 0, last_used: u64 = 0 };
+    // Every key distinct: each count is 0, so the scalar's `max_count = 0` seed lets the oldest win.
+    const entries = [_]Stub{
+        .{ .cache_key = 7, .last_used = 9 },
+        .{ .cache_key = 8, .last_used = 4 },
+        .{ .cache_key = 9, .last_used = 6 },
+    };
+    try testing.expectEqual(@as(?usize, 1), lruIndexExcluding(Stub, &entries, null, null));
+    // The incoming key adds one to its own count, so key 9 now holds two and wins.
+    try testing.expectEqual(@as(?usize, 2), lruIndexExcluding(Stub, &entries, null, 9));
+}
+
 const TestWords = struct {
     // Ids 0-9 are specials; 10 + n spells the byte string `words[n]`.
     const words = [_][]const u8{ ".", "\n\n", ".\n\n", "a", "b", "`", "``", "ab", " " };
@@ -1564,6 +1729,63 @@ pub fn shouldSpillDirtyOnEvict(
     min_persist_tokens: usize,
 ) bool {
     return lazy_active and disk_dirty and !checked_out and tokens_len >= min_persist_tokens;
+}
+
+/// Whether an SSD-first RAM entry at `last_used` is eligible for idle SSD spill and eviction
+/// outside the active `session_floor` (`keep_from` = `last_used` of the `session_floor`-th newest
+/// entry). Entries at or above `keep_from` belong to active concurrent sessions kept resident in
+/// RAM and must not be eagerly re-spilled on unrelated turns.
+pub fn idleSpillEligible(last_used: u64, keep_from: u64, checked_out: bool, vision_key: u64) bool {
+    return last_used < keep_from and !checked_out and vision_key == 0;
+}
+
+/// Tracks parent SSD entries (other than the committing entry) that hold an off-grid restore point
+/// strictly below the commit's `top` extended by the committing tokens. Any higher non-extended held
+/// point on that same parent entry is a superseded reply tip from a forked turn (e.g. stripped
+/// thinking or regenerate) and can be pruned unwritten instead of flushing to SSD.
+pub const ForkedHeldParents = struct {
+    pub const Entry = struct { id: u64, min_ext_pos: u32 };
+
+    buf: [16]Entry = undefined,
+    len: usize = 0,
+
+    pub fn record(self: *ForkedHeldParents, parent_id: u64, ext_pos: u32) void {
+        for (self.buf[0..self.len]) |*e| {
+            if (e.id == parent_id) {
+                e.min_ext_pos = @min(e.min_ext_pos, ext_pos);
+                return;
+            }
+        }
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = .{ .id = parent_id, .min_ext_pos = ext_pos };
+            self.len += 1;
+        }
+    }
+
+    pub fn isSupersededTip(self: *const ForkedHeldParents, entry_id: u64, pos: u32) bool {
+        for (self.buf[0..self.len]) |e| {
+            if (e.id == entry_id and pos > e.min_ext_pos) return true;
+        }
+        return false;
+    }
+};
+
+/// Whether `commit_tokens` genuinely diverged from `entry_tokens` before held point `pos` (given
+/// media-sharing cap `share`), as opposed to being a shorter non-diverged prefix of `entry_tokens`.
+pub fn heldTipDiverged(entry_tokens: []const u32, commit_tokens: []const u32, pos: u32, share: u32) bool {
+    const common_limit = @min(@min(@as(usize, pos), entry_tokens.len), commit_tokens.len);
+    if (common_limit > share) return true;
+    if (!std.mem.eql(u32, entry_tokens[0..common_limit], commit_tokens[0..common_limit])) return true;
+    if (commit_tokens.len >= pos and pos > share) return true;
+    return false;
+}
+
+/// Whether a RAM entry's checkpoint at `pos` should be retained when keeping the newest `newest`
+/// live checkpoints plus any live checkpoint past `text_len`. `live_after` is the number of live
+/// checkpoints strictly after this index in the ascending list.
+pub fn keepNewestCheckpointEntry(released: bool, pos: usize, text_len: usize, live_after: usize, newest: usize) bool {
+    if (released) return false;
+    return live_after < newest or pos > text_len;
 }
 
 /// Collects indices of non-checked-out entries with `disk_dirty == true` into `out` sorted in ascending
@@ -2079,4 +2301,65 @@ test "respellMatchSegmented & respelledWithSpans: text-only, #640 pre-image cap,
             try t.expectEqual(spans10[j].start + 1, scratch.bestStarts(10)[j]);
         }
     }
+}
+
+test "prefix policy: idleSpillEligible protects session_floor entries and skips checkouts/vision" {
+    const t = std.testing;
+    // Active session_floor entries (`last_used >= keep_from`) are never eligible for idle spill.
+    try t.expect(!idleSpillEligible(100, 97, false, 0));
+    try t.expect(!idleSpillEligible(97, 97, false, 0));
+    // Older entries outside session_floor are eligible unless checked out or vision-keyed.
+    try t.expect(idleSpillEligible(96, 97, false, 0));
+    try t.expect(!idleSpillEligible(96, 97, true, 0));
+    try t.expect(!idleSpillEligible(96, 97, false, 0xCAFE));
+}
+
+test "prefix policy: ForkedHeldParents prunes only higher tips on a forked parent, never unrelated conversations" {
+    const t = std.testing;
+    var parents: ForkedHeldParents = .{};
+    parents.record(10, 970);
+    parents.record(10, 800); // min_ext_pos lowers to 800
+    // Diverged reply tip on parent 10 past its extended prompt-end is superseded.
+    try t.expect(parents.isSupersededTip(10, 1300));
+    try t.expect(parents.isSupersededTip(10, 970));
+    // Points at or below min_ext_pos are not tips.
+    try t.expect(!parents.isSupersededTip(10, 800));
+    try t.expect(!parents.isSupersededTip(10, 512));
+    // Unrelated conversation 20 is never treated as a superseded tip.
+    try t.expect(!parents.isSupersededTip(20, 1300));
+}
+
+test "prefix policy: heldTipDiverged distinguishes true forks from shorter non-diverged prefixes" {
+    const t = std.testing;
+    const unbounded = std.math.maxInt(u32);
+    const parent = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    // Shorter non-diverged prefix (len 6 < pos 8): NOT diverged, must preserve tip at 8.
+    try t.expect(!heldTipDiverged(&parent, parent[0..6], 8, unbounded));
+    // Non-diverged full continuation (len 8 >= pos 8): NOT diverged.
+    try t.expect(!heldTipDiverged(&parent, &parent, 8, unbounded));
+    // Diverged longer fork (diverges at index 4): diverged.
+    const fork_long = [_]u32{ 1, 2, 3, 4, 99, 100, 101, 102, 103 };
+    try t.expect(heldTipDiverged(&parent, &fork_long, 8, unbounded));
+    // Diverged shorter fork (e.g. stripped long thinking block, len 6 < pos 8, diverges at index 4): diverged.
+    const fork_short = [_]u32{ 1, 2, 3, 4, 99, 100 };
+    try t.expect(heldTipDiverged(&parent, &fork_short, 8, unbounded));
+    // Media divergence at share=5 when commit reaches past 5: diverged.
+    try t.expect(heldTipDiverged(&parent, parent[0..6], 8, 5));
+    // Non-diverged text-only prefix stopping at or before media share=5: NOT diverged.
+    try t.expect(!heldTipDiverged(&parent, parent[0..5], 8, 5));
+}
+
+test "prefix policy: keepNewestCheckpointEntry drops released placeholders and keeps newest live checkpoints" {
+    const t = std.testing;
+    const text_len: usize = 2000;
+    // Ascending list: [live@256, live@512, live@1024, released@1500] with newest=2.
+    // Live entries after each index: 256 -> 2, 512 -> 1, 1024 -> 0, released@1500 -> 0.
+    try t.expect(!keepNewestCheckpointEntry(false, 256, text_len, 2, 2));
+    try t.expect(keepNewestCheckpointEntry(false, 512, text_len, 1, 2));
+    try t.expect(keepNewestCheckpointEntry(false, 1024, text_len, 0, 2));
+    try t.expect(!keepNewestCheckpointEntry(true, 1500, text_len, 0, 2));
+    // Post-text_len live media checkpoint stays even when older live entries follow.
+    try t.expect(keepNewestCheckpointEntry(false, 2500, text_len, 3, 2));
+    // Released checkpoint past text_len is still dropped.
+    try t.expect(!keepNewestCheckpointEntry(true, 2500, text_len, 0, 2));
 }

@@ -23,10 +23,13 @@ test {
     _ = @import("cli_error.zig");
     _ = @import("http.zig");
     _ = @import("http_routes.zig");
+    _ = @import("mcp/board.zig");
     _ = @import("mcp/http_client.zig");
     _ = @import("mcp/http_server.zig");
-    _ = @import("mcp/pi_bridge.zig");
+    _ = @import("mcp/native_worker.zig");
+    _ = @import("mcp/worker_pool.zig");
     _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/worker_log.zig");
     _ = @import("gemini.zig");
     _ = @import("request_arm.zig");
     _ = @import("request_model.zig");
@@ -39,6 +42,7 @@ test {
     _ = @import("log.zig");
     _ = @import("test_models.zig");
     _ = @import("test_expect.zig");
+    _ = @import("kld_capture_util.zig");
     _ = @import("kld_fixture.zig");
     _ = @import("io_util.zig");
     _ = @import("folder_identity.zig");

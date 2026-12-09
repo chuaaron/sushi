@@ -96,6 +96,7 @@
   // Switching views and tab visibility ask for an immediate poll; the 2 s minimum still holds across them.
   function pollSoon() {
     clearTimeout(timer);
+    if (inflight) { repoll = true; return; }
     const wait = Math.max(0, MIN_GAP - (Date.now() - lastPollAt));
     if (wait) timer = setTimeout(tick, wait); else tick();
   }
@@ -1379,7 +1380,8 @@
     } catch { /* the metrics poll already reports connection problems */ }
     finally {
       polling = false;
-      if (gen !== propsGen) pollServer();
+      // A generation bump mid-poll retries at once: the poll that just ran must not hold the retry back.
+      if (gen !== propsGen) { lastServerAt = 0; pollServer(); }
     }
   }
   // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
@@ -1453,8 +1455,8 @@
   }
 
 
-  const VIEW_PATH = { chat: '/chat', dashboard: '/dashboard', models: '/models', settings: '/settings', downloads: '/downloads' };
-  const NAV_ID = { chat: 'navChat', dashboard: 'navDashboard', models: 'navModels', settings: 'navSettings' };
+  const VIEW_PATH = { chat: '/chat', dashboard: '/dashboard', models: '/models', settings: '/settings', board: '/board', downloads: '/downloads' };
+  const NAV_ID = { chat: 'navChat', dashboard: 'navDashboard', models: 'navModels', settings: 'navSettings', board: 'navBoard' };
   // /downloads is the Models tab's Available list: the tab it lights and the switch that leads there.
   const navOf = view => view === 'downloads' ? 'models' : view;
   const SUB_ID = { models: 'modelsTabInstalled', downloads: 'modelsTabAvailable' };
@@ -1488,6 +1490,7 @@
     document.title = chat ? chatTitle : 'sushi · ' + navOf(view);
     modelStore.setView(view);
     window.sushiAdmin?.show(view);
+    window.sushiBoard?.show(view);
     if (dash) {
       $('panel').scrollTop = panelScroll;
       bgStopped = false; propsAt = 0;
@@ -1501,7 +1504,7 @@
     history.pushState(null, '', VIEW_PATH[view]);
     applyView(view);
     // Keyboard and screen-reader users land on the new page's heading; the Models switch keeps its focus.
-    if (view !== 'chat' && !sub) document.querySelector('#' + { dashboard: 'dashPanel', models: 'modelsPanel', settings: 'settingsPanel' }[view] + ' h1')?.focus({ preventScroll: true });
+    if (view !== 'chat' && !sub) document.querySelector('#' + { dashboard: 'dashPanel', models: 'modelsPanel', settings: 'settingsPanel', board: 'boardPanel' }[view] + ' h1')?.focus({ preventScroll: true });
   }
   document.getElementById('serverDot').addEventListener('click', () => goTo('dashboard'));
   for (const h1 of document.querySelectorAll('.page-head h1')) h1.tabIndex = -1;
@@ -1511,8 +1514,8 @@
       e.preventDefault(); goTo(view, sub);
     });
   }
-  // Cmd+1..4 (Ctrl+1..4 off a Mac) click the tabs in their order, so a form with unsaved edits still asks first.
-  const NAV_ORDER = ['dashboard', 'chat', 'models', 'settings'];
+  // Cmd+1..5 (Ctrl+1..5 off a Mac) click the tabs in their order, so a form with unsaved edits still asks first.
+  const NAV_ORDER = ['dashboard', 'chat', 'models', 'settings', 'board'];
   const onMac = /Mac/.test(navigator.platform);
   NAV_ORDER.forEach((v, i) => {
     const link = document.getElementById(NAV_ID[v]);
@@ -1521,7 +1524,7 @@
   });
   document.addEventListener('keydown', e => {
     if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.repeat) return;
-    const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4'].indexOf(e.code);
+    const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'].indexOf(e.code);
     if (i < 0 || document.getElementById('appShell')?.inert || document.querySelector('dialog[open]')) return;
     e.preventDefault();
     document.getElementById(NAV_ID[NAV_ORDER[i]]).click();

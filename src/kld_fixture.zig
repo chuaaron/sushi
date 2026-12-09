@@ -20,60 +20,198 @@ pub const RowScore = struct {
 
 pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore {
     if (model.len != teacher.len or token >= teacher.len) return error.KldShapeMismatch;
-    var teacher_max = -std.math.inf(f64);
-    var candidate_max = -std.math.inf(f64);
-    var candidate_top: usize = 0;
-    var dot: f64 = 0;
-    var teacher_norm_sq: f64 = 0;
-    var candidate_norm_sq: f64 = 0;
-    for (teacher, 0..) |value, i| {
-        const teacher_value = @as(f64, value);
-        const candidate_value = @as(f64, model[i]);
-        if (!std.math.isFinite(teacher_value) or !std.math.isFinite(candidate_value)) return error.NonFinite;
-        if (value > teacher_max) teacher_max = value;
-        if (model[i] > candidate_max) {
-            candidate_max = model[i];
-            candidate_top = i;
-        }
-        dot += teacher_value * candidate_value;
-        teacher_norm_sq += teacher_value * teacher_value;
-        candidate_norm_sq += candidate_value * candidate_value;
-    }
+    const scan = scanRow(teacher, model);
+    if (!scan.finite) return error.NonFinite;
+    const dot = scan.dot;
+    const teacher_norm_sq = scan.teacher_norm_sq;
+    const candidate_norm_sq = scan.candidate_norm_sq;
     if (!std.math.isFinite(dot) or !std.math.isFinite(teacher_norm_sq) or !std.math.isFinite(candidate_norm_sq)) return error.NonFinite;
     if (teacher_norm_sq == 0 or candidate_norm_sq == 0) return error.ZeroNorm;
     const cosine_similarity = dot / (@sqrt(teacher_norm_sq) * @sqrt(candidate_norm_sq));
     if (!std.math.isFinite(cosine_similarity)) return error.NonFinite;
+    const teacher_max = scan.teacher_max;
+    const candidate_max = scan.candidate_max;
+    // Fuse the two softmax normalizers with the KL numerator:
+    //   sum_i exp(log_p_i) * (log_p_i - log_q_i)
+    //     = (sum_i exp(dt_i) * (dt_i - dc_i)) / Z_t + (log(Z_c) - log(Z_t))
+    // where dt_i = t_i - max(t) <= 0 and dc_i = c_i - max(c) <= 0. Both differences are shift-invariant,
+    // exp(dt_i) is already computed for Z_t, and the third pass + third exp() per vocab entry vanish.
     var teacher_sum: f64 = 0;
     var candidate_sum: f64 = 0;
-    for (teacher, 0..) |value, i| {
-        teacher_sum += @exp(@as(f64, value) - teacher_max);
-        candidate_sum += @exp(@as(f64, model[i]) - candidate_max);
+    var weighted_diff: f64 = 0;
+    for (teacher, model) |tv, cv| {
+        const dt = @as(f64, tv) - teacher_max;
+        const dc = @as(f64, cv) - candidate_max;
+        const et = @exp(dt);
+        teacher_sum += et;
+        candidate_sum += @exp(dc);
+        weighted_diff = @mulAdd(f64, et, dt - dc, weighted_diff);
     }
-    const teacher_log_z = teacher_max + @log(teacher_sum);
-    const candidate_log_z = candidate_max + @log(candidate_sum);
-    var kld: f64 = 0;
-    for (teacher, 0..) |value, i| {
-        const log_p = @as(f64, value) - teacher_log_z;
-        const log_q = @as(f64, model[i]) - candidate_log_z;
-        kld += @exp(log_p) * (log_p - log_q);
-    }
+    const teacher_log_sum = @log(teacher_sum);
+    const candidate_log_sum = @log(candidate_sum);
+    const candidate_log_z = candidate_max + candidate_log_sum;
+    const kld = weighted_diff / teacher_sum + (candidate_log_sum - teacher_log_sum);
     return .{
         .kld = kld,
         .nll = candidate_log_z - model[token],
-        .top1 = candidate_top == token,
+        .top1 = scan.candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
     };
 }
 
-pub fn rowNll(row: []const f32, chosen: u32) f64 {
-    var max = -std.math.inf(f64);
-    for (row) |v| {
-        if (v > max) max = v;
+/// Fused first pass for `scoreRow`: checks finiteness, computes both row maxima and candidate's lowest-index
+/// argmax on `@Vector(8, f32)`, and accumulates the cosine dot and squared norms in four `@Vector(2, f64)`
+/// accumulators in one memory walk over `teacher` and `model`.
+const RowScan = struct {
+    finite: bool,
+    teacher_max: f64,
+    candidate_max: f64,
+    candidate_top: usize,
+    dot: f64,
+    teacher_norm_sq: f64,
+    candidate_norm_sq: f64,
+};
+
+fn scanRow(teacher: []const f32, model: []const f32) RowScan {
+    const F32 = @Vector(8, f32);
+    const U32 = @Vector(8, u32);
+    const U1 = @Vector(8, u1);
+    const F64 = @Vector(2, f64);
+    const exp_mask: U32 = @splat(0x7F80_0000);
+    var bad: U1 = @splat(0);
+    var t_max_v: F32 = @splat(-std.math.inf(f32));
+    var c_max_v: F32 = @splat(-std.math.inf(f32));
+    var c_top_v: U32 = @splat(0);
+    var lane_base: U32 = std.simd.iota(u32, 8);
+    var dot: [4]F64 = @splat(@as(F64, @splat(0)));
+    var tn: [4]F64 = @splat(@as(F64, @splat(0)));
+    var cn: [4]F64 = @splat(@as(F64, @splat(0)));
+    var i: usize = 0;
+    while (i + 8 <= teacher.len) : (i += 8) {
+        const tv: F32 = teacher[i..][0..8].*;
+        const cv: F32 = model[i..][0..8].*;
+        const t_inf: U1 = @bitCast((@as(U32, @bitCast(tv)) & exp_mask) == exp_mask);
+        const c_inf: U1 = @bitCast((@as(U32, @bitCast(cv)) & exp_mask) == exp_mask);
+        bad |= t_inf | c_inf;
+        t_max_v = @select(f32, tv > t_max_v, tv, t_max_v);
+        const c_gt = cv > c_max_v;
+        c_top_v = @select(u32, c_gt, lane_base, c_top_v);
+        c_max_v = @select(f32, c_gt, cv, c_max_v);
+        lane_base += @splat(@as(u32, 8));
+        inline for (0..4) |u| {
+            const pair_mask = [2]i32{ u * 2, u * 2 + 1 };
+            const t2: F64 = @floatCast(@shuffle(f32, tv, undefined, pair_mask));
+            const c2: F64 = @floatCast(@shuffle(f32, cv, undefined, pair_mask));
+            dot[u] += t2 * c2;
+            tn[u] += t2 * t2;
+            cn[u] += c2 * c2;
+        }
     }
+    var finite = !@reduce(.Or, @as(@Vector(8, bool), @bitCast(bad)));
+    var t_max: f32 = -std.math.inf(f32);
+    inline for (0..8) |l| t_max = @max(t_max, t_max_v[l]);
+    var c_max: f32 = c_max_v[0];
+    var c_top: u32 = c_top_v[0];
+    inline for (1..8) |l| {
+        const lv = c_max_v[l];
+        const li = c_top_v[l];
+        if (lv > c_max or (lv == c_max and li < c_top)) {
+            c_max = lv;
+            c_top = li;
+        }
+    }
+    var d: F64 = @splat(0);
+    var a: F64 = @splat(0);
+    var b: F64 = @splat(0);
+    inline for (0..4) |u| {
+        d += dot[u];
+        a += tn[u];
+        b += cn[u];
+    }
+    var dot_s = d[0] + d[1];
+    var tn_s = a[0] + a[1];
+    var cn_s = b[0] + b[1];
+    while (i < teacher.len) : (i += 1) {
+        const tv = teacher[i];
+        const cv = model[i];
+        if (!std.math.isFinite(tv) or !std.math.isFinite(cv)) finite = false;
+        if (tv > t_max) t_max = tv;
+        if (cv > c_max or (cv == c_max and @as(u32, @intCast(i)) < c_top)) {
+            c_max = cv;
+            c_top = @intCast(i);
+        }
+        const t64: f64 = @floatCast(tv);
+        const c64: f64 = @floatCast(cv);
+        dot_s += t64 * c64;
+        tn_s += t64 * t64;
+        cn_s += c64 * c64;
+    }
+    return .{
+        .finite = finite,
+        .teacher_max = @floatCast(t_max),
+        .candidate_max = @floatCast(c_max),
+        .candidate_top = c_top,
+        .dot = dot_s,
+        .teacher_norm_sq = tn_s,
+        .candidate_norm_sq = cn_s,
+    };
+}
+
+/// The raw-logit cosine's three accumulators.
+const DotNorms = struct { dot: f64, teacher_norm_sq: f64, candidate_norm_sq: f64 };
+
+fn dotAndNorms(teacher: []const f32, model: []const f32) DotNorms {
+    const s = scanRow(teacher, model);
+    return .{ .dot = s.dot, .teacher_norm_sq = s.teacher_norm_sq, .candidate_norm_sq = s.candidate_norm_sq };
+}
+
+pub const RowStats = struct {
+    nll: f64,
+    entropy: f64,
+};
+
+/// Exact negative log-likelihood of `chosen` and full-vocab Shannon entropy (nats) for one logits row:
+/// `H = log(Z) - sum_i exp(u_i) * u_i / Z` where `u_i = v_i - max <= 0`, so every term is bounded and
+/// both contributions to `H` are non-negative with zero catastrophic cancellation.
+pub fn rowNllAndEntropy(row: []const f32, chosen: u32) RowStats {
+    const max = rowMax(row);
     var sum: f64 = 0;
-    for (row) |v| sum += @exp(@as(f64, v) - max);
-    return max + @log(sum) - @as(f64, row[chosen]);
+    var weighted: f64 = 0;
+    for (row) |v| {
+        const u = @as(f64, v) - max;
+        const e = @exp(u);
+        sum += e;
+        weighted += e * u;
+    }
+    const log_z = @log(sum);
+    const ent = log_z - weighted / sum;
+    return .{
+        .nll = max + log_z - @as(f64, row[chosen]),
+        .entropy = if (ent < 0 and ent > -1e-12) 0 else ent,
+    };
+}
+
+pub fn rowNll(row: []const f32, chosen: u32) f64 {
+    return rowNllAndEntropy(row, chosen).nll;
+}
+
+/// The largest value of a logits row, 8 lanes at a time. `@max` is order-independent and f32->f64 is
+/// exact, so the f64 result is the scalar's; a NaN lane never wins, exactly as `v > max` never does.
+fn rowMax(row: []const f32) f64 {
+    const F = @Vector(8, f32);
+    var acc: F = @splat(-std.math.inf(f32));
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const v: F = row[i..][0..8].*;
+        acc = @select(f32, v > acc, v, acc);
+    }
+    var m: f32 = -std.math.inf(f32);
+    inline for (0..8) |l| m = @max(m, acc[l]);
+    while (i < row.len) : (i += 1) {
+        if (row[i] > m) m = row[i];
+    }
+    return @floatCast(m);
 }
 
 /// The token row `step` is scored against: the forced continuation's, else the greedy one.
@@ -81,16 +219,42 @@ pub fn pickToken(force: ?[]const u32, step: usize, row: []const f32) u32 {
     return if (force) |f| f[step] else argmaxOf(row);
 }
 
+/// The first index of the row's maximum, ties to the lowest index. A NaN row keeps index 0, exactly
+/// as the scalar does (`v > NaN` is false everywhere).
 pub fn argmaxOf(row: []const f32) u32 {
-    var best: usize = 0;
-    var best_v = -std.math.inf(f64);
-    for (row, 0..) |v, i| {
-        if (v > best_v) {
-            best_v = v;
-            best = i;
+    if (row.len == 0) return 0;
+    const F = @Vector(8, f32);
+    const I = @Vector(8, u32);
+    var best_v: F = @splat(-std.math.inf(f32));
+    var best_i: I = @splat(0);
+    var lane_base: I = std.simd.iota(u32, 8);
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const v: F = row[i..][0..8].*;
+        const gt = v > best_v; // NaN -> false, exactly like the scalar
+        best_i = @select(u32, gt, lane_base, best_i);
+        best_v = @select(f32, gt, v, best_v);
+        lane_base += @splat(@as(u32, 8));
+    }
+    // Each lane already holds its own first index, so (value desc, index asc) is the global first argmax.
+    var out: u32 = best_i[0];
+    var out_v: f32 = best_v[0];
+    inline for (1..8) |l| {
+        const lv = best_v[l];
+        const li = best_i[l];
+        if (lv > out_v or (lv == out_v and li < out)) {
+            out_v = lv;
+            out = li;
         }
     }
-    return @intCast(best);
+    while (i < row.len) : (i += 1) {
+        const v = row[i];
+        if (v > out_v or (v == out_v and @as(u32, @intCast(i)) < out)) {
+            out_v = v;
+            out = @intCast(i);
+        }
+    }
+    return out;
 }
 
 /// `ids` set: the prompt is these token ids as given (no template, no tokenizer). `force` set (needs `ids`): capture
@@ -273,6 +437,7 @@ pub const PromptRecord = struct {
     generated_tokens: usize,
     strict_nll_mean: f64,
     strict_perplexity: f64,
+    entropy_mean: f64 = 0,
 
     pub fn deinit(self: *const PromptRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -373,6 +538,7 @@ pub const FixturePrompt = struct {
     generated_tokens: usize = 0,
     strict_nll_mean: f64 = 0,
     strict_perplexity: f64 = 0,
+    entropy_mean: f64 = 0,
 };
 
 pub const Baseline = struct {
@@ -489,6 +655,7 @@ pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !
             .generated_tokens = @intCast(intField(obj, "generated_tokens")),
             .strict_nll_mean = floatField(obj, "strict_nll_mean"),
             .strict_perplexity = floatField(obj, "strict_perplexity"),
+            .entropy_mean = floatField(obj, "entropy_mean"),
         });
     }
     b.prompts = try prompts.toOwnedSlice(allocator);
@@ -560,11 +727,12 @@ pub fn writeBaseline(
         try writeJsonString(w, r.id);
         try w.writeAll(", \"dir\": ");
         try writeJsonString(w, r.dir);
-        try w.print(", \"prompt_tokens\": {d}, \"generated_tokens\": {d}, \"strict_nll_mean\": {d}, \"strict_perplexity\": {d}}}", .{
+        try w.print(", \"prompt_tokens\": {d}, \"generated_tokens\": {d}, \"strict_nll_mean\": {d}, \"strict_perplexity\": {d}, \"entropy_mean\": {d}}}", .{
             r.prompt_tokens,
             r.generated_tokens,
             r.strict_nll_mean,
             r.strict_perplexity,
+            r.entropy_mean,
         });
         if (i + 1 < records.len) try w.writeAll(",");
         try w.writeAll("\n");
@@ -644,9 +812,11 @@ pub const PromptWriter = struct {
     abs_dir: []u8,
     id: []u8,
     fd: std.c.fd_t,
+    write_logits: bool = true,
     rows: usize = 0,
     vocab: usize = 0,
     nll_sum: f64 = 0,
+    entropy_sum: f64 = 0,
 
     pub fn begin(
         allocator: std.mem.Allocator,
@@ -654,6 +824,17 @@ pub const PromptWriter = struct {
         out_root: []const u8,
         index: usize,
         id: []const u8,
+    ) !PromptWriter {
+        return beginWithLogits(allocator, io, out_root, index, id, true);
+    }
+
+    pub fn beginWithLogits(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        out_root: []const u8,
+        index: usize,
+        id: []const u8,
+        write_logits: bool,
     ) !PromptWriter {
         const safe = try sanitizeDirName(allocator, id);
         defer allocator.free(safe);
@@ -664,10 +845,13 @@ pub const PromptWriter = struct {
         const own_id = try allocator.dupe(u8, id);
         errdefer allocator.free(own_id);
         try io_util.makeDirPath(io, abs_dir);
-        const logits_path = try std.fmt.allocPrintSentinel(allocator, "{s}/logits.f32", .{abs_dir}, 0);
-        defer allocator.free(logits_path);
-        const fd = std.c.open(logits_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
-        if (fd < 0) return error.LogitsCreateFailed;
+        var fd: std.c.fd_t = -1;
+        if (write_logits) {
+            const logits_path = try std.fmt.allocPrintSentinel(allocator, "{s}/logits.f32", .{abs_dir}, 0);
+            defer allocator.free(logits_path);
+            fd = std.c.open(logits_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.LogitsCreateFailed;
+        }
         return .{
             .allocator = allocator,
             .io = io,
@@ -675,6 +859,7 @@ pub const PromptWriter = struct {
             .abs_dir = abs_dir,
             .id = own_id,
             .fd = fd,
+            .write_logits = write_logits,
         };
     }
 
@@ -685,8 +870,12 @@ pub const PromptWriter = struct {
             return error.LogitsRowWidthChanged;
         }
         if (chosen >= row.len) return error.ChosenTokenOutOfRange;
-        try writeAllFd(self.fd, std.mem.sliceAsBytes(row));
-        self.nll_sum += rowNll(row, chosen);
+        if (self.write_logits) {
+            try writeAllFd(self.fd, std.mem.sliceAsBytes(row));
+        }
+        const st = rowNllAndEntropy(row, chosen);
+        self.nll_sum += st.nll;
+        self.entropy_sum += st.entropy;
         self.rows += 1;
     }
 
@@ -709,6 +898,7 @@ pub const PromptWriter = struct {
         try writeIdListFile(self.io, dir, "prompt_tokens.txt", prompt_ids);
         try writeIdListFile(self.io, dir, "generated_tokens.txt", generated_ids);
         const mean = if (self.rows == 0) 0 else self.nll_sum / @as(f64, @floatFromInt(self.rows));
+        const mean_ent = if (self.rows == 0) 0 else self.entropy_sum / @as(f64, @floatFromInt(self.rows));
         const id = try self.allocator.dupe(u8, self.id);
         errdefer self.allocator.free(id);
         const rel = try self.allocator.dupe(u8, self.rel_dir);
@@ -719,6 +909,7 @@ pub const PromptWriter = struct {
             .generated_tokens = generated_ids.len,
             .strict_nll_mean = mean,
             .strict_perplexity = @exp(mean),
+            .entropy_mean = mean_ent,
         };
     }
 
@@ -836,6 +1027,121 @@ test "kld fixture: scoreRow reports raw-logit cosine for identical, orthogonal, 
     try testing.expectApproxEqAbs(@as(f64, 2), reverse.cosine_loss, 1e-12);
 }
 
+/// The scalar argmax `argmaxOf` must reproduce.
+fn argmaxOfScalar(row: []const f32) u32 {
+    var best: usize = 0;
+    var best_v = -std.math.inf(f64);
+    for (row, 0..) |v, i| {
+        if (v > best_v) {
+            best_v = v;
+            best = i;
+        }
+    }
+    return @intCast(best);
+}
+
+test "kld fixture: argmaxOf's 8-lane scan matches the scalar over edge lengths, ties and NaN rows" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x4a2c_1f09);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..6) |kind| {
+            for (row) |*x| {
+                x.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => 1.25, // every lane ties: index 0 must win
+                    2 => -1.0,
+                    3 => std.math.nan(f32), // a NaN row keeps index 0
+                    4 => @floatFromInt(rnd.intRangeAtMost(i32, -2, 2)),
+                    else => rnd.floatNorm(f32) * 0.001,
+                };
+            }
+            if (kind == 2 and n > 0) row[n - 1] = 7.5;
+            if (kind == 3 and n > 2) row[2] = 1.0;
+            try testing.expectEqual(argmaxOfScalar(row), argmaxOf(row));
+        }
+    }
+}
+
+test "kld fixture: rowMax's 8-lane scan matches the scalar and never lets a NaN lane win" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..5) |kind| {
+            for (row, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    0 => @floatFromInt(@as(i32, @intCast(i)) - 3),
+                    1 => std.math.nan(f32),
+                    2 => -std.math.inf(f32),
+                    3 => if (i % 2 == 0) 1.5 else -2.5,
+                    else => 0.0,
+                };
+            }
+            var want: f64 = -std.math.inf(f64);
+            for (row) |v| {
+                if (v > want) want = v;
+            }
+            try testing.expectEqual(want, rowMax(row));
+        }
+    }
+}
+
+test "kld fixture: dotAndNorms is within a few ULP of the scalar accumulators over edge lengths" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 1024 };
+    var prng = std.Random.DefaultPrng.init(0x9d31_7c02);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const teacher = try a.alloc(f32, n);
+        defer a.free(teacher);
+        const model = try a.alloc(f32, n);
+        defer a.free(model);
+        for (0..4) |kind| {
+            for (teacher, model) |*tv, *mv| {
+                tv.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)),
+                    2 => 1.25,
+                    else => rnd.floatNorm(f32) * 0.001,
+                };
+                mv.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)),
+                    2 => -1.0,
+                    else => rnd.floatNorm(f32) * 0.001,
+                };
+            }
+            var want = DotNorms{ .dot = 0, .teacher_norm_sq = 0, .candidate_norm_sq = 0 };
+            for (teacher, model) |tv, mv| {
+                const t: f64 = @floatCast(tv);
+                const c: f64 = @floatCast(mv);
+                want.dot += t * c;
+                want.teacher_norm_sq += t * t;
+                want.candidate_norm_sq += c * c;
+            }
+            const got = dotAndNorms(teacher, model);
+            // Reassociation only: a few ULP, never a different sign or finiteness class.
+            for ([_]struct { a: f64, b: f64 }{
+                .{ .a = want.dot, .b = got.dot },
+                .{ .a = want.teacher_norm_sq, .b = got.teacher_norm_sq },
+                .{ .a = want.candidate_norm_sq, .b = got.candidate_norm_sq },
+            }) |pair| {
+                const scale = @max(@abs(pair.a), @abs(pair.b));
+                if (scale == 0) {
+                    try testing.expectEqual(pair.a, pair.b);
+                } else {
+                    try testing.expect(@abs(pair.a - pair.b) <= scale * 1e-13);
+                }
+            }
+        }
+    }
+}
+
 test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {
     const valid = [_]f32{ 1.0, 2.0 };
     const zero = [_]f32{ 0.0, 0.0 };
@@ -846,6 +1152,73 @@ test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {
     try testing.expectError(error.NonFinite, scoreRow(&valid, &inf_row, 0));
     try testing.expectError(error.ZeroNorm, scoreRow(&zero, &valid, 0));
     try testing.expectError(error.ZeroNorm, scoreRow(&valid, &zero, 0));
+
+    // Also catch non-finite values inside full 8-lane vector blocks and in the scalar tail.
+    var t_long: [19]f32 = @splat(1.0);
+    var m_long: [19]f32 = @splat(2.0);
+    for ([_]usize{ 0, 4, 7, 8, 15, 16, 18 }) |pos| {
+        for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+            t_long[pos] = bad;
+            try testing.expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
+            t_long[pos] = 1.0;
+            m_long[pos] = bad;
+            try testing.expectError(error.NonFinite, scoreRow(&t_long, &m_long, 0));
+            m_long[pos] = 2.0;
+        }
+    }
+}
+
+test "kld fixture: fused scoreRow matches 3-pass refScore across edge lengths, ties and shifts" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 1024 };
+    var prng = std.Random.DefaultPrng.init(0x51a7_2b0f);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const teacher = try a.alloc(f32, n);
+        defer a.free(teacher);
+        const model = try a.alloc(f32, n);
+        defer a.free(model);
+        for (0..5) |kind| {
+            for (teacher, model, 0..) |*tv, *mv, idx| {
+                switch (kind) {
+                    0 => {
+                        tv.* = rnd.floatNorm(f32) * 3.0;
+                        mv.* = tv.* + rnd.floatNorm(f32) * 0.25;
+                    },
+                    1 => {
+                        tv.* = 1.5;
+                        mv.* = 2.5; // all ties -> index 0 wins
+                    },
+                    2 => {
+                        tv.* = if (idx == n - 1) 40.0 else -30.0;
+                        mv.* = if (idx == 0) 35.0 else -25.0;
+                    },
+                    3 => {
+                        tv.* = 90000.0 + rnd.floatNorm(f32) * 2.0;
+                        mv.* = 90000.0 + rnd.floatNorm(f32) * 2.0;
+                    },
+                    else => {
+                        const v = rnd.floatNorm(f32) * 4.0;
+                        tv.* = v;
+                        mv.* = v; // identical -> exact 0 KLD
+                    },
+                }
+            }
+            const tok: u32 = @intCast(n / 2);
+            const got = try scoreRow(teacher, model, tok);
+            const want = refScore(teacher, model, tok);
+            // refScore adds +90000 into tlz/mlz before subtracting, losing ~2e-11 on kind==3.
+            const tol_scale: f64 = if (kind == 3) 1e-9 else 1e-11;
+            const kld_tol = tol_scale * @max(1.0, @abs(want.kld));
+            const nll_tol = tol_scale * @max(1.0, @abs(want.nll));
+            try testing.expectApproxEqAbs(want.kld, got.kld, kld_tol);
+            try testing.expectApproxEqAbs(want.nll, got.nll, nll_tol);
+            try testing.expectEqual(want.top1, got.top1);
+            try testing.expectApproxEqAbs(want.cosine_similarity, got.cosine_similarity, 1e-12);
+            try testing.expectApproxEqAbs(want.cosine_loss, got.cosine_loss, 1e-12);
+            if (kind == 4) try testing.expectEqual(@as(f64, 0.0), got.kld);
+        }
+    }
 }
 
 fn refScore(teacher: []const f32, model: []const f32, token: usize) RowScore {
@@ -1420,4 +1793,39 @@ test "kld fixture: loadPrompts preserves non-empty prompt_ids from an ids-based 
     defer rb.deinit(allocator);
     try writeBaseline(allocator, io, bad_root, meta, &.{rb});
     try testing.expectError(error.EmptyFixturePrompt, loadPrompts(allocator, io, bad_root, 0));
+}
+
+test "kld_fixture: rowNllAndEntropy matches exact Shannon entropy and beginWithLogits(false) omits logits.f32" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // Uniform over 4 tokens: NLL = ln(4), H = ln(4).
+    const uni = rowNllAndEntropy(&.{ 3.0, 3.0, 3.0, 3.0 }, 2);
+    try testing.expectApproxEqAbs(@log(@as(f64, 4.0)), uni.nll, 1e-12);
+    try testing.expectApproxEqAbs(@log(@as(f64, 4.0)), uni.entropy, 1e-12);
+
+    // Non-uniform [0, -1]: p0 = 1/(1+e^-1), p1 = e^-1/(1+e^-1).
+    const z = 1.0 + @exp(@as(f64, -1.0));
+    const p0 = 1.0 / z;
+    const p1 = @exp(@as(f64, -1.0)) / z;
+    const expected_h = -(p0 * @log(p0) + p1 * @log(p1));
+    const skewed = rowNllAndEntropy(&.{ 10.0, 9.0 }, 0);
+    try testing.expectApproxEqAbs(-@log(p0), skewed.nll, 1e-12);
+    try testing.expectApproxEqAbs(expected_h, skewed.entropy, 1e-12);
+
+    // beginWithLogits(false) records exact NLL/PPL/entropy without creating logits.f32.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var pw = try PromptWriter.beginWithLogits(a, io, root, 0, "p0", false);
+    defer pw.deinit();
+    try pw.appendRow(&.{ 10.0, 9.0 }, 0);
+    const rec = try pw.finish("hi", "hi", &.{1}, &.{0});
+    defer rec.deinit(a);
+    try testing.expectApproxEqAbs(-@log(p0), rec.strict_nll_mean, 1e-12);
+    try testing.expectApproxEqAbs(expected_h, rec.entropy_mean, 1e-12);
+    const logits_path = try std.fmt.allocPrint(a, "{s}/logits.f32", .{rec.dir});
+    defer a.free(logits_path);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, logits_path, .{}));
 }

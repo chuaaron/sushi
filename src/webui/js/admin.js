@@ -402,10 +402,15 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (spec.name === "yarn_factor") return "Model default";
     if (spec.name === "loop") return "Default (Off)";
     if (spec.name === "loop_depth") {
-      const tp = loopMeta(m)?.trained_passes;
+      const l = loopMeta(m);
+      if (l?.default_depth > 1) return `Default (${l.default_depth})`;
+      const tp = l?.trained_passes;
       return tp && tp > 1 ? `Default (${tp} trained)` : "Default";
     }
-    if (spec.name === "loop_cd_omega") return "Default (0)";
+    if (spec.name === "loop_cd_omega") {
+      const dw = loopMeta(m)?.default_cd_omega;
+      return dw != null && dw > 0 ? `Default (${dw})` : "Default (0)";
+    }
     if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
     if (spec.name === "loop_exit_cos") return "Default (100% · Off)";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
@@ -650,7 +655,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const filter = q("modelsFilter").value.trim().toLowerCase();
     q("modelsFilter").placeholder = `Filter ${rows.length} models`;
     const shown = rows.filter((m) => !filter || m.id.toLowerCase().includes(filter)).sort((a, b) => a.id.localeCompare(b.id));
-    const live = shown.filter(isLoaded), both = live.length && live.length < shown.length;
+    const live = shown.filter(isLoaded);
+    const recent = !rows.some(isLoaded) ? shown.find((m) => m.id === modelStore.lastLoaded()) ?? null : null;
+    const top = live.length ? live : recent ? [recent] : [];
+    const topLabel = live.length ? "Loaded" : "Last loaded";
+    const both = top.length > 0 && top.length < shown.length;
     const state = (m) => [m.id, dotOf(m), metaOf(m), m.id === A.sel, isDirty(m.id), m.state, modelStore.pending.has(m.id), evictNote(m)];
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
@@ -663,8 +672,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     };
     const group = (t) => h("div", { class: "group-l", text: t });
     const at = document.activeElement, held = list.contains(at) ? { id: at.closest(".row")?.dataset.id, button: at.tagName === "BUTTON" } : null;
-    fill(list, JSON.stringify([shown.map(state), both, rows.length, roots]), () => shown.length
-      ? [...(both ? [group("Loaded")] : []), ...live.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !live.includes(m)).map(item)]
+    fill(list, JSON.stringify([shown.map(state), top.map((m) => m.id), topLabel, both, rows.length, roots]), () => shown.length
+      ? [...(both ? [group(topLabel)] : []), ...top.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !top.includes(m)).map(item)]
       : [h("div", { class: "empty" }, h("span", { text: rows.length ? "No model matches the filter." : `No models in ${roots}. Download a pack, or put a pack folder there.` }),
         ...(rows.length ? [] : [" ", h("button", { class: "btn sm primary", type: "button", text: "See available packs", onclick: () => q("modelsTabAvailable").click() }), " ", ...(A.settings?.server.models_dir.locked ? [] : [h("button", { class: "btn sm", type: "button", text: "Choose folder…", onclick: pickModelsDir })])]))]);
     if (held?.id && !list.contains(document.activeElement)) {
@@ -703,7 +712,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const want = hashId();
     if (want) return rows.some((m) => m.id === want) ? want : null;
     if (!wide() || !rows.length) return null;
-    if (!rows.some((m) => m.id === A.auto)) A.auto = (rows.find((m) => m.state === "ready") ?? rows.slice().sort((a, b) => a.id.localeCompare(b.id))[0]).id;
+    if (!rows.some((m) => m.id === A.auto)) {
+      const last = modelStore.lastLoaded();
+      A.auto = (rows.find((m) => m.state === "ready") ?? rows.find((m) => m.id === last) ?? rows.slice().sort((a, b) => a.id.localeCompare(b.id))[0]).id;
+    }
     return A.auto;
   }
   // Back, Forward and a typed hash. Until the leave prompt is answered the old model stays on screen.
@@ -725,7 +737,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   window.addEventListener("beforeunload", (e) => { if ([...A.per.keys()].some(isDirty)) e.preventDefault(); });
   // Leaving the Models tab by the top bar, or for its Available list, asks first when the open model has unsaved edits.
   document.addEventListener("click", async (e) => {
-    const link = e.target.closest?.("#navChat, #navDashboard, #navSettings, #modelsTabAvailable, #serverDot");
+    const link = e.target.closest?.("#navChat, #navDashboard, #navSettings, #navBoard, #modelsTabAvailable, #serverDot");
     if (!link || A.passNav || A.view !== "models" || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !isDirty(A.sel)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -970,6 +982,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         const depthText = "loop_depth" in P.texts ? P.texts.loop_depth : m.settings.loop_depth?.locked ? m.settings.loop_depth.flag : adminFileText(m.settings.loop_depth?.file);
         const l = loopMeta(m);
         const effDepth = depthText !== "" && Number(depthText) > 0 ? Number(depthText)
+          : l?.default_depth > 1 ? Number(l.default_depth)
           : l?.trained_passes > 1 ? Number(l.trained_passes)
           : l?.active && l?.depth > 0 ? Number(l.depth)
           : null;
@@ -2058,7 +2071,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     clearTimeout(D.timer);
     const viewing = A.view === "downloads", near = () => viewing || (A.view === "models" && !!D.data?.jobs.some(isActive));
     if (document.hidden && near()) { D.timer = setTimeout(refreshDownloads, 5000); return; }
-    const read = await D.store.read(() => apiText(force ? "/v1/downloads?refresh=1" : viewing ? "/v1/downloads" : "/v1/downloads?background=1"));
+    const read = await D.store.read(() => apiText(force ? "/v1/downloads?refresh=1" : viewing ? "/v1/downloads" : "/v1/downloads?background=1", { silentAuth: !viewing }));
     if (!read.stale && !read.error) {
       // A finished download is a new model: the Models tab and the chat's list hear of it now.
       if (read.changed) landed(read.value.jobs.filter((j) => j.phase === "done" && !read.previous?.jobs.some((o) => o.repo === j.repo && o.phase === "done")));
@@ -2077,6 +2090,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   window.sushiAdmin = {
     refresh,
+    refreshDownloads: () => { if (A.view === "downloads") return refreshDownloads(); },
     shows: (id) => A.view === "models" && A.sel === id,
     show(view) {
       const sub = view === "downloads" ? "available" : "installed", panel = q("modelsPanel");

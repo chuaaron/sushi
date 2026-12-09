@@ -14,8 +14,16 @@ comptime {
 
 pub fn build(b: *std.Build) void {
     // Match libmlx's macOS 26.2 deployment target, required by its NAX kernels.
+    // macOS 26.2 on aarch64 requires Apple Silicon (M1+), so default to apple_m1
+    // (ARMv8.5-A: LSE atomics, FP16, dotprod, Apple scheduling) instead of generic
+    // ARMv8.0 baseline while staying portable across all Apple Silicon Macs.
+    // Callers can still override via `-Dcpu=native` (e.g. apple_m5).
     const target = b.standardTargetOptions(.{
         .default_target = .{
+            .cpu_model = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)
+                .{ .explicit = &std.Target.aarch64.cpu.apple_m1 }
+            else
+                .determined_by_arch_os,
             .os_version_min = .{ .semver = .{ .major = 26, .minor = 2, .patch = 0 } },
         },
     });
@@ -908,9 +916,9 @@ const test_domains = [_]TestDomain{
     } },
     // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
     .{ .name = "load", .root = "src/tests.zig", .folders = &.{ "arch", "expert_stream", "model_load" }, .compile_gib = 8, .run_gib = 7, .weight = 24, .files = &.{
-        "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm",   "engram",         "exl3_flat_layout_test", "expert_io",         "expert_store",   "expert_stream",
-        "hidden_capture", "imatrix",         "kld",         "layer_weights", "model_test",     "model_discovery",       "model_load",        "model_registry", "ngram_store",
-        "owned_weights",  "pack_index",      "tests",       "tp",            "transient_peak", "vision_common",         "repack_stamp_test",
+        "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram",        "exl3_flat_layout_test", "expert_io",       "expert_store",      "expert_stream",
+        "hidden_capture", "imatrix",         "kld",         "kld_calib",   "layer_weights", "model_test",            "model_discovery", "model_load",        "model_registry",
+        "ngram_store",    "owned_weights",   "pack_index",  "tests",       "tp",            "transient_peak",        "vision_common",   "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
         "adaptive_serving", "anthropic",     "bench",             "byte_budget",     "chat_completions", "cli_dispatch",   "cli_flags",     "cli_serve",     "cli_test", "completions",
@@ -919,11 +927,11 @@ const test_domains = [_]TestDomain{
         "settings_api",     "sleep_inhibit", "status",            "stream_pump",     "version",          "vision_queue",
     } },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24, .files = &.{
-        "disk_placement",                "disk_placement_test",     "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test",
-        "kv_disk_fs",                    "kv_disk_index_test",      "kv_disk_persist_test",          "kv_disk_restore_test",
-        "live_points",                   "prefix_cache",            "prefix_cache_admin",            "prefix_cache_commit_test",
-        "prefix_cache_evict_test",       "prefix_cache_index_test", "prefix_vfs_tensors_test",       "qwen4/qwen4_disk_qsa",
-        "qwen4/qwen4_prefix_cache_test", "safetensors",
+        "disk_placement",          "disk_placement_test",      "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test",
+        "kv_disk_fs",              "kv_disk_index",            "kv_disk_index_test",            "kv_disk_persist_test",
+        "kv_disk_restore_test",    "live_points",              "prefix_cache",                  "prefix_cache_admin",
+        "prefix_cache_commit",     "prefix_cache_commit_test", "prefix_cache_evict_test",       "prefix_cache_index_test",
+        "prefix_vfs_tensors_test", "qwen4/qwen4_disk_qsa",     "qwen4/qwen4_prefix_cache_test", "safetensors",
     } },
 };
 
@@ -1632,7 +1640,7 @@ const HostBucket = struct {
 const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 4 },
-    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .compile_gib = 3 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .compile_gib = 4 },
 };
 
 /// The `src/`-relative paths without `.zig` listed inside `test { ... }` of one host bucket root,

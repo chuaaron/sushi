@@ -52,7 +52,7 @@ const specSnapBytes = prefix_cache_evict.specSnapBytes;
 const ringedBytes = prefix_cache_evict.ringedBytes;
 const ringTrimLen = prefix_cache_evict.ringTrimLen;
 const logTrimInputs = prefix_cache_evict.logTrimInputs;
-const truncateCheckpoints = prefix_cache_evict.truncateCheckpoints;
+const truncateCheckpointsCap = prefix_cache_evict.truncateCheckpointsCap;
 const endCheckout = prefix_cache_evict.endCheckout;
 const highestCheckpointAtOrBelow = types.highestCheckpointAtOrBelow;
 
@@ -448,6 +448,89 @@ fn snapshotOptionalSpecs(arrays_on: ?mlx.mlx_stream, dflash: ?DflashCommit, mtp:
 
 /// The `last_used` of the oldest session RAM keeps whatever the allowance: the `session_floor`th most recently used.
 pub fn keptFromEntries(entries: []const Entry, session_floor: u32) u64 {
+    return keptFromTimes(Entry, entries, session_floor);
+}
+
+/// `keptFromEntries` over any entry carrying `last_used`: `session_floor` passes, each the largest
+/// `last_used` strictly below the previous pass's bound, 8 lanes at a time.
+fn keptFromTimes(comptime E: type, entries: []const E, session_floor: u32) u64 {
+    var bound: u64 = std.math.maxInt(u64);
+    for (0..@max(session_floor, 1)) |_| {
+        var best: u64 = 0;
+        var found = false;
+        var i: usize = 0;
+        while (i + 8 <= entries.len) : (i += 8) {
+            const v: @Vector(8, u64) = .{
+                entries[i + 0].last_used, entries[i + 1].last_used,
+                entries[i + 2].last_used, entries[i + 3].last_used,
+                entries[i + 4].last_used, entries[i + 5].last_used,
+                entries[i + 6].last_used, entries[i + 7].last_used,
+            };
+            const below = v < @as(@Vector(8, u64), @splat(bound));
+            if (!@reduce(.Or, below)) continue;
+            const cand = @select(u64, below, v, @as(@Vector(8, u64), @splat(0)));
+            const block_max: u64 = @reduce(.Max, cand);
+            if (!found or block_max > best) {
+                best = block_max;
+                found = true;
+            }
+        }
+        while (i < entries.len) : (i += 1) {
+            const x = entries[i].last_used;
+            if (x < bound and (!found or x > best)) {
+                best = x;
+                found = true;
+            }
+        }
+        if (!found) break;
+        bound = best;
+    }
+    return bound;
+}
+
+/// Least-recently-used idle entry (never a session RAM keeps, `keptFrom`; never a vision entry).
+pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: bool) ?usize {
+    return oldestIdleIndexInAny(Entry, entries, keep_from, durable_only);
+}
+
+/// `oldestIdleIndexIn` over any entry carrying `last_used`, `vision_key`, `checkout` and
+/// `spill_durable`: ineligible lanes become `maxInt(u64)`, so only an eligible lane can win, and
+/// `@ctz` of the lowest hit reproduces the scalar's first-index-wins rule.
+fn oldestIdleIndexInAny(comptime E: type, entries: []const E, keep_from: u64, durable_only: bool) ?usize {
+    var best: ?usize = null;
+    var best_used: u64 = std.math.maxInt(u64);
+    var i: usize = 0;
+    while (i + 8 <= entries.len) : (i += 8) {
+        var used: @Vector(8, u64) = undefined;
+        inline for (0..8) |k| {
+            const e = &entries[i + k];
+            const eligible = e.last_used < keep_from and e.vision_key == 0 and
+                e.checkout == null and (!durable_only or e.spill_durable);
+            used[k] = if (eligible) e.last_used else std.math.maxInt(u64);
+        }
+        const block_min: u64 = @reduce(.Min, used);
+        if (block_min < best_used) {
+            const hit: @Vector(8, bool) = used == @as(@Vector(8, u64), @splat(block_min));
+            best_used = block_min;
+            best = i + std.simd.firstTrue(hit).?;
+        }
+    }
+    while (i < entries.len) : (i += 1) {
+        const e = &entries[i];
+        if (e.last_used >= keep_from) continue;
+        if (e.vision_key != 0) continue;
+        if (e.checkout != null) continue;
+        if (durable_only and !e.spill_durable) continue;
+        if (e.last_used < best_used) {
+            best_used = e.last_used;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/// The scalar `keptFromEntries` the vector scan must reproduce, over the same stub.
+fn keptFromTimesScalar(comptime E: type, entries: []const E, session_floor: u32) u64 {
     var bound: u64 = std.math.maxInt(u64);
     for (0..@max(session_floor, 1)) |_| {
         var next: ?u64 = null;
@@ -459,8 +542,8 @@ pub fn keptFromEntries(entries: []const Entry, session_floor: u32) u64 {
     return bound;
 }
 
-/// Least-recently-used idle entry (never a session RAM keeps, `keptFrom`; never a vision entry).
-pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: bool) ?usize {
+/// The scalar `oldestIdleIndexIn` the vector scan must reproduce, over the same stub.
+fn oldestIdleIndexInScalar(comptime E: type, entries: []const E, keep_from: u64, durable_only: bool) ?usize {
     var best: ?usize = null;
     var best_used: u64 = std.math.maxInt(u64);
     for (entries, 0..) |*e, i| {
@@ -474,6 +557,191 @@ pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: b
         }
     }
     return best;
+}
+
+const ScanStub = struct {
+    last_used: u64 = 0,
+    vision_key: u64 = 0,
+    checkout: ?u8 = null,
+    spill_durable: bool = false,
+};
+
+test "keptFromEntries: the 8-lane bound scan matches the scalar over edge lengths and every shape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x6b1d_0f32);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const entries = try a.alloc(ScanStub, n);
+        defer a.free(entries);
+        for (0..6) |shape| {
+            for (entries, 0..) |*e, i| {
+                e.last_used = switch (shape) {
+                    0 => 0, // every value 0: the first pass finds 0, the second finds nothing
+                    1 => std.math.maxInt(u64), // every value max
+                    2 => i, // strictly ascending
+                    3 => n - i, // strictly descending
+                    4 => if (i < n / 2) 1 else 2, // two distinct values
+                    else => rnd.uintLessThan(u64, 1000),
+                };
+            }
+            for ([_]u32{ 0, 1, 2, 3, 7, 64, 1000 }) |floor| {
+                try t.expectEqual(keptFromTimesScalar(ScanStub, entries, floor), keptFromTimes(ScanStub, entries, floor));
+            }
+        }
+    }
+}
+
+test "keptFromEntries: a floor past the entry count holds the oldest time, never maxInt" {
+    const entries = [_]ScanStub{ .{ .last_used = 9 }, .{ .last_used = 4 }, .{ .last_used = 6 } };
+    try std.testing.expectEqual(@as(u64, 9), keptFromTimes(ScanStub, &entries, 1));
+    try std.testing.expectEqual(@as(u64, 6), keptFromTimes(ScanStub, &entries, 2));
+    try std.testing.expectEqual(@as(u64, 4), keptFromTimes(ScanStub, &entries, 3));
+    try std.testing.expectEqual(@as(u64, 4), keptFromTimes(ScanStub, &entries, 99));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), keptFromTimes(ScanStub, entries[0..0], 1));
+}
+
+test "keepNewestCheckpointsCapAlloc: an OOM on the kept list still bounds the checkpoints in place" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cps = try a.alloc(SSMCheckpoint, 4);
+    for (cps, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+    var list: ?[]SSMCheckpoint = cps;
+    var cap: usize = 0;
+    defer if (list) |l| {
+        for (l) |*cp| cp.deinit(a);
+        var full = l;
+        disk_format.freeOwned(SSMCheckpoint, a, &full, &cap);
+    };
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    keepNewestCheckpointsCapAlloc(failing.allocator(), &list, &cap, 600);
+    const kept = list.?;
+    try t.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), kept.len);
+    try t.expectEqual(@as(usize, 300), kept[0].pos);
+    try t.expectEqual(@as(usize, 400), kept[1].pos);
+}
+
+test "boundCheckpointListCapAlloc: an OOM on the live list still enforces ssm_checkpoint_max in place" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cps = try a.alloc(SSMCheckpoint, 4);
+    for (cps, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+    cps[1].release();
+    var list: ?[]SSMCheckpoint = cps;
+    var cap: usize = 0;
+    defer if (list) |l| {
+        for (l) |*cp| cp.deinit(a);
+        var full = l;
+        disk_format.freeOwned(SSMCheckpoint, a, &full, &cap);
+    };
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    boundCheckpointListCapAlloc(failing.allocator(), 2, .oldest, null, false, &list, &cap);
+    const kept = list.?;
+    try t.expectEqual(@as(usize, 2), kept.len);
+    try t.expectEqual(@as(usize, 300), kept[0].pos);
+    try t.expectEqual(@as(usize, 400), kept[1].pos);
+}
+
+test "mergeCheckpointListsCapAlloc: frees full backing slices when old and new were OOM-compacted in place" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Success path: both old and new were compacted in place (cap > len) before merging.
+    {
+        const old_raw = try a.alloc(SSMCheckpoint, 4);
+        for (old_raw, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+        var old_list: ?[]SSMCheckpoint = old_raw;
+        var old_cap: usize = 0;
+        var oom_old = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_old.allocator(), &old_list, &old_cap, 1000);
+        try t.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), old_list.?.len);
+        try t.expectEqual(@as(usize, 4), old_cap);
+
+        const new_raw = try a.alloc(SSMCheckpoint, 4);
+        for (new_raw, 0..) |*cp, i| cp.* = .{ .pos = 500 + 100 * (i + 1), .layers = &.{} };
+        var new_list: ?[]SSMCheckpoint = new_raw;
+        var new_cap: usize = 0;
+        var oom_new = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_new.allocator(), &new_list, &new_cap, 1000);
+        try t.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), new_list.?.len);
+        try t.expectEqual(@as(usize, 4), new_cap);
+
+        const merged = (try mergeCheckpointListsCapAlloc(a, 8, .oldest, null, false, old_list.?, old_cap, new_list.?, new_cap)).?;
+        defer {
+            for (merged) |*cp| cp.deinit(a);
+            a.free(merged);
+        }
+        try t.expectEqual(@as(usize, 4), merged.len);
+        try t.expectEqual(@as(usize, 300), merged[0].pos);
+        try t.expectEqual(@as(usize, 400), merged[1].pos);
+        try t.expectEqual(@as(usize, 800), merged[2].pos);
+        try t.expectEqual(@as(usize, 900), merged[3].pos);
+    }
+    // 2. OOM errdefer path: failing during merge still frees both compacted backing slices by cap.
+    {
+        const old_raw = try a.alloc(SSMCheckpoint, 4);
+        for (old_raw, 0..) |*cp, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{} };
+        var old_list: ?[]SSMCheckpoint = old_raw;
+        var old_cap: usize = 0;
+        var oom_old = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_old.allocator(), &old_list, &old_cap, 1000);
+
+        const new_raw = try a.alloc(SSMCheckpoint, 4);
+        for (new_raw, 0..) |*cp, i| cp.* = .{ .pos = 500 + 100 * (i + 1), .layers = &.{} };
+        var new_list: ?[]SSMCheckpoint = new_raw;
+        var new_cap: usize = 0;
+        var oom_new = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        keepNewestCheckpointsCapAlloc(oom_new.allocator(), &new_list, &new_cap, 1000);
+
+        var oom_merge = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(
+            error.OutOfMemory,
+            mergeCheckpointListsCapAlloc(oom_merge.allocator(), 8, .oldest, null, false, old_list.?, old_cap, new_list.?, new_cap),
+        );
+    }
+}
+
+test "oldestIdleIndexIn: the 8-lane min scan matches the scalar over edge lengths and every shape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x1d1e_5ca7);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const entries = try a.alloc(ScanStub, n);
+        defer a.free(entries);
+        for (0..6) |shape| {
+            for (entries, 0..) |*e, i| {
+                e.* = switch (shape) {
+                    // every lane eligible, ascending times
+                    0 => .{ .last_used = i },
+                    // every lane eligible and tied: the first index must win
+                    1 => .{ .last_used = 5 },
+                    // a third are vision entries, a third checked out
+                    2 => .{ .last_used = i, .vision_key = if (i % 3 == 0) 7 else 0, .checkout = if (i % 3 == 1) @as(u8, 1) else null },
+                    // durable_only splits the list
+                    3 => .{ .last_used = i, .spill_durable = i % 2 == 0 },
+                    // nothing eligible
+                    4 => .{ .last_used = 100 + i },
+                    // random eligibility and times
+                    else => .{
+                        .last_used = rnd.uintLessThan(u64, 8),
+                        .vision_key = if (rnd.boolean()) 7 else 0,
+                        .checkout = if (rnd.boolean()) @as(u8, 1) else null,
+                        .spill_durable = rnd.boolean(),
+                    },
+                };
+            }
+            for ([_]u64{ 0, 1, 5, 100, std.math.maxInt(u64) }) |keep| {
+                for ([_]bool{ false, true }) |durable| {
+                    try t.expectEqual(
+                        oldestIdleIndexInScalar(ScanStub, entries, keep, durable),
+                        oldestIdleIndexInAny(ScanStub, entries, keep, durable),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The resident entry whose checkpoints a commit of `tokens` may inherit.
@@ -560,6 +828,7 @@ pub fn mergeCheckpointListsCapAlloc(
     old: []SSMCheckpoint,
     old_cap: usize,
     new: []SSMCheckpoint,
+    new_cap: usize,
 ) !?[]SSMCheckpoint {
     var merged = std.ArrayList(SSMCheckpoint).empty;
     var i: usize = 0;
@@ -573,7 +842,8 @@ pub fn mergeCheckpointListsCapAlloc(
             for (new[@min(j, new.len)..]) |*c| c.deinit(allocator);
             const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
             if (full_old.len > 0) allocator.free(full_old);
-            allocator.free(new);
+            const full_new = disk_format.fullSlice(SSMCheckpoint, new, new_cap);
+            if (full_new.len > 0) allocator.free(full_new);
         }
     }
     while (i < old.len or j < new.len) {
@@ -624,12 +894,26 @@ pub fn mergeCheckpointListsCapAlloc(
     }
     const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
     if (full_old.len > 0) allocator.free(full_old);
-    allocator.free(new);
+    const full_new = disk_format.fullSlice(SSMCheckpoint, new, new_cap);
+    if (full_new.len > 0) allocator.free(full_new);
     sources_freed = true;
     if (merged.items.len == 0) {
         merged.deinit(allocator);
         return null;
     }
+    thinCheckpointList(allocator, &merged, ssm_checkpoint_max, cp_thin, arrays_on);
+    const owned = try merged.toOwnedSlice(allocator);
+    keepOnlyLatestQsaHistory(owned);
+    return takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
+}
+
+fn thinCheckpointList(
+    allocator: std.mem.Allocator,
+    merged: *std.ArrayList(SSMCheckpoint),
+    ssm_checkpoint_max: u32,
+    cp_thin: trunk_mod.ThinPolicy,
+    arrays_on: ?mlx.mlx_stream,
+) void {
     while (ssm_checkpoint_max > 0 and merged.items.len > ssm_checkpoint_max) {
         // Protect a sole QSA-bank carrier from interior thinning; if it must be dropped, slice its bank below.
         var bank_idx: ?usize = null;
@@ -650,20 +934,112 @@ pub fn mergeCheckpointListsCapAlloc(
         var dropped = merged.orderedRemove(drop);
         dropped.deinit(allocator);
     }
-    const owned = try merged.toOwnedSlice(allocator);
-    keepOnlyLatestQsaHistory(owned);
-    return takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
 }
 
-/// Frees all but the newest `CHECKPOINT_HOT_KEPT` of an ascending checkpoint list.
+/// Enforces `ssm_checkpoint_max`, strips released placeholders, and collapses QSA history to one
+/// carrier on an owned ascending checkpoint list (used on paths that do not run a two-list merge).
+pub fn boundCheckpointListCapAlloc(
+    allocator: std.mem.Allocator,
+    ssm_checkpoint_max: u32,
+    cp_thin: trunk_mod.ThinPolicy,
+    arrays_on: ?mlx.mlx_stream,
+    qsa_history_required: bool,
+    list: *?[]SSMCheckpoint,
+    cap: *usize,
+) void {
+    const cps = list.* orelse return;
+    var has_released = false;
+    for (cps) |*cp| {
+        if (cp.isReleased()) {
+            has_released = true;
+            break;
+        }
+    }
+    if (!has_released and (ssm_checkpoint_max == 0 or cps.len <= ssm_checkpoint_max)) {
+        keepOnlyLatestQsaHistory(cps);
+        if (takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, cps, cap.*)) |kept| {
+            list.* = kept;
+        } else {
+            list.* = null;
+            cap.* = 0;
+        }
+        return;
+    }
+    var live = std.ArrayList(SSMCheckpoint).empty;
+    live.ensureTotalCapacity(allocator, cps.len) catch {
+        // OOM fallback: the list is already owned, so compact it in place — the cap must hold even
+        // when no scratch list can be allocated.
+        var n: usize = 0;
+        for (cps) |*cp| {
+            if (cp.isReleased()) {
+                cp.deinit(allocator);
+            } else {
+                cps[n] = cp.*;
+                n += 1;
+            }
+        }
+        var in_place = std.ArrayList(SSMCheckpoint).initBuffer(cps[0..n]);
+        in_place.items.len = n;
+        thinCheckpointList(allocator, &in_place, ssm_checkpoint_max, cp_thin, arrays_on);
+        const full_cap = if (cap.* == 0) cps.len else cap.*;
+        if (in_place.items.len == 0) {
+            const full = disk_format.fullSlice(SSMCheckpoint, cps, full_cap);
+            if (full.len > 0) allocator.free(full);
+            list.* = null;
+            cap.* = 0;
+            return;
+        }
+        keepOnlyLatestQsaHistory(in_place.items);
+        list.* = takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, in_place.items, full_cap);
+        cap.* = if (list.* == null) 0 else full_cap;
+        return;
+    };
+    for (cps) |*cp| {
+        if (cp.isReleased()) {
+            cp.deinit(allocator);
+        } else {
+            live.appendAssumeCapacity(cp.*);
+        }
+    }
+    const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
+    if (full.len > 0) allocator.free(full);
+    cap.* = 0;
+    if (live.items.len == 0) {
+        live.deinit(allocator);
+        list.* = null;
+        return;
+    }
+    thinCheckpointList(allocator, &live, ssm_checkpoint_max, cp_thin, arrays_on);
+    const owned = live.toOwnedSlice(allocator) catch {
+        for (live.items) |*cp| cp.deinit(allocator);
+        live.deinit(allocator);
+        list.* = null;
+        return;
+    };
+    keepOnlyLatestQsaHistory(owned);
+    list.* = takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
+}
+
+/// Frees all but the newest `CHECKPOINT_HOT_KEPT` live checkpoints (plus any live post-`text_len`
+/// media checkpoints) of an ascending checkpoint list, stripping released placeholders and keeping
+/// only the latest QSA history carrier.
 pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSMCheckpoint, cap: *usize, text_len: usize) void {
     const cps = list.* orelse return;
     const newest: usize = CHECKPOINT_HOT_KEPT;
+    var live_total: usize = 0;
+    for (cps) |*cp| live_total += @intFromBool(!cp.isReleased());
+    var live_seen: usize = 0;
     var n_keep: usize = 0;
-    for (cps, 0..) |*cp, i| {
-        if (cps.len - i <= newest or cp.pos > text_len) n_keep += 1;
+    for (cps) |*cp| {
+        const released = cp.isReleased();
+        const live_after: usize = if (released) 0 else live_total - live_seen - 1;
+        if (!released) live_seen += 1;
+        if (prefix_policy.keepNewestCheckpointEntry(released, cp.pos, text_len, live_after, newest)) n_keep += 1;
     }
-    if (n_keep == cps.len) return;
+    if (n_keep == cps.len) {
+        keepOnlyLatestQsaHistory(cps);
+        return;
+    }
     if (n_keep == 0) {
         for (cps) |*cp| cp.deinit(allocator);
         const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
@@ -672,10 +1048,33 @@ pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSM
         cap.* = 0;
         return;
     }
-    const kept = allocator.alloc(SSMCheckpoint, n_keep) catch return;
+    const kept = allocator.alloc(SSMCheckpoint, n_keep) catch {
+        // OOM fallback: compact the kept checkpoints to the front of the owned slice in place.
+        live_seen = 0;
+        var at: usize = 0;
+        for (cps) |*cp| {
+            const released = cp.isReleased();
+            const live_after: usize = if (released) 0 else live_total - live_seen - 1;
+            if (!released) live_seen += 1;
+            if (prefix_policy.keepNewestCheckpointEntry(released, cp.pos, text_len, live_after, newest)) {
+                cps[at] = cp.*;
+                at += 1;
+            } else {
+                cp.deinit(allocator);
+            }
+        }
+        keepOnlyLatestQsaHistory(cps[0..at]);
+        list.* = cps[0..at];
+        if (cap.* == 0) cap.* = cps.len;
+        return;
+    };
+    live_seen = 0;
     var at: usize = 0;
-    for (cps, 0..) |*cp, i| {
-        if (cps.len - i <= newest or cp.pos > text_len) {
+    for (cps) |*cp| {
+        const released = cp.isReleased();
+        const live_after: usize = if (released) 0 else live_total - live_seen - 1;
+        if (!released) live_seen += 1;
+        if (prefix_policy.keepNewestCheckpointEntry(released, cp.pos, text_len, live_after, newest)) {
             kept[at] = cp.*;
             at += 1;
         } else {
@@ -684,6 +1083,7 @@ pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSM
     }
     const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
     if (full.len > 0) allocator.free(full);
+    keepOnlyLatestQsaHistory(kept);
     list.* = kept;
     cap.* = 0;
 }
@@ -1157,6 +1557,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_rows_bytes: u64 = if (new_rows) |*rows| rows.bytes() else 0;
             const quant_config = source_cache.config;
             var ssm_cps = all_cps;
+            var ssm_cps_cap: usize = 0;
 
             // Never commit a cache whose shared KV views were already released (step > 0 with zero
             // initialized layers, no split tier_rows, and no SSM/points_hold_state checkpoints):
@@ -1222,14 +1623,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             };
             const hot_keeps_newest = self.pending_disk != null and (new_rows != null or (tier_rows.ram == null and tier_rows.disk == null));
             const record_text: usize = if (new_rows != null) std.math.maxInt(usize) else disk_len;
-            if (hot_keeps_newest and new_rows != null) keepNewestCheckpoints(self, &ssm_cps, record_text);
+            if (hot_keeps_newest and new_rows != null) keepNewestCheckpointsCap(self, &ssm_cps, &ssm_cps_cap, record_text);
 
             var replace_idx = findReplaceTarget(self.entries.items, tokens, has_tools, eff_vision_key, quant_config, commit_slot);
 
             var new_snap = (if (record_taken) self.pending_disk.?.snapshot.share() else source_cache.snapshotRetained(types.arraysStream(self.arrays_on))) catch |err| {
                 if (ssm_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
-                    self.allocator.free(cps);
+                    const full = disk_format.fullSlice(SSMCheckpoint, cps, ssm_cps_cap);
+                    if (full.len > 0) self.allocator.free(full);
                 }
                 return err;
             };
@@ -1247,6 +1649,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_bytes = new_kv_bytes + new_ssm_bytes + new_dflash_bytes + new_mtp_bytes + new_ring_bytes + new_rows_bytes;
             var eff_tokens = tokens;
             var eff_cps = ssm_cps;
+            var eff_cap = ssm_cps_cap;
             if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
@@ -1288,7 +1691,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             if (new_mtp) |*m3| m3.deinit();
                             if (eff_cps) |cps| {
                                 for (cps) |*cp| cp.deinit(self.allocator);
-                                self.allocator.free(cps);
+                                const full = disk_format.fullSlice(SSMCheckpoint, cps, eff_cap);
+                                if (full.len > 0) self.allocator.free(full);
                             }
                             log.info("  [hot-cache] kept resident {d}-token prefix; oversized candidate ({d} tokens, {d:.2} MB > {d:.2} MB budget) trims no further\n", .{
                                 self.entries.items[idx].tokens.len,
@@ -1318,8 +1722,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         };
                     };
                     var cand_cps = eff_cps;
+                    var cand_cap = eff_cap;
                     if (eff_cps) |cps| {
-                        cand_cps = truncateCheckpoints(self.allocator, cps, tl, types.arraysStream(self.arrays_on)) catch |err| {
+                        cand_cps = truncateCheckpointsCap(self.allocator, cps, eff_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
                             cand_snap.deinit();
                             if (cand_rows) |*cr| cr.deinit();
                             decline = switch (err) {
@@ -1329,6 +1734,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             decline_err = err;
                             break :trim_blk;
                         };
+                        cand_cap = 0;
                     }
                     new_snap.deinit();
                     new_snap = cand_snap;
@@ -1338,6 +1744,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         new_rows_bytes = cr.bytes();
                     }
                     eff_cps = cand_cps;
+                    eff_cap = cand_cap;
                     if (new_rows == null) if (new_dflash) |*d| {
                         d.deinit();
                         new_dflash = null;
@@ -1385,7 +1792,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (new_mtp) |*m3| m3.deinit();
                     if (eff_cps) |cps| {
                         for (cps) |*cp| cp.deinit(self.allocator);
-                        self.allocator.free(cps);
+                        const full = disk_format.fullSlice(SSMCheckpoint, cps, eff_cap);
+                        if (full.len > 0) self.allocator.free(full);
                     }
                     const err_sep: []const u8 = if (decline_err != null) ": " else "";
                     const err_name: []const u8 = if (decline_err) |e| @errorName(e) else "";
@@ -1407,7 +1815,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (new_mtp) |*m3| m3.deinit();
                 if (eff_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
-                    self.allocator.free(cps);
+                    const full = disk_format.fullSlice(SSMCheckpoint, cps, eff_cap);
+                    if (full.len > 0) self.allocator.free(full);
                 }
                 return err;
             };
@@ -1424,34 +1833,51 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const donor_cps = self.entries.items[donor.idx].ssm_checkpoints.?;
                 const prompt_cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
                 const inherit_limit = @min(donor.shared, prompt_cap);
+                // When the SSD record already captured donor checkpoints (`hot_keeps_newest`) and this turn's own
+                // live checkpoints strictly above `inherit_limit` already fill `CHECKPOINT_HOT_KEPT`, any inherited
+                // donor checkpoint would be immediately discarded by `keepNewestCheckpoints` below — skip the GPU slice.
+                if (hot_keeps_newest and eff_media_start == null and eff_vision_key == 0 and inherit_limit <= record_text) {
+                    if (eff_cps) |own| {
+                        var above: usize = 0;
+                        for (own) |*cp| {
+                            if (!cp.isReleased() and cp.pos > inherit_limit) above += 1;
+                        }
+                        if (above >= CHECKPOINT_HOT_KEPT) break :inherit;
+                    }
+                }
                 const cloned = (cloneCheckpointsWithBank(self.allocator, donor_cps, inherit_limit, budget, types.arraysStream(self.arrays_on)) catch |err| {
                     log.warn("  [hot-cache] checkpoint inheritance failed: {s}\n", .{@errorName(err)});
                     break :inherit;
                 }) orelse break :inherit;
                 if (eff_cps) |own| {
-                    const merged = mergeCheckpointLists(self, cloned, own) catch |err| {
+                    const merged = mergeCheckpointListsCap(self, cloned, 0, own, eff_cap) catch |err| {
                         log.warn("  [hot-cache] checkpoint merge failed: {s}\n", .{@errorName(err)});
                         eff_cps = null;
+                        eff_cap = 0;
                         new_bytes -= new_ssm_bytes;
                         new_ssm_bytes = 0;
                         break :inherit;
                     };
                     if (merged) |m| {
                         eff_cps = m;
+                        eff_cap = 0;
                     } else {
                         eff_cps = null;
+                        eff_cap = 0;
                         new_bytes -= new_ssm_bytes;
                         new_ssm_bytes = 0;
                         break :inherit;
                     }
                 } else {
                     eff_cps = cloned;
+                    eff_cap = 0;
                 }
                 if (eff_cps) |cps| {
-                    if (takeCpsIfQsaBank(self, cps)) |kept| {
+                    if (takeCpsIfQsaBankCap(self, cps, eff_cap)) |kept| {
                         eff_cps = kept;
                     } else {
                         eff_cps = null;
+                        eff_cap = 0;
                         new_bytes -= new_ssm_bytes;
                         new_ssm_bytes = 0;
                         break :inherit;
@@ -1498,18 +1924,22 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
                 var merged_cps_cap: usize = 0;
                 var merged_cps: ?[]SSMCheckpoint = blk: {
-                    var old = e.ssm_checkpoints orelse break :blk eff_cps;
+                    var old = e.ssm_checkpoints orelse {
+                        merged_cps_cap = eff_cap;
+                        break :blk eff_cps;
+                    };
                     var old_cap = e.ssm_checkpoints_cap;
                     e.ssm_checkpoints = null;
                     e.ssm_checkpoints_cap = 0;
                     if (eff_tokens.len < old_tokens_len) {
-                        old = prefix_cache_evict.truncateCheckpointsCap(self.allocator, old, old_cap, eff_tokens.len, types.arraysStream(self.arrays_on)) catch |err| {
+                        old = truncateCheckpointsCap(self.allocator, old, old_cap, eff_tokens.len, types.arraysStream(self.arrays_on)) catch |err| {
                             for (old) |*cp| cp.deinit(self.allocator);
                             const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
                             if (full_old.len > 0) self.allocator.free(full_old);
                             if (eff_cps) |ncps| {
                                 for (ncps) |*cp| cp.deinit(self.allocator);
-                                self.allocator.free(ncps);
+                                const full_new = disk_format.fullSlice(SSMCheckpoint, ncps, eff_cap);
+                                if (full_new.len > 0) self.allocator.free(full_new);
                             }
                             self.allocator.free(tokens_owned);
                             var snap = new_snap;
@@ -1525,7 +1955,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         merged_cps_cap = old_cap;
                         break :blk old;
                     };
-                    break :blk mergeCheckpointListsCap(self, old, old_cap, new) catch |err| {
+                    break :blk mergeCheckpointListsCap(self, old, old_cap, new, eff_cap) catch |err| {
                         self.allocator.free(tokens_owned);
                         var snap = new_snap;
                         snap.deinit();
@@ -1556,7 +1986,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const ring_bytes = ringCpsBytes(e.ring_cps);
                 self.current_kv_bytes -|= e.kv_bytes;
 
-                if (hot_keeps_newest) keepNewestCheckpointsCap(self, &merged_cps, &merged_cps_cap, record_text);
+                if (hot_keeps_newest) {
+                    keepNewestCheckpointsCap(self, &merged_cps, &merged_cps_cap, record_text);
+                } else {
+                    boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &merged_cps, &merged_cps_cap);
+                }
                 var merged_ssm_bytes: u64 = 0;
                 if (merged_cps) |cps| {
                     for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
@@ -1620,12 +2054,16 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
 
             if (hot_keeps_newest) {
-                keepNewestCheckpoints(self, &eff_cps, record_text);
+                keepNewestCheckpointsCap(self, &eff_cps, &eff_cap, record_text);
+            } else if (eff_cps != null) {
+                boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &eff_cps, &eff_cap);
+            }
+            {
                 var kept_bytes: u64 = 0;
                 if (eff_cps) |cps| for (cps) |*cp| {
                     kept_bytes += ssmCheckpointBytes(cp);
                 };
-                new_bytes -|= new_ssm_bytes -| kept_bytes;
+                new_bytes = (new_bytes -| new_ssm_bytes) + kept_bytes;
                 new_ssm_bytes = kept_bytes;
             }
             const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
@@ -1650,6 +2088,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .end_note = end_note,
                 .kv_bytes = new_bytes,
                 .ssm_checkpoints = eff_cps,
+                .ssm_checkpoints_cap = eff_cap,
                 .ssm_bytes = new_ssm_bytes,
                 .dflash = new_dflash,
                 .dflash_bytes = new_dflash_bytes,
@@ -1790,11 +2229,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
             const s = self.arrays_on orelse caller_stream;
             if (!self.ssd_first) return;
-            if (self.entries.items.len <= 1) return;
+            if (self.entries.items.len <= @max(self.session_floor, 1)) return;
             const d = if (self.disk) |*dd| dd else return;
 
-            var newest_used: u64 = 0;
-            for (self.entries.items) |*e| newest_used = @max(newest_used, e.last_used);
             const keep_from = keptFrom(self);
 
             _ = d.harvestWriteFailures();
@@ -1803,10 +2240,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var idle_bytes: u64 = 0;
             for (self.entries.items) |*e| {
                 e.spill_durable = false;
-                if (e.last_used == newest_used) continue;
-                if (e.checkout != null) continue;
-                if (e.vision_key != 0) continue;
-                if (e.last_used < keep_from) idle_bytes +|= e.kv_bytes;
+                if (!prefix_policy.idleSpillEligible(e.last_used, keep_from, e.checkout != null, e.vision_key)) continue;
+                idle_bytes +|= e.kv_bytes;
                 if (spillOneIdleEntry(d, e, errs_before, s)) spilled += 1;
             }
 
@@ -2022,11 +2457,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn mergeCheckpointLists(self: *HotPrefixCache, old: []SSMCheckpoint, new: []SSMCheckpoint) !?[]SSMCheckpoint {
-            return mergeCheckpointListsCap(self, old, 0, new);
+            return mergeCheckpointListsCap(self, old, 0, new, 0);
         }
 
-        pub fn mergeCheckpointListsCap(self: *HotPrefixCache, old: []SSMCheckpoint, old_cap: usize, new: []SSMCheckpoint) !?[]SSMCheckpoint {
-            return mergeCheckpointListsCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, old, old_cap, new);
+        pub fn mergeCheckpointListsCap(self: *HotPrefixCache, old: []SSMCheckpoint, old_cap: usize, new: []SSMCheckpoint, new_cap: usize) !?[]SSMCheckpoint {
+            return mergeCheckpointListsCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, old, old_cap, new, new_cap);
         }
 
         pub fn takeCpsIfQsaBank(self: *HotPrefixCache, cps: []SSMCheckpoint) ?[]SSMCheckpoint {
@@ -2047,11 +2482,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn textCheckpoints(self: *const HotPrefixCache, cps: ?[]SSMCheckpoint, len: usize, tokens_len: usize) ?TextCps {
             return textCheckpointsAlloc(self.allocator, self.arrays_on, cps, len, tokens_len);
-        }
-
-        pub fn keepNewestCheckpoints(self: *HotPrefixCache, list: *?[]SSMCheckpoint, text_len: usize) void {
-            var cap: usize = 0;
-            keepNewestCheckpointsCap(self, list, &cap, text_len);
         }
 
         pub fn keepNewestCheckpointsCap(self: *HotPrefixCache, list: *?[]SSMCheckpoint, cap: *usize, text_len: usize) void {

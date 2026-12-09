@@ -211,7 +211,7 @@ mimo_v2 warm bill credits only the restored global rows, never the ring
 mimo_v2 with an SSD tier bills a restored global layer beside its first grow
 mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has room
 mtpAdaptiveHeadEligible: the qwen4 head and MiMo's heads switch to serial, DSpark does not
-mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never a batched head or a planner-owned round
+mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner ownership, skips active batched head or disabled lookup
 ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got
 oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bill at the pinned width
 opencode config for GLM: tool calls on, reasoning_content round-trips, variants are only the words GLM accepts
@@ -227,6 +227,7 @@ parseToolCalls flat Qwen MoE shape (no arguments wrapper)
 parseToolCalls qwen: a parameter value carrying </parameter> is not emptied
 parseToolCalls qwen: a parameter value carrying </tool_call> is not dropped
 parseVisionProcessorDefaultsFromJson supports current and legacy Qwen layouts
+plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_PAD_WASTE on dense attention
 prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only
 prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk rows on qwen4 only
 qwen bicubic RGB preprocessing preserves colors and interpolates

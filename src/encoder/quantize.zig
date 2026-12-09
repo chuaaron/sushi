@@ -48,9 +48,87 @@ fn fwht(comptime T: type, v: *[had_dim]T) void {
     for (v) |*x| x.* *= scale;
 }
 
+const had_lanes = 8;
+const HadVec = @Vector(had_lanes, f32);
+const HadBits = @Vector(had_lanes, u32);
+const had_vecs = had_dim / had_lanes;
+
+/// Flips the sign bit of the lanes `mask` selects: the `a - b` of a short butterfly stage.
+inline fn hadNeg(x: HadVec, mask: HadBits) HadVec {
+    return @bitCast(@as(HadBits, @bitCast(x)) ^ mask);
+}
+
+/// One 128-element run held as eight lanes per vector (`v[k]` holds elements `8k .. 8k+7`): the three short
+/// stages (h = 1, 2, 4) are lane shuffles with a sign xor, the four long stages (h = 8, 16, 32, 64) plain
+/// lane-wise adds and subtracts. Same operands, same order, same rounding as `fwht`.
+inline fn fwhtVec(v: *[had_vecs]HadVec) void {
+    inline for (0..had_vecs) |k| {
+        const x = v[k];
+        const a: HadVec = @shuffle(f32, x, undefined, [8]i32{ 0, 0, 2, 2, 4, 4, 6, 6 });
+        const b: HadVec = @shuffle(f32, x, undefined, [8]i32{ 1, 1, 3, 3, 5, 5, 7, 7 });
+        v[k] = a + hadNeg(b, .{ 0, 0x8000_0000, 0, 0x8000_0000, 0, 0x8000_0000, 0, 0x8000_0000 });
+    }
+    inline for (0..had_vecs) |k| {
+        const x = v[k];
+        const a: HadVec = @shuffle(f32, x, undefined, [8]i32{ 0, 1, 0, 1, 4, 5, 4, 5 });
+        const b: HadVec = @shuffle(f32, x, undefined, [8]i32{ 2, 3, 2, 3, 6, 7, 6, 7 });
+        v[k] = a + hadNeg(b, .{ 0, 0, 0x8000_0000, 0x8000_0000, 0, 0, 0x8000_0000, 0x8000_0000 });
+    }
+    inline for (0..had_vecs) |k| {
+        const x = v[k];
+        const a: HadVec = @shuffle(f32, x, undefined, [8]i32{ 0, 1, 2, 3, 0, 1, 2, 3 });
+        const b: HadVec = @shuffle(f32, x, undefined, [8]i32{ 4, 5, 6, 7, 4, 5, 6, 7 });
+        v[k] = a + hadNeg(b, .{ 0, 0, 0, 0, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000 });
+    }
+    inline for (.{ 1, 2, 4, 8 }) |step| inline for (0..had_vecs) |k| {
+        if (k & step == 0) {
+            const a = v[k];
+            const b = v[k + step];
+            v[k] = a + b;
+            v[k + step] = a - b;
+        }
+    };
+}
+
+const had_lanes64 = 4;
+const HadVec64 = @Vector(had_lanes64, f64);
+const HadBits64 = @Vector(had_lanes64, u64);
+const had_vecs64 = had_dim / had_lanes64;
+
+inline fn hadNeg64(x: HadVec64, mask: HadBits64) HadVec64 {
+    return @bitCast(@as(HadBits64, @bitCast(x)) ^ mask);
+}
+
+/// 128-element f64 FWHT on four lanes per vector: stages h=1,2 are lane shuffles + sign xor,
+/// stages h=4,8,16,32,64 lane-wise adds/subtracts. Same operands, order and rounding as `fwht(f64)`.
+inline fn fwhtVecF64(v: *[had_vecs64]HadVec64) void {
+    inline for (0..had_vecs64) |k| {
+        const x = v[k];
+        const a: HadVec64 = @shuffle(f64, x, undefined, [4]i32{ 0, 0, 2, 2 });
+        const b: HadVec64 = @shuffle(f64, x, undefined, [4]i32{ 1, 1, 3, 3 });
+        v[k] = a + hadNeg64(b, .{ 0, 0x8000_0000_0000_0000, 0, 0x8000_0000_0000_0000 });
+    }
+    inline for (0..had_vecs64) |k| {
+        const x = v[k];
+        const a: HadVec64 = @shuffle(f64, x, undefined, [4]i32{ 0, 1, 0, 1 });
+        const b: HadVec64 = @shuffle(f64, x, undefined, [4]i32{ 2, 3, 2, 3 });
+        v[k] = a + hadNeg64(b, .{ 0, 0, 0x8000_0000_0000_0000, 0x8000_0000_0000_0000 });
+    }
+    inline for (.{ 1, 2, 4, 8, 16 }) |step| inline for (0..had_vecs64) |k| {
+        if (k & step == 0) {
+            const a = v[k];
+            const b = v[k + step];
+            v[k] = a + b;
+            v[k + step] = a - b;
+        }
+    };
+}
+
 /// `fwht` down every column of each 128-row block, run as butterflies on whole rows so the inner loops are
 /// contiguous; every element sees the same adds, subtracts and final scale as the column-at-a-time transform.
 fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
+    if (comptime T == f32) return hadamardRowsF32(m, rows, cols);
+    if (comptime T == f64) return hadamardRowsF64(m, rows, cols);
     const scale: T = 1.0 / @sqrt(@as(T, had_dim));
     var b: usize = 0;
     while (b < rows) : (b += had_dim) {
@@ -73,7 +151,81 @@ fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
     }
 }
 
+/// `hadamardRows` on four f64 columns at a time: same butterflies, operands and rounding.
+fn hadamardRowsF64(m: []f64, rows: usize, cols: usize) void {
+    const scale: f64 = 1.0 / @sqrt(@as(f64, had_dim));
+    const vs: HadVec64 = @splat(scale);
+    var b: usize = 0;
+    while (b < rows) : (b += had_dim) {
+        const blk = m[b * cols ..][0 .. had_dim * cols];
+        var h: usize = 1;
+        while (h < had_dim) : (h *= 2) {
+            var i: usize = 0;
+            while (i < had_dim) : (i += 2 * h) {
+                for (i..i + h) |j| {
+                    const xr = blk[j * cols ..][0..cols];
+                    const yr = blk[(j + h) * cols ..][0..cols];
+                    var c: usize = 0;
+                    while (c + had_lanes64 <= cols) : (c += had_lanes64) {
+                        const a: HadVec64 = xr[c..][0..had_lanes64].*;
+                        const d: HadVec64 = yr[c..][0..had_lanes64].*;
+                        xr[c..][0..had_lanes64].* = a + d;
+                        yr[c..][0..had_lanes64].* = a - d;
+                    }
+                    while (c < cols) : (c += 1) {
+                        const a = xr[c];
+                        const d = yr[c];
+                        xr[c] = a + d;
+                        yr[c] = a - d;
+                    }
+                }
+            }
+        }
+        var c: usize = 0;
+        while (c + had_lanes64 <= blk.len) : (c += had_lanes64) blk[c..][0..had_lanes64].* = @as(HadVec64, blk[c..][0..had_lanes64].*) * vs;
+        while (c < blk.len) : (c += 1) blk[c] *= scale;
+    }
+}
+
+/// `hadamardRows` on eight columns at a time: the same butterflies, the same operands, the same rounding.
+fn hadamardRowsF32(m: []f32, rows: usize, cols: usize) void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, had_dim));
+    const vs: HadVec = @splat(scale);
+    var b: usize = 0;
+    while (b < rows) : (b += had_dim) {
+        const blk = m[b * cols ..][0 .. had_dim * cols];
+        var h: usize = 1;
+        while (h < had_dim) : (h *= 2) {
+            var i: usize = 0;
+            while (i < had_dim) : (i += 2 * h) {
+                for (i..i + h) |j| {
+                    const xr = blk[j * cols ..][0..cols];
+                    const yr = blk[(j + h) * cols ..][0..cols];
+                    var c: usize = 0;
+                    while (c + had_lanes <= cols) : (c += had_lanes) {
+                        const a: HadVec = xr[c..][0..had_lanes].*;
+                        const d: HadVec = yr[c..][0..had_lanes].*;
+                        xr[c..][0..had_lanes].* = a + d;
+                        yr[c..][0..had_lanes].* = a - d;
+                    }
+                    while (c < cols) : (c += 1) {
+                        const a = xr[c];
+                        const d = yr[c];
+                        xr[c] = a + d;
+                        yr[c] = a - d;
+                    }
+                }
+            }
+        }
+        var c: usize = 0;
+        while (c + had_lanes <= blk.len) : (c += had_lanes) blk[c..][0..had_lanes].* = @as(HadVec, blk[c..][0..had_lanes].*) * vs;
+        while (c < blk.len) : (c += 1) blk[c] *= scale;
+    }
+}
+
 fn hadamardCols(comptime T: type, m: []T, rows: usize, cols: usize) void {
+    if (comptime T == f32) return hadamardColsF32(m, rows, cols);
+    if (comptime T == f64) return hadamardColsF64(m, rows, cols);
     var v: [had_dim]T = undefined;
     for (0..rows) |r| {
         var b: usize = 0;
@@ -85,10 +237,76 @@ fn hadamardCols(comptime T: type, m: []T, rows: usize, cols: usize) void {
     }
 }
 
+/// `hadamardCols` for f64: 32 four-lane vectors per 128-element run, bit-identical to `fwht(f64)`.
+fn hadamardColsF64(m: []f64, rows: usize, cols: usize) void {
+    const scale: f64 = 1.0 / @sqrt(@as(f64, had_dim));
+    const vs: HadVec64 = @splat(scale);
+    var v: [had_vecs64]HadVec64 = undefined;
+    for (0..rows) |r| {
+        var b: usize = 0;
+        while (b < cols) : (b += had_dim) {
+            const base = r * cols + b;
+            inline for (0..had_vecs64) |k| v[k] = m[base + k * had_lanes64 ..][0..had_lanes64].*;
+            fwhtVecF64(&v);
+            inline for (0..had_vecs64) |k| m[base + k * had_lanes64 ..][0..had_lanes64].* = v[k] * vs;
+        }
+    }
+}
+
+/// `hadamardCols` with the run held in eight vectors: contiguous 32-byte loads and stores instead of the
+/// per-element copy through a stack array. `admitGeometry` keeps `cols` a multiple of `had_dim`, so every run
+/// is a full 128 elements.
+fn hadamardColsF32(m: []f32, rows: usize, cols: usize) void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, had_dim));
+    const vs: HadVec = @splat(scale);
+    var v: [had_vecs]HadVec = undefined;
+    for (0..rows) |r| {
+        var b: usize = 0;
+        while (b < cols) : (b += had_dim) {
+            const base = r * cols + b;
+            inline for (0..had_vecs) |k| v[k] = m[base + k * had_lanes ..][0..had_lanes].*;
+            fwhtVec(&v);
+            inline for (0..had_vecs) |k| m[base + k * had_lanes ..][0..had_lanes].* = v[k] * vs;
+        }
+    }
+}
+
 const rms_block = 32;
 
 fn blockRms(sq: f32, n: usize) f32 {
     return @sqrt(sq / @as(f32, @floatFromInt(n)));
+}
+
+/// Per-output-channel RMS over the strided rows of `weight` [in, out]: eight adjacent columns per vector, so
+/// each load is contiguous. Every lane keeps the scalar loop's 32-row block boundaries and accumulation order,
+/// and multiplies before it adds, so it is bit-identical.
+fn outScales(weight: []const f32, in: usize, out: usize, out_scales: []f32) void {
+    var c: usize = 0;
+    while (c + had_lanes <= out) : (c += had_lanes) {
+        var total: HadVec = @splat(0);
+        var r0: usize = 0;
+        while (r0 < in) : (r0 += rms_block) {
+            var block: HadVec = @splat(0);
+            for (r0..@min(r0 + rms_block, in)) |r| {
+                const x: HadVec = weight[r * out + c ..][0..had_lanes].*;
+                block += x * x;
+            }
+            total += block;
+        }
+        const n: HadVec = @splat(@as(f32, @floatFromInt(in)));
+        const root: HadVec = @sqrt(total / n);
+        out_scales[c..][0..had_lanes].* = root;
+    }
+    while (c < out) : (c += 1) {
+        var total: f32 = 0;
+        var r0: usize = 0;
+        while (r0 < in) : (r0 += rms_block) {
+            var block: f32 = 0;
+            for (r0..@min(r0 + rms_block, in)) |r| block += weight[r * out + c] * weight[r * out + c];
+            total += block;
+        }
+        out_scales[c] = blockRms(total, in);
+    }
 }
 
 fn chooseApplyOutScales(allocator: std.mem.Allocator, mode: OutScales, hdiag: ?[]const f32) !bool {
@@ -152,16 +370,7 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
 
     var apply = if (given != null) true else try chooseApplyOutScales(allocator, mode, hdiag);
     @memset(out_scales, 0);
-    if (given) |g| @memcpy(out_scales, g) else for (0..out) |c| {
-        var total: f32 = 0;
-        var r0: usize = 0;
-        while (r0 < in) : (r0 += rms_block) {
-            var block: f32 = 0;
-            for (r0..@min(r0 + rms_block, in)) |r| block += weight[r * out + c] * weight[r * out + c];
-            total += block;
-        }
-        out_scales[c] = blockRms(total, in);
-    }
+    if (given) |g| @memcpy(out_scales, g) else outScales(weight, in, out, out_scales);
     if (given == null) {
         var mean_sum: f64 = 0;
         for (out_scales) |v| mean_sum += v;
@@ -177,9 +386,14 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     if (apply) {
         for (svh, out_scales) |*s, o| s.* = s.* * (if (@abs(o) < 1e-30) 0.1 else o) + 1e-10;
     }
-    for (0..in) |r| for (0..out) |c| {
-        weight[r * out + c] /= svh[c];
-    };
+    for (0..in) |r| {
+        const row = weight[r * out ..][0..out];
+        var c: usize = 0;
+        while (c + had_lanes <= out) : (c += had_lanes) {
+            row[c..][0..had_lanes].* = @as(HadVec, row[c..][0..had_lanes].*) / @as(HadVec, svh[c..][0..had_lanes].*);
+        }
+        while (c < out) : (c += 1) row[c] /= svh[c];
+    }
     for (svh, out_scales) |*s, o| if (@abs(o) < 1e-30) {
         s.* = 0;
     };
@@ -197,9 +411,15 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
         if (@abs(in_scale) < 1e-30) in_scale = 0.1;
         suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
     }
-    for (0..in) |r| for (weight[r * out ..][0..out]) |*v| {
-        v.* /= suh[r];
-    };
+    for (0..in) |r| {
+        const row = weight[r * out ..][0..out];
+        const sr: HadVec = @splat(suh[r]);
+        var c: usize = 0;
+        while (c + had_lanes <= out) : (c += had_lanes) {
+            row[c..][0..had_lanes].* = @as(HadVec, row[c..][0..had_lanes].*) / sr;
+        }
+        while (c < out) : (c += 1) row[c] /= suh[r];
+    }
     hadamardRows(f32, weight, in, out);
     return .{ .inner = weight, .suh = suh, .svh = svh };
 }
@@ -211,14 +431,49 @@ pub fn rotatedHessian(allocator: std.mem.Allocator, h: []const f32, suh: []const
     if (h.len != n * n) return error.ShapeMismatch;
     const m = try allocator.alloc(f64, n * n);
     defer allocator.free(m);
-    for (0..n) |i| for (0..n) |j| {
-        m[i * n + j] = @as(f64, h[i * n + j]) * suh[i] * suh[j];
-    };
+    rotateHessian(h, suh, n, m);
     hadamardRows(f64, m, n, n);
     hadamardCols(f64, m, n, n);
     const out = try allocator.alloc(f32, n * n);
-    for (out, m) |*o, v| o.* = @floatCast(v);
+    narrowF64ToF32(out, m);
     return out;
+}
+
+inline fn narrowF64ToF32(dst: []f32, src: []const f64) void {
+    var i: usize = 0;
+    while (i + 8 <= dst.len) : (i += 8) {
+        const v: @Vector(8, f64) = src[i..][0..8].*;
+        dst[i..][0..8].* = @as(@Vector(8, f32), @floatCast(v));
+    }
+    while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[i]);
+}
+
+inline fn widenF32ToF64(dst: []f64, src: []const f32) void {
+    var i: usize = 0;
+    while (i + 8 <= dst.len) : (i += 8) {
+        const v: @Vector(8, f32) = src[i..][0..8].*;
+        dst[i..][0..8].* = @as(@Vector(8, f64), @floatCast(v));
+    }
+    while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[i]);
+}
+
+const RotVec = @Vector(8, f64);
+
+/// `m[i][j] = h[i][j] * suh[i] * suh[j]` eight columns at a time: the row scale is one splat, the column
+/// scales one contiguous load, and each product rounds where the scalar one does.
+fn rotateHessian(h: []const f32, suh: []const f32, n: usize, m: []f64) void {
+    for (0..n) |i| {
+        const si: RotVec = @splat(@as(f64, suh[i]));
+        const src = h[i * n ..][0..n];
+        const dst = m[i * n ..][0..n];
+        var j: usize = 0;
+        while (j + 8 <= n) : (j += 8) {
+            const x: RotVec = @floatCast(@as(@Vector(8, f32), src[j..][0..8].*));
+            const sj: RotVec = @floatCast(@as(@Vector(8, f32), suh[j..][0..8].*));
+            dst[j..][0..8].* = x * si * sj;
+        }
+        while (j < n) : (j += 1) dst[j] = @as(f64, src[j]) * si[0] * @as(f64, suh[j]);
+    }
 }
 
 const chol_block = 64;
@@ -345,6 +600,20 @@ fn trailingBand(a: []f64, n: usize, k: usize, kb: usize, j0: usize) void {
     }
 }
 
+const BlockVec = @Vector(ldl_block, f32);
+
+/// One row below a block column times the inverted diagonal block: sixteen output columns per vector, so each
+/// `inv` row is one contiguous 64-byte load and every lane keeps the scalar `m` order and its two roundings.
+fn blockRow(chol: []const f32, inv: *const [ldl_block * ldl_block]f32, n: usize, c0: usize, row: usize, out: []f32) void {
+    var acc: BlockVec = @splat(0);
+    for (0..ldl_block) |m| {
+        const c: BlockVec = @splat(chol[row * n + c0 + m]);
+        const iv: BlockVec = inv[m * ldl_block ..][0..ldl_block].*;
+        acc += c * iv;
+    }
+    out[0..ldl_block].* = acc;
+}
+
 /// Inverts the lower-triangular `blk` (row-major, ldl_block square) in place; false when a diagonal is zero or not finite.
 fn invertLowerBlock(blk: *[ldl_block * ldl_block]f64) bool {
     var inv: [ldl_block * ldl_block]f64 = @splat(0);
@@ -411,7 +680,7 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
     defer allocator.free(chol64);
     var retries: usize = 0;
     while (true) {
-        for (chol64, h) |*o, v| o.* = v;
+        widenF32ToF64(chol64, h);
         if (choleskyLowerOn(pool, chol64, n) == 0) break;
         retries += 1;
         if (retries > max_cholesky_retries or damped_mean <= 0) return error.HessianNotPositiveDefinite;
@@ -420,9 +689,12 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
     }
     const chol = try allocator.alloc(f32, n * n);
     defer allocator.free(chol);
-    for (0..n) |i| for (0..n) |j| {
-        chol[i * n + j] = if (j <= i) @floatCast(chol64[i * n + j]) else 0;
-    };
+    for (0..n) |i| {
+        const row_dst = chol[i * n ..][0..n];
+        const row_src = chol64[i * n ..][0..n];
+        narrowF64ToF32(row_dst[0 .. i + 1], row_src[0 .. i + 1]);
+        @memset(row_dst[i + 1 ..], 0);
+    }
 
     const l = try allocator.dupe(f32, chol);
     errdefer allocator.free(l);
@@ -438,15 +710,7 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
             inv[i * ldl_block + j] = if (j <= i) @floatCast(blk[i * ldl_block + j]) else 0;
         };
         // Rows above the block's lower edge stay zero: chol is zero there and the diagonal block is cleared.
-        for (c0 + ldl_block..n) |r| {
-            var row: [ldl_block]f32 = undefined;
-            for (0..ldl_block) |x| {
-                var acc: f32 = 0;
-                for (0..ldl_block) |m| acc += chol[r * n + c0 + m] * inv[m * ldl_block + x];
-                row[x] = acc;
-            }
-            @memcpy(l[r * n + c0 ..][0..ldl_block], &row);
-        }
+        for (c0 + ldl_block..n) |r| blockRow(chol, &inv, n, c0, r, l[r * n + c0 ..][0..ldl_block]);
         for (0..ldl_block) |i| @memset(l[(c0 + i) * n + c0 ..][0..ldl_block], 0);
     }
     return l;
@@ -610,6 +874,34 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
     return (a + b) / 2.0;
 }
 
+/// `dst += lv * err` over a whole row with one fused multiply-add per lane, exactly the scalar loop's
+/// `@mulAdd(f32, lv, e, dst)`.
+inline fn fmaRow(dst: []f32, err: []const f32, lv: f32) void {
+    const lvv: HadVec = @splat(lv);
+    var c: usize = 0;
+    while (c + had_lanes <= dst.len) : (c += had_lanes) {
+        const e: HadVec = err[c..][0..had_lanes].*;
+        dst[c..][0..had_lanes].* = @mulAdd(HadVec, lvv, e, @as(HadVec, dst[c..][0..had_lanes].*));
+    }
+    while (c < dst.len) : (c += 1) dst[c] = @mulAdd(f32, lv, err[c], dst[c]);
+}
+
+inline fn subRow(dst: []f32, a: []const f32, b: []const f32) void {
+    var c: usize = 0;
+    while (c + had_lanes <= dst.len) : (c += had_lanes) {
+        dst[c..][0..had_lanes].* = @as(HadVec, a[c..][0..had_lanes].*) - @as(HadVec, b[c..][0..had_lanes].*);
+    }
+    while (c < dst.len) : (c += 1) dst[c] = a[c] - b[c];
+}
+
+inline fn addRowInPlace(dst: []f32, src: []const f32) void {
+    var c: usize = 0;
+    while (c + had_lanes <= dst.len) : (c += had_lanes) {
+        dst[c..][0..had_lanes].* = @as(HadVec, src[c..][0..had_lanes].*) + @as(HadVec, dst[c..][0..had_lanes].*);
+    }
+    while (c < dst.len) : (c += 1) dst[c] = src[c] + dst[c];
+}
+
 const LdlqWorker = struct {
     enc: *encode.Encoder,
     inner: []const f32,
@@ -644,15 +936,10 @@ const LdlqWorker = struct {
                 const height = bj - bi;
                 for (0..height) |r| @memcpy(comp[r * wcols ..][0..wcols], self.prod[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
                 for (bj..chunk) |m| {
-                    for (err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]) |*e, wv, rv| e.* = wv - rv;
-                    for (0..height) |r| {
-                        const lv = self.l[(i + m) * self.rows + i + bi + r];
-                        for (comp[r * wcols ..][0..wcols], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
-                    }
+                    subRow(err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]);
+                    for (0..height) |r| fmaRow(comp[r * wcols ..][0..wcols], err_row, self.l[(i + m) * self.rows + i + bi + r]);
                 }
-                for (0..height) |r| for (comp[r * wcols ..][0..wcols], self.inner[(i + bi + r) * self.cols + col_lo ..][0..wcols]) |*c, wv| {
-                    c.* = wv + c.*;
-                };
+                for (0..height) |r| addRowInPlace(comp[r * wcols ..][0..wcols], self.inner[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
                 const tk = (i + bi) / 16;
                 for (self.tn_lo..self.tn_hi) |tn| {
                     var tile: [encode.tile_len]f32 = undefined;
@@ -667,11 +954,8 @@ const LdlqWorker = struct {
             }
             if (i > 0) {
                 for (0..chunk) |m| {
-                    for (err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]) |*e, wv, rv| e.* = wv - rv;
-                    for (0..i) |r| {
-                        const lv = self.l[(i + m) * self.rows + r];
-                        for (self.prod[r * self.cols + col_lo ..][0..wcols], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
-                    }
+                    subRow(err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]);
+                    for (0..i) |r| fmaRow(self.prod[r * self.cols + col_lo ..][0..wcols], err_row, self.l[(i + m) * self.rows + r]);
                 }
             }
             j = i;
@@ -1165,4 +1449,438 @@ test "quantize: a dot product joins each product to its sum with one rounding" {
     a[4] = 0;
     b[8] = 1 - e;
     try t.expectEqual(-e * e, dotRows(&a, &b, 9));
+}
+
+// The scalar `fwht` and the vector one must agree bit for bit, including on the adversarial payloads.
+test "quantize: the eight-lane Hadamard equals the scalar butterfly bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(61);
+    const r = prng.random();
+    const cases = [_][2]usize{
+        .{ 0, 128 },  .{ 1, 128 },  .{ 2, 128 },  .{ 3, 128 },  .{ 7, 128 },  .{ 8, 128 },
+        .{ 15, 128 }, .{ 16, 128 }, .{ 17, 128 }, .{ 31, 128 }, .{ 32, 128 }, .{ 33, 128 },
+        .{ 63, 128 }, .{ 64, 128 }, .{ 127, 128 }, .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
+        .{ 512, 512 }, .{ 2304, 5120 }, .{ 5120, 2304 },
+    };
+    for (cases) |c| {
+        const rows = c[0];
+        const cols = c[1];
+        const m = try t.allocator.alloc(f32, rows * cols);
+        defer t.allocator.free(m);
+        for (m) |*v| v.* = r.floatNorm(f32);
+        const want = try t.allocator.dupe(f32, m);
+        defer t.allocator.free(want);
+        var v: [had_dim]f32 = undefined;
+        for (0..rows) |row| {
+            var b: usize = 0;
+            while (b < cols) : (b += had_dim) {
+                @memcpy(&v, want[row * cols + b ..][0..had_dim]);
+                fwht(f32, &v);
+                @memcpy(want[row * cols + b ..][0..had_dim], &v);
+            }
+        }
+        hadamardCols(f32, m, rows, cols);
+        for (want, m) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane Hadamard keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const rows = 128;
+    const cols = 256;
+    const m = try t.allocator.alloc(f32, rows * cols);
+    defer t.allocator.free(m);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (m, 0..) |*v, i| v.* = specials[i % specials.len];
+    const want = try t.allocator.dupe(f32, m);
+    defer t.allocator.free(want);
+    var v: [had_dim]f32 = undefined;
+    for (0..rows) |row| {
+        var b: usize = 0;
+        while (b < cols) : (b += had_dim) {
+            @memcpy(&v, want[row * cols + b ..][0..had_dim]);
+            fwht(f32, &v);
+            @memcpy(want[row * cols + b ..][0..had_dim], &v);
+        }
+    }
+    hadamardCols(f32, m, rows, cols);
+    for (want, m) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the strided out-scales RMS equals the per-column loop bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(62);
+    const r = prng.random();
+    const cases = [_][2]usize{
+        .{ 0, 0 },   .{ 1, 1 },   .{ 2, 3 },   .{ 3, 7 },   .{ 7, 8 },   .{ 8, 15 },
+        .{ 15, 16 }, .{ 16, 17 }, .{ 17, 31 }, .{ 31, 32 }, .{ 32, 33 }, .{ 33, 63 },
+        .{ 63, 64 }, .{ 64, 127 }, .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
+        .{ 512, 512 }, .{ 2304, 5120 },
+    };
+    for (cases) |c| {
+        const in = c[0];
+        const out = c[1];
+        const w = try t.allocator.alloc(f32, in * out);
+        defer t.allocator.free(w);
+        for (w) |*v| v.* = r.floatNorm(f32);
+        const want = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(got);
+        for (0..out) |c2| {
+            var total: f32 = 0;
+            var r0: usize = 0;
+            while (r0 < in) : (r0 += rms_block) {
+                var block: f32 = 0;
+                for (r0..@min(r0 + rms_block, in)) |row| block += w[row * out + c2] * w[row * out + c2];
+                total += block;
+            }
+            want[c2] = blockRms(total, in);
+        }
+        outScales(w, in, out, got);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the strided out-scales RMS keeps NaN, Inf and signed zeros" {
+    const t = std.testing;
+    const in = 33;
+    const out = 17;
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (w, 0..) |*v, i| v.* = specials[i % specials.len];
+    const want = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(got);
+    for (0..out) |c| {
+        var total: f32 = 0;
+        var r0: usize = 0;
+        while (r0 < in) : (r0 += rms_block) {
+            var block: f32 = 0;
+            for (r0..@min(r0 + rms_block, in)) |row| block += w[row * out + c] * w[row * out + c];
+            total += block;
+        }
+        want[c] = blockRms(total, in);
+    }
+    outScales(w, in, out, got);
+    for (want, got) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane Hessian rotation equals the scalar product bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(63);
+    const r = prng.random();
+    const ns = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 512 };
+    for (ns) |n| {
+        const h = try t.allocator.alloc(f32, n * n);
+        defer t.allocator.free(h);
+        const suh = try t.allocator.alloc(f32, n);
+        defer t.allocator.free(suh);
+        const want = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(got);
+        for (h) |*v| v.* = r.floatNorm(f32);
+        for (suh) |*v| v.* = r.floatNorm(f32);
+        for (0..n) |i| for (0..n) |j| {
+            want[i * n + j] = @as(f64, h[i * n + j]) * suh[i] * suh[j];
+        };
+        rotateHessian(h, suh, n, got);
+        for (want, got) |x, y| try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane Hessian rotation keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const n = 64;
+    const h = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(h);
+    const suh = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(suh);
+    const want = try t.allocator.alloc(f64, n * n);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(f64, n * n);
+    defer t.allocator.free(got);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (h, 0..) |*v, i| v.* = specials[i % specials.len];
+    for (suh, 0..) |*v, i| v.* = specials[(i + 6) % specials.len];
+    for (0..n) |i| for (0..n) |j| {
+        want[i * n + j] = @as(f64, h[i * n + j]) * suh[i] * suh[j];
+    };
+    rotateHessian(h, suh, n, got);
+    for (want, got) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+    }
+}
+
+test "quantize: the sixteen-lane block row equals the scalar column loop bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(64);
+    const r = prng.random();
+    const ns = [_]usize{ 16, 32, 48, 64, 128, 256, 512, 1024, 2304 };
+    for (ns) |n| {
+        const chol = try t.allocator.alloc(f32, n * n);
+        defer t.allocator.free(chol);
+        var inv: [ldl_block * ldl_block]f32 = undefined;
+        const want = try t.allocator.alloc(f32, ldl_block);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, ldl_block);
+        defer t.allocator.free(got);
+        for (chol) |*v| v.* = r.floatNorm(f32);
+        for (&inv) |*v| v.* = r.floatNorm(f32);
+        var c0: usize = 0;
+        while (c0 + ldl_block <= n) : (c0 += ldl_block) {
+            for (c0 + ldl_block..n) |row| {
+                for (0..ldl_block) |x| {
+                    var acc: f32 = 0;
+                    for (0..ldl_block) |m| acc += chol[row * n + c0 + m] * inv[m * ldl_block + x];
+                    want[x] = acc;
+                }
+                blockRow(chol, &inv, n, c0, row, got);
+                for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+            }
+        }
+    }
+}
+
+test "quantize: the sixteen-lane block row keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const n = 64;
+    const chol = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(chol);
+    var inv: [ldl_block * ldl_block]f32 = undefined;
+    const want = try t.allocator.alloc(f32, ldl_block);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(f32, ldl_block);
+    defer t.allocator.free(got);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (chol, 0..) |*v, i| v.* = specials[i % specials.len];
+    for (&inv, 0..) |*v, i| v.* = specials[(i + 5) % specials.len];
+    for (0..ldl_block) |x| {
+        var acc: f32 = 0;
+        for (0..ldl_block) |m| acc += chol[ldl_block * n + m] * inv[m * ldl_block + x];
+        want[x] = acc;
+    }
+    blockRow(chol, &inv, n, 0, ldl_block, got);
+    for (want, got) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane LDLQ feedback row equals the scalar fused multiply-add bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(65);
+    const r = prng.random();
+    const lens = [_]usize{
+        0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 2304,
+    };
+    for (lens) |len| {
+        const dst = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(dst);
+        const want = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(want);
+        const err = try t.allocator.alloc(f32, len);
+        defer t.allocator.free(err);
+        for (dst) |*v| v.* = r.floatNorm(f32);
+        for (err) |*v| v.* = r.floatNorm(f32);
+        const lv = r.floatNorm(f32);
+        @memcpy(want, dst);
+        for (want, err) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+        fmaRow(dst, err, lv);
+        for (want, dst) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane LDLQ feedback row keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const len = 33;
+    const dst = try t.allocator.alloc(f32, len);
+    defer t.allocator.free(dst);
+    const want = try t.allocator.alloc(f32, len);
+    defer t.allocator.free(want);
+    const err = try t.allocator.alloc(f32, len);
+    defer t.allocator.free(err);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (dst, 0..) |*v, i| v.* = specials[i % specials.len];
+    for (err, 0..) |*v, i| v.* = specials[(i + 9) % specials.len];
+    const lv: f32 = 0.75;
+    @memcpy(want, dst);
+    for (want, err) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+    fmaRow(dst, err, lv);
+    for (want, dst) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+// `hadamardRowsF32` runs eight columns per vector and finishes the rest one at a time, so a column count that is
+// not a multiple of eight must still match the scalar transform bit for bit.
+test "quantize: the eight-lane row Hadamard equals the scalar transform at odd column counts" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(66);
+    const r = prng.random();
+    const cases = [_][2]usize{
+        .{ 128, 1 },  .{ 128, 7 },  .{ 128, 13 }, .{ 128, 15 }, .{ 128, 17 }, .{ 128, 31 },
+        .{ 128, 33 }, .{ 256, 13 }, .{ 384, 129 }, .{ 128, 255 }, .{ 128, 257 },
+    };
+    for (cases) |c| {
+        const rows = c[0];
+        const cols = c[1];
+        const m = try t.allocator.alloc(f32, rows * cols);
+        defer t.allocator.free(m);
+        for (m) |*v| v.* = r.floatNorm(f32);
+        const want = try t.allocator.dupe(f32, m);
+        defer t.allocator.free(want);
+        var v: [had_dim]f32 = undefined;
+        var b: usize = 0;
+        while (b < rows) : (b += had_dim) for (0..cols) |c2| {
+            for (0..had_dim) |k| v[k] = want[(b + k) * cols + c2];
+            fwht(f32, &v);
+            for (0..had_dim) |k| want[(b + k) * cols + c2] = v[k];
+        };
+        hadamardRows(f32, m, rows, cols);
+        for (want, m) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: the eight-lane row Hadamard keeps NaN, Inf, subnormals and signed zeros at odd column counts" {
+    const t = std.testing;
+    const rows = 128;
+    const cols = 13;
+    const m = try t.allocator.alloc(f32, rows * cols);
+    defer t.allocator.free(m);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (m, 0..) |*v, i| v.* = specials[i % specials.len];
+    const want = try t.allocator.dupe(f32, m);
+    defer t.allocator.free(want);
+    var v: [had_dim]f32 = undefined;
+    var b: usize = 0;
+    while (b < rows) : (b += had_dim) for (0..cols) |c| {
+        for (0..had_dim) |k| v[k] = want[(b + k) * cols + c];
+        fwht(f32, &v);
+        for (0..had_dim) |k| want[(b + k) * cols + c] = v[k];
+    };
+    hadamardRows(f32, m, rows, cols);
+    for (want, m) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "quantize: four-lane f64 row and col Hadamards equal scalar fwht bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(67);
+    const r = prng.random();
+    const cases = [_][2]usize{
+        .{ 128, 1 },   .{ 128, 3 },   .{ 128, 5 },   .{ 128, 7 },   .{ 128, 13 },
+        .{ 256, 128 }, .{ 128, 256 }, .{ 256, 256 },
+    };
+    for (cases) |c| {
+        const rows = c[0];
+        const cols = c[1];
+        const m = try t.allocator.alloc(f64, rows * cols);
+        defer t.allocator.free(m);
+        for (m) |*v| v.* = r.floatNorm(f64);
+        const want = try t.allocator.dupe(f64, m);
+        defer t.allocator.free(want);
+        var v: [had_dim]f64 = undefined;
+        var b: usize = 0;
+        while (b < rows) : (b += had_dim) for (0..cols) |c2| {
+            for (0..had_dim) |k| v[k] = want[(b + k) * cols + c2];
+            fwht(f64, &v);
+            for (0..had_dim) |k| want[(b + k) * cols + c2] = v[k];
+        };
+        hadamardRows(f64, m, rows, cols);
+        for (want, m) |x, y| try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+        if (cols % had_dim == 0) {
+            for (0..rows) |row| {
+                var cb: usize = 0;
+                while (cb < cols) : (cb += had_dim) {
+                    @memcpy(&v, want[row * cols + cb ..][0..had_dim]);
+                    fwht(f64, &v);
+                    @memcpy(want[row * cols + cb ..][0..had_dim], &v);
+                }
+            }
+            hadamardCols(f64, m, rows, cols);
+            for (want, m) |x, y| try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+        }
+    }
+}
+
+test "quantize: four-lane f64 Hadamards keep NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const rows = 128;
+    const cols = 128;
+    const m = try t.allocator.alloc(f64, rows * cols);
+    defer t.allocator.free(m);
+    const specials = [_]f64{
+        0.0,               -0.0,              std.math.floatMin(f64), std.math.floatTrueMin(f64),
+        1e-300,            -1e-300,           std.math.floatMax(f64), -std.math.floatMax(f64),
+        std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (m, 0..) |*v, i| v.* = specials[i % specials.len];
+    const want = try t.allocator.dupe(f64, m);
+    defer t.allocator.free(want);
+    var v: [had_dim]f64 = undefined;
+    for (0..cols) |c| {
+        for (0..had_dim) |k| v[k] = want[k * cols + c];
+        fwht(f64, &v);
+        for (0..had_dim) |k| want[k * cols + c] = v[k];
+    }
+    hadamardRows(f64, m, rows, cols);
+    for (want, m) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+    }
+    for (0..rows) |row| {
+        @memcpy(&v, want[row * cols ..][0..had_dim]);
+        fwht(f64, &v);
+        @memcpy(want[row * cols ..][0..had_dim], &v);
+    }
+    hadamardCols(f64, m, rows, cols);
+    for (want, m) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
+    }
 }

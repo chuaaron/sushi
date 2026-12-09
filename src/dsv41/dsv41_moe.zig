@@ -795,8 +795,9 @@ pub fn residentLayer(ctx: MoeCtx, li: usize) bool {
         .hook => |hk| hk,
         .resident => return false,
     };
-    const f = hk.slot_map orelse return false;
-    return f(hk.ctx, li, false).ctx != null;
+    if (hk.layer_resident) |lr| return lr(hk.ctx, li);
+    if (hk.slot_map) |f| return f(hk.ctx, li, false).ctx != null;
+    return if (hk.all_resident) |ar| ar(hk.ctx) else false;
 }
 
 /// Whether the layer's routed chain, queued from the cache map or mapped on a resident layer, writes the new
@@ -841,10 +842,11 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             @memcpy(rode[0..ride.len], ride);
             const rode_n = ride.len + @intFromBool(pred.ctx != null);
             if (pred.ctx != null) rode[ride.len] = pred;
-            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (pred.ctx != null) rode[0..rode_n] else null);
+            const early_submit = pred.ctx != null and !sh.spec_ride_cb;
+            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (early_submit) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
             const out = try sc.astype(q.out, ctx.act);
-            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .kept = q.kept };
+            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .kept = q.kept };
             if (pred.ctx != null) {
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
@@ -904,10 +906,353 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
     return sc.astype(try sc.add(y, try sc.astype(sy, .float32)), ctx.act);
 }
 
-pub fn specCapReached(rollbacks: usize, limit: usize, li: usize) bool {
-    const cap = limit + li / 3;
-    if (plan_api.session.mode == .dry) return false;
-    return rollbacks >= cap;
+/// Per-forward speculative routing controller for streamed MoE layers.
+///
+/// Tracks actual settled outcomes over both a short rolling window (`window_len = 10`, for cooldown throttling
+/// and burst protection) and a fixed-point miss-rate EMA (`ema_window = 16`, `Q14` scale `16384`), seeded across
+/// forwards via `SpecHistory`:
+/// - Early prelude misses (up to `limit + 1 = 4` misses for default `limit = 3`) never trip speculation off.
+/// - Sustained high miss rates (`>= 50%` in the rolling window, e.g. cold cache) enter an exponential streamed-layer
+///   cooldown (`8 -> 16 -> 32`) with single-layer recovery probes, avoiding both permanent latching and every-other-layer
+///   cold-cache rollback oscillation.
+/// - Crossing a resident band (`>= 4` consecutive resident layers, e.g. Loop-3 core `24..35`) grants one fresh probe
+///   when streaming resumes (e.g. coda `36..47`).
+/// - 3-tier miss-rate-aware depth curve:
+///   - Cold / high-miss (`> 20%` EMA, `< 4` samples, cooldown/probe, `>= 2` consecutive misses, or `>= 3` misses
+///     in the last 10 layers): `D = 1, K = 1` (1-layer GPU runway, 1-layer max rollback).
+///   - Typical warm streamed (`4%..20%` EMA, e.g. 2–5 misses/forward): `D = 3, K = 1` (2-layer submitted GPU runway
+///     behind the settled layer with zero queue drains and at most 2 lookahead layers rolled back on miss, instead
+///     of discarding 3 layers at `D = 4` or draining the GPU under `D < 2 * K`).
+///   - Ultra-hot (`< 4%` EMA and `hit_streak >= 8`, e.g. 0–1 miss/forward): `D = 4, K = 2` (2-layer CB coalescing
+///     with a full subsequent 2-layer CB flying on the GPU before settling the prior CB).
+///   - Isolated single miss soft-decays `D = 4 -> D = 3` instead of collapsing subsequent layers to `D = 1`.
+/// - Independent of layer index `li`, so Loop-3 core pass wraparound (`35 -> 24`) never shrinks the budget.
+pub const SpecGate = struct {
+    pub const window_len: u8 = 10;
+    pub const cooldown_init: u8 = 8;
+    pub const cooldown_max: u8 = 32;
+    pub const resident_reset_run: u8 = 4;
+    pub const max_spec_depth: usize = 4;
+    pub const warm_spec_depth: usize = 3;
+    pub const warm_min_samples: u8 = 4;
+    pub const deep_streak_min: u8 = 8;
+    pub const deep_cb_stride: usize = 2;
+    pub const ema_window: u8 = 16;
+    pub const ema_scale: u16 = 16384;
+    /// ~20.0% miss rate (`3277 / 16384 = 20.001%`): upper bound for `D = 3, K = 1`.
+    pub const warm_miss_max_q14: u16 = 3277;
+    /// ~4.0% miss rate (`655 / 16384 = 3.998%`): strict upper bound for `D = 4, K = 2`.
+    pub const hot_miss_max_q14: u16 = 655;
+    /// Short-term burst guards: `>= 3` misses in last `<= 10` layers or `>= 2` back-to-back misses drop to `D = 1`.
+    pub const burst_window_misses: u8 = 3;
+    pub const burst_miss_streak: u8 = 2;
+
+    /// Bitmask of the last `window_n` settled speculative layers (bit 0 = newest; 1 = miss/rollback, 0 = hit).
+    window: u16 = 0,
+    window_n: u8 = 0,
+    /// Total rollbacks observed in this forward.
+    rollbacks: u32 = 0,
+    /// Total speculative hits settled in this forward.
+    settled_hits: u32 = 0,
+    /// Streamed layers still to skip before probing speculation again (`0` = active).
+    cooldown: u8 = 0,
+    /// Next cooldown length if a probe misses (`cooldown_init`, doubling up to `cooldown_max`).
+    next_cooldown: u8 = cooldown_init,
+    /// True after a cooldown expires until the single probe layer settles.
+    probing: bool = false,
+    /// Consecutive resident layers observed while cooled down.
+    resident_run: u8 = 0,
+    /// Consecutive speculative hits since cold start or the last miss (carried across forwards via `SpecHistory`).
+    hit_streak: u8 = 0,
+    /// Consecutive speculative misses in this forward (triggers burst drop to `D = 1` at `burst_miss_streak`).
+    miss_streak: u8 = 0,
+    /// Expanding-mean (`samples < ema_window`) -> EMA (`alpha = 1 / ema_window`) layer-miss rate in `0..ema_scale`.
+    miss_ema: u16 = 0,
+    /// Settled layer sample count capped at `ema_window` (`0..ema_window`).
+    samples: u8 = 0,
+
+    fn updateEma(self: *SpecGate, is_miss: bool) void {
+        if (self.samples < ema_window) self.samples += 1;
+        const denom: u32 = self.samples;
+        const cur: u32 = self.miss_ema;
+        if (is_miss) {
+            const diff: u32 = @as(u32, ema_scale) - cur;
+            if (diff > 0) {
+                const step: u32 = @max(@as(u32, 1), (diff + denom / 2) / denom);
+                self.miss_ema = @intCast(@min(@as(u32, ema_scale), cur + step));
+            }
+        } else if (cur > 0) {
+            const step: u32 = @max(@as(u32, 1), (cur + denom / 2) / denom);
+            self.miss_ema = @intCast(cur -| step);
+        }
+    }
+
+    /// Pure query (side-effect-free): whether the current streamed layer may queue speculatively.
+    pub fn canSpec(self: *const SpecGate, limit: usize) bool {
+        if (plan_api.session.mode == .dry) return true;
+        if (limit == 0) return false;
+        if (limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return true;
+        return self.cooldown == 0;
+    }
+
+    /// Adaptive speculative pipeline depth (`1`, `3`, or `max_spec_depth = 4`):
+    /// - `.dry` mode always returns `max_spec_depth` (`4`) so D97 static-bill planning measures the exact peak.
+    /// - Cold start (`samples < 4`), cooldown/probe, burst misses, or high miss rate (`> 20%`): `1` (`K = 1`).
+    /// - Warm streamed regime (`<= 20%` EMA, including soft decay after an isolated miss): `3` (`K = 1`).
+    /// - Ultra-hot near-0-miss regime (`< 4%` EMA and `hit_streak >= 8`): `4` (`K = 2`).
+    pub fn targetDepth(self: *const SpecGate) usize {
+        if (plan_api.session.mode == .dry) return max_spec_depth;
+        if (self.cooldown > 0 or self.probing) return 1;
+        if (self.samples < warm_min_samples) return 1;
+        if (self.miss_streak >= burst_miss_streak) return 1;
+        if (@popCount(self.window) >= burst_window_misses) return 1;
+        if (self.miss_ema > warm_miss_max_q14) return 1;
+        if (self.miss_ema < hot_miss_max_q14 and self.hit_streak >= deep_streak_min) return max_spec_depth;
+        return warm_spec_depth;
+    }
+
+    /// Multi-layer CB coalescing stride `K` (`1` or `deep_cb_stride = 2`) for streamed speculative layers.
+    /// Coalescing `K` layers per CB requires `eff >= 2 * K` ring slots so a complete subsequent `K`-layer CB is
+    /// submitted and flying on the GPU before settling the oldest entry of the prior CB (avoiding GPU queue drains).
+    pub fn cbStride(self: *const SpecGate, max_depth: usize) usize {
+        const eff = @min(self.targetDepth(), max_depth);
+        return if (eff >= 2 * deep_cb_stride) deep_cb_stride else 1;
+    }
+
+    /// Records a settled speculative layer that kept its queued output (no rollback).
+    pub fn noteHit(self: *SpecGate) void {
+        self.resident_run = 0;
+        self.settled_hits +|= 1;
+        self.hit_streak +|= 1;
+        self.miss_streak = 0;
+        self.updateEma(false);
+        if (self.probing) {
+            self.probing = false;
+            self.next_cooldown = cooldown_init;
+            self.window = 0;
+            self.window_n = 1;
+            return;
+        }
+        const mask: u16 = (@as(u16, 1) << window_len) - 1;
+        self.window = (self.window << 1) & mask;
+        if (self.window_n < window_len) self.window_n += 1;
+    }
+
+    /// Records a settled speculative layer that missed the cache map and required an exact settle/rebuild.
+    pub fn noteMiss(self: *SpecGate, limit: usize) void {
+        self.rollbacks +|= 1;
+        self.resident_run = 0;
+        self.hit_streak = 0;
+        self.miss_streak +|= 1;
+        self.updateEma(true);
+        if (plan_api.session.mode == .dry or limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return;
+        if (limit == 0) {
+            self.cooldown = cooldown_max;
+            return;
+        }
+        if (self.probing) {
+            self.probing = false;
+            self.cooldown = self.next_cooldown;
+            self.next_cooldown = @min(cooldown_max, self.next_cooldown *| 2);
+            return;
+        }
+        const mask: u16 = (@as(u16, 1) << window_len) - 1;
+        self.window = ((self.window << 1) | 1) & mask;
+        if (self.window_n < window_len) self.window_n += 1;
+        const miss_cap: u8 = @intCast(@min(@as(usize, window_len), limit + 2));
+        if (self.rollbacks >= limit and @popCount(self.window) >= miss_cap) {
+            self.cooldown = self.next_cooldown;
+            self.next_cooldown = @min(cooldown_max, self.next_cooldown *| 2);
+            const win_rate: u16 = @intCast((@as(u32, @popCount(self.window)) * ema_scale) / @max(@as(u32, self.window_n), 1));
+            if (win_rate > self.miss_ema) self.miss_ema = win_rate;
+        }
+    }
+
+    /// Advances cooldown by one skipped streamed layer; arms a single-layer probe when cooldown reaches zero.
+    pub fn noteSkipped(self: *SpecGate) void {
+        if (self.cooldown > 0) {
+            self.cooldown -= 1;
+            if (self.cooldown == 0) self.probing = true;
+        }
+    }
+
+    /// Records a resident layer (`residentLayer == true`): crossing a resident band (`>= resident_reset_run` layers)
+    /// clears stale prelude cooldown so the next streamed band (e.g. coda) gets a fresh recovery probe.
+    pub fn noteResident(self: *SpecGate) void {
+        if (self.cooldown > 0) {
+            self.resident_run +|= 1;
+            if (self.resident_run >= resident_reset_run) {
+                self.cooldown = 0;
+                self.probing = true;
+                self.next_cooldown = cooldown_init;
+                self.resident_run = 0;
+            }
+        }
+    }
+};
+
+/// Cross-forward speculative routing history persisted on `Model` (streamed loads only; zero GPU memory).
+/// Seeds each forward's `SpecGate` with the smoothed layer-miss regime (`miss_ema`, `samples`, `hit_streak`) while
+/// keeping per-forward `rollbacks = 0`, `cooldown = 0`, `probing = false`, `window = 0`, and `miss_streak = 0` so
+/// steady-state forwards start immediately at `D = 3` or `D = 4` on Layer 0 and cold prompt shifts recover cleanly.
+pub const SpecHistory = struct {
+    miss_ema: u16 = 0,
+    samples: u8 = 0,
+    hit_streak: u8 = 0,
+
+    pub fn seed(self: SpecHistory) SpecGate {
+        return .{
+            .miss_ema = self.miss_ema,
+            .samples = self.samples,
+            .hit_streak = self.hit_streak,
+        };
+    }
+
+    pub fn record(self: *SpecHistory, sg: *const SpecGate) void {
+        if (plan_api.session.mode == .dry) return;
+        if (sg.settled_hits == 0 and sg.rollbacks == 0) return;
+        self.miss_ema = sg.miss_ema;
+        self.samples = sg.samples;
+        self.hit_streak = sg.hit_streak;
+    }
+
+    pub fn reset(self: *SpecHistory) void {
+        self.* = .{};
+    }
+};
+
+/// Whether a speculative streamed layer rides the open multi-layer CB instead of committing its own CB.
+/// Only active on Cooler (`on_engine`) when `cb_stride > 1`, not the last layer of the `K`-layer batch,
+/// and the immediately following layer is also eligible to continue speculation without a drain boundary.
+pub fn shouldRideSpecCB(on_engine: bool, cb_stride: usize, batch_pos: usize, next_can_spec: bool) bool {
+    return on_engine and cb_stride > 1 and (batch_pos + 1) < cb_stride and next_can_spec;
+}
+
+/// Fixed-capacity FIFO ring (`SpecGate.max_spec_depth`) of in-flight speculative layers with LIFO rollback
+/// (`popBack`), fixed `State.spec_undo` slot-0 arbitration, and multi-layer CB batch tracking.
+pub fn SpecRing(comptime Entry: type) type {
+    return struct {
+        const Self = @This();
+        pub const cap: usize = SpecGate.max_spec_depth;
+
+        entries: [cap]Entry = undefined,
+        head: usize = 0,
+        len: usize = 0,
+        /// True while some live entry in `entries` currently owns `State.spec_undo` (fixed slot 0).
+        fixed_undo_busy: bool = false,
+        /// Count of consecutive speculative layers currently riding the open CB (`0..cb_stride-1`).
+        cb_batch_pos: usize = 0,
+
+        pub fn isEmpty(self: *const Self) bool {
+            return self.len == 0;
+        }
+
+        pub fn front(self: *Self) ?*Entry {
+            if (self.len == 0) return null;
+            return &self.entries[self.head];
+        }
+
+        pub fn frontConst(self: *const Self) ?*const Entry {
+            if (self.len == 0) return null;
+            return &self.entries[self.head];
+        }
+
+        pub fn back(self: *Self) ?*Entry {
+            if (self.len == 0) return null;
+            return &self.entries[(self.head + self.len - 1) % cap];
+        }
+
+        pub fn backConst(self: *const Self) ?*const Entry {
+            if (self.len == 0) return null;
+            return &self.entries[(self.head + self.len - 1) % cap];
+        }
+
+        pub fn atConst(self: *const Self, idx: usize) *const Entry {
+            std.debug.assert(idx < self.len);
+            return &self.entries[(self.head + idx) % cap];
+        }
+
+        /// Reserves fixed `State.spec_undo` slot 0 if free; returns true iff caller owns slot 0.
+        pub fn acquireFixedUndo(self: *Self) bool {
+            if (self.fixed_undo_busy) return false;
+            self.fixed_undo_busy = true;
+            return true;
+        }
+
+        /// Releases fixed `State.spec_undo` slot 0 when `used` is true.
+        pub fn releaseFixedUndo(self: *Self, used: bool) void {
+            if (used) self.fixed_undo_busy = false;
+        }
+
+        pub fn push(self: *Self, entry: Entry) void {
+            std.debug.assert(self.len < cap);
+            self.entries[(self.head + self.len) % cap] = entry;
+            self.len += 1;
+        }
+
+        pub fn popFront(self: *Self) ?Entry {
+            if (self.len == 0) return null;
+            const e = self.entries[self.head];
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+            if (e.uses_fixed_undo) self.fixed_undo_busy = false;
+            if (self.len == 0) self.cb_batch_pos = 0;
+            return e;
+        }
+
+        pub fn popBack(self: *Self) ?Entry {
+            if (self.len == 0) return null;
+            self.len -= 1;
+            const e = self.entries[(self.head + self.len) % cap];
+            if (e.uses_fixed_undo) self.fixed_undo_busy = false;
+            if (self.len == 0) self.cb_batch_pos = 0;
+            return e;
+        }
+
+        /// Drops the `Undo` held by `front()` once it becomes the oldest live entry (nothing earlier can roll it back).
+        pub fn dropFrontUndo(self: *Self) void {
+            const e = self.front() orelse return;
+            if (e.uses_fixed_undo) {
+                self.fixed_undo_busy = false;
+                e.uses_fixed_undo = false;
+            }
+            e.dropUndo();
+        }
+
+        /// Marks every live entry's `idx` as submitted once the open CB commits, resetting `cb_batch_pos`.
+        pub fn markAllSubmitted(self: *Self) void {
+            for (0..self.len) |i| {
+                self.entries[(self.head + i) % cap].idx_submitted = true;
+            }
+            self.cb_batch_pos = 0;
+        }
+
+        pub fn deinit(self: *Self) void {
+            while (self.popBack()) |entry| {
+                var e = entry;
+                e.deinit();
+            }
+            self.head = 0;
+            self.len = 0;
+            self.fixed_undo_busy = false;
+            self.cb_batch_pos = 0;
+        }
+    };
+}
+
+/// Resident layers a streamed forward coalesces into one command buffer before handing it over: `12` layers per CB is
+/// one uninterrupted burst through a Loop-3 core pass instead of three, and the GPU DVFS governor ramps on a queue that
+/// never drains. Streamed loads only (a full-resident pass keeps the 4-layer stride it was tuned to), and only when the
+/// experts stream, since a resident expert layer submits no per-layer command buffer to wait on.
+pub const resident_cb_run: usize = 12;
+
+/// Whether a streamed forward's resident layer `li` rides the open command buffer instead of submitting one. A layer
+/// hands over when it ends a `resident_cb_run` run (`(li + 1) % resident_cb_run == 0`), when it finishes a loop core
+/// pass (`core_end > 0 and li + 1 == core_end`), or when it is the last layer the forward has (`li + 1 >= layers`).
+pub fn residentRidesCB(layers: usize, core_end: usize, li: usize) bool {
+    if (li + 1 >= layers) return false;
+    if (core_end > 0 and li + 1 == core_end) return false;
+    return (li + 1) % resident_cb_run != 0;
 }
 
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
@@ -974,8 +1319,14 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
 
 /// The host's check of an unresolved layer: null when its queued chain stands, else the layer's exact output stream.
 pub fn settleRecord(ctx: MoeCtx, u: *const Unresolved) !?A {
+    return settleRecordAt(ctx, u, u.li);
+}
+
+/// `settleRecord` aware of the highest visit index already built in the speculative pipeline (`latest_visit`):
+/// skips `issuePrefetch` when `u.pred_visit <= latest_visit` so a deep ring never prefetches into an in-flight slab.
+pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?A {
     const hk = ctx.experts.hook;
-    if (u.pred.ctx != null) issuePrefetch(ctx, u) catch {};
+    if (u.pred.ctx != null and u.pred_visit > latest_visit) issuePrefetch(ctx, u) catch {};
     var sc = ctx.scope();
     defer sc.deinit();
     const t0 = w_mod.readStart();
@@ -1558,4 +1909,520 @@ fn gate(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: ?@import("../a
     const mag = try sc.op1(mlx.mlx_sqrt, try sc.maximum(try sc.op1(mlx.mlx_abs, dot), try sc.f(1e-6)));
     const gate_value = try sc.sigmoid(try sc.where(try sc.lt(dot, try sc.f(0)), try sc.op1(mlx.mlx_negative, mag), mag));
     return sc.astype(try sc.add(hf, try sc.mul(try sc.expand(gate_value, -1), try sc.expand(value, 1))), mlx.mlx_array_dtype(x));
+}
+
+test "dsv41 SpecGate: prelude misses never latch off, cold cache caps rollbacks, and resident bands recover coda" {
+    const t = std.testing;
+    const limit: usize = 3;
+
+    // 1. Four prelude misses in layers 0..5 never trip speculation off at all.
+    {
+        var g: SpecGate = .{};
+        for (0..4) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteMiss(limit);
+        }
+        try t.expect(g.canSpec(limit));
+        for (4..48) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteHit();
+        }
+        try t.expectEqual(@as(u32, 4), g.rollbacks);
+    }
+
+    // 2. Five prelude misses trip cooldown, then a warm mid-prelude probe recovers cleanly for the rest of the forward.
+    {
+        var g: SpecGate = .{};
+        for (0..5) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteMiss(limit);
+        }
+        try t.expect(!g.canSpec(limit));
+        for (0..SpecGate.cooldown_init) |_| {
+            try t.expect(!g.canSpec(limit));
+            g.noteSkipped();
+        }
+        // Probe layer opens and hits -> full recovery.
+        try t.expect(g.canSpec(limit));
+        g.noteHit();
+        for (0..20) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteHit();
+        }
+    }
+
+    // 3. 100% cold 48-layer forward (all streamed) backs off exponentially instead of oscillating every 2 layers.
+    {
+        var g: SpecGate = .{};
+        for (0..48) |_| {
+            if (g.canSpec(limit)) {
+                g.noteMiss(limit);
+            } else {
+                g.noteSkipped();
+            }
+        }
+        try t.expect(g.rollbacks <= 8);
+    }
+
+    // 4. Cold prelude + resident Loop-3 core (24..35) + warm coda (36..47): coda probes on layer 36 and stays on.
+    {
+        var g: SpecGate = .{};
+        for (0..24) |_| {
+            if (g.canSpec(limit)) g.noteMiss(limit) else g.noteSkipped();
+        }
+        try t.expect(!g.canSpec(limit));
+        for (24..36) |_| g.noteResident();
+        try t.expect(g.canSpec(limit));
+        for (36..48) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteHit();
+        }
+    }
+
+    // 5. Sustained 33% and 40% miss rates keep speculation on; sustained 50% miss rate trips cooldown.
+    {
+        var g33: SpecGate = .{};
+        for (0..48) |i| {
+            try t.expect(g33.canSpec(limit));
+            if (i % 3 == 0) g33.noteMiss(limit) else g33.noteHit();
+        }
+        var g40: SpecGate = .{};
+        for (0..40) |i| {
+            try t.expect(g40.canSpec(limit));
+            if (i % 5 == 0 or i % 5 == 2) g40.noteMiss(limit) else g40.noteHit();
+        }
+        var g50: SpecGate = .{};
+        var tripped = false;
+        for (0..20) |i| {
+            if (!g50.canSpec(limit)) {
+                tripped = true;
+                break;
+            }
+            if (i % 2 == 0) g50.noteMiss(limit) else g50.noteHit();
+        }
+        try t.expect(tripped);
+    }
+
+    // 6. Limit edge cases: limit == 0 disables spec; limit == maxInt(u32) never trips.
+    {
+        var g0: SpecGate = .{};
+        try t.expect(!g0.canSpec(0));
+        var gmax: SpecGate = .{};
+        for (0..32) |_| {
+            try t.expect(gmax.canSpec(std.math.maxInt(u32)));
+            gmax.noteMiss(std.math.maxInt(u32));
+        }
+        try t.expect(gmax.canSpec(std.math.maxInt(u32)));
+    }
+}
+
+test "dsv41 residentRidesCB: streamed Loop-3 core rides one CB and hands over at core_end, run end, and last layer" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 12), resident_cb_run);
+    // 48-layer Loop-3 with core 24..36: prelude 0..23 submits at 11 and 23, core 24..35 rides as one CB and submits at 35, coda 36..47 submits at 47.
+    try t.expect(residentRidesCB(48, 36, 0));
+    try t.expect(!residentRidesCB(48, 36, 11));
+    try t.expect(residentRidesCB(48, 36, 12));
+    try t.expect(!residentRidesCB(48, 36, 23));
+    for (24..35) |li| try t.expect(residentRidesCB(48, 36, li));
+    try t.expect(!residentRidesCB(48, 36, 35));
+    for (36..47) |li| try t.expect(residentRidesCB(48, 36, li));
+    try t.expect(!residentRidesCB(48, 36, 47));
+    // Non-multiple-of-12 core boundary (e.g. core 24..32): submits at layer 31 so consecutive core passes never merge into a 24+ layer CB.
+    for (24..31) |li| try t.expect(residentRidesCB(40, 32, li));
+    try t.expect(!residentRidesCB(40, 32, 31));
+    // Non-loop (core_end == 0): last layer always submits regardless of index.
+    for (36..39) |li| try t.expect(residentRidesCB(40, 0, li));
+    try t.expect(!residentRidesCB(40, 0, 39));
+    try t.expect(!residentRidesCB(13, 0, 12));
+}
+
+test "dsv41 SpecGate: 3-tier miss-rate depth curve, soft decay, burst drop, and .dry peak billing" {
+    const t = std.testing;
+    const limit: usize = 3;
+    var g: SpecGate = .{};
+
+    // 1. Cold start: D = 1, K = 1 until 4 settled hits (warm_min_samples).
+    try t.expectEqual(@as(u8, 0), g.hit_streak);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+
+    for (1..SpecGate.warm_min_samples) |s| {
+        g.noteHit();
+        try t.expectEqual(@as(u8, @intCast(s)), g.hit_streak);
+        try t.expectEqual(@as(usize, 1), g.targetDepth());
+        try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+    }
+
+    // 2. 4th..7th hits unlock warm tier (D = 3, K = 1), capped by max_depth == 1 (PassFixed / MLX).
+    for (SpecGate.warm_min_samples..SpecGate.deep_streak_min) |s| {
+        g.noteHit();
+        try t.expectEqual(@as(u8, @intCast(s)), g.hit_streak);
+        try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
+        try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+        try t.expectEqual(@as(usize, 1), g.cbStride(1));
+    }
+
+    // 3. 8th consecutive hit with <4% miss EMA unlocks ultra-hot tier (D = 4, K = 2).
+    g.noteHit();
+    try t.expectEqual(SpecGate.deep_streak_min, g.hit_streak);
+    try t.expectEqual(SpecGate.max_spec_depth, g.targetDepth());
+    try t.expectEqual(SpecGate.deep_cb_stride, g.cbStride(SpecGate.max_spec_depth));
+    try t.expectEqual(@as(usize, 1), g.cbStride(1));
+
+    // Warm up to full EMA window (16 hits total) so miss_ema == 0.
+    for (0..8) |_| g.noteHit();
+    try t.expectEqual(@as(u16, 0), g.miss_ema);
+    try t.expectEqual(SpecGate.max_spec_depth, g.targetDepth());
+
+    // 4. Single isolated miss soft-decays D = 4 -> D = 3, K = 1 (NOT down to D = 1!).
+    g.noteMiss(limit);
+    try t.expectEqual(@as(u8, 0), g.hit_streak);
+    try t.expectEqual(@as(u8, 1), g.miss_streak);
+    try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
+    try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+
+    // 8 consecutive hits recover ultra-hot D = 4, K = 2 smoothly.
+    for (0..SpecGate.deep_streak_min - 1) |_| {
+        g.noteHit();
+        try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
+        try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+    }
+    g.noteHit();
+    try t.expectEqual(SpecGate.max_spec_depth, g.targetDepth());
+    try t.expectEqual(SpecGate.deep_cb_stride, g.cbStride(SpecGate.max_spec_depth));
+
+    // 5. Burst misses: 2 back-to-back misses immediately drop D = 4 -> D = 3 -> D = 1, K = 1.
+    g.noteMiss(limit);
+    try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
+    g.noteMiss(limit);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+
+    // 6. Cooldown and probe stay at D = 1, K = 1 until miss_ema decays back <= 20%.
+    while (g.canSpec(limit)) g.noteMiss(limit);
+    try t.expect(!g.canSpec(limit));
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    try t.expect(g.miss_ema > SpecGate.warm_miss_max_q14);
+    for (0..SpecGate.cooldown_init) |_| g.noteSkipped();
+    try t.expect(g.probing);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    g.noteHit(); // probe succeeds -> still D = 1 while miss_ema > 20%
+    try t.expect(!g.probing);
+    try t.expectEqual(@as(u8, 1), g.hit_streak);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    for (0..20) |_| g.noteHit();
+    try t.expect(g.targetDepth() >= SpecGate.warm_spec_depth);
+
+    // 7. Sustained 10% miss rate (1 miss every 10 layers) locks solidly in D = 3, K = 1 (no D = 4 overshoot, no D = 1 drop).
+    {
+        var g10: SpecGate = .{};
+        for (0..60) |i| {
+            if (i % 10 == 9) g10.noteMiss(limit) else g10.noteHit();
+            if (i >= 15) {
+                try t.expectEqual(SpecGate.warm_spec_depth, g10.targetDepth());
+                try t.expectEqual(@as(usize, 1), g10.cbStride(SpecGate.max_spec_depth));
+            }
+        }
+    }
+
+    // 8. Sustained 25% miss rate (1 miss every 4 layers) stays at D = 1, K = 1.
+    {
+        var g25: SpecGate = .{};
+        for (0..40) |i| {
+            if (i % 4 == 0) g25.noteMiss(limit) else g25.noteHit();
+            if (i >= 8) {
+                try t.expectEqual(@as(usize, 1), g25.targetDepth());
+                try t.expectEqual(@as(usize, 1), g25.cbStride(SpecGate.max_spec_depth));
+            }
+        }
+    }
+
+    // 9. `.dry` mode always reports max_spec_depth (4) even when cold, high-miss, or cooled down so D97 bills peak arena usage.
+    var cold: SpecGate = .{ .cooldown = 8, .miss_ema = SpecGate.ema_scale, .samples = 1 };
+    const prev_session = plan_api.session;
+    defer plan_api.session = prev_session;
+    plan_api.session.mode = .dry;
+    try t.expectEqual(SpecGate.max_spec_depth, cold.targetDepth());
+    try t.expectEqual(SpecGate.deep_cb_stride, cold.cbStride(SpecGate.max_spec_depth));
+    try t.expectEqual(@as(usize, 1), cold.cbStride(1));
+}
+
+test "dsv41 SpecHistory: cross-forward seeding, coda preservation after L21 miss, prefill/.dry no-op, and reset" {
+    const t = std.testing;
+    const limit: usize = 3;
+    var hist: SpecHistory = .{};
+
+    // 1. Cold history starts at D = 1, K = 1 on Layer 0.
+    {
+        const g0 = hist.seed();
+        try t.expectEqual(@as(usize, 1), g0.targetDepth());
+        try t.expectEqual(@as(usize, 1), g0.cbStride(SpecGate.max_spec_depth));
+    }
+
+    // 2. Ultra-hot 28-layer streamed forward -> next forward starts immediately at D = 4, K = 2 on Layer 0.
+    {
+        var g = hist.seed();
+        for (0..28) |_| g.noteHit();
+        hist.record(&g);
+
+        const next = hist.seed();
+        try t.expectEqual(@as(u32, 0), next.rollbacks);
+        try t.expectEqual(@as(u8, 0), next.cooldown);
+        try t.expectEqual(@as(u16, 0), next.window);
+        try t.expectEqual(SpecGate.max_spec_depth, next.targetDepth());
+        try t.expectEqual(SpecGate.deep_cb_stride, next.cbStride(SpecGate.max_spec_depth));
+    }
+
+    // 3. Warm ~10% miss forward (28 streamed layers with misses at L7, L16, L21 + resident core 24..35 + coda 36..39):
+    //    coda stays at D = 3, K = 1 after the L21 miss, and the next forward starts immediately at D = 3, K = 1 on Layer 0.
+    {
+        hist.reset();
+        var g = hist.seed();
+        for (0..24) |li| {
+            if (li == 7 or li == 16 or li == 21) g.noteMiss(limit) else g.noteHit();
+        }
+        for (24..36) |_| g.noteResident();
+        for (36..40) |_| {
+            try t.expectEqual(SpecGate.warm_spec_depth, g.targetDepth());
+            try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+            g.noteHit();
+        }
+        hist.record(&g);
+
+        const next = hist.seed();
+        try t.expectEqual(@as(u32, 0), next.rollbacks);
+        try t.expectEqual(SpecGate.warm_spec_depth, next.targetDepth());
+        try t.expectEqual(@as(usize, 1), next.cbStride(SpecGate.max_spec_depth));
+    }
+
+    // 4. Non-spec forward (e.g. prefill: settled_hits == 0 and rollbacks == 0) never clobbers warm history.
+    {
+        const before = hist;
+        const unused_gate: SpecGate = .{};
+        hist.record(&unused_gate);
+        try t.expectEqual(before, hist);
+    }
+
+    // 5. `.dry` mode never mutates persisted history.
+    {
+        const before = hist;
+        const prev_session = plan_api.session;
+        defer plan_api.session = prev_session;
+        plan_api.session.mode = .dry;
+        var dry_g = hist.seed();
+        for (0..10) |_| dry_g.noteMiss(limit);
+        hist.record(&dry_g);
+        try t.expectEqual(before, hist);
+    }
+
+    // 6. Explicit reset returns to cold D = 1, K = 1.
+    hist.reset();
+    const after_reset = hist.seed();
+    try t.expectEqual(@as(usize, 1), after_reset.targetDepth());
+    try t.expectEqual(@as(usize, 1), after_reset.cbStride(SpecGate.max_spec_depth));
+}
+
+test "dsv41 SpecGate + SpecRing: zero GPU queue drains across D=1/3/4, transitions, and extendLazy L0 commit" {
+    const t = std.testing;
+    const Entry = struct {
+        li: usize,
+        cb_seq: usize,
+        uses_fixed_undo: bool = false,
+        idx_submitted: bool = false,
+
+        pub fn dropUndo(_: *@This()) void {}
+        pub fn deinit(_: *@This()) void {}
+    };
+    const Ring = SpecRing(Entry);
+
+    const Sim = struct {
+        fn run(seed_gate: SpecGate, n_layers: usize, lazy_l0: bool, miss_layer: ?usize) !usize {
+            var sg = seed_gate;
+            var ring: Ring = .{};
+            defer ring.deinit();
+            var cur_cb: usize = 1;
+            var settles: usize = 0;
+
+            for (0..n_layers) |li| {
+                const max_depth = SpecGate.max_spec_depth;
+                var depth = @min(sg.targetDepth(), max_depth);
+                while (ring.len >= Ring.cap or (depth > 1 and ring.len >= depth)) {
+                    const oldest = ring.popFront().?;
+                    // Front entry must already be committed (never forces an uncommitted mid-batch flush).
+                    try t.expect(oldest.idx_submitted);
+                    // At least one newer submitted CB must already be flying on the GPU behind `oldest.cb_seq`
+                    // so `waitForKeepWarm` never sees `has_work_behind == false` (zero GPU idle bubbles).
+                    var has_submitted_behind = false;
+                    for (0..ring.len) |i| {
+                        const e = ring.atConst(i);
+                        if (e.idx_submitted and e.cb_seq > oldest.cb_seq) {
+                            has_submitted_behind = true;
+                            break;
+                        }
+                    }
+                    try t.expect(has_submitted_behind);
+                    settles += 1;
+                    if (miss_layer != null and oldest.li == miss_layer.?) {
+                        var last_li: ?usize = null;
+                        while (ring.popBack()) |rb| {
+                            if (last_li == null) last_li = rb.li;
+                        }
+                        sg.noteMiss(3);
+                        cur_cb += 1; // exact submit
+                        if (last_li) |rli| {
+                            ring.push(.{ .li = rli, .cb_seq = cur_cb, .idx_submitted = true });
+                            ring.markAllSubmitted();
+                            cur_cb += 1;
+                        }
+                    } else {
+                        sg.noteHit();
+                        ring.dropFrontUndo();
+                    }
+                    depth = @min(sg.targetDepth(), max_depth);
+                }
+
+                const cb_stride = sg.cbStride(max_depth);
+                const ride_cb = shouldRideSpecCB(true, cb_stride, ring.cb_batch_pos, li + 1 < n_layers);
+                const committed = !ride_cb;
+                ring.push(.{ .li = li, .cb_seq = cur_cb, .idx_submitted = committed });
+                if (committed) {
+                    ring.markAllSubmitted();
+                    cur_cb += 1;
+                } else {
+                    ring.cb_batch_pos += 1;
+                }
+
+                // Mirrors `extendLazy` calling `ensureFrontSubmitted` right after `passLayer(0)`.
+                if (lazy_l0 and li == 0) {
+                    if (ring.frontConst()) |f| if (!f.idx_submitted) {
+                        ring.markAllSubmitted();
+                        cur_cb += 1;
+                    };
+                }
+
+                while (ring.len > depth) {
+                    const oldest = ring.popFront().?;
+                    try t.expect(oldest.idx_submitted);
+                    var has_submitted_behind = false;
+                    for (0..ring.len) |i| {
+                        const e = ring.atConst(i);
+                        if (e.idx_submitted and e.cb_seq > oldest.cb_seq) {
+                            has_submitted_behind = true;
+                            break;
+                        }
+                    }
+                    try t.expect(has_submitted_behind);
+                    settles += 1;
+                    sg.noteHit();
+                    ring.dropFrontUndo();
+                }
+            }
+            return settles;
+        }
+    };
+
+    // 1. Cold start transitions D=1 -> D=3 -> D=4 with zero GPU queue drains.
+    try t.expect((try Sim.run(.{}, 24, false, null)) >= 20);
+    // 2. Warm D=3, K=1 steady state with zero GPU queue drains.
+    const warm_seed: SpecGate = .{ .samples = 16, .miss_ema = 1638, .hit_streak = 4 };
+    try t.expectEqual(SpecGate.warm_spec_depth, warm_seed.targetDepth());
+    try t.expect((try Sim.run(warm_seed, 24, false, null)) >= 20);
+    // 3. Ultra-hot D=4, K=2 steady state (normal and extendLazy L0 commit), plus isolated miss D=4 -> D=3 -> D=4.
+    const hot_seed: SpecGate = .{ .samples = 16, .miss_ema = 0, .hit_streak = 16 };
+    try t.expectEqual(SpecGate.max_spec_depth, hot_seed.targetDepth());
+    try t.expect((try Sim.run(hot_seed, 24, false, null)) >= 20);
+    try t.expect((try Sim.run(hot_seed, 24, true, null)) >= 20);
+    try t.expect((try Sim.run(hot_seed, 24, false, 6)) >= 15);
+}
+
+test "dsv41 SpecRing: FIFO settle, LIFO rollback order, fixed undo arbitration, and shouldRideSpecCB" {
+    const t = std.testing;
+    const MockEntry = struct {
+        li: usize,
+        uses_fixed_undo: bool = false,
+        idx_submitted: bool = false,
+        undo_alive: bool = false,
+        deinit_log: *std.ArrayList(usize),
+        gpa: std.mem.Allocator,
+
+        pub fn dropUndo(self: *@This()) void {
+            self.undo_alive = false;
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.undo_alive = false;
+            self.deinit_log.append(self.gpa, self.li) catch unreachable;
+        }
+    };
+    const Ring = SpecRing(MockEntry);
+
+    var log_list: std.ArrayList(usize) = .empty;
+    defer log_list.deinit(t.allocator);
+
+    var ring: Ring = .{};
+    defer ring.deinit();
+
+    // Fill 4 entries: slot 0 has no undo; slot 1 claims fixed undo; slots 2 & 3 use arena slots.
+    ring.push(.{ .li = 10, .uses_fixed_undo = false, .idx_submitted = false, .undo_alive = false, .deinit_log = &log_list, .gpa = t.allocator });
+    try t.expect(!ring.fixed_undo_busy);
+
+    const f1 = ring.acquireFixedUndo();
+    try t.expect(f1);
+    try t.expect(ring.fixed_undo_busy);
+    ring.push(.{ .li = 11, .uses_fixed_undo = f1, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+    ring.markAllSubmitted();
+    try t.expect(ring.atConst(0).idx_submitted and ring.atConst(1).idx_submitted);
+
+    const f2 = ring.acquireFixedUndo();
+    try t.expect(!f2); // fixed slot 0 still held by layer 11
+    ring.push(.{ .li = 12, .uses_fixed_undo = f2, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+
+    const f3 = ring.acquireFixedUndo();
+    try t.expect(!f3);
+    ring.push(.{ .li = 13, .uses_fixed_undo = f3, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+    ring.markAllSubmitted();
+    try t.expectEqual(@as(usize, 4), ring.len);
+
+    // FIFO hit settle on layer 10 promotes layer 11 to front and releases fixed slot 0.
+    var popped = ring.popFront().?;
+    try t.expectEqual(@as(usize, 10), popped.li);
+    popped.deinit();
+    ring.dropFrontUndo();
+    try t.expect(!ring.fixed_undo_busy);
+    try t.expect(!ring.frontConst().?.undo_alive);
+    try t.expectEqual(@as(usize, 3), ring.len);
+
+    // Layer 14 wraps around circularly and re-acquires fixed slot 0 cleanly.
+    const f4 = ring.acquireFixedUndo();
+    try t.expect(f4);
+    ring.push(.{ .li = 14, .uses_fixed_undo = f4, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+    try t.expectEqual(@as(usize, 4), ring.len);
+
+    // Mid-ring miss on layer 11: popFront(11), then rollback remaining [12, 13, 14] in strict LIFO order (14, 13, 12).
+    var missed = ring.popFront().?;
+    try t.expectEqual(@as(usize, 11), missed.li);
+    missed.deinit();
+    log_list.clearRetainingCapacity();
+
+    var rollback_order: [4]usize = undefined;
+    var n_rb: usize = 0;
+    while (ring.popBack()) |entry| {
+        var e = entry;
+        rollback_order[n_rb] = e.li;
+        n_rb += 1;
+        e.deinit();
+    }
+    try t.expectEqualSlices(usize, &.{ 14, 13, 12 }, rollback_order[0..n_rb]);
+    try t.expectEqualSlices(usize, &.{ 14, 13, 12 }, log_list.items);
+    try t.expect(ring.isEmpty());
+    try t.expect(!ring.fixed_undo_busy);
+    try t.expectEqual(@as(usize, 0), ring.cb_batch_pos);
+
+    // `shouldRideSpecCB`: rides only on Cooler, stride > 1, before batch end, and when next layer can spec.
+    try t.expect(shouldRideSpecCB(true, 2, 0, true));
+    try t.expect(!shouldRideSpecCB(true, 2, 1, true));
+    try t.expect(!shouldRideSpecCB(true, 2, 0, false));
+    try t.expect(!shouldRideSpecCB(true, 1, 0, true));
+    try t.expect(!shouldRideSpecCB(false, 2, 0, true));
 }
