@@ -226,6 +226,275 @@ pub fn jsonEscapeOrEmpty(allocator: std.mem.Allocator, text: []const u8) Escaped
     return .{ .slice = s, .owned = true };
 }
 
+/// Copies every slice in `parts` directly into `w`'s buffer in one pass when space permits,
+/// falling back to `writeAll` so fixed, streaming, allocating, and unbuffered writers all work.
+pub inline fn writeParts(w: *std.Io.Writer, parts: anytype) std.Io.Writer.Error!void {
+    var total: usize = 0;
+    inline for (parts) |part| total += part.len;
+    if (w.buffer.len - w.end >= total) {
+        @branchHint(.likely);
+        var pos = w.end;
+        inline for (parts) |part| {
+            @memcpy(w.buffer[pos..][0..part.len], part);
+            pos += part.len;
+        }
+        w.end = pos;
+        return;
+    }
+    inline for (parts) |part| try w.writeAll(part);
+}
+
+/// Zero-allocation streaming RFC 8259 JSON writer over any `*std.Io.Writer`.
+/// Tracks nested object/array comma state in a 64-level bitmask without per-field heap allocations.
+pub const JsonWriter = struct {
+    w: *std.Io.Writer,
+    has_item: u64 = 0,
+    depth: u8 = 0,
+    expect_value: bool = false,
+
+    pub const max_depth: u8 = 63;
+
+    pub fn init(w: *std.Io.Writer) JsonWriter {
+        return .{ .w = w };
+    }
+
+    inline fn bit(self: *const JsonWriter) u64 {
+        return @as(u64, 1) << @intCast(self.depth);
+    }
+
+    inline fn commaIfNeeded(self: *JsonWriter) std.Io.Writer.Error!void {
+        if (self.expect_value) {
+            self.expect_value = false;
+            return;
+        }
+        const b = self.bit();
+        if ((self.has_item & b) != 0) {
+            try self.w.writeByte(',');
+        } else {
+            self.has_item |= b;
+        }
+    }
+
+    inline fn writeKey(self: *JsonWriter, name: []const u8) std.Io.Writer.Error!void {
+        std.debug.assert(!self.expect_value);
+        const b = self.bit();
+        if ((self.has_item & b) != 0) {
+            try writeParts(self.w, .{ ",\"", name, "\":" });
+        } else {
+            try writeParts(self.w, .{ "\"", name, "\":" });
+            self.has_item |= b;
+        }
+    }
+
+    inline fn writeFiniteFloat(w: *std.Io.Writer, val: anytype) std.Io.Writer.Error!void {
+        const T = @TypeOf(val);
+        const f: f64 = switch (@typeInfo(T)) {
+            .float => @floatCast(val),
+            .comptime_float => val,
+            else => @compileError("JsonWriter float methods require a float value"),
+        };
+        if (!std.math.isFinite(f)) return w.writeAll("null");
+        try w.print("{d}", .{val});
+    }
+
+    pub fn beginObject(self: *JsonWriter) std.Io.Writer.Error!void {
+        if (self.depth >= max_depth) return error.WriteFailed;
+        try self.commaIfNeeded();
+        try self.w.writeByte('{');
+        self.depth += 1;
+        self.has_item &= ~self.bit();
+    }
+
+    pub fn endObject(self: *JsonWriter) std.Io.Writer.Error!void {
+        if (self.depth == 0) return error.WriteFailed;
+        self.expect_value = false;
+        self.has_item &= ~self.bit();
+        self.depth -= 1;
+        try self.w.writeByte('}');
+    }
+
+    pub fn beginArray(self: *JsonWriter) std.Io.Writer.Error!void {
+        if (self.depth >= max_depth) return error.WriteFailed;
+        try self.commaIfNeeded();
+        try self.w.writeByte('[');
+        self.depth += 1;
+        self.has_item &= ~self.bit();
+    }
+
+    pub fn endArray(self: *JsonWriter) std.Io.Writer.Error!void {
+        if (self.depth == 0) return error.WriteFailed;
+        self.expect_value = false;
+        self.has_item &= ~self.bit();
+        self.depth -= 1;
+        try self.w.writeByte(']');
+    }
+
+    /// Writes `"name":` (with a leading comma after the first field) for a static/JSON-safe key,
+    /// arming the next value emitter (`beginObject`, `beginArray`, `elem*`) without a duplicate comma.
+    pub fn key(self: *JsonWriter, name: []const u8) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        self.expect_value = true;
+    }
+
+    /// Completes a manual raw value written directly to `self.w` after `key(...)`.
+    pub fn markValueWritten(self: *JsonWriter) void {
+        self.expect_value = false;
+    }
+
+    /// Writes an arbitrary RFC 8259 escaped key followed by `:`, arming the next value emitter.
+    pub fn keyEscaped(self: *JsonWriter, name: []const u8) std.Io.Writer.Error!void {
+        std.debug.assert(!self.expect_value);
+        try self.commaIfNeeded();
+        try write(self.w, name);
+        try self.w.writeByte(':');
+        self.expect_value = true;
+    }
+
+    pub fn beginObjectField(self: *JsonWriter, name: []const u8) std.Io.Writer.Error!void {
+        if (self.depth >= max_depth) return error.WriteFailed;
+        try self.writeKey(name);
+        try self.w.writeByte('{');
+        self.depth += 1;
+        self.has_item &= ~self.bit();
+    }
+
+    pub fn beginArrayField(self: *JsonWriter, name: []const u8) std.Io.Writer.Error!void {
+        if (self.depth >= max_depth) return error.WriteFailed;
+        try self.writeKey(name);
+        try self.w.writeByte('[');
+        self.depth += 1;
+        self.has_item &= ~self.bit();
+    }
+
+    pub fn fieldStr(self: *JsonWriter, name: []const u8, val: []const u8) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try write(self.w, val);
+    }
+
+    /// Writes a string field whose value is already inner-escaped without quotes (e.g. `innerAlloc`).
+    pub fn fieldInnerEscaped(self: *JsonWriter, name: []const u8, inner: []const u8) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try writeParts(self.w, .{ "\"", inner, "\"" });
+    }
+
+    pub fn fieldOptStr(self: *JsonWriter, name: []const u8, val: ?[]const u8) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        if (val) |s| try write(self.w, s) else try self.w.writeAll("null");
+    }
+
+    /// Writes a model-generated string field (strips internal reply tag leads via `writeGenerated`).
+    pub fn fieldGenerated(self: *JsonWriter, name: []const u8, scratch: std.mem.Allocator, val: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+        try self.writeKey(name);
+        try writeGenerated(self.w, scratch, val);
+    }
+
+    pub fn fieldOptGenerated(self: *JsonWriter, name: []const u8, scratch: std.mem.Allocator, val: ?[]const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+        try self.writeKey(name);
+        if (val) |s| try writeGenerated(self.w, scratch, s) else try self.w.writeAll("null");
+    }
+
+    pub fn fieldInt(self: *JsonWriter, name: []const u8, val: anytype) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try self.w.print("{d}", .{val});
+    }
+
+    pub fn fieldOptInt(self: *JsonWriter, name: []const u8, val: anytype) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        if (val) |v| try self.w.print("{d}", .{v}) else try self.w.writeAll("null");
+    }
+
+    /// Writes a finite float field, or JSON `null` when `val` is `NaN`/`Inf` (RFC 8259 compliant).
+    pub fn fieldFloat(self: *JsonWriter, name: []const u8, val: anytype) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try writeFiniteFloat(self.w, val);
+    }
+
+    pub fn fieldBool(self: *JsonWriter, name: []const u8, val: bool) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try self.w.writeAll(if (val) "true" else "false");
+    }
+
+    pub fn fieldNull(self: *JsonWriter, name: []const u8) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try self.w.writeAll("null");
+    }
+
+    /// Writes a pre-serialized JSON fragment (`{...}`, `[...]`, `"..."`, `null`, etc.) verbatim.
+    pub fn fieldRaw(self: *JsonWriter, name: []const u8, raw_json: []const u8) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try self.w.writeAll(raw_json);
+    }
+
+    /// Writes a formatted raw JSON token (e.g. fixed-point `{d}.{d}`) unquoted.
+    pub fn fieldPrintRaw(self: *JsonWriter, name: []const u8, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try self.w.print(fmt, args);
+    }
+
+    /// Writes a formatted string field (e.g. `"chatcmpl-{d}"`) where `fmt`/`args` produce JSON-safe ASCII.
+    pub fn fieldPrintStr(self: *JsonWriter, name: []const u8, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try self.w.writeByte('"');
+        try self.w.print(fmt, args);
+        try self.w.writeByte('"');
+    }
+
+    /// Writes any Zig value via `std.json.Stringify.value` directly into the underlying writer.
+    pub fn fieldValue(self: *JsonWriter, name: []const u8, val: anytype) std.Io.Writer.Error!void {
+        try self.writeKey(name);
+        try std.json.Stringify.value(val, .{}, self.w);
+    }
+
+    /// Appends a pre-formatted `,"k":v` tail fragment verbatim (no-op when empty).
+    pub fn rawTail(self: *JsonWriter, comma_prefixed_raw: []const u8) std.Io.Writer.Error!void {
+        if (comma_prefixed_raw.len == 0) return;
+        try self.w.writeAll(comma_prefixed_raw);
+        self.has_item |= self.bit();
+    }
+
+    pub fn elemStr(self: *JsonWriter, val: []const u8) std.Io.Writer.Error!void {
+        try self.commaIfNeeded();
+        try write(self.w, val);
+    }
+
+    pub fn elemRaw(self: *JsonWriter, raw_json: []const u8) std.Io.Writer.Error!void {
+        try self.commaIfNeeded();
+        try self.w.writeAll(raw_json);
+    }
+
+    pub fn elemInt(self: *JsonWriter, val: anytype) std.Io.Writer.Error!void {
+        try self.commaIfNeeded();
+        try self.w.print("{d}", .{val});
+    }
+
+    /// Writes a finite float array element, or JSON `null` when `val` is `NaN`/`Inf` (RFC 8259 compliant).
+    pub fn elemFloat(self: *JsonWriter, val: anytype) std.Io.Writer.Error!void {
+        try self.commaIfNeeded();
+        try writeFiniteFloat(self.w, val);
+    }
+
+    pub fn elemValue(self: *JsonWriter, val: anytype) std.Io.Writer.Error!void {
+        try self.commaIfNeeded();
+        try std.json.Stringify.value(val, .{}, self.w);
+    }
+};
+
+/// Resets `out`, runs `write_fn(&jw, ...args)` into `&out.writer`, and returns `out.written()`.
+/// Maps `std.Io.Writer.Allocating`'s OOM `error.WriteFailed` strictly to `error.OutOfMemory` so
+/// HTTP surfaces never misclassify in-memory JSON serialization OOM as a socket disconnect.
+pub fn writeAllocating(
+    out: *std.Io.Writer.Allocating,
+    args: anytype,
+    comptime write_fn: anytype,
+) error{OutOfMemory}![]const u8 {
+    out.clearRetainingCapacity();
+    var jw = JsonWriter.init(&out.writer);
+    @call(.auto, write_fn, .{&jw} ++ args) catch |err| switch (@as(error{ WriteFailed, OutOfMemory }, err)) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
 const testing = std.testing;
 
 fn quoted(s: []const u8) ![]u8 {
@@ -645,5 +914,138 @@ test "writeGenerated matches jsonEscape bit-for-bit with zero heap allocations o
 
         try writeGenerated(&out.writer, if (c.zero_alloc) testing.failing_allocator else a, c.text);
         try testing.expectEqualStrings(expected, out.written());
+    }
+}
+
+test "JsonWriter: zero-allocation nested object/array emission, RFC 8259 escaping, and round-trip" {
+    var stack_buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&stack_buf);
+    var jw = JsonWriter.init(&w);
+    try jw.beginObject();
+    try jw.fieldPrintStr("id", "chatcmpl-{d}", .{42});
+    try jw.fieldStr("msg", "a\"b\\c\x01\n\xff");
+    try jw.fieldOptStr("opt_some", "ok");
+    try jw.fieldOptStr("opt_none", null);
+    try jw.fieldGenerated("gen", testing.failing_allocator, "hello\tworld");
+    try jw.fieldInt("n", @as(u32, 7));
+    try jw.fieldOptInt("opt_n", @as(?u32, null));
+    try jw.fieldBool("flag", true);
+    try jw.fieldNull("nil");
+    try jw.beginArrayField("items");
+    try jw.beginObject();
+    try jw.fieldStr("k", "v1");
+    try jw.endObject();
+    try jw.beginObject();
+    try jw.fieldStr("k", "v2");
+    try jw.endObject();
+    try jw.elemInt(@as(u32, 9));
+    try jw.elemStr("tail");
+    try jw.endArray();
+    try jw.rawTail(",\"extra\":1");
+    try jw.endObject();
+
+    const want =
+        \\{"id":"chatcmpl-42","msg":"a\"b\\c\u0001\n
+    ++ "\u{FFFD}" ++
+        \\","opt_some":"ok","opt_none":null,"gen":"hello\tworld","n":7,"opt_n":null,"flag":true,"nil":null,"items":[{"k":"v1"},{"k":"v2"},9,"tail"],"extra":1}
+    ;
+    try testing.expectEqualStrings(want, w.buffered());
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("chatcmpl-42", parsed.value.object.get("id").?.string);
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("extra").?.integer);
+}
+
+test "JsonWriter: works on unbuffered writer without writableSlice failure" {
+    const UnbufferedSink = struct {
+        list: std.ArrayList(u8) = .empty,
+        allocator: std.mem.Allocator,
+        writer: std.Io.Writer,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var total: usize = 0;
+            for (data[0 .. data.len - 1]) |slice| {
+                self.list.appendSlice(self.allocator, slice) catch return error.WriteFailed;
+                total += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.list.appendSlice(self.allocator, last) catch return error.WriteFailed;
+                total += last.len;
+            }
+            return total;
+        }
+    };
+    var sink = UnbufferedSink{
+        .allocator = testing.allocator,
+        .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = UnbufferedSink.drain } },
+    };
+    defer sink.list.deinit(testing.allocator);
+
+    var jw = JsonWriter.init(&sink.writer);
+    try jw.beginObject();
+    try jw.fieldStr("a", "hello");
+    try jw.fieldInt("b", @as(u32, 3));
+    try jw.endObject();
+    try testing.expectEqualStrings("{\"a\":\"hello\",\"b\":3}", sink.list.items);
+}
+
+test "JsonWriter: non-finite floats emit RFC 8259 null, depth overflow/underflow return WriteFailed, and writeAllocating maps OOM" {
+    // 1) Finite f32/f64 keep shortest decimal representation; NaN/+Inf/-Inf emit valid JSON null.
+    {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var jw = JsonWriter.init(&w);
+        try jw.beginObject();
+        try jw.fieldFloat("f32_ok", @as(f32, 0.7));
+        try jw.fieldFloat("f64_ok", @as(f64, 1.25));
+        try jw.fieldFloat("nan", std.math.nan(f64));
+        try jw.fieldFloat("pos_inf", std.math.inf(f32));
+        try jw.fieldFloat("neg_inf", -std.math.inf(f64));
+        try jw.beginArrayField("arr");
+        try jw.elemFloat(@as(f32, 2.5));
+        try jw.elemFloat(std.math.nan(f32));
+        try jw.elemFloat(std.math.inf(f64));
+        try jw.endArray();
+        try jw.fieldPrintRaw("dec", "{d}.{d}", .{ @as(u32, 45), @as(u32, 5) });
+        try jw.endObject();
+
+        const want = "{\"f32_ok\":0.7,\"f64_ok\":1.25,\"nan\":null,\"pos_inf\":null,\"neg_inf\":null,\"arr\":[2.5,null,null],\"dec\":45.5}";
+        try testing.expectEqualStrings(want, w.buffered());
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("nan").? == .null);
+        try testing.expect(parsed.value.object.get("pos_inf").? == .null);
+        try testing.expect(parsed.value.object.get("neg_inf").? == .null);
+    }
+
+    // 2) Depth overflow (> 63 nested containers) and underflow (endObject/endArray at root) return WriteFailed cleanly.
+    {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var jw = JsonWriter.init(&w);
+        try testing.expectError(error.WriteFailed, jw.endObject());
+        try testing.expectError(error.WriteFailed, jw.endArray());
+        for (0..JsonWriter.max_depth) |_| try jw.beginArray();
+        try testing.expectError(error.WriteFailed, jw.beginArray());
+        try testing.expectError(error.WriteFailed, jw.beginObject());
+        for (0..JsonWriter.max_depth) |_| try jw.endArray();
+        try testing.expectError(error.WriteFailed, jw.endArray());
+    }
+
+    // 3) writeAllocating maps Allocating drain OOM (`error.WriteFailed`) strictly to `error.OutOfMemory` with zero leaks.
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var out: std.Io.Writer.Allocating = .init(failing.allocator());
+        defer out.deinit();
+        const res = writeAllocating(&out, .{}, struct {
+            fn build(jw: *JsonWriter) std.Io.Writer.Error!void {
+                try jw.beginObject();
+                try jw.fieldStr("big", "payload that forces allocating writer growth");
+                try jw.endObject();
+            }
+        }.build);
+        try testing.expectError(error.OutOfMemory, res);
     }
 }

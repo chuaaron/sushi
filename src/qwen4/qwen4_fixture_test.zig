@@ -3303,7 +3303,7 @@ test "qwen4 plan: resident planBuild skips wide-arena tail aliasing (QWEN4_STQ_T
     const contract = @import("../cooler_contract_test.zig");
     const core = @import("../tensor/core.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     const qwen4_arch = @import("arch.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
     try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
@@ -3453,7 +3453,7 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
     const core = @import("../tensor/core.zig");
     const arch_handle = @import("../arch/handle.zig");
     const arch_sched = @import("../arch/sched.zig");
-    const arch_state = @import("../arch/arch_state.zig");
+    const arch_state = @import("../arch/handle.zig");
     const mtp_policy = @import("../mtp_policy.zig");
     const qwen4_plan = @import("qwen4_plan.zig");
     const qwen4_store = @import("qwen4_store.zig");

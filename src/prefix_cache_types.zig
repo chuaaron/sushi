@@ -78,7 +78,7 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
     return .no_checkpoint;
 }
 
-/// Why an oversized commit retained nothing; three outcomes used to print one identical line.
+/// Why an oversized commit retained nothing; every variant carries a non-empty, distinct reason line.
 pub const TrimDecline = enum {
     no_restorable_prefix,
     snapshot_copy_failed,
@@ -93,7 +93,24 @@ pub const TrimDecline = enum {
             .qsa_history_slice_failed => "the QSA indexer history could not be carried onto the kept checkpoint",
         };
     }
+
+    comptime {
+        const tags = std.meta.tags(TrimDecline);
+        for (tags, 0..) |a, i| {
+            const ra = a.reason();
+            if (ra.len == 0) @compileError("TrimDecline." ++ @tagName(a) ++ ".reason() must be non-empty");
+            for (tags[i + 1 ..]) |b| {
+                if (std.mem.eql(u8, ra, b.reason())) {
+                    @compileError("TrimDecline." ++ @tagName(a) ++ " and ." ++ @tagName(b) ++ " must have distinct reason() strings");
+                }
+            }
+        }
+    }
 };
+
+comptime {
+    _ = TrimDecline;
+}
 
 /// Outcome of a cache commit, so callers can log the truth.
 pub const CommitStatus = union(enum) {
@@ -248,6 +265,7 @@ pub const Checkout = struct {
 
 pub const Entry = struct {
     tokens: []u32,
+    tokens_hash: u64 = 0,
     has_tools: bool,
     vision_key: u64 = 0,
     media_start: ?usize = null,
@@ -256,6 +274,8 @@ pub const Entry = struct {
     snapshot_gen: u64 = 0,
     snapshot: KVCacheSnapshot,
     last_used: u64,
+    /// Number of successful RAM hits / in-place session extensions; `> 0` promotes the entry into SLRU protected tier.
+    hit_count: u32 = 0,
     quant_config: kv_quant.KVQuantConfig,
     spill_durable: bool = false,
     /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).
@@ -313,6 +333,7 @@ pub const TierRows = struct {
 pub const PendingDiskFlush = struct {
     snapshot: KVCacheSnapshot,
     tokens: []u32,
+    tokens_hash: u64 = 0,
     has_tools: bool,
     media: MediaStamp = .{},
     media_chain: []MediaSpan = &.{},
@@ -562,13 +583,24 @@ pub fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
 
 /// The largest checkpoint whose `pos <= limit` (checkpoints are sorted ascending).
 pub fn highestCheckpointAtOrBelow(cps: []const SSMCheckpoint, limit: usize) ?*const SSMCheckpoint {
-    var picked: ?*const SSMCheckpoint = null;
-    for (cps) |*cp| {
-        if (cp.layers.len == 0 or cp.isReleased()) continue;
-        if (cp.pos > limit) break;
-        picked = cp;
+    var lo: usize = 0;
+    var hi: usize = cps.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (cps[mid].pos <= limit) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    return picked;
+    var i = lo;
+    while (i > 0) {
+        i -= 1;
+        const cp = &cps[i];
+        if (cp.layers.len == 0 or cp.isReleased()) continue;
+        return cp;
+    }
+    return null;
 }
 
 /// Reset every SSM entry to the uninitialized (cold) state.

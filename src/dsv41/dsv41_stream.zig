@@ -242,16 +242,37 @@ pub const StqStream = struct {
 
     fn fillPicks(self: *StqStream, gpa: std.mem.Allocator, ids: []const i32) ![]u16 {
         const host = try scratch(u16, &self.picks, gpa, ids.len);
-        for (host, ids) |*h, id| {
+        var i: usize = 0;
+        const max_u16_bound: u32 = @as(u32, std.math.maxInt(u16)) + 1;
+        if (self.cfg.experts <= max_u16_bound) {
+            const bound: @Vector(8, u32) = @splat(self.cfg.experts);
+            while (i + 8 <= ids.len) : (i += 8) {
+                const v: @Vector(8, i32) = ids[i..][0..8].*;
+                const vu: @Vector(8, u32) = @bitCast(v);
+                if (@reduce(.Or, vu >= bound)) return error.ExpertOutOfRange;
+                const narrow: @Vector(8, u16) = @truncate(vu);
+                host[i..][0..8].* = narrow;
+            }
+        }
+        while (i < ids.len) : (i += 1) {
+            const id = ids[i];
             if (id < 0 or id >= self.cfg.experts) return error.ExpertOutOfRange;
-            h.* = @intCast(id);
+            host[i] = @intCast(id);
         }
         return host;
     }
 
     fn fillSlots(self: *StqStream, gpa: std.mem.Allocator, remapped: []const u16) ![]i32 {
         const slots = try scratch(i32, &self.slots, gpa, remapped.len);
-        for (slots, remapped) |*o, r| o.* = r;
+        var i: usize = 0;
+        while (i + 8 <= remapped.len) : (i += 8) {
+            const v: @Vector(8, u16) = remapped[i..][0..8].*;
+            const wide: @Vector(8, i32) = v;
+            slots[i..][0..8].* = wide;
+        }
+        while (i < remapped.len) : (i += 1) {
+            slots[i] = remapped[i];
+        }
         return slots;
     }
 
@@ -373,6 +394,64 @@ pub const StqStream = struct {
                 }
             }
         }
+        if (@import("dsv41_mode.zig").dsparkSharded(m)) if (m.dspark) |*ds| if (ds.stq.len > 0 and self.cfg.expert_dec != null and m.cfg.dspark.top_k > 0) {
+            const dk: usize = m.cfg.dspark.top_k;
+            const dmax: usize = @min(@max(@max(@as(usize, m.cfg.dspark.block), 1), m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS);
+            var ds_seen: [8]WarmKey = undefined;
+            var ds_seen_n: usize = 0;
+            for (ds.stq, 0..) |*rb, si| {
+                const li = m.cfg.layers + si;
+                if (rb.experts == 0 or li >= m.layers.len) continue;
+                const key: WarmKey = if (w_mod.sharedBank(&m.layers[li])) |se| .{
+                    .dec = se.dec,
+                    .sn = .{
+                        mlx.getShape(se.bank.gate.trellis)[3],
+                        mlx.getShape(se.bank.up.trellis)[3],
+                        mlx.getShape(se.bank.down.trellis)[3],
+                    },
+                    .rates = rb.rates,
+                    .tile_major = rb.tile_major,
+                } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .rates = rb.rates, .tile_major = rb.tile_major };
+                var dup = false;
+                for (ds_seen[0..ds_seen_n]) |prev| if (std.meta.eql(prev, key)) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                if (ds_seen_n < ds_seen.len) {
+                    ds_seen[ds_seen_n] = key;
+                    ds_seen_n += 1;
+                }
+                for (1..dmax + 1) |rows| {
+                    var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+                    defer sc.deinit();
+                    if (rows > exl3.kernels.DECODE_ROWS_MAX and rows <= w_mod.JOINED_NARROW_ROWS) {
+                        sc.rows = m.rowsOf(.rows);
+                    }
+                    const host = mlx.engine.enter(sc.s);
+                    defer host.end();
+                    const ids = try engine.allocator.alloc(i32, rows * dk);
+                    defer engine.allocator.free(ids);
+                    for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
+                    const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
+                    const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(dk) });
+                    const wts = try sc.zeros(&.{ @intCast(rows), @intCast(dk) }, .float32);
+                    const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
+                    try sc_mod.evalAll(&.{out});
+                    if (rb.inter_lo != null and rows <= exl3.kernels.DECODE_ROWS_MAX) {
+                        if (w_mod.sharedBank(&m.layers[li])) |se| {
+                            const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{@intCast(rows * dk)});
+                            const scores = try sc.reshape(wts, &.{@intCast(rows * dk)});
+                            exl3.kernels.setDecodeParams(self.cfg.expert_dec.?);
+                            if (try exl3.rate_groups.moeDecodeClampedSharedFused(sc.s, x, rb, flat, scores, @intCast(dk), m.act, se, @intFromFloat(self.cfg.swiglu_limit))) |fused| {
+                                defer _ = mlx.mlx_array_free(fused);
+                                try sc_mod.evalAll(&.{fused});
+                            }
+                        }
+                    }
+                }
+            }
+        };
         // Pre-warm shared-folded LoRA pipelines (`fz_mid_lora[_snax]` + `reduce_fused_{shared,expand}_lora`)
         // when `--loop` is active so Cooler sees 0 late PSOs on adapted decode after `core.seal()`.
         if (m.loop) |lp| {
@@ -2113,10 +2192,16 @@ test "dsv41 prefetch: experts read ahead leave the pool, the map and the slab by
     p.deinit();
     try testing.expectEqual(filled, ahead.engine.fill_experts_total);
     try testing.expectEqual(@as(u64, 3), ahead.engine.prefetcher.?.experts_read.load(.monotonic));
-    // Experts the pool holds are not read again.
-    ahead.engine.prefetch(layer, &cand, &ranked_scores, 2, 3, 2);
+    // Experts the pool holds are not read again, while remaining uncached candidates from `cand`
+    // (`7`, `2`) are prefetched when requested.
+    const held_cand = [_]u16{ 5, 1, 1, 6 };
+    const held_scores = [_]f32{ 3.0, 2.0, 3.0, 2.0 };
+    ahead.engine.prefetch(layer, &held_cand, &held_scores, 2, 2, 2);
     ahead.engine.prefetchWait(layer);
     try testing.expectEqual(@as(u64, 3), ahead.engine.prefetcher.?.experts_read.load(.monotonic));
+    ahead.engine.prefetch(layer, &cand, &ranked_scores, 2, 3, 2);
+    ahead.engine.prefetchWait(layer);
+    try testing.expectEqual(@as(u64, 5), ahead.engine.prefetcher.?.experts_read.load(.monotonic));
 }
 
 test "dsv41 prefetch: decode steps and verify rounds with the pools read ahead give the bytes of a model that reads nothing ahead, through hits, misses and rebuilt layers (DSV41_STQ_TINY)" {
@@ -2327,9 +2412,13 @@ test "dsv41 prefetch: fractional per-layer share still schedules jobs across tar
     var frac: StqServed = undefined;
     try frac.init(dir, .bfloat16, true, true, 3, s);
     defer frac.deinit();
-    try enablePrefetch(&frac, 1, 8, 2);
+    try enablePrefetch(&frac, 2, 8, 2);
+    // Keep speculative prefetch active across all target layers on this 3/8-cached tiny fixture so
+    // the fractional per-layer credit accumulator reaches `min_bytes` without SpecGate cooldown,
+    // and use lead=2 so `settleRecordAt`'s in-flight slab guard (`pred_visit > latest_visit`) allows dispatch.
+    frac.m.route_spec_rebuilds = std.math.maxInt(u32);
     const pf = frac.engine.prefetcher.?;
-    const target_layers = frac.engine.prefetchTargets(1);
+    const target_layers = frac.engine.prefetchTargets(2);
     try testing.expect(target_layers >= 2);
     // Grant just enough for one expert across all target layers, so each layer's share is < min_bytes.
     const grant: f64 = @floatFromInt(pf.min_bytes);
@@ -2695,7 +2784,7 @@ const BorrowProbe = struct {
     var base: u64 = 0;
 
     /// A box whose free memory is `base` plus what the decoder pools have given back, less a resident pack's union.
-    fn headroom(_: *const @import("../model.zig").ModelConfig) @import("../bills_policy.zig").Headroom {
+    fn headroom(_: *const @import("../model.zig").ModelConfig) @import("../billing/policy.zig").Headroom {
         const e = engine.?;
         var lent: u64 = 0;
         for (e.borrow_from..e.layers.len) |li| lent += e.lentBytes(@intCast(li));
@@ -3981,8 +4070,8 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     const dir = try stqDir();
     const model_parse = @import("../model_parse.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
-    const streaming_budget = @import("../streaming_budget.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
@@ -4173,4 +4262,53 @@ test "dsv41 moe.residentLayer respects per-layer layer_resident hook and default
     mock.all = true;
     try testing.expect(moe_mod.residentLayer(ctx_fb, 0));
     try testing.expect(moe_mod.residentLayer(ctx_fb, 2));
+}
+
+test "S9/S9b StqStream.fillPicks and fillSlots: SIMD @Vector(8) matches scalar reference across all lengths, bounds, and OOB lanes" {
+    const a = testing.allocator;
+    for ([_]u32{ 1, 256, 65536 }) |experts| {
+        var cfg: Config = .{ .experts = experts };
+        var stq: StqStream = .{ .engine = undefined, .cfg = &cfg };
+        defer {
+            stq.picks.deinit(a);
+            stq.slots.deinit(a);
+        }
+        for ([_]usize{ 0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257 }) |n| {
+            const ids = try a.alloc(i32, n);
+            defer a.free(ids);
+            const exp_picks = try a.alloc(u16, n);
+            defer a.free(exp_picks);
+            const exp_slots = try a.alloc(i32, n);
+            defer a.free(exp_slots);
+            for (0..n) |i| {
+                const v: u32 = @intCast((i * 131 + 7) % experts);
+                ids[i] = @intCast(v);
+                exp_picks[i] = @intCast(v);
+                exp_slots[i] = @intCast(v);
+            }
+            if (n > 0) {
+                ids[0] = 0;
+                exp_picks[0] = 0;
+                exp_slots[0] = 0;
+                ids[n - 1] = @intCast(experts - 1);
+                exp_picks[n - 1] = @intCast(experts - 1);
+                exp_slots[n - 1] = @intCast(experts - 1);
+            }
+            const got_picks = try stq.fillPicks(a, ids);
+            try testing.expectEqualSlices(u16, exp_picks, got_picks);
+            const got_slots = try stq.fillSlots(a, got_picks);
+            try testing.expectEqualSlices(i32, exp_slots, got_slots);
+        }
+
+        // OOB detection at every lane 0..7 in a SIMD vector AND in the scalar tail.
+        var bad_ids: [11]i32 = @splat(0);
+        const bad_vals = [_]i32{ -1, std.math.minInt(i32), @intCast(experts), std.math.maxInt(i32) };
+        for (bad_vals) |bv| {
+            for (0..bad_ids.len) |pos| {
+                @memset(&bad_ids, 0);
+                bad_ids[pos] = bv;
+                try testing.expectError(error.ExpertOutOfRange, stq.fillPicks(a, &bad_ids));
+            }
+        }
+    }
 }

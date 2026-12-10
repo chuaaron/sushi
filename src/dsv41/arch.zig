@@ -3,16 +3,18 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const trunk = @import("../trunk.zig");
+const arch_host = @import("../arch/host.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_sample_plan = @import("dsv41_sample_plan.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
-const bills_ledger = @import("../bills_ledger.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const tp = @import("../tp.zig");
 const Trunk = trunk.Trunk;
 
@@ -24,7 +26,7 @@ pub const Ctx = dsv41_state.Ctx;
 
 pub const packs = struct { // slot:packs (S2h)
     pub const product = "DeepSeek-V4.1-Flash";
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{
+    pub const aliases = [_]@import("../arch/config.zig").Alias{
         .{ .name = "deepseek-v4.1-flash", .tag = "1.75bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams_experts = true },
         .{ .name = "deepseek-v4.1-flash", .tag = "2.7bpw", .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", .tier_gb = 64, .recommend_gb = 256, .streams_experts = true },
     };
@@ -210,7 +212,7 @@ pub fn deinit(xfm: Model) void {
     }
     tp.cancelForShutdown();
     xfm.arch_state.dsv41.deinit(xfm.allocator);
-    xfm.deinitTrunk();
+    arch_host.deinitHost(xfm);
     tp.deinit();
     if (!held) return;
     const breaks = mlx.rest_breaks.load(.monotonic);
@@ -224,7 +226,7 @@ pub fn resetCache(xfm: Model) !void {
         try tp.lead(.reset_cache, .{}, &.{});
     }
     xfm.arch_state.dsv41.reset();
-    return xfm.resetTrunk();
+    return arch_host.resetHost(xfm);
 }
 
 /// What a DeepSeek load's pipeline manifest is keyed by (`dsv41_pipelines.scopeKey`): pure over `config` so
@@ -298,21 +300,17 @@ pub fn archWarmMarker(
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
         0xff);
-    d.addInt("expert cache", config.expert_cache_bytes);
-    d.addInt("ssd budget", config.expert_ssd_budget_bytes);
     if (tp.on()) {
         d.addInt("tp rank", tp.rank);
         d.addInt("tp world_size", tp.size);
     }
     if (m.loop) |lp| {
         d.addInt("loop active", 1);
-        d.addInt("loop depth", lp.depth);
         d.addInt("loop core start", lp.meta.core_start);
         d.addInt("loop core end", lp.meta.core_end);
         d.addInt("loop entry rank", lp.meta.entry_rank);
         d.addInt("loop round", @backingInt(lp.meta.round));
         d.addInt("loop control", @intFromBool(lp.meta.control));
-        d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
         d.addInt("loop digest", lp.digest);
         if (lp.earlyExitActive()) d.addInt("loop early exit", 1);
         if (lp.ring_window != 0) d.addInt("loop ring window", lp.ring_window);
@@ -344,7 +342,7 @@ pub fn warmup(xfm: Model) !void {
     const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
     try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
-    try xfm.warmupTrunk();
+    try arch_host.warmupHost(xfm);
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
     const made = mlx.engine.pipelinesMade();
     load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
@@ -434,33 +432,18 @@ pub fn planBuild(xfm: Model) !void {
     m.plans = p;
 }
 
-pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
-    const m = xfm.arch_state.dsv41.model orelse return false;
-    return dsv41_sample_plan.begin(m, mix);
-}
+const SampleHost = @import("../arch/cooler_kit.zig").SampleAndForwardHost(struct {
+    pub const arch_field = "dsv41";
+    pub const sample_plan = dsv41_sample_plan;
+    pub const serves_field = "serves_rows";
+});
 
-pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
-    return dsv41_sample_plan.token(xfm.arch_state.dsv41.model.?, lazy);
-}
-
-pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
-    const m = xfm.arch_state.dsv41.model orelse return null;
-    return dsv41_sample_plan.forced(m, id);
-}
-
-pub fn sampleEnd(xfm: Model) !void {
-    return dsv41_sample_plan.end(xfm.arch_state.dsv41.model.?);
-}
-
-pub fn sampleFail(xfm: Model) void {
-    dsv41_sample_plan.fail(xfm.arch_state.dsv41.model.?);
-}
-
-pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
-    const m = xfm.arch_state.dsv41.model orelse return null;
-    if (m.plans == null) return null;
-    return try m.idsInput(ids);
-}
+pub const sampleBegin = SampleHost.sampleBegin;
+pub const sampleToken = SampleHost.sampleToken;
+pub const sampleForced = SampleHost.sampleForced;
+pub const sampleEnd = SampleHost.sampleEnd;
+pub const sampleFail = SampleHost.sampleFail;
+pub const forwardIds = SampleHost.forwardIds;
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
 pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
@@ -476,16 +459,10 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
 
 // DeepSeek drafts with DSpark from its own stages and loads no DFlash drafter, so nothing projects through the shell's
 // empty head.
-pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
-    _ = .{ xfm, x };
-    return error.DraftHeadUnsupported;
-}
+pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
 
 /// One request at a time, unless the load joins rows: each request then runs a decode state of its own.
-pub fn ownsModuleDecodeState(xfm: Model) bool {
-    const m = dsv41_state.modelOf(xfm) orelse return true;
-    return !m.serves_rows;
-}
+pub const ownsModuleDecodeState = SampleHost.ownsModuleDecodeState;
 
 /// Calibrated sqrt-softplus router penalties for `--expert-cache-bias low|medium|high|max`.
 pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
@@ -627,4 +604,201 @@ test "dsv41 arch: residentExtra bills Engram headroom tiers and honors --memory-
     try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
 }
 
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const dsv41_model = @import("dsv41_model.zig");
+    const m = xfm.arch_state.dsv41.model orelse return true;
+    if (!m.serves_rows) return n <= 1;
+    const max_rows = m.servedJoinedRows();
+    if (max_rows > 0 and n > max_rows) return false;
+    dsv41_model.setSeats(m, n) catch return false;
+    return true;
+}
+
+pub fn reconfigLoopParams(
+    allocator: std.mem.Allocator,
+    xfm: Model,
+    config: *Config,
+    depth_opt: ?u32,
+    cd_omega_opt: ?f64,
+    cd_ref_opt: ?@import("../loop_spec.zig").CdRef,
+    exit_cos_opt: ?f64,
+) bool {
+    const loop_spec = @import("../loop_spec.zig");
+    const dsv41_loop = @import("dsv41_loop.zig");
+    const dsv41_model = @import("dsv41_model.zig");
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    const lp = m.loop orelse return false;
+    const spec: loop_spec.LoopSpec = .{
+        .enabled = true,
+        .depth = depth_opt,
+        .cd_omega = if (cd_omega_opt) |o| @floatCast(o) else 0,
+        .cd_omega_given = cd_omega_opt != null,
+        .cd_ref = cd_ref_opt orelse .prev,
+        .cd_ref_given = cd_ref_opt != null,
+        .exit_cos = if (exit_cos_opt) |ec| @floatCast(ec) else loop_spec.default_exit_cos,
+        .exit_cos_given = exit_cos_opt != null,
+    };
+    if (dsv41_loop.refusal(spec, lp.meta, m.cfg.layers) != null) return false;
+    const eff_depth = lp.meta.effectiveDepth(spec);
+    const eff_omega = lp.meta.effectiveCdOmega(spec, eff_depth);
+    const eff_ref = lp.meta.effectiveCdRef(spec);
+    const raw_exit: f32 = if (exit_cos_opt) |ec| @floatCast(ec) else loop_spec.default_exit_cos;
+    const eff_exit: f32 = if (eff_depth >= 3 and !tp.on() and std.math.isFinite(raw_exit) and raw_exit > 0.0 and raw_exit < loop_spec.default_exit_cos)
+        raw_exit
+    else
+        0;
+    if (m.plans != null) {
+        // Under sealed Cooler plans, depth/cd_armed/cd_ref/early_exit_active shape the recorded plan envelope;
+        // pure scalar changes (`cd_omega` while cd_armed unchanged, `exit_cos` while early_exit unchanged) apply in place.
+        const next_cd_armed = eff_depth > 1 and eff_omega > 0;
+        const next_early_exit = eff_exit > 0;
+        if (eff_depth != lp.depth or next_cd_armed != lp.cdArmed() or eff_ref != lp.cd_ref or next_early_exit != lp.earlyExitActive()) {
+            return false;
+        }
+        lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
+        lp.early_exit_cos = eff_exit;
+        lp.resetEarlyExitStats();
+    } else {
+        xfm.resetCache() catch return false;
+        dsv41_model.setLoopParams(m, eff_depth, eff_omega, eff_ref, raw_exit) catch return false;
+        if (xfm.expert_stream) |engine| {
+            if (lp.depth > 1) {
+                const n_visits = dsv41_loop.visits(lp.meta, m.cfg.layers, lp.depth);
+                const visit_sched = allocator.alloc(u16, n_visits) catch return false;
+                defer allocator.free(visit_sched);
+                for (visit_sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(lp.meta, lp.depth, v));
+                engine.setVisitSchedule(visit_sched) catch return false;
+            } else {
+                engine.setVisitSchedule(null) catch return false;
+            }
+        }
+    }
+    const active = lp.depth > 1 or lp.meta.control;
+    xfm.config.loop.active = active;
+    xfm.config.loop.depth = @intCast(lp.depth);
+    xfm.config.loop.cd_omega = lp.cd_omega;
+    xfm.config.loop.cd_ref = lp.cd_ref;
+    xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
+    if (xfm.config.dsv41) |*c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
+    config.loop = xfm.config.loop;
+    if (config.dsv41) |*c| if (xfm.config.dsv41) |xc| c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
+    return true;
+}
+
 pub const adaptive = @import("dsv41_adaptive.zig");
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .ablation_workspace = bill.ablationWorkspace,
+    .billed_parked_bytes = bill.billedParkedBytes,
+    .ced_capture_stride = bill.cedCaptureStride,
+    .checkpoint_reserve = bill.checkpointReserve,
+    .checkpoints_required = prefix.checkpointsRequired,
+    .chunk_growth_bytes = bill.chunkGrowthBytes,
+    .chunk_transient_at = bill.chunkTransientAt,
+    .commit_bytes = bill.commitBytes,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .disk_token_bytes = bill.diskTokenBytes,
+    .ledger_terms = bill.ledgerTerms,
+    .ledger_wide_chunk_max = bill.ledgerWideChunkMax,
+    .load_ships_head = load.shipsHead,
+    .neutral_chunk_width = bill.neutralChunkWidth,
+    .parked_bytes = bill.parkedBytes,
+    .prefill_chunk_load_line = bill.prefillChunkLoadLine,
+    .request_bill = bill.requestBill,
+    .request_bill_context_upper = bill.requestBillContextUpper,
+    .reusable_under_cap = bill.reusableUnderCap,
+    .room_after = bill.roomAfter,
+    .serve_planned_borrow_bytes = flags.serve.plannedBorrowBytes,
+    .session_bytes = bill.sessionBytes,
+    .slot_ring = bill.slotRing,
+    .supports_adaptive = true,
+    .transient_reserve = bill.transientReserve,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .follow_loop = followLoop,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .serve_install = flags.serve.install,
+    .serve_uninstall = flags.serve.uninstall,
+    .serve_pool_capped = flags.serve.poolCapped,
+    .serve_unload_model = flags.serve.unloadModel,
+    .serve_enter_vision = flags.serve.enterVision,
+    .serve_leave_vision = flags.serve.leaveVision,
+    .serve_load_lines = flags.serve.loadLines,
+    .load_weights = load.weights,
+    .load_follow_until_warm_done = load.followUntilWarmDone,
+    .load_refusals = .{
+        .ssd_budget_below_vision = load.refusals.SsdBudgetBelowVision,
+    },
+    .adaptive_enabled = adaptive.enabled,
+    .adaptive_attach_profiles = adaptive.attachProfiles,
+    .adaptive_rebind = adaptive.rebind,
+    .adaptive_follow = adaptive.follow,
+    .adaptive_stamp_identity = adaptive.stampIdentity,
+    .adaptive_capture = adaptive.snapshots.capture,
+    .adaptive_attach = adaptive.snapshots.attach,
+    .reconfig_seats = reconfigSeats,
+    .reconfig_loop_params = reconfigLoopParams,
+    .prefetch_lead_rows = 3,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .restore_point_model = prefix.restorePointModel,
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .row_caps = prefix.rowCaps,
+        .bind_rows = prefix.bindRows,
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .reset = prefix.reset,
+        .state_digest = prefix.stateDigest,
+        .live_variant = prefix.liveVariant,
+        .check_lent = prefix.checkLent,
+        .handover = prefix.handover,
+        .rollback_live = prefix.rollbackLive,
+        .plan_disk_restore = prefix.planDiskRestore,
+        .restore_disk = prefix.restoreDisk,
+        .restore_entry = prefix.restoreEntry,
+        .live_record = prefix.liveRecord,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .head_of = drafter.headOf,
+        .drafter_diag = drafter.drafterDiag,
+        .stage_block = drafter.stageBlock,
+        .solo_cost_priors = drafter.soloCostPriors,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_drafter_round = spec_rounds.nextDrafterRound,
+    .drafter_resume_after_forced = spec_rounds.drafterResumeAfterForced,
+});

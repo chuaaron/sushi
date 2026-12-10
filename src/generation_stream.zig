@@ -1,6 +1,6 @@
 const std = @import("std");
 const test_note = @import("test_note.zig");
-const arch_load = @import("arch/load.zig");
+const arch_load = @import("arch/handle.zig");
 const http = @import("http.zig");
 const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
@@ -18,14 +18,14 @@ const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
 const slot_outcome = @import("slot_outcome.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
-const bills_mod = @import("bills.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_refusal = @import("bills_refusal.zig");
+const bills_mod = @import("billing/root.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_refusal = @import("billing/refusal.zig");
 const forward_refusal_mod = @import("forward_refusal.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const Generator = generate_mod.Generator;
@@ -38,7 +38,7 @@ const tool_calls_mod = @import("tool_calls.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const reply_mod = @import("reply.zig");
 const server_state = @import("server_state.zig");
-const arch_packs = @import("arch/packs.zig");
+const arch_packs = @import("arch/config.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
 const StreamMode = request_admission.StreamMode;
@@ -744,10 +744,24 @@ pub fn nonStreamingViaScheduler(
     defer if (early) |*e| e.gate.deinit(allocator);
     var end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
     if (end == .failed) return slotFailure(active_slot);
-    // Snapshot head-slot scalar metadata before `continueAfterThought` atomically releases the head slot to cleanup.
+    // Snapshot head-slot scalar metadata (and head logprobs if requested) before `continueAfterThought`
+    // atomically releases the head slot to cleanup.
     const head_restore_ns = active_slot.restore_ns;
     const head_spec_mode = active_slot.spec_mode;
     const head_constraint_start = active_slot.constraintPayloadStart();
+    var head_logprobs: ?[]?generate_mod.TokenLogprob = null;
+    defer if (head_logprobs) |hlps| {
+        for (hlps) |opt| if (opt) |lp| lp.deinit(allocator);
+        allocator.free(hlps);
+    };
+    if (stop.top_logprobs != null) {
+        const hlps = try allocator.alloc(?generate_mod.TokenLogprob, output_ids.items.len);
+        @memset(hlps, null);
+        head_logprobs = hlps;
+        for (0..hlps.len) |i| {
+            hlps[i] = try active_slot.takeLogprob(i, allocator);
+        }
+    }
     var head: ?slot_outcome.Head = null;
     var cont_from: usize = 0;
     var bridged: usize = 0;
@@ -828,7 +842,18 @@ pub fn nonStreamingViaScheduler(
             allocator.free(list);
         }
         for (0..emit_ids.len) |i| {
-            list[i] = (try active_slot.takeLogprob(i, allocator)) orelse .{
+            const taken: ?generate_mod.TokenLogprob = if (head_logprobs) |hlps| blk: {
+                if (i < hlps.len) {
+                    const lp = hlps[i];
+                    hlps[i] = null;
+                    break :blk lp;
+                }
+                break :blk if (head != null and i >= cont_from)
+                    try active_slot.takeLogprob(i - cont_from, allocator)
+                else
+                    null;
+            } else null;
+            list[i] = taken orelse .{
                 .token_id = emit_ids[i],
                 .logprob = 0.0,
                 .top = try allocator.alloc(generate_mod.LogprobEntry, 0),
@@ -1163,33 +1188,19 @@ pub const StreamingTokenStream = struct {
             .regular => return gen.next(allocator),
             .mtp => {
                 // Mirror the drafter branch — `nextMtp` returns the same
-                // `{tokens, accepted_tokens}` shape.
+                // `{tokens, accepted_tokens}` shape. Stop at the first EOS so
+                // tokens after an EOS at index 0 never leak.
                 const r = (try spec_dispatch.nextMtp(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
-                if (r.tokens.len == 0) {
-                    self.finished = true;
-                    return null;
-                }
-                var first_idx: usize = 0;
-                while (first_idx < r.tokens.len and spec_types.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
-                if (first_idx >= r.tokens.len) {
+                const taken = try takeSpecBatchTokens(allocator, r.tokens, self.eos_token_ids, &self.pending_buf);
+                if (taken.hit_eos) {
                     gen.done = true;
                     gen.finish_reason = "stop";
                     self.finished = true;
-                    return null;
                 }
-                const first_tok = r.tokens[first_idx];
-                var i: usize = first_idx + 1;
-                while (i < r.tokens.len) : (i += 1) {
-                    if (spec_types.isEosId(r.tokens[i], self.eos_token_ids)) {
-                        gen.done = true;
-                        gen.finish_reason = "stop";
-                        self.finished = true;
-                        break;
-                    }
-                    try self.pending_buf.append(allocator, r.tokens[i]);
-                }
-                return first_tok;
+                if (taken.first) |tok| return tok;
+                self.finished = true;
+                return null;
             },
             .drafter => {
                 // Mirror the MTP branch — `nextDflash` returns the same
@@ -1198,34 +1209,47 @@ pub const StreamingTokenStream = struct {
                 // batch, stop at the first EOS, push the rest into pending.
                 const r = (try spec_dispatch.nextDflash(gen, allocator)) orelse return null;
                 defer allocator.free(r.tokens);
-                if (r.tokens.len == 0) {
-                    self.finished = true;
-                    return null;
-                }
-                var first_idx: usize = 0;
-                while (first_idx < r.tokens.len and spec_types.isEosId(r.tokens[first_idx], self.eos_token_ids)) : (first_idx += 1) {}
-                if (first_idx >= r.tokens.len) {
+                const taken = try takeSpecBatchTokens(allocator, r.tokens, self.eos_token_ids, &self.pending_buf);
+                if (taken.hit_eos) {
                     gen.done = true;
                     gen.finish_reason = "stop";
                     self.finished = true;
-                    return null;
                 }
-                const first_tok = r.tokens[first_idx];
-                var i: usize = first_idx + 1;
-                while (i < r.tokens.len) : (i += 1) {
-                    if (spec_types.isEosId(r.tokens[i], self.eos_token_ids)) {
-                        gen.done = true;
-                        gen.finish_reason = "stop";
-                        self.finished = true;
-                        break;
-                    }
-                    try self.pending_buf.append(allocator, r.tokens[i]);
-                }
-                return first_tok;
+                if (taken.first) |tok| return tok;
+                self.finished = true;
+                return null;
             },
         }
     }
 };
+
+const SpecBatchTake = struct {
+    first: ?u32 = null,
+    hit_eos: bool = false,
+};
+
+/// Extracts tokens from one speculative decode batch up to (and excluding) the first EOS token.
+/// If index 0 is EOS, stops immediately with `first == null` and leaves `pending_buf` untouched.
+fn takeSpecBatchTokens(
+    allocator: std.mem.Allocator,
+    tokens: []const u32,
+    eos_token_ids: []const u32,
+    pending_buf: *std.ArrayList(u32),
+) !SpecBatchTake {
+    if (tokens.len == 0) return .{};
+    if (spec_types.isEosId(tokens[0], eos_token_ids)) {
+        return .{ .hit_eos = true };
+    }
+    var hit_eos = false;
+    for (tokens[1..]) |tok| {
+        if (spec_types.isEosId(tok, eos_token_ids)) {
+            hit_eos = true;
+            break;
+        }
+        try pending_buf.append(allocator, tok);
+    }
+    return .{ .first = tokens[0], .hit_eos = hit_eos };
+}
 
 /// One `prompt_progress` chunk: llama.cpp's shape on sushi's chat chunk —
 /// an assistant delta with no content yet plus the top-level `prompt_progress`
@@ -1300,123 +1324,13 @@ pub fn sendCompletionProgressChunk(
     try stream.flush();
 }
 
-test "every load refusal the registry preserves answers under its own name" {
-    const t = std.testing;
-    const names = [_][]const u8{
-        "InsufficientMemory",
-        "OutOfMemory",
-        "ArchitectureUnsupported",
-        "ModelFormatUnsupported",
-        "ExpertCacheDoesNotFit",
-        "ContextSizeAboveWindow",
-        "ContextSizeAboveKvTokens",
-        "LaunchFlagUnsupported",
-        "PrefillChunkSettingRefused",
-        "GlmKvQuantUnsupported",
-        "ExpertStreamingRequired",
-        "ConflictingBudgetSettings",
-        "SsdBudgetBelowResident",
-        "SsdBudgetBelowVision",
-        "SsdBudgetExceedsWiredLimit",
-        "ExpertStreamingMtpUnsupported",
-        "MtpHeadMissing",
-        "ExpertStreamingUnsupportedLayout",
-        "ExpertSlabImportCopied",
-        "ExpertLayoutUnsupported",
-        "Exl3TopKExceedsReduceBank",
-        "Exl3TrellisGeometry",
-        "Exl3WindowUnsupported",
-        "Exl3ShardStampMismatch",
-        "Exl3TileOrderUnsupported",
-        "Exl3TileOrderMixed",
-        "Exl3TileOrderMismatch",
-        "Exl3TileOrderNeedsGroups",
-        "Exl3CodebookTableUnknown",
-        "Exl3CodebookTableDigestMismatch",
-        "Exl3CodebookTableWindowMismatch",
-        "Exl3CodebookTableCodebookMismatch",
-        "Exl3CodebookTableRateMissing",
-        "Exl3CodebookTableLegacyConfig",
-        "Exl3CodebookTableUndecodable",
-        "PackRevisionMixed",
-    };
-    for (names) |name| {
-        const refusal = loadRefusalFor(model_registry_mod.ModelRegistry.loadErrorFromName(name)) orelse {
-            std.debug.print("no named refusal for {s}\n", .{name});
-            return error.TestUnexpectedResult;
-        };
-        try t.expect(refusal.type.len > 0);
-        try t.expect(refusal.message.len > 0);
-    }
-    try t.expectEqualStrings("launch_flag_unsupported", loadRefusalFor(error.LaunchFlagUnsupported).?.type);
-    try t.expectEqualStrings("kv_quant_unsupported", loadRefusalFor(error.GlmKvQuantUnsupported).?.type);
-    try t.expectEqualStrings("context_size_above_window", loadRefusalFor(error.ContextSizeAboveWindow).?.type);
-    try t.expectEqualStrings("architecture_unsupported", loadRefusalFor(error.ArchitectureUnsupported).?.type);
-    try t.expectEqualStrings("model_format_unsupported", loadRefusalFor(error.ModelFormatUnsupported).?.type);
-    try t.expectEqualStrings("expert_streaming_unsupported_layout", loadRefusalFor(error.ExpertStreamingUnsupportedLayout).?.type);
-    try t.expectEqualStrings("expert_slab_import_copied", loadRefusalFor(error.ExpertSlabImportCopied).?.type);
-    try t.expectEqualStrings("expert_layout_unsupported", loadRefusalFor(error.ExpertLayoutUnsupported).?.type);
-    try t.expectEqualStrings("exl3_topk_exceeds_reduce_bank", loadRefusalFor(error.Exl3TopKExceedsReduceBank).?.type);
-    try t.expectEqualStrings("exl3_trellis_geometry", loadRefusalFor(error.Exl3TrellisGeometry).?.type);
-    try t.expectEqualStrings("exl3_window_unsupported", loadRefusalFor(error.Exl3WindowUnsupported).?.type);
-    try t.expectEqualStrings("pack_revision_mixed", loadRefusalFor(error.PackRevisionMixed).?.type);
-    try t.expectEqualStrings("exl3_shard_stamp_mismatch", loadRefusalFor(error.Exl3ShardStampMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_unknown", loadRefusalFor(error.Exl3CodebookTableUnknown).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_digest_mismatch", loadRefusalFor(error.Exl3CodebookTableDigestMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_window_mismatch", loadRefusalFor(error.Exl3CodebookTableWindowMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_codebook_mismatch", loadRefusalFor(error.Exl3CodebookTableCodebookMismatch).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_rate_missing", loadRefusalFor(error.Exl3CodebookTableRateMissing).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_legacy_config", loadRefusalFor(error.Exl3CodebookTableLegacyConfig).?.type);
-    try t.expectEqualStrings("exl3_codebook_table_undecodable", loadRefusalFor(error.Exl3CodebookTableUndecodable).?.type);
-    try t.expectEqualStrings("ssd_budget_below_vision", loadRefusalFor(error.SsdBudgetBelowVision).?.type);
-    try t.expect(std.mem.indexOf(u8, loadRefusalFor(error.SsdBudgetBelowVision).?.message, "--vision") != null);
-    try t.expect(loadRefusalFor(error.LoadFailed) == null);
-    try t.expect(loadRefusalFor(error.UnknownModelId) == null);
-}
-
 pub const LoadRefusal = struct { type: []const u8, message: []const u8, retry_after: ?u32 = null };
 
-test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
-    try test_note.needArchs(&.{"mimo2"});
-    const layout = loadRefusalFor(error.ExpertStreamingUnsupportedLayout).?;
-    try std.testing.expect(std.mem.indexOf(u8, layout.message, "For MiMo, repack") != null);
-    const budget = loadRefusalFor(error.ExpertStreamingRequired).?;
-    try std.testing.expect(std.mem.indexOf(u8, budget.message, "qwen4_exp") == null);
-    try std.testing.expect(std.mem.indexOf(u8, budget.message, "--memory-budget-gb") != null);
-}
-
-test "a fixed refusal text, which knows no pack, offers no smaller pack" {
-    var buf: [384]u8 = undefined;
-    const gib: u64 = 1 << 30;
-    const texts = [_][]const u8{
-        PREFILL_NOFIT_MSG,
-        loadRefusalFor(error.ExpertCacheDoesNotFit).?.message,
-        loadRefusalFor(error.SsdBudgetExceedsWiredLimit).?.message,
-        // Past what this Mac may wire: the process's wired bytes span every loaded model.
-        bills_refusal.userWireWarning(&buf, 117 * gib, .{ 116 * gib, 116 * gib }, 0, 128 * gib).?,
-    };
-    for (texts) |text| {
-        errdefer std.debug.print("{s}\n", .{text});
-        try std.testing.expect(std.mem.indexOf(u8, text, "smaller") == null);
-    }
-}
-
-test "the load refusals list the archs this build serves" {
-    if (arch_packs.gate_order.len != 4) return error.SkipZigTest;
-    try std.testing.expectEqualStrings(
-        "This checkpoint's model_type is not served by this build, which loads qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), and deepseek_v41 (DeepSeek-V4.1-Flash).",
-        loadRefusalFor(error.ArchitectureUnsupported).?.message,
-    );
-    try std.testing.expectEqualStrings(
-        "This checkpoint's file format is not supported. Serve an MLX safetensors checkpoint (qwen4_exp, mimo_v2, glm5_next or deepseek_v41).",
-        loadRefusalFor(error.ModelFormatUnsupported).?.message,
-    );
-}
-
-pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
+/// Exhaustive refusal mapping for every error preserved across the registry boundary.
+/// Zero `else =>` wildcard: adding an error to `model_registry.PreservedLoadError` fails to compile
+/// until its HTTP refusal type and message are defined here.
+pub fn preservedLoadRefusal(err: model_registry_mod.PreservedLoadError) LoadRefusal {
     return switch (err) {
-        error.NotEnoughMemory => .{ .type = "out_of_memory", .message = http.not_enough_memory_message },
-        error.ResidentModelsCapReached => .{ .type = "resident_models_cap", .message = http.resident_models_cap_message, .retry_after = http.BUSY_RETRY_AFTER_SECS },
         error.InsufficientMemory => .{ .type = "out_of_memory", .message = http.insufficient_free_memory_message },
         error.ContextSizeAboveKvTokens => .{ .type = "context_size_above_kv_tokens", .message = "--ctx-size, or this model's saved ctx_size, is above its max_kv_tokens, the tokens its requests may hold together. Lower it, or raise max_kv_tokens." },
         error.ContextSizeAboveWindow => .{ .type = "context_size_above_window", .message = "--ctx-size, or this model's saved ctx_size, is above the context window the model has under its yarn_factor and --config-overrides. Lower it, or raise yarn_factor." },
@@ -1429,7 +1343,7 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.ExpertStreamingMtpUnsupported => .{ .type = "expert_streaming_mtp_unsupported", .message = expert_plan.MTP_UNSUPPORTED },
         error.MtpHeadMissing => .{ .type = "mtp_head_missing", .message = "--mtp, or this model's saved mtp, asks for a drafting head this pack does not ship. Restart with --no-mtp." },
         error.ExpertStreamingRequired => .{ .type = "expert_streaming_required", .message = streaming_budget.budget_required_message },
-        error.ExpertStreamingUnsupportedLayout => .{ .type = "expert_streaming_unsupported_layout", .message = arch_load.refusalText("ExpertStreamingUnsupportedLayout") orelse "This checkpoint has no complete expert-bank layout this build can stream. Check the pack and all indexed shards." },
+        error.ExpertStreamingUnsupportedLayout => .{ .type = "expert_streaming_unsupported_layout", .message = arch_load.refusalText(.expert_streaming_unsupported_layout) orelse "This checkpoint has no complete expert-bank layout this build can stream. Check the pack and all indexed shards." },
         error.ExpertSlabImportCopied => .{ .type = "expert_slab_import_copied", .message = "MLX copied the expert slab instead of aliasing it, so this machine cannot stream experts zero-copy. Report the Mac model and macOS version." },
         error.ExpertLayoutUnsupported => .{ .type = "expert_layout_unsupported", .message = "This checkpoint's routed experts are not a pack layout this build can load. An EXL3 pack's expert_quant names format exl3, a k, and codebook mcg or mul1, or format stq and codebook std1, spec1 or pair1 (with their codebook_table and codebook_digest); re-convert the pack." },
         error.Exl3GroupMissing => .{ .type = "exl3_group_missing", .message = "An EXL3 rate group or projection tensor is missing." },
@@ -1440,7 +1354,7 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.Exl3RouterWidthMismatch => .{ .type = "exl3_router_width_mismatch", .message = "The router width must equal the sum of its layer expert group sizes." },
         error.Exl3TopKExceedsExperts => .{ .type = "exl3_topk_exceeds_experts", .message = "The routed top-k exceeds this layer expert count." },
         error.Exl3RaggedStreamingUnsupported => .{ .type = "exl3_ragged_streaming_unsupported", .message = "EXL3 rate groups and pruned expert layers require resident loading." },
-        error.Exl3RateGroupsUnsupported => .{ .type = "exl3_rate_groups_unsupported", .message = arch_load.refusalText("Exl3RateGroupsUnsupported") orelse "This model serves one rate per layer; a rate-grouped layer needs a model that reads rate groups." },
+        error.Exl3RateGroupsUnsupported => .{ .type = "exl3_rate_groups_unsupported", .message = arch_load.refusalText(.exl3_rate_groups_unsupported) orelse "This model serves one rate per layer; a rate-grouped layer needs a model that reads rate groups." },
         error.Exl3RouterGroupsUnsupported => .{ .type = "exl3_router_groups_unsupported", .message = "Reordered or pruned EXL3 experts require n_group=1 routing." },
         error.Exl3TopKExceedsReduceBank => .{ .type = "exl3_topk_exceeds_reduce_bank", .message = "This EXL3 pack's num_experts_per_tok exceeds the decode reduce-bank (32). Re-convert with top-k <= 32." },
         error.Exl3RateGroupsStreamingUnsupported => .{ .type = "exl3_rate_groups_streaming_unsupported", .message = "SSD streaming does not support EXL3 rate-group (.gN) packs. Use uniform leading-index expert banks." },
@@ -1462,10 +1376,115 @@ pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
         error.Exl3CodebookTableUndecodable => .{ .type = "exl3_codebook_table_undecodable", .message = "This STQ pack's codebook table holds PAIR1 constants this build's kernels have not compiled." },
         error.ConflictingBudgetSettings => .{ .type = "conflicting_budget_settings", .message = streaming_budget.budget_settings_conflict_msg },
         error.SsdBudgetBelowResident => .{ .type = "ssd_budget_below_resident", .message = "This model's memory budget is too small to load it: raise Memory budget (GiB) in its settings (--memory-budget-gb)." },
-        error.SsdBudgetBelowVision => .{ .type = "ssd_budget_below_vision", .message = arch_load.refusalText("SsdBudgetBelowVision") orelse "--memory-budget-gb cannot hold the vision tower (--vision) beside the minimum expert cache. Raise the budget or pass --no-vision." },
+        error.SsdBudgetBelowVision => .{ .type = "ssd_budget_below_vision", .message = arch_load.refusalText(.ssd_budget_below_vision) orelse "--memory-budget-gb cannot hold the vision tower (--vision) beside the minimum expert cache. Raise the budget or pass --no-vision." },
         error.SsdBudgetExceedsWiredLimit => .{ .type = "ssd_budget_exceeds_wired_limit", .message = "Not enough memory to load this model: its SSD streaming memory and the context it plans are more than this Mac's GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb)." },
+    };
+}
+
+pub fn loadRefusalFor(err: anyerror) ?LoadRefusal {
+    if (model_registry_mod.asPreservedLoadError(err)) |preserved| return preservedLoadRefusal(preserved);
+    return switch (err) {
+        error.NotEnoughMemory => .{ .type = "out_of_memory", .message = http.not_enough_memory_message },
+        error.ResidentModelsCapReached => .{ .type = "resident_models_cap", .message = http.resident_models_cap_message, .retry_after = http.BUSY_RETRY_AFTER_SECS },
         else => null,
     };
+}
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    // Every PreservedLoadError round-trips through loadErrorFromName and carries a non-empty refusal.
+    for (@typeInfo(model_registry_mod.PreservedLoadError).error_set.error_names.?) |err_name| {
+        const err = @field(model_registry_mod.PreservedLoadError, err_name);
+        const refusal = preservedLoadRefusal(err);
+        if (refusal.type.len == 0 or refusal.message.len == 0) {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' has an empty refusal type or message");
+        }
+        if (model_registry_mod.ModelRegistry.loadErrorFromName(err_name) != err) {
+            @compileError("PreservedLoadError '" ++ err_name ++ "' did not survive loadErrorFromName");
+        }
+        const via_any = loadRefusalFor(err) orelse @compileError("loadRefusalFor dropped PreservedLoadError '" ++ err_name ++ "'");
+        if (!std.mem.eql(u8, via_any.type, refusal.type) or !std.mem.eql(u8, via_any.message, refusal.message)) {
+            @compileError("loadRefusalFor disagreed with preservedLoadRefusal for '" ++ err_name ++ "'");
+        }
+    }
+    for (model_registry_mod.preserved_load_error_aliases) |alias| {
+        if (loadRefusalFor(model_registry_mod.ModelRegistry.loadErrorFromName(alias.name)) == null) {
+            @compileError("load error alias '" ++ alias.name ++ "' produced no named refusal");
+        }
+    }
+    if (loadRefusalFor(error.LoadFailed) != null) @compileError("error.LoadFailed must not map to a named refusal");
+    if (loadRefusalFor(error.UnknownModelId) != null) @compileError("error.UnknownModelId must not map to a named refusal");
+
+    // Static wording invariants checked at compile time for every arch subset.
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.SsdBudgetBelowVision).message, "--vision") == null) {
+        @compileError("SsdBudgetBelowVision refusal must name --vision");
+    }
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ExpertStreamingRequired).message, "--memory-budget-gb") == null) {
+        @compileError("ExpertStreamingRequired refusal must name --memory-budget-gb");
+    }
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ArchitectureUnsupported).message, arch_packs.served_list) == null) {
+        @compileError("ArchitectureUnsupported refusal must list served_list");
+    }
+    if (std.mem.indexOf(u8, preservedLoadRefusal(error.ModelFormatUnsupported).message, arch_packs.served_types_or) == null) {
+        @compileError("ModelFormatUnsupported refusal must list served_types_or");
+    }
+    for ([_][]const u8{
+        PREFILL_NOFIT_MSG,
+        preservedLoadRefusal(error.ExpertCacheDoesNotFit).message,
+        preservedLoadRefusal(error.SsdBudgetExceedsWiredLimit).message,
+    }) |fixed_msg| {
+        if (std.mem.indexOf(u8, fixed_msg, "smaller") != null) {
+            @compileError("fixed refusal text must not promise a smaller pack");
+        }
+    }
+    const not_enough = loadRefusalFor(error.NotEnoughMemory) orelse @compileError("NotEnoughMemory must map to a refusal");
+    if (!std.mem.eql(u8, not_enough.type, "out_of_memory") or
+        !std.mem.eql(u8, not_enough.message, http.not_enough_memory_message) or
+        not_enough.retry_after != null)
+    {
+        @compileError("NotEnoughMemory refusal contract violated");
+    }
+    if (std.mem.indexOf(u8, http.not_enough_memory_message, "--max-resident-mem") == null or
+        std.mem.indexOf(u8, http.not_enough_memory_message, "resident-model budget") == null or
+        std.mem.indexOf(u8, http.not_enough_memory_message, "retry after current requests") != null or
+        std.mem.indexOf(u8, http.not_enough_memory_message, "free memory") != null)
+    {
+        @compileError("http.not_enough_memory_message wording contract violated");
+    }
+    if (std.mem.indexOf(u8, http.insufficient_free_memory_message, "Skip the memory check before loading") == null or
+        std.mem.indexOf(u8, http.insufficient_free_memory_message, "--skip-mem-preflight") == null)
+    {
+        @compileError("http.insufficient_free_memory_message wording contract violated");
+    }
+    const cap = loadRefusalFor(error.ResidentModelsCapReached) orelse @compileError("ResidentModelsCapReached must map to a refusal");
+    if (std.mem.indexOf(u8, cap.message, "--max-resident-models") == null or
+        std.mem.indexOf(u8, cap.message, "--max-resident-mem") != null or
+        cap.retry_after == null)
+    {
+        @compileError("ResidentModelsCapReached refusal contract violated");
+    }
+}
+
+test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
+    comptime {
+        if (@hasField(@import("arch/registry.zig").Tag, "mimo2")) {
+            const layout = preservedLoadRefusal(error.ExpertStreamingUnsupportedLayout);
+            if (std.mem.indexOf(u8, layout.message, "For MiMo, repack") == null) {
+                @compileError("ExpertStreamingUnsupportedLayout refusal must explain MiMo repacking");
+            }
+            const budget = preservedLoadRefusal(error.ExpertStreamingRequired);
+            if (std.mem.indexOf(u8, budget.message, "qwen4_exp") != null) {
+                @compileError("ExpertStreamingRequired refusal must not hardcode qwen4_exp");
+            }
+        }
+    }
+}
+
+test "userWireWarning, which spans every loaded model, offers no smaller pack" {
+    var buf: [384]u8 = undefined;
+    const gib: u64 = 1 << 30;
+    const text = bills_refusal.userWireWarning(&buf, 117 * gib, .{ 116 * gib, 116 * gib }, 0, 128 * gib).?;
+    try std.testing.expect(std.mem.indexOf(u8, text, "smaller") == null);
 }
 
 pub fn sendNamedLoadRefusal(allocator: std.mem.Allocator, stream: *Conn, scheduler: *scheduler_mod.Scheduler, id: []const u8, err: anyerror, report: *const scheduler_mod.LoadReport) !bool {
@@ -2023,12 +2042,6 @@ test "a tool-call answer keeps the model's visible preamble" {
     const bare = think_tags.splitThinkBlock(.text, "<tool_call>{\"name\":\"w\",\"arguments\":{}}</tool_call>", true, false);
     try t.expectEqualStrings("", visibleToolPreamble(bare.content));
     try t.expectEqualStrings("", visibleToolPreamble("  \n "));
-}
-
-test "sushi coder load refusals retain named group errors" {
-    for ([_]anyerror{ error.Exl3GroupMissing, error.Exl3GroupNameInvalid, error.Exl3MixedGroupLayout, error.Exl3GroupGeometry, error.Exl3GroupDtype, error.Exl3RouterWidthMismatch, error.Exl3TopKExceedsExperts, error.Exl3RaggedStreamingUnsupported, error.Exl3RouterGroupsUnsupported, error.Exl3RateGroupsUnsupported }) |err| {
-        try std.testing.expect(loadRefusalFor(err) != null);
-    }
 }
 
 fn expectSettledAfterEarlyStop(published: u32) !void {
@@ -2871,7 +2884,7 @@ test "a media encode refused after the restore reaches the client with the text 
 
 test "Sushi quant memory request refusal prices the actual KV width and MTP, and its maximum reaches the wire" {
     try test_note.needArchs(&.{"qwen4"});
-    const fixtures = @import("bills_fixtures_test.zig");
+    const fixtures = @import("billing/fixtures_test.zig");
     const saved_ctx = server_state.server_config.max_context_size;
     defer server_state.server_config.max_context_size = saved_ctx;
     const saved_mtp = server_state.configured_mtp;
@@ -2901,30 +2914,6 @@ test "Sushi quant memory request refusal prices the actual KV width and MTP, and
     const bare = try mapGenerationError(std.testing.allocator, error.PrefillDoesNotFit);
     defer bare.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(PREFILL_NOFIT_MSG, bare.message);
-}
-
-test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
-    const testing = std.testing;
-    const m = http.not_enough_memory_message;
-    try testing.expect(std.mem.indexOf(u8, m, "--max-resident-mem") != null);
-    try testing.expect(std.mem.indexOf(u8, m, "retry after current requests") == null);
-    try testing.expect(std.mem.indexOf(u8, m, "free memory") == null);
-    try testing.expect(std.mem.indexOf(u8, m, "resident-model budget") != null);
-
-    const free = http.insufficient_free_memory_message;
-    try testing.expect(std.mem.indexOf(u8, free, "Skip the memory check before loading") != null);
-    try testing.expect(std.mem.indexOf(u8, free, "--skip-mem-preflight") != null);
-
-    try testing.expectEqualStrings("out_of_memory", loadRefusalFor(error.NotEnoughMemory).?.type);
-    try testing.expectEqualStrings(http.not_enough_memory_message, loadRefusalFor(error.NotEnoughMemory).?.message);
-    try testing.expectEqualStrings("out_of_memory", loadRefusalFor(error.InsufficientMemory).?.type);
-    try testing.expectEqualStrings(http.insufficient_free_memory_message, loadRefusalFor(error.InsufficientMemory).?.message);
-
-    const cap = loadRefusalFor(error.ResidentModelsCapReached).?;
-    try testing.expect(std.mem.indexOf(u8, cap.message, "--max-resident-models") != null);
-    try testing.expect(std.mem.indexOf(u8, cap.message, "--max-resident-mem") == null);
-    try testing.expect(cap.retry_after != null);
-    try testing.expect(loadRefusalFor(error.NotEnoughMemory).?.retry_after == null);
 }
 
 test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never deadlock the pending queue" {
@@ -3328,5 +3317,207 @@ test "sendGenerationError writes nothing on WriteFailed, write_state.err, or pee
                 try t.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
             }
         }
+    }
+}
+
+test "nonStreamingViaScheduler: preserves head and continuation logprobs across continueAfterThought" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    const head_toks = try tok.encode(a, "<think>hmm</think>");
+    defer a.free(head_toks);
+    const cont_toks = try tok.encode(a, "ok");
+    defer a.free(cont_toks);
+
+    const Feeder = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos_id: u32,
+        head_toks: []const u32,
+        cont_toks: []const u32,
+        head_slot_out: *?*scheduler_mod.Slot,
+        fn run(self: @This()) void {
+            var head_slot: ?*scheduler_mod.Slot = null;
+            var waited: usize = 0;
+            while (waited < 500) : (waited += 1) {
+                self.sch.queue_mu.lockUncancelable(std.testing.io);
+                if (self.sch.pending.items.len > 0) head_slot = self.sch.pending.items[0];
+                self.sch.queue_mu.unlock(std.testing.io);
+                if (head_slot != null) break;
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            const hs = head_slot orelse return;
+            self.head_slot_out.* = hs;
+            var gen: generate_mod.Generator = undefined;
+            gen.stop_token = self.eos_id;
+            hs.legacy_gen = gen;
+            for (self.head_toks, 0..) |tok_id, i| {
+                const lp = -0.1 * @as(f32, @floatFromInt(i + 1));
+                const top = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = tok_id, .logprob = lp }}) catch return;
+                hs.pushTokenWithLogprob(tok_id, .{ .token_id = tok_id, .logprob = lp, .top = top });
+            }
+            hs.prompt_tokens = 7;
+            hs.completion_tokens = @intCast(self.head_toks.len);
+            hs.markFinished("stop");
+
+            waited = 0;
+            while (waited < 500) : (waited += 1) {
+                self.sch.queue_mu.lockUncancelable(std.testing.io);
+                var cont_slot: ?*scheduler_mod.Slot = null;
+                for (self.sch.pending.items) |s| {
+                    if (s != hs) {
+                        cont_slot = s;
+                        break;
+                    }
+                }
+                self.sch.queue_mu.unlock(std.testing.io);
+                if (cont_slot) |cs| {
+                    const t0 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[0], .logprob = -0.25 }}) catch return;
+                    cs.pushTokenWithLogprob(self.cont_toks[0], .{ .token_id = self.cont_toks[0], .logprob = -0.25, .top = t0 });
+                    const t1 = std.testing.allocator.dupe(generate_mod.LogprobEntry, &.{.{ .token_id = self.cont_toks[1], .logprob = -0.75 }}) catch return;
+                    cs.pushTokenWithLogprob(self.cont_toks[1], .{ .token_id = self.cont_toks[1], .logprob = -0.75, .top = t1 });
+                    cs.completion_tokens = 2;
+                    cs.markFinished("stop");
+                    return;
+                }
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    };
+
+    var head_slot_ref: ?*scheduler_mod.Slot = null;
+    defer if (head_slot_ref) |hs| {
+        hs.legacy_gen = null;
+    };
+    const feeder = try std.Thread.spawn(.{}, Feeder.run, .{Feeder{
+        .sch = &sch,
+        .eos_id = eos_id,
+        .head_toks = head_toks,
+        .cont_toks = cont_toks,
+        .head_slot_out = &head_slot_ref,
+    }});
+    defer feeder.join();
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const r: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    var res = try nonStreamingViaScheduler(
+        a,
+        &sch,
+        &lm,
+        &tok,
+        head_prompt,
+        head_prompt,
+        64,
+        .{},
+        &eos,
+        0,
+        false,
+        true,
+        false,
+        false,
+        false,
+        5_000_000_000,
+        null,
+        &.{},
+        0,
+        null,
+        null,
+        .{ .top_logprobs = 2 },
+        &r,
+        null,
+    );
+    defer res.deinit(a);
+
+    const lps = res.token_logprobs orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(head_toks.len + cont_toks.len, lps.len);
+    for (head_toks, 0..) |want_t, i| {
+        try std.testing.expectEqual(want_t, lps[i].token_id);
+        try std.testing.expectApproxEqAbs(-0.1 * @as(f32, @floatFromInt(i + 1)), lps[i].logprob, 1e-6);
+    }
+    try std.testing.expectEqual(cont_toks[0], lps[head_toks.len].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), lps[head_toks.len].logprob, 1e-6);
+    try std.testing.expectEqual(cont_toks[1], lps[head_toks.len + 1].token_id);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.75), lps[head_toks.len + 1].logprob, 1e-6);
+}
+
+test "takeSpecBatchTokens: stops at index-0 EOS without leaking post-EOS tokens" {
+    const a = std.testing.allocator;
+    const eos = [_]u32{ 2, 9 };
+
+    // Index-0 EOS followed by non-EOS tokens must stop immediately and leak nothing.
+    {
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(a);
+        const taken = try takeSpecBatchTokens(a, &.{ 2, 42, 43 }, &eos, &pending);
+        try std.testing.expect(taken.hit_eos);
+        try std.testing.expectEqual(@as(?u32, null), taken.first);
+        try std.testing.expectEqual(@as(usize, 0), pending.items.len);
+    }
+
+    // Mid-batch EOS keeps only tokens strictly before EOS.
+    {
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(a);
+        const taken = try takeSpecBatchTokens(a, &.{ 10, 20, 9, 42 }, &eos, &pending);
+        try std.testing.expect(taken.hit_eos);
+        try std.testing.expectEqual(@as(?u32, 10), taken.first);
+        try std.testing.expectEqualSlices(u32, &.{20}, pending.items);
+    }
+
+    // Batch with no EOS yields first and queues the rest.
+    {
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(a);
+        const taken = try takeSpecBatchTokens(a, &.{ 10, 20, 30 }, &eos, &pending);
+        try std.testing.expect(!taken.hit_eos);
+        try std.testing.expectEqual(@as(?u32, 10), taken.first);
+        try std.testing.expectEqualSlices(u32, &.{ 20, 30 }, pending.items);
     }
 }

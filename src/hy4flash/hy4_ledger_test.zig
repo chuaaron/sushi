@@ -4,13 +4,13 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
-const ledger = @import("../ledger.zig");
-const static_bill = @import("../static_bill.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
+const ledger = @import("../billing/ledger.zig");
+const static_bill = @import("../billing/static_bill.zig");
 const sched = @import("../arch/sched.zig");
 const contract = @import("../cooler_contract_test.zig");
 const hy4_contract = @import("hy4_contract.zig");
@@ -701,7 +701,7 @@ test "hy4 ledger: the arena a load's chunk is chosen on is the arena it then hol
     try contract.servedOn("hy4flash", &.{ "HY4_BF16_TINY", "HY4_STQ_TINY" }, struct {
         fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
             const model_load_cooler = @import("../model_load/cooler_lifecycle.zig");
-            const cooler = @import("../arch/cooler.zig");
+            const cooler = @import("../arch/handle.zig");
             const before = static_bill.Before.now();
             var ld: Load = undefined;
             try ld.prepare(C, dir, true);
@@ -766,7 +766,7 @@ const Tight = struct { chunk: u32, tokens: u32, sealed: anyerror!void, arena: bi
 fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     const model_load_cooler = @import("../model_load/cooler_lifecycle.zig");
     const model_load_warmup = @import("../model_load/warmup.zig");
-    const cooler = @import("../arch/cooler.zig");
+    const cooler = @import("../arch/handle.zig");
     try ld.prepare(C, dir, true);
     try ld.load(dir);
     errdefer ld.discard();
@@ -775,7 +775,7 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     const kv_cfg = bills_policy.kvCacheForLaunch(&ld.config, null).config;
     try ld.xfm.cache.reinit(ld.config.num_hidden_layers, kv_cfg);
     const mtp_on = ld.mtpOn();
-    if (mtp_on) _ = try @import("../arch/arch_state.zig").buildDraftRerank(ld.xfm);
+    if (mtp_on) _ = try @import("../arch/handle.zig").buildDraftRerank(ld.xfm);
     const policy = @import("../mtp_policy.zig");
     const verify_cap: ?u32 = if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&ld.config)) else null;
     const room = try static_bill.open(&ld.config, ld.before);
@@ -948,7 +948,7 @@ test "hy4 ledger: streamed STQ fills slabs in place with zero expert_fill_peak_b
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             const io = std.Io.Threaded.global_single_threaded.io();
-            const streaming_budget = @import("../streaming_budget.zig");
+            const streaming_budget = @import("../billing/budget.zig");
             const expert_plan = @import("../expert_plan.zig");
 
             var ld: Load = undefined;
@@ -1038,7 +1038,9 @@ test "hy4 bill: before its load a request on the ledger is priced by one functio
     var config = try @import("../model_parse.zig").parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     @import("../cooler_side.zig").forTest(&config, true);
-    const widest = @import("../arch/config.zig").staticChunkMax(&config);
+    // PR #766 made 16k chunks opt-in (`staticChunkMax` = 16384, default unflagged ceiling `chunk_rung_top` = 8192).
+    const arch_max = @import("../arch/config.zig").staticChunkMax(&config);
+    const widest = @min(arch_max, @import("../settings_resolve.zig").chunk_rung_top);
     const terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), widest).?;
     const planned = terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
     try testing.expectEqual(terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
@@ -1046,6 +1048,14 @@ test "hy4 bill: before its load a request on the ledger is priced by one functio
     try testing.expectEqual(planned, bills_mlx.expertStreamingServingBytes(&config));
     // The warm runs its longest request at the chunk the load fixes, which the widest bounds.
     try testing.expectEqual(terms.at(bills_policy.warmLongestPrompt(&config, widest) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
+    // Opting into `prefill_chunk_max = staticChunkMax` widens all four pre-load prices to `arch_max`.
+    config.overrides.prefill_chunk_max = arch_max;
+    const opt_terms = bills_ledger.ledgerTermsAt(&config, bills_policy.defaultKvBits(&config), arch_max).?;
+    const opt_planned = opt_terms.at(bills_ledger.expertStreamingPlannedSeq(&config));
+    try testing.expectEqual(opt_terms.at(config.defaultContext()), bills.defaultRequestBill(&config));
+    try testing.expectEqual(opt_planned, bills_mlx.expertStreamingPlannedKvBytes(&config));
+    try testing.expectEqual(opt_planned, bills_mlx.expertStreamingServingBytes(&config));
+    try testing.expectEqual(opt_terms.at(bills_policy.warmLongestPrompt(&config, arch_max) + bills_policy.WARM_REPLY_TOKENS), bills_mlx.warmNeedBytes(&config));
 }
 
 test "hy4 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {

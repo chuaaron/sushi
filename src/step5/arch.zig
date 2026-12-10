@@ -2,11 +2,13 @@
 //! Cooler-only (`cooler = .{ .opt_out = null }`), `pair_major`-only STQ + `bf16_split` streaming,
 //! D97 Static-Bill-only (`step5_bill.zig`), and native MTP-3 speculative decoding (`step5_drafter.zig`).
 const std = @import("std");
-const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const trunk = @import("../trunk.zig");
-const admission = @import("../arch/admission.zig");
+const arch_host = @import("../arch/host.zig");
+const admission = @import("../arch/config.zig");
 const arch_config = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const config_file = @import("step5_config.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const step5_model = @import("step5_model.zig");
@@ -36,7 +38,7 @@ pub const Ctx = step5_state.Ctx;
 pub const packs = struct { // slot:packs
     pub const product = "Step-5";
     pub const published: bool = false;
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{};
+    pub const aliases = [_]@import("../arch/config.zig").Alias{};
 };
 
 pub const flags = @import("step5_flags.zig");
@@ -84,6 +86,7 @@ pub const config_facts: arch_config.Facts = .{
     .skips_mtp_weights_when_off = true,
     .exclusive_decode_of = joinsNoRows,
     .state_beside_kv = true,
+    .scores_picked_keys = true,
     .fills_slabs_in_place = true,
     .ssd_first_capable = true,
 };
@@ -118,32 +121,19 @@ pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(step5_fixtures.config);
 }
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
     const own = config.step5 orelse return error.Step5ConfigMissing;
     const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
-    var shell = try trunk.Trunk.initHost(allocator, config, model_stream);
-    errdefer shell.deinitTrunk();
+    var shell = try arch_host.initHost(allocator, config, model_stream);
+    errdefer arch_host.deinitHost(&shell);
     const st = &shell.arch_state.step5;
     errdefer st.deinit(allocator);
-    errdefer if (shell.expert_stream) |eng| {
+    errdefer {
         if (st.model) |m| m.experts = null;
-        eng.deinit();
-        allocator.destroy(eng);
-        shell.expert_stream = null;
-    };
-
-    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
-    if (config.expert_streaming) {
-        shell.expert_stream = try Trunk.newExpertEngineWithOptions(allocator, &config, model_stream, .{ .defer_resident_load = true });
-        const eng = shell.expert_stream.?;
-        const has_prefetch_targets = eng.prefetchTargets(prefetch_lead_rows) > 0;
-        if (eng.plan.resident) {
-            try eng.startAsyncResidentLoad();
-        } else if (!skip_warm and (!has_prefetch_targets or config.ssdPrefetchPct() == 0)) {
-            try eng.startAsyncWarmCache();
-        }
+        arch_host.destroyExpertEngine(allocator, &shell.expert_stream);
     }
 
+    shell.expert_stream = try arch_host.startStreamedExperts(allocator, &config, model_stream, prefetch_lead_rows);
     st.weights = try step5_state.takeWeights(allocator, weights, &own);
     st.loader_weights = weights;
 
@@ -152,11 +142,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     else
         .{};
 
-    if (@import("../cooler_side.zig").onEngine(&config)) {
-        const kernels = @import("sushi_exl3").kernels;
-        if (quant.expert) |dec| try kernels.prepareGemmNax(dec, .tile_major, model_stream);
-        if (quant.trunk) |dec| try kernels.prepareGemmNax(dec, .pack, model_stream);
-    }
+    try arch_host.prepareStqNax(&config, quant.expert, .tile_major, quant.trunk, model_stream);
 
     st.model = try step5_model.Model.initWith(allocator, own, st.weights.?, model_stream, .{
         .experts = shell.expert_stream,
@@ -164,7 +150,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .quant = quant,
         .served = true,
     });
-    st.model.?.own.kv = try kvWidth(@import("../bills_policy.zig").configuredKvQuantFor(&config), own.head_dim);
+    st.model.?.own.kv = try kvWidth(@import("../billing/policy.zig").configuredKvQuantFor(&config), own.head_dim);
     st.model.?.own.reset();
     try st.model.?.setSeats(config.max_concurrent);
 
@@ -178,37 +164,65 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     }
 
     if (shell.expert_stream) |eng| {
-        try eng.awaitAsyncResidentLoad();
-        try eng.awaitAsyncWarmCache();
-        try startExpertPrefetch(eng, st.model.?, config.ssdPrefetchPct());
+        try arch_host.awaitStreamedExperts(eng);
+        try arch_host.startExpertPrefetch("[step5]", eng, st.model.?, config.ssdPrefetchPct(), prefetch_lead_rows);
     }
-    if (@import("../cooler_side.zig").onEngine(&config)) mlx.engine.touchSync();
+    arch_host.finishCoolerBoot(&config);
     return shell;
 }
 
 const prefetch_lead_rows: u8 = 1;
 
-fn startExpertPrefetch(engine: *@import("../expert_stream.zig").Engine, mdl: *step5_model.Model, pct: u8) !void {
-    if (engine.startPrefetchWithProbe("[step5]", pct, prefetch_lead_rows, true)) |probe| {
-        try mdl.initPrefetchBias();
-        mdl.prefetch_lead_rows = prefetch_lead_rows;
-        @import("../expert_stream.zig").Engine.logPrefetchOn("[step5]", pct, probe, prefetch_lead_rows);
+const HostSpec = struct {
+    pub const arch_field = "step5";
+    pub const Model = step5_model.Model;
+    pub const plan_mod = step5_plan;
+    pub const sample_plan = @import("step5_sample_plan.zig");
+    pub const state_mod = step5_state;
+    pub const ModelMissingErr = error.Step5ModelMissing;
+    pub const CachePositionMismatchErr = error.Step5CachePositionMismatch;
+    pub const InvalidInputErr = error.InvalidStep5Input;
+    pub const reserveWhenPlanned = true;
+
+    pub fn saveEnvelope(_: *step5_model.Model, p: *step5_plan.Plans) void {
+        step5_plan.saveEnvelope(p);
     }
+
+    pub fn resetColdRequest(m: *step5_model.Model, r: *step5_model.Request, kv: @import("../kv_quant.zig").KVQuantConfig) !void {
+        r.kv = try kvWidth(kv, m.config.head_dim);
+        m.reset();
+        m.dropLive();
+    }
+
+    pub fn imageTokenId(m: *const step5_model.Model) u32 {
+        return m.config.image_token_id;
+    }
+
+    pub fn beforeRunPrime(xfm: *const Trunk, m: *step5_model.Model, n: usize, prefill_rest: usize, spliced: bool) usize {
+        const want = spec_rounds.primeTailWant(xfm, m, n, prefill_rest, spliced);
+        m.prime_tail_want = want;
+        return want;
+    }
+
+    pub fn clearPrime(m: *step5_model.Model) void {
+        m.clearPrimeTail();
+    }
+
+    pub fn afterRunPrime(xfm: *Trunk, m: *step5_model.Model, r: *step5_model.Request, host: []const u32, want: usize) !void {
+        try spec_rounds.primeAfterForward(xfm, m, r, host, want);
+    }
+};
+
+fn planHost() type {
+    return @import("../arch/cooler_kit.zig").PlanHost(HostSpec);
 }
 
 pub fn deinit(xfm: Model) void {
-    xfm.arch_state.step5.deinit(xfm.allocator);
-    xfm.deinitTrunk();
+    planHost().deinit(xfm);
 }
 
 pub fn resetCache(xfm: Model) !void {
-    step5_state.dropVerify(&xfm.arch_state.step5, false);
-    if (xfm.arch_state.step5.model) |m| {
-        const own: ?step5_model.Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-        defer if (own) |l| l.end();
-        m.reset();
-    }
-    return xfm.resetTrunk();
+    return planHost().resetCache(xfm);
 }
 
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
@@ -237,18 +251,17 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "moe inter", c.moe_intermediate_size },
         .{ "dense inter", c.intermediate_size },
         .{ "expert layout", @backingInt(config.expert_layout) },
-        .{ "tile order", @intFromEnum(config.expert_tile_order) },
+        .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
-        .{ "drop expert", config.drop_expert },
         .{ "mtp", @intFromBool(drafterOn(config)) },
         .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
         .{ "trunk quant rate", if (config.trunk_quant_rate) |r| r.n else 0 },
         .{ "expert quant rate", config.expert_quant_rate.n },
         .{ "expert quant rates lo", @truncate(exp_rates) },
         .{ "expert quant rates hi", @truncate(exp_rates >> 64) },
-        .{ "expert quant codebook", @intFromEnum(config.expert_quant_codebook) },
-        .{ "expert quant window", @intFromEnum(config.expert_quant_window) },
+        .{ "expert quant codebook", @backingInt(config.expert_quant_codebook) },
+        .{ "expert quant window", @backingInt(config.expert_quant_window) },
         .{ "expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0 },
         .{ "ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0) },
         .{ "vision layers", if (c.vision_config) |v| v.layers else 0 },
@@ -256,13 +269,12 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "vision mlp inter", if (c.vision_config) |v| v.mlp_inter else 0 },
         .{ "vision quant bits", vq_bits },
         .{ "vision quant group", vq_group },
-        .{ "start width", config.prefillStartWidth() },
         .{ "rms norm eps", @as(u32, @bitCast(c.rms_norm_eps)) },
         .{ "router scale", @as(u32, @bitCast(c.moe_router_scaling_factor)) },
     }) |f| d.addInt(f[0], f[1]);
     const n_total: usize = @min(c.num_hidden_layers + c.num_nextn_predict_layers, config_file.max_layers);
     for (0..n_total) |l| {
-        d.addInt("layer type", @intFromEnum(c.layer_types[l]));
+        d.addInt("layer type", @backingInt(c.layer_types[l]));
         d.addInt("partial rotary", @as(u64, @bitCast(c.partial_rotary_factors[l])));
         d.addInt("swiglu limit", @as(u32, @bitCast(c.swiglu_limits[l])));
         d.addInt("swiglu limit shared", @as(u32, @bitCast(c.swiglu_limits_shared[l])));
@@ -292,7 +304,7 @@ pub fn archWarmMarkerFor(
     var d: manifest.Digest = .{};
     d.add("scope", &scope);
     d.addInt("joined", joined);
-    d.addInt("kv scheme", @intFromEnum(kv.scheme));
+    d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
     d.addInt("mtp", @intFromBool(drafterOn(config)));
@@ -302,8 +314,8 @@ pub fn archWarmMarkerFor(
     d.addInt("expert quant rate", config.expert_quant_rate.n);
     d.addInt("expert quant rates lo", @truncate(exp_rates));
     d.addInt("expert quant rates hi", @truncate(exp_rates >> 64));
-    d.addInt("expert quant codebook", @intFromEnum(config.expert_quant_codebook));
-    d.addInt("expert quant window", @intFromEnum(config.expert_quant_window));
+    d.addInt("expert quant codebook", @backingInt(config.expert_quant_codebook));
+    d.addInt("expert quant window", @backingInt(config.expert_quant_window));
     d.addInt("expert quant table", if (config.expert_quant_table) |t| @as(u64, t) + 1 else 0);
     d.addInt("expert resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
     d.addInt("drop expert", if (engine) |e| e.geometry.drop_n else config.drop_expert);
@@ -322,7 +334,7 @@ fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
     const push = struct {
         fn add(dst: []u64, idx: *usize, lin: @import("step5_forward.zig").Lin) void {
             if (idx.* >= dst.len) return;
-            const sh: []const c_int = if (lin.stq) |b| mlx.getShape(b.w) else &.{};
+            const sh: []const c_int = if (lin.stq) |b| api.getShape(b.w) else &.{};
             dst[idx.*] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
             idx.* += 1;
         }
@@ -351,14 +363,14 @@ fn trunkRates(m: *const step5_model.Model, out: []u64) []const u64 {
 
 pub fn warmup(xfm: Model) !void {
     const joined = step5_plan.joinedRows(&xfm.config);
-    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     var rates_buf: [7 * config_file.max_layers + 1]u64 = undefined;
     const rates = if (xfm.arch_state.step5.model) |m| trunkRates(m, &rates_buf) else &.{};
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
         archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates)
     else
         null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+    if (marker) |mk| if (api.engine.pipeline_registry.takeMarker(&mk)) {
         @import("../log.zig").info("[warm] step5 arch warmup skipped: the manifest holds all arch and joined pipelines\n", .{});
         return;
     };
@@ -370,15 +382,15 @@ pub fn warmup(xfm: Model) !void {
             try m.warmJoinedGroups(joined, kv, d);
         }
     }
-    try xfm.warmupTrunk();
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);
+    try arch_host.warmupHost(xfm);
+    if (marker) |mk| api.engine.pipeline_registry.recordMarker("step5 arch warm", &mk);
 }
 
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
     if (m.plans != null or m.recorded != null) return;
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const drafter_ptr: ?*const step5_mtp.Drafter = if (xfm.arch_state.step5.drafter) |*d| d else null;
     const v = m.config.vision_config;
     const tower_ptr: ?*const @import("step5_vision.zig").Tower = if (loaded_tower) |lt|
@@ -425,106 +437,46 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 }
 
 pub fn planArena(xfm: Model, chunk: u32) !?u64 {
-    const m = xfm.arch_state.step5.model orelse return null;
-    const p = m.recorded orelse m.plans orelse return null;
-    return p.billedArenaBytesWith(try step5_plan.regionAt(m, p, @min(chunk, p.reach)));
+    return planHost().planArena(xfm, chunk);
 }
 
 pub fn planBuild(xfm: Model) !void {
-    const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
-    if (m.plans != null) return;
-    try planRecord(xfm, null);
-    const p = m.recorded.?;
-    try step5_plan.makeArena(m, p, @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach));
-    if (p.envelope_dirty) step5_plan.saveEnvelope(p);
-    m.recorded = null;
-    m.plans = p;
+    return planHost().planBuild(xfm, planRecord);
 }
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
-pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+pub const warm_logits_dtypes: []const api.Dtype = &.{.float32};
 
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
-    const m = xfm.arch_state.step5.model orelse return false;
-    return step5_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
+    return planHost().warmDryPipelines(xfm, chunk, beside);
 }
 
 pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
-    const m = xfm.arch_state.step5.model orelse return false;
-    return @import("step5_sample_plan.zig").begin(m, mix);
+    return planHost().sampleBegin(xfm, mix);
 }
 
-pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
-    return @import("step5_sample_plan.zig").token(xfm.arch_state.step5.model.?, lazy);
+pub fn sampleToken(xfm: Model, lazy: api.Arr) !api.Arr {
+    return planHost().sampleToken(xfm, lazy);
 }
 
-pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
-    const m = xfm.arch_state.step5.model orelse return null;
-    return @import("step5_sample_plan.zig").forced(m, id);
+pub fn sampleForced(xfm: Model, id: u32) !?api.Arr {
+    return planHost().sampleForced(xfm, id);
 }
 
 pub fn sampleEnd(xfm: Model) !void {
-    return @import("step5_sample_plan.zig").end(xfm.arch_state.step5.model.?);
+    return planHost().sampleEnd(xfm);
 }
 
 pub fn sampleFail(xfm: Model) void {
-    @import("step5_sample_plan.zig").fail(xfm.arch_state.step5.model.?);
+    planHost().sampleFail(xfm);
 }
 
-pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
-    const m = xfm.arch_state.step5.model orelse return null;
-    if (m.plans == null) return null;
-    return try m.idsInput(ids);
+pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
+    return planHost().forwardIds(xfm, ids);
 }
 
-pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
-    const m = xfm.arch_state.step5.model orelse return error.Step5ModelMissing;
-    const scope = m.enterForward(step5_state.requestOf(ctx));
-    defer scope.endForward();
-    const r = m.req();
-    if (ctx.cache.step == 0) {
-        step5_state.dropVerifyReq(m, r, false);
-        r.kv = try kvWidth(ctx.cache.config, m.config.head_dim);
-        m.reset();
-        m.dropLive();
-    }
-    if (r.pos != ctx.cache.step) return error.Step5CachePositionMismatch;
-    const shape = mlx.getShape(ids);
-    if (shape.len != 2 or shape[0] != 1) return error.InvalidStep5Input;
-    const n_in: usize = @intCast(shape[1]);
-    if (ctx.cache.end_tokens > 0) {
-        try m.reserveFor(@max(ctx.cache.end_tokens, r.pos + n_in));
-    } else if (m.plans != null and r.needsReserve(r.pos + n_in)) {
-        try m.reserveFor(@max(r.reach, r.pos + n_in));
-    }
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
-    try mlx.check(mlx.mlx_array_eval(flat));
-    const n: usize = @intCast(shape[1]);
-    const host = (mlx.mlx_array_data_uint32(flat) orelse return error.InvalidStep5Input)[0..n];
-    if (xfm.expert_stream) |engine| engine.beginForward();
-    const vision: ?step5_model.Model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
-    const spliced = if (vision) |v| m.splicesImage(host, v) else false;
-    const want_prime: usize = spec_rounds.primeTailWant(xfm, m, n, ctx.prefill_rest, spliced);
-    m.prime_tail_want = want_prime;
-    defer m.clearPrimeTail();
-    const logits = blk: {
-        defer if (xfm.expert_stream) |engine| engine.finishForward(n);
-        break :blk try step5_plan.run(m, host, vision, if (ctx.skip_lm_head) .hidden_last else .last);
-    };
-    ctx.cache.step = r.pos;
-    if (spliced) ctx.vision_splice_offset += std.mem.count(u32, host, &.{m.config.image_token_id});
-    if (want_prime > 0) {
-        errdefer _ = mlx.mlx_array_free(logits);
-        try spec_rounds.primeAfterForward(xfm, m, r, host, want_prime);
-    }
-    if (ctx.skip_lm_head) return logits;
-    defer _ = mlx.mlx_array_free(logits);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, logits, &[_]c_int{ 1, 1, mlx.getShape(logits)[1] }, 3, xfm.s));
-    return out;
+pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
+    return planHost().forward(xfm, ctx, ids);
 }
 
 fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig, head_dim: u32) !@import("../kv_quant.zig").KVQuantConfig {
@@ -539,14 +491,12 @@ fn kvWidth(kv: @import("../kv_quant.zig").KVQuantConfig, head_dim: u32) !@import
     return kv;
 }
 
-pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
-    _ = .{ xfm, x };
-    return error.DraftHeadUnsupported;
+pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
+    return planHost().lmHeadForDraft(xfm, x);
 }
 
 pub fn ownsModuleDecodeState(xfm: Model) bool {
-    const m = xfm.arch_state.step5.model orelse return true;
-    return !m.serves_requests;
+    return planHost().ownsModuleDecodeState(xfm);
 }
 
 /// Calibrated sigmoid-score (0..1) router penalties for `--expert-cache-bias low|medium|high|max`.
@@ -588,54 +538,97 @@ pub const memory_bill = struct {
         if (config.step5) |*c| c.num_nextn_predict_layers = 0;
     }
 
-    /// Net resident bytes held after `Model.initWith` transforms `entry` (F32 `sparse_indexer_w` is cached as BF16).
-    /// Kept MLX-free here so `test-host` (`memory_bill`) and `step5_load.zig` share one source of truth without
-    /// pulling MLX/forward modules into host builds.
-    pub fn entryHeldBytes(entry: *const @import("../checkpoint_catalog.zig").TensorEntry) u64 {
-        if (entry.dtype == .float32 and std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) {
-            return entry.nbytes / 2;
-        }
-        return entry.nbytes;
-    }
-
-    pub fn catalogResidentSplit(
-        _: std.mem.Allocator,
-        catalog: *const @import("../checkpoint_catalog.zig").CheckpointCatalog,
-        config: *const Config,
-        streamed: bool,
-        want_vision: bool,
-        mtp_on: bool,
-        _: bool,
-    ) !?@import("../model_weights.zig").ResidentSplit {
-        const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
-        const c = &(config.step5 orelse return error.InvalidModelConfig);
-        const want_mtp = mtp_on and c.num_nextn_predict_layers > 0;
-        var trunk_bytes: u64 = 0;
-        var mtp: u64 = 0;
-        var vision_bytes: u64 = 0;
-        var matched_shards: usize = 0;
-        for (catalog.shards, 0..) |shard, si| {
-            if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-                continue;
-            matched_shards += 1;
-            for (catalog.shardTensors(@intCast(si))) |*entry| {
-                const key = entry.name;
-                if (std.mem.startsWith(u8, key, pad_prefix)) continue;
-                const role = (try step5_census.roleOf(c, key)).role;
-                const dst: ?*u64 = switch (role) {
-                    .ssmax_unused => null,
-                    .routed_expert => if (!streamed) &trunk_bytes else null,
-                    .vision, .projector => if (want_vision) &vision_bytes else null,
-                    .mtp => if (want_mtp) &mtp else null,
-                    else => &trunk_bytes,
-                };
-                if (dst) |d| d.* +|= entryHeldBytes(entry);
-            }
-        }
-        if (matched_shards == 0) return error.NoWeightFiles;
-        return .{ .trunk = trunk_bytes, .mtp = mtp, .vision = vision_bytes };
-    }
+    pub const entryHeldBytes = load.entryHeldBytes;
+    pub const catalogResidentSplit = load.catalogResidentSplit;
 };
+
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .checkpoints_required = prefix.checkpointsRequired,
+    .chunk_transient_floor = bill.chunkTransientFloor,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .disk_token_bytes = bill.diskTokenBytes,
+    .ledger_terms = bill.ledgerTerms,
+    .load_ships_head = load.shipsHead,
+});
+
+pub const kernel_traits: traits.KernelTraits = .{};
+
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const m = xfm.arch_state.step5.model orelse return true;
+    m.setSeats(n) catch return false;
+    return true;
+}
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .warm_dry_pipelines = warmDryPipelines,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .serve_load_lines = flags.serve.loadLines,
+    .load_weights = load.weights,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_ubench_mark = load.ubenchMark,
+    .load_ubench_rollback = load.ubenchRollback,
+    .load_ubench_drop_mark = load.ubenchDropMark,
+    .reconfig_seats = reconfigSeats,
+    .prefetch_lead_rows = prefetch_lead_rows,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .restore_point_model = prefix.restorePointModel,
+        .ram_backing = prefix.ramBacking,
+        .parked_seat_bytes = prefix.parkedSeatBytes,
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .checkpoint_max = prefix.checkpointMax,
+        .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .reset = prefix.reset,
+        .state_digest = prefix.stateDigest,
+        .check_lent = prefix.checkLent,
+        .handover = prefix.handover,
+        .rollback_live = prefix.rollbackLive,
+        .plan_disk_restore = prefix.planDiskRestore,
+        .restore_disk = prefix.restoreDisk,
+        .restore_entry = prefix.restoreEntry,
+        .live_record = prefix.liveRecord,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .uses_drafter_rounds = drafter.uses_drafter_rounds,
+        .head_of = drafter.headOf,
+        .drafter_diag = drafter.drafterDiag,
+        .stage_block = drafter.stageBlock,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_drafter_round = spec_rounds.nextDrafterRound,
+    .drafter_resume_after_forced = spec_rounds.drafterResumeAfterForced,
+});
 
 test "step5 arch: planRecord refuses keeps_tower without vision weights and avoids Step5TowerUnbilled once degraded" {
     const own = try releaseOwn();

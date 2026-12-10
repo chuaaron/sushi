@@ -12,6 +12,7 @@ pub const Run = value.Run;
 pub const Str = value.Str;
 pub const Builder = value.Builder;
 pub const fromStruct = value.fromStruct;
+pub const fromStructAssumeUtf8 = value.fromStructAssumeUtf8;
 pub const fromJson = value.fromJson;
 pub const JsonError = value.JsonError;
 pub const Dict = value.Dict;
@@ -789,7 +790,9 @@ test "template: work inside comparisons, lookups, sorts and string scans is mete
     try expectLimit(doubling ++ "{{ ns.x|tojson }}", fast_limits, step_limit_100k);
     try expectLimit(doubling ++ "{{ ns.x in [ns.y] }}", fast_limits, step_limit_100k);
     try expectLimit("{% set xs = range(10000)|list %}{% for i in range(10000) %}{% if -1 in xs %}{% endif %}{% endfor %}", fast_limits, step_limit_100k);
-    try expectLimit("{{ range(10000)|unique|list|length }}", fast_limits, step_limit_100k);
+    // O(N) hash-indexed |unique: ten thousand items fit well inside the budget, while repeated work is still metered.
+    try expectSteps("{{ range(10000)|unique|list|length }}", "{}", "10000", 100_000);
+    try expectLimit("{% for i in range(50) %}{% set _ = range(2000)|unique|list %}{% endfor %}", fast_limits, step_limit_100k);
     try expectLimit("{% set s = 'a' * 1000000 %}{% for i in range(10000) %}{% if 'b' in s %}{% endif %}{% endfor %}", fast_limits, step_limit_100k);
     try expectLimit("{% set s = 'a' * 1000000 %}{% for i in range(10000) %}{% set t = s|wordcount %}{% endfor %}", fast_limits, step_limit_100k);
     try expectLimit("{% set s = 'a' * 1000000 %}{% for i in range(10000) %}{% set t = s[-1] %}{% endfor %}", fast_limits, step_limit_100k);
@@ -1462,4 +1465,122 @@ test "template: request text marked with private-use characters keeps the input'
     const json = JsonContext{ .messages = messages, .extra = "{}" };
     const control = try t.renderSpans(arena_state.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag);
     try testing.expectEqual(@as(usize, 1), markerViolations(control));
+}
+
+test "slicing strings with invalid or truncated UTF-8 never panics and stays consistent with cpCount/cpSlice" {
+    const a = testing.allocator;
+    const cases = [_]struct { input: []const u8, expr: []const u8, want: []const u8 }{
+        .{ .input = "", .expr = "{{ s[:] }}", .want = "" },
+        .{ .input = "", .expr = "{{ s[::-1] }}", .want = "" },
+        .{ .input = "\x80\x80", .expr = "{{ s[:] }}", .want = "" },
+        .{ .input = "\x80\x80", .expr = "{{ s[::-1] }}", .want = "" },
+        .{ .input = "\xE4a", .expr = "{{ s[:] }}", .want = "\xE4a" },
+        .{ .input = "\xE4a", .expr = "{{ s[0:2] }}", .want = "\xE4a" },
+        .{ .input = "\xE4a", .expr = "{{ s[::-1] }}", .want = "a\xE4" },
+        .{ .input = "\xE4a", .expr = "{{ s[1:] }}", .want = "a" },
+        .{ .input = "\xE4a", .expr = "{{ s[3:1] }}", .want = "" },
+        .{ .input = "\xE4\xB8a", .expr = "{{ s[-1:] }}", .want = "a" },
+        .{ .input = "\xE4\xB8a", .expr = "{{ s[:-1] }}", .want = "\xE4\xB8" },
+        .{ .input = "x\xF0\x9Fy", .expr = "{{ s[::2] }}", .want = "xy" },
+        .{ .input = "x\xF0\x9Fy", .expr = "{{ s[::-1] }}", .want = "y\xF0\x9Fx" },
+        .{ .input = "a\xF0\x9F\x8E", .expr = "{{ s[-1:] }}", .want = "\xF0\x9F\x8E" },
+        .{ .input = "a\xF0\x9F\x8E", .expr = "{{ s[::-1] }}", .want = "\xF0\x9F\x8Ea" },
+        .{ .input = "\xC3\xC3", .expr = "{{ s[:] }}", .want = "\xC3\xC3" },
+        .{ .input = "\x80\x80abc", .expr = "{{ s[0:2] }}", .want = "ab" },
+        .{ .input = "\x80\x80abc", .expr = "{{ s[::-1] }}", .want = "cba" },
+        .{ .input = "\x80\x80abc", .expr = "{{ s[-1:-4:-2] }}", .want = "ca" },
+        .{ .input = "a\xC3\xA9\xF0\x9F\x8E\x89b", .expr = "{{ s[1:3] }}", .want = "\xC3\xA9\xF0\x9F\x8E\x89" },
+        .{ .input = "a\xC3\xA9\xF0\x9F\x8E\x89b", .expr = "{{ s[::-1] }}", .want = "b\xF0\x9F\x8E\x89\xC3\xA9a" },
+    };
+    const RawCtx = struct {
+        input: []const u8,
+        fn build(ptr: *const anyopaque, arena: std.mem.Allocator, _: *Diagnostic) Error!Vars {
+            @setRuntimeSafety(true);
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            const s_val: Value = .{ .string = .{ .bytes = self.input, .origin = .input } };
+            const extra = fromStruct(arena, .{ .s = s_val }, .input) catch return error.OutOfMemory;
+            return .{ .messages = .none, .tools = null, .extra = extra };
+        }
+    };
+    for (cases) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var diag = Diagnostic{};
+        var t = try Template.compile(a, c.expr, &diag);
+        defer t.deinit();
+        const raw = RawCtx{ .input = c.input };
+        const out = try t.renderSpans(arena, .{ .context = .{ .ptr = &raw, .build = RawCtx.build }, .add_generation_prompt = false }, &diag);
+        try testing.expectEqualStrings(c.want, out.bytes);
+    }
+}
+
+test "C2, C3, C8 parity: unique filter, str.startswith/endswith bounds, and string/list slicing" {
+    @setRuntimeSafety(true);
+    const a = testing.allocator;
+    const renderExpr = struct {
+        fn call(alloc: std.mem.Allocator, tpl_src: []const u8, msgs_json: []const u8) ![]u8 {
+            @setRuntimeSafety(true);
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            var diag = Diagnostic{};
+            var t = try Template.compile(alloc, tpl_src, &diag);
+            defer t.deinit();
+            const json = JsonContext{ .messages = msgs_json, .extra = "{}" };
+            const out = try t.renderSpans(arena_state.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag);
+            return try alloc.dupe(u8, out.bytes);
+        }
+    }.call;
+
+    // C3: startswith / endswith across 1-arg, 2-arg (positive/zero/negative/OOB/None), 3-arg, UTF-8, and tuple probes.
+    const msgs_affix =
+        \\[{"role":"tool","content":"<tool_response>你好世界🚀abc</tool_response>"}]
+    ;
+    const affix_cases = [_]struct { expr: []const u8, want: []const u8 }{
+        .{ .expr = "{{ messages[0].content.startswith('<tool_response>') and messages[0].content.endswith('</tool_response>') }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.startswith('<tool_response>', none, none) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.endswith('</tool_response>', none, none) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.startswith('你好', 15) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.startswith('世界', 17) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.startswith('🚀', 19) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.startswith('', 39) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.startswith('', 40) }}", .want = "False" },
+        .{ .expr = "{{ messages[0].content.startswith(('no', '<tool_response>')) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.endswith(('no', 'abc'), 0, 23) }}", .want = "True" },
+        .{ .expr = "{{ messages[0].content.endswith('abc', -20, -16) }}", .want = "True" },
+        .{ .expr = "{{ ''.startswith('') }}|{{ ''.startswith('', 0) }}|{{ ''.startswith('', 1) }}", .want = "True|True|False" },
+    };
+    for (affix_cases) |c| {
+        const got = try renderExpr(a, c.expr, msgs_affix);
+        defer a.free(got);
+        try testing.expectEqualStrings(c.want, got);
+    }
+
+    // C2: |unique across >8 unique keys (exercising hash index), bool/int/float equivalence, case-insensitivity, and lazy iterator.
+    {
+        const expr =
+            \\{%- set xs = [1, true, 1.0, 0, false, -0.0, 'a', 'A', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'a', 'j', 2, 2.0, '你好', '你好'] -%}
+            \\{{ xs | unique | list | tojson }}|{{ xs | unique(case_sensitive=true) | list | tojson }}
+        ;
+        const got = try renderExpr(a, expr, "[]");
+        defer a.free(got);
+        try testing.expectEqualStrings(
+            "[1, 0, \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\", \"j\", 2, \"你好\"]|[1, 0, \"a\", \"A\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\", \"j\", 2, \"你好\"]",
+            got,
+        );
+    }
+
+    // C8: string stride==1 slicing (UTF-8 + negative bounds) and list[::-1] / stride slicing.
+    {
+        const expr =
+            \\{%- set s = messages[0].content -%}
+            \\{{ s[15:-16] }}|{{ s[15:19] }}|{{ s[:15] }}|{{ s[-16:] }}|{{ [1,2,3,4,5][::-1] | tojson }}|{{ [1,2,3,4,5][1:4] | tojson }}|{{ [1,2,3,4,5][::-2] | tojson }}
+        ;
+        const got = try renderExpr(a, expr, msgs_affix);
+        defer a.free(got);
+        try testing.expectEqualStrings(
+            "你好世界🚀abc|你好世界|<tool_response>|</tool_response>|[5, 4, 3, 2, 1]|[2, 3, 4]|[5, 3, 1]",
+            got,
+        );
+    }
 }

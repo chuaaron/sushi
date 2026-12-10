@@ -17,7 +17,6 @@ const ssmCheckpointBytes = trunk_mod.ssmCheckpointBytes;
 const HotPrefixCache = pc.HotPrefixCache;
 const Entry = pc.Entry;
 const CommitStatus = pc.CommitStatus;
-const TrimDecline = pc.TrimDecline;
 const MissKind = pc.MissKind;
 const missKind = pc.missKind;
 const unlimited_entries = pc.unlimited_entries;
@@ -1332,16 +1331,6 @@ test "prefix cache: a failed trimmed copy retries at the next-lower checkpoint" 
     );
 }
 
-test "prefix cache: an oversized commit names WHICH outcome declined it" {
-    const a = TrimDecline.no_restorable_prefix.reason();
-    const b = TrimDecline.snapshot_copy_failed.reason();
-    const c = TrimDecline.checkpoint_list_copy_failed.reason();
-    try testing.expect(a.len > 0 and b.len > 0 and c.len > 0);
-    try testing.expect(!std.mem.eql(u8, a, b));
-    try testing.expect(!std.mem.eql(u8, a, c));
-    try testing.expect(!std.mem.eql(u8, b, c));
-}
-
 test "prefix cache: the ungated retention + trim arms reproduce the previous policy exactly" {
     // Characterization of the ungated arms: min-span over the whole interior with no recency,
     // and a trim bill of every lower checkpoint.
@@ -2070,38 +2059,46 @@ test "HotPrefixCache: a commit whose only eviction candidates are checked out st
     }
 }
 
-test "HotPrefixCache: eviction picks the LRU of the key holding the most entries" {
+test "HotPrefixCache: SLRU eviction picks oldest probationary before protected entries" {
     var cache = HotPrefixCache.init(testing.allocator, 8);
     defer cache.deinit();
     const key_a: u64 = 0xa;
     const key_b: u64 = 0xb;
-    // C (conversation, key A, the global LRU) then D1..D3 (sweep docs, key B).
-    const keys = [_]u64{ key_a, key_b, key_b, key_b };
-    for (keys, 1..) |k, used| {
+    // Entry 0 (probationary, key A, newer) vs Entries 1..3 (protected active shared-key B, older).
+    const specs = [_]struct { k: u64, used: u64, hits: u32 }{
+        .{ .k = key_a, .used = 10, .hits = 0 },
+        .{ .k = key_b, .used = 2, .hits = 2 },
+        .{ .k = key_b, .used = 3, .hits = 1 },
+        .{ .k = key_b, .used = 4, .hits = 3 },
+    };
+    for (specs) |sp| {
         try cache.entries.append(testing.allocator, .{
-            .tokens = try testing.allocator.dupe(u32, &[_]u32{ 1, @intCast(used) }),
+            .tokens = try testing.allocator.dupe(u32, &[_]u32{ 1, @intCast(sp.used) }),
             .has_tools = false,
-            .cache_key = k,
+            .cache_key = sp.k,
             .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
-            .last_used = used,
+            .last_used = sp.used,
+            .hit_count = sp.hits,
             .quant_config = kv_quant.KVQuantConfig.dense,
             .kv_bytes = 0,
             .ssm_checkpoints = null,
             .ssm_bytes = 0,
         });
     }
-    // A fourth sweep doc arriving: the sweep evicts its own oldest, never C.
-    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, key_b));
-    // No incoming key: the largest existing group (B) still pays.
-    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, null));
-    // D1 protected / checked out: next LRU within B.
-    try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(2, key_b));
+    // Probationary entry 0 goes first, protecting all 3 active key_b entries.
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, key_b));
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, null));
+    // Protect entry 0 by last_used: oldest protected entry 1 goes next.
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(10, key_b));
+    // Check out entries 0 and 1: oldest remaining protected entry 2 goes.
+    cache.entries.items[0].checkout = .{ .slot = 6, .kind = .whole };
     cache.entries.items[1].checkout = .{ .slot = 7, .kind = .whole };
     try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(null, key_b));
+    cache.entries.items[0].checkout = null;
     cache.entries.items[1].checkout = null;
-    // One workload = plain LRU: C goes first.
-    for (cache.entries.items) |*e| e.cache_key = 0;
-    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0));
+    // All probationary (hit_count == 0): strict global LRU (oldest last_used = entry 1).
+    for (cache.entries.items) |*e| e.hit_count = 0;
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0));
 }
 
 /// Two layerless entries of 100 and 200 bytes, the first the LRU.
@@ -2489,6 +2486,47 @@ test "prefix_cache_evict: shedCheckpointsToFit survives shrink failure without d
     try testing.expectEqual(@as(usize, 384), hc.entries.items[0].ssm_checkpoints.?[0].pos);
     try testing.expectEqual(@as(usize, 3), hc.entries.items[0].ssm_checkpoints_cap);
     try testing.expectEqual(@as(usize, 3), hc.entries.items[1].ssm_checkpoints.?.len);
+}
+
+test "prefix_cache_evict C5b: shedCheckpointsToFit sheds oldest idle entries first and preserves newest active checkpoints" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    var hc = HotPrefixCache.initWithMem(a, 16, 0);
+    defer hc.deinit();
+
+    var src = pcBuildHybrid(s, 1.0, 2.0);
+    defer pcFreeHybrid(&src);
+
+    // 4 idle entries each holding 4 checkpoints: entry 0..1 are older, entry 2..3 are MRU active conversations.
+    var cp_bytes: u64 = 0;
+    for (0..4) |ei| {
+        const cps = try a.alloc(SSMCheckpoint, 4);
+        for (cps, 0..) |*cp, ci| cp.* = try trunk_mod.captureSsmCheckpoint(a, &src, (ci + 1) * 128, s);
+        cp_bytes = ssmCheckpointBytes(&cps[0]);
+        try hc.entries.append(a, .{
+            .tokens = try a.dupe(u32, &.{ @intCast(ei + 1), 2, 3, 4 }),
+            .has_tools = false,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = kv_quant.KVQuantConfig.dense },
+            .last_used = ei + 1,
+            .hit_count = if (ei >= 2) 3 else 0,
+            .quant_config = kv_quant.KVQuantConfig.dense,
+            .kv_bytes = 4 * cp_bytes,
+            .ssm_checkpoints = cps,
+            .ssm_bytes = 4 * cp_bytes,
+        });
+    }
+    hc.current_kv_bytes = 16 * cp_bytes;
+    // Trim 4 checkpoints (25%): must shed from oldest idle entries (0 and 1), keeping 100% of MRU entries 2 and 3.
+    hc.max_kv_bytes = 12 * cp_bytes;
+    hc.shedCheckpointsToFit();
+
+    try testing.expectEqual(12 * cp_bytes, hc.current_kv_bytes);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items[0].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 3), hc.entries.items[1].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 4), hc.entries.items[2].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 4), hc.entries.items[3].ssm_checkpoints.?.len);
 }
 
 test "prefix_cache_evict: HotCacheGauge excludes checked-out entries from reclaimable bytes" {
@@ -2985,4 +3023,182 @@ test "HotCacheGauge: publishWithExtra clears stale digests and digest_residency 
     try testing.expectEqual(@as(usize, 0), gauge.digests.len);
     try testing.expectEqual(@as(u64, 0), gauge.digest_residency);
     try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &.{ 7, 8, 9 }));
+}
+
+test "R2P-05: retainNewEntry does not shed incoming checkpoints before declineIncoming lazy-spills to SSD" {
+    try mlx.requireGpu();
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, s, 2, 512);
+    var snap_a = try c_a.snapshot();
+    const kv_bytes = HotPrefixCache.snapshotBytes(&snap_a);
+    snap_a.deinit();
+
+    // Budget fits A (plus small slack) and fits B alone, so B passes commitImpl's trim check,
+    // but with A checked out B cannot fit in RAM even after shedding all checkpoints.
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, kv_bytes + kv_bytes / 2);
+    hc.lazy_disk_persist = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-r2p-noshed-spill", 0, 128);
+    defer hc.deinit();
+
+    var toks_a: [512]u32 = undefined;
+    var toks_b: [512]u32 = undefined;
+    for (0..512) |i| {
+        toks_a[i] = @intCast(1000 + i);
+        toks_b[i] = @intCast(8000 + i);
+    }
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.entries.items[0].checkout = .{ .slot = 1, .kind = .whole };
+    defer if (hc.entries.items.len > 0) {
+        hc.entries.items[0].checkout = null;
+    };
+
+    var ssm = util.pcBuildHybrid(s, 3.0, 4.0);
+    defer util.pcFreeHybrid(&ssm);
+    const cps = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 3);
+    cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 128, s);
+    cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 256, s);
+    cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
+
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, s, 2, 512);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps, null, null));
+
+    // Declined B was lazy-spilled to SSD and must retain ALL 3 checkpoints (not gutted down to 1).
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqualSlices(u32, &.{ 128, 256, 512 }, hc.disk.?.entries.items[0].ssm_positions);
+}
+
+test "S3 trimLenForBudgetPure: O(K) formula matches O(K^3) shedSurvivorBytes reference across all policies and budgets" {
+    const SHED_SIM_MAX = HotPrefixCache.SHED_SIM_MAX;
+    const refPure = struct {
+        fn run(
+            budget: u64,
+            limit: usize,
+            row_bytes: u64,
+            positions: []const usize,
+            cp_bytes: []const u64,
+            policy: trunk_mod.ThinPolicy,
+            cps: ?[]const SSMCheckpoint,
+        ) ?usize {
+            if (positions.len != cp_bytes.len or positions.len > SHED_SIM_MAX) return null;
+            if (cps) |list| if (list.len != positions.len) return null;
+            var byte_buf: [SHED_SIM_MAX]u64 = undefined;
+            var k = positions.len;
+            while (k > 0) {
+                k -= 1;
+                const p = positions[k];
+                if (p > limit) continue;
+                if (cps) |list| if (list[k].isReleased()) continue;
+                if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
+                const rows = @as(u64, p) *| row_bytes;
+                if (rows > budget) continue;
+                const candidate_bytes = if (cps) |list| blk: {
+                    @memcpy(byte_buf[0 .. k + 1], cp_bytes[0 .. k + 1]);
+                    byte_buf[k] = HotPrefixCache.trimmedCheckpointBytes(list, k);
+                    break :blk byte_buf[0 .. k + 1];
+                } else cp_bytes[0 .. k + 1];
+                if (HotPrefixCache.shedSurvivorBytes(positions[0 .. k + 1], candidate_bytes, budget - rows, policy) != null) return p;
+            }
+            return null;
+        }
+    }.run;
+
+    var empty_layers = [_]trunk_mod.SSMCacheEntrySnapshot{};
+    var pos_buf: [SHED_SIM_MAX + 1]usize = undefined;
+    var byte_buf: [SHED_SIM_MAX + 1]u64 = undefined;
+    var cp_buf: [SHED_SIM_MAX + 1]SSMCheckpoint = undefined;
+    var prng = std.Random.DefaultPrng.init(0x53_00_1234);
+    const rnd = prng.random();
+    const policies = [_]trunk_mod.ThinPolicy{ .oldest, .min_span, .min_span_recency };
+    const row_bytes: u64 = 1024;
+    for ([_]usize{ 0, 1, 2, 8, 64, SHED_SIM_MAX, SHED_SIM_MAX + 1 }) |k_len| {
+        for (0..k_len) |i| {
+            pos_buf[i] = 128 + i * 256;
+            byte_buf[i] = 4096 + rnd.uintLessThan(u64, 65536);
+            cp_buf[i] = .{ .pos = pos_buf[i], .layers = &empty_layers, .released = (i % 7 == 3) };
+        }
+        const pos = pos_buf[0..k_len];
+        const bytes = byte_buf[0..k_len];
+        const cps = cp_buf[0..k_len];
+        const budgets = [_]u64{
+            0,
+            1,
+            256 * row_bytes,
+            512 * row_bytes + 5000,
+            2048 * row_bytes + 30_000,
+            10_000 * row_bytes + 100_000,
+            std.math.maxInt(u64),
+        };
+        const limits = [_]usize{ 0, 255, 256, 2048, 50_000, std.math.maxInt(usize) };
+        for (policies) |pol| {
+            for (budgets) |budget| {
+                for (limits) |lim| {
+                    try testing.expectEqual(
+                        refPure(budget, lim, row_bytes, pos, bytes, pol, null),
+                        HotPrefixCache.trimLenForBudgetPure(budget, lim, row_bytes, pos, bytes, pol, null),
+                    );
+                    try testing.expectEqual(
+                        refPure(budget, lim, row_bytes, pos, bytes, pol, cps),
+                        HotPrefixCache.trimLenForBudgetPure(budget, lim, row_bytes, pos, bytes, pol, cps),
+                    );
+                }
+            }
+        }
+    }
+}
+
+test "S5 trimLenBillingAllLower and victimTrimLen: O(K) running sum matches O(K^2) reference" {
+    const refAllLower = struct {
+        fn run(budget: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint, min_toks: usize) ?usize {
+            var k = list.len;
+            while (k > 0) {
+                k -= 1;
+                const p = list[k].pos;
+                if (p > limit or list[k].isReleased()) continue;
+                if (p < min_toks) return null;
+                var cps_cost: u64 = HotPrefixCache.trimmedCheckpointBytes(list, k);
+                for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
+                if ((@as(u64, p) *| row_bytes) +| cps_cost <= budget) return p;
+            }
+            return null;
+        }
+    }.run;
+
+    var empty_layers = [_]trunk_mod.SSMCacheEntrySnapshot{};
+    var cps: [64]SSMCheckpoint = undefined;
+    for (&cps, 0..) |*cp, i| {
+        cp.* = .{
+            .pos = 128 + i * 128,
+            .layers = &empty_layers,
+            .released = (i % 5 == 2),
+        };
+    }
+    const row_bytes: u64 = 512;
+    for ([_]usize{ 0, 1, 2, 16, 64 }) |n| {
+        for ([_]u64{ 0, 256 * row_bytes, 512 * row_bytes, 2048 * row_bytes, std.math.maxInt(u64) }) |budget| {
+            for ([_]usize{ 0, 255, 512, 4096, 100_000 }) |limit| {
+                try testing.expectEqual(
+                    refAllLower(budget, limit, row_bytes, cps[0..n], MIN_CANCELLED_COMMIT_TOKENS),
+                    HotPrefixCache.trimLenBillingAllLower(budget, limit, row_bytes, cps[0..n]),
+                );
+                try testing.expectEqual(
+                    refAllLower(budget, limit, row_bytes, cps[0..n], pc.MIN_TRIMMED_VICTIM_TOKENS),
+                    HotPrefixCache.victimTrimLen(budget, limit, row_bytes, cps[0..n]),
+                );
+            }
+        }
+    }
 }

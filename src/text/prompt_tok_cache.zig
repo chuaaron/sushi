@@ -190,6 +190,7 @@ pub const PromptTokCache = struct {
     const Entry = struct {
         id: u64,
         head_hash: u64,
+        tail_hash: u64,
         bytes: []u8,
         origin: Origin,
         runs: []Run,
@@ -285,6 +286,7 @@ pub const PromptTokCache = struct {
             return .miss;
         }
         const head_hash = headFingerprint(text.bytes);
+        const tail_hash = tailFingerprint(text.bytes);
 
         const io = self.lock();
         defer self.mu.unlock(io);
@@ -304,6 +306,59 @@ pub const PromptTokCache = struct {
             if (e.bytes.len >= HEAD_HASH_LEN and text.bytes.len >= HEAD_HASH_LEN and e.head_hash != head_hash) {
                 continue;
             }
+
+            // O(1) / O(log B) pre-LCP rejection: skip entries that can neither be an exact match
+            // nor beat `best_split_byte`, avoiding O(K * L) re-scans of shared system prompts.
+            var can_be_exact = (e.bytes.len == text.bytes.len) and
+                (e.bytes.len < HEAD_HASH_LEN or e.tail_hash == tail_hash);
+            if (can_be_exact and best_split_byte > 0 and best_split_byte < e.bytes.len) {
+                const probe_end = @min(e.bytes.len, best_split_byte + 64);
+                if (!std.mem.eql(u8, e.bytes[best_split_byte..probe_end], text.bytes[best_split_byte..probe_end])) {
+                    can_be_exact = false;
+                }
+            }
+
+            const need_split = @max(self.min_reuse_bytes, best_split_byte +| 1);
+            var can_beat_prefix = false;
+            if (e.boundaries.len > 0 and need_split <= e.bytes.len and need_split <= text.bytes.len) {
+                // Lower bound: first boundary with `byte_end >= need_split`.
+                var lo: usize = 0;
+                var hi: usize = e.boundaries.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (e.boundaries[mid].byte_end < need_split) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if (lo < e.boundaries.len) {
+                    const target_end: usize = e.boundaries[lo].byte_end;
+                    if (target_end <= e.bytes.len and target_end <= text.bytes.len) {
+                        const head_ok = if (best_split_byte > 0) blk: {
+                            const head_end = @min(target_end, best_split_byte + 64);
+                            break :blk std.mem.eql(u8, e.bytes[best_split_byte..head_end], text.bytes[best_split_byte..head_end]);
+                        } else true;
+                        if (head_ok) {
+                            const tail_start = @max(best_split_byte, target_end -| 32);
+                            can_beat_prefix = std.mem.eql(u8, e.bytes[tail_start..target_end], text.bytes[tail_start..target_end]);
+                        }
+                    }
+                }
+            }
+
+            // When no later boundary can beat `best_split_byte` (`!can_beat_prefix`) and `e` has
+            // equal length + matching tail hash (e.g. sibling sessions with identical assistant
+            // wrapper suffix), probe the remaining suffix `[best_split_byte..]` before scanning
+            // `[0..best_split_byte)`.
+            if (can_be_exact and !can_beat_prefix and best_split_byte > 0 and best_split_byte < e.bytes.len) {
+                if (!std.mem.eql(u8, e.bytes[best_split_byte..], text.bytes[best_split_byte..])) {
+                    can_be_exact = false;
+                }
+            }
+
+            if (!can_be_exact and !can_beat_prefix) continue;
+
             const lcp = commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, text.bytes, text.origin, text.runs);
             if (lcp == e.bytes.len and lcp == text.bytes.len) {
                 // Exact byte+origin match: return a direct clone of the token slice.
@@ -332,7 +387,10 @@ pub const PromptTokCache = struct {
                 best_entry_idx = ei;
                 best_boundary_idx = bi;
                 best_split_byte = split_byte;
-                best_strict_ext = (lcp == e.bytes.len and text.bytes.len > e.bytes.len);
+                // Trigger in-place session replacement when LCP covers >= 50% of the matched entry
+                // and new suffix bytes follow (handles both strict extensions and `preserve_thinking=false`
+                // think-stripped turns without letting a shorter strict-prefix probe overwrite a deeper session).
+                best_strict_ext = (e.bytes.len > 0 and lcp * 2 >= e.bytes.len and lcp < text.bytes.len);
             }
         }
 
@@ -399,6 +457,7 @@ pub const PromptTokCache = struct {
         errdefer if (owned_boundaries.len > 0) self.allocator.free(owned_boundaries);
 
         const head_hash = headFingerprint(owned_bytes);
+        const tail_hash = tailFingerprint(owned_bytes);
 
         const io = self.lock();
         defer self.mu.unlock(io);
@@ -411,7 +470,7 @@ pub const PromptTokCache = struct {
         // Skip if an exact byte+origin duplicate was inserted concurrently.
         for (self.entries.items) |*e| {
             if (e.bytes.len == owned_bytes.len and
-                (e.bytes.len < HEAD_HASH_LEN or e.head_hash == head_hash) and
+                (e.bytes.len < HEAD_HASH_LEN or (e.head_hash == head_hash and e.tail_hash == tail_hash)) and
                 commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, owned_bytes, compact_origin, owned_runs) == owned_bytes.len)
             {
                 self.counter += 1;
@@ -421,20 +480,21 @@ pub const PromptTokCache = struct {
             }
         }
 
-        // Strict-extension in-place replacement: if `replace_entry_id` is still present
-        // and `owned_bytes` strictly extends it in bytes and origins, upgrade that slot in place.
+        // Session in-place replacement: if `replace_entry_id` is still present and `owned_bytes`
+        // shares >= 50% of its `(byte, origin)` prefix with new suffix bytes (handling both strict
+        // multi-turn extensions and `preserve_thinking=false` think-stripped turns), upgrade that slot in place.
         if (replace_entry_id) |target_id| {
             for (self.entries.items) |*e| {
                 if (e.id != target_id) continue;
-                if (owned_bytes.len > e.bytes.len and
-                    commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, owned_bytes, compact_origin, owned_runs) == e.bytes.len)
-                {
+                const lcp = commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, owned_bytes, compact_origin, owned_runs);
+                if (e.bytes.len > 0 and lcp * 2 >= e.bytes.len and lcp < owned_bytes.len) {
                     self.total_bytes -|= e.mem_bytes;
                     self.freeEntry(e);
                     self.counter += 1;
                     e.* = .{
                         .id = target_id,
                         .head_hash = head_hash,
+                        .tail_hash = tail_hash,
                         .bytes = owned_bytes,
                         .origin = compact_origin,
                         .runs = owned_runs,
@@ -470,6 +530,7 @@ pub const PromptTokCache = struct {
         self.entries.appendAssumeCapacity(.{
             .id = new_id,
             .head_hash = head_hash,
+            .tail_hash = tail_hash,
             .bytes = owned_bytes,
             .origin = compact_origin,
             .runs = owned_runs,
@@ -535,6 +596,12 @@ pub const PromptTokCache = struct {
 pub fn headFingerprint(bytes: []const u8) u64 {
     const n = @min(bytes.len, HEAD_HASH_LEN);
     return std.hash.Wyhash.hash(0x50544F4B, bytes[0..n]);
+}
+
+/// Fast Wyhash fingerprint of the trailing `HEAD_HASH_LEN` bytes.
+pub fn tailFingerprint(bytes: []const u8) u64 {
+    const n = @min(bytes.len, HEAD_HASH_LEN);
+    return std.hash.Wyhash.hash(0x50544F4C, bytes[bytes.len - n ..]);
 }
 
 /// Vectorized longest common byte prefix length.
@@ -956,4 +1023,283 @@ test "prompt_tok_cache: default budgets cover 1M-token entries and StatsSnapshot
     try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_misses_total 5\n") != null);
     try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_reused_tokens_total 750000\n") != null);
     try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_encoded_suffix_tokens_total 5500\n") != null);
+}
+
+/// Unpruned reference lookup scanning every entry with `commonByteAndOriginPrefix`.
+fn lookupNaiveRef(
+    cache: *const PromptTokCache,
+    out_allocator: std.mem.Allocator,
+    tok_sig: u64,
+    text: Str,
+    max_special_len: usize,
+    want_boundaries: bool,
+    safety_ctx: *const anyopaque,
+    is_safe_boundary: SafeBoundaryFn,
+) !LookupResult {
+    if (cache.capacity == 0 or cache.entries.items.len == 0 or cache.tok_sig != tok_sig) return .miss;
+    var best_entry_idx: ?usize = null;
+    var best_boundary_idx: usize = 0;
+    var best_split_byte: usize = 0;
+    var best_strict_ext: bool = false;
+    for (cache.entries.items, 0..) |*e, ei| {
+        const lcp = commonByteAndOriginPrefix(e.bytes, e.origin, e.runs, text.bytes, text.origin, text.runs);
+        if (lcp == e.bytes.len and lcp == text.bytes.len) {
+            return .{ .exact = try out_allocator.dupe(u32, e.tokens) };
+        }
+        if (lcp < cache.min_reuse_bytes or e.boundaries.len == 0 or lcp <= best_split_byte) continue;
+        const bi = selectSafeBoundary(
+            e.boundaries,
+            lcp,
+            @max(cache.min_reuse_bytes, best_split_byte +| 1),
+            max_special_len,
+            safety_ctx,
+            is_safe_boundary,
+        ) orelse continue;
+        const split_byte: usize = e.boundaries[bi].byte_end;
+        if (split_byte > best_split_byte) {
+            best_entry_idx = ei;
+            best_boundary_idx = bi;
+            best_split_byte = split_byte;
+            best_strict_ext = (e.bytes.len > 0 and lcp * 2 >= e.bytes.len and lcp < text.bytes.len);
+        }
+    }
+    if (best_entry_idx) |ei| {
+        const e = &cache.entries.items[ei];
+        const b = e.boundaries[best_boundary_idx];
+        const prefix_tokens = try out_allocator.dupe(u32, e.tokens[0..b.tok_end]);
+        errdefer out_allocator.free(prefix_tokens);
+        const prefix_boundaries: []Boundary = if (want_boundaries)
+            try out_allocator.dupe(Boundary, e.boundaries[0 .. best_boundary_idx + 1])
+        else
+            &.{};
+        return .{ .prefix = .{
+            .entry_id = e.id,
+            .split_byte = best_split_byte,
+            .strict_extension = best_strict_ext,
+            .prefix_tokens = prefix_tokens,
+            .prefix_boundaries = prefix_boundaries,
+        } };
+    }
+    return .miss;
+}
+
+fn freeLookupResult(a: std.mem.Allocator, res: LookupResult) void {
+    switch (res) {
+        .exact => |s| a.free(s),
+        .prefix => |h| {
+            a.free(h.prefix_tokens);
+            if (h.prefix_boundaries.len > 0) a.free(h.prefix_boundaries);
+        },
+        .miss => {},
+    }
+}
+
+fn expectLookupEqual(want: LookupResult, got: LookupResult) !void {
+    try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .miss => {},
+        .exact => |ws| try testing.expectEqualSlices(u32, ws, got.exact),
+        .prefix => |wh| {
+            const gh = got.prefix;
+            try testing.expectEqual(wh.entry_id, gh.entry_id);
+            try testing.expectEqual(wh.split_byte, gh.split_byte);
+            try testing.expectEqual(wh.strict_extension, gh.strict_extension);
+            try testing.expectEqualSlices(u32, wh.prefix_tokens, gh.prefix_tokens);
+            try testing.expectEqualSlices(Boundary, wh.prefix_boundaries, gh.prefix_boundaries);
+        },
+    }
+}
+
+test "prompt_tok_cache: O(1) boundary-suffix prefilter exact parity across K=32 shared-prefix sessions, identical tails, and deep matches" {
+    const a = testing.allocator;
+    var cache = PromptTokCache.initWithConfig(a, .{
+        .capacity = 32,
+        .max_entry_bytes = 256 * 1024,
+        .max_total_bytes = 4 * 1024 * 1024,
+        .min_prompt_bytes = 0,
+        .min_reuse_bytes = 128,
+    });
+    defer cache.deinit();
+
+    const sig: u64 = 0xCAFE;
+    var dummy: u8 = 0;
+
+    // 4 KiB shared system prompt ending with `<|im_end|>`.
+    var sys_buf: [4096]u8 = @splat('S');
+    const sys_end_tag = "<|im_end|>";
+    @memcpy(sys_buf[sys_buf.len - sys_end_tag.len ..], sys_end_tag);
+    // Common 80-byte tail suffix (> HEAD_HASH_LEN) so equal-length sibling sessions share BOTH head_hash and tail_hash!
+    const common_tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n.......................................";
+    try testing.expect(common_tail.len >= HEAD_HASH_LEN);
+
+    // Populate 32 sessions sharing `sys_buf`:
+    //   - sessions 0..15 have only the system boundary (tests `lo >= e.boundaries.len` + identical head/tail!)
+    //   - sessions 16..31 also have a deeper session boundary after their distinct user turn
+    var pbuf = std.ArrayList(u8).empty;
+    defer pbuf.deinit(a);
+    for (0..32) |k| {
+        pbuf.clearRetainingCapacity();
+        try pbuf.appendSlice(a, &sys_buf);
+        var mid: [32]u8 = undefined;
+        const user_turn = std.fmt.bufPrint(&mid, "user-session-{d:0>2}-body-xxxxxxxxx", .{k}) catch unreachable;
+        try pbuf.appendSlice(a, user_turn);
+        try pbuf.appendSlice(a, common_tail);
+
+        const toks = [_]u32{ 100, 101, 102, @intCast(1000 + k), @intCast(2000 + k) };
+        if (k < 16) {
+            const bnds = [_]Boundary{
+                .{ .byte_start = @intCast(sys_buf.len - sys_end_tag.len), .byte_end = @intCast(sys_buf.len), .tok_end = 3 },
+            };
+            try cache.put(sig, .{ .bytes = pbuf.items }, &toks, &bnds, null);
+        } else {
+            const deep_end: u32 = @intCast(sys_buf.len + user_turn.len + sys_end_tag.len);
+            const bnds = [_]Boundary{
+                .{ .byte_start = @intCast(sys_buf.len - sys_end_tag.len), .byte_end = @intCast(sys_buf.len), .tok_end = 3 },
+                .{ .byte_start = deep_end - @as(u32, @intCast(sys_end_tag.len)), .byte_end = deep_end, .tok_end = 4 },
+            };
+            try cache.put(sig, .{ .bytes = pbuf.items }, &toks, &bnds, null);
+        }
+    }
+
+    // Probe 1: brand-new session 99 with identical length, head_hash, AND tail_hash -> prefix hit at sys_buf.len.
+    {
+        pbuf.clearRetainingCapacity();
+        try pbuf.appendSlice(a, &sys_buf);
+        try pbuf.appendSlice(a, "user-session-99-body-xxxxxxxxx");
+        try pbuf.appendSlice(a, common_tail);
+        const want = try lookupNaiveRef(&cache, a, sig, .{ .bytes = pbuf.items }, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, want);
+        const got = try cache.lookup(a, sig, .{ .bytes = pbuf.items }, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, got);
+        try expectLookupEqual(want, got);
+        try testing.expect(got == .prefix);
+        try testing.expectEqual(@as(usize, sys_buf.len), got.prefix.split_byte);
+    }
+
+    // Probe 2: exact hits on entry 0, entry 15 (no later boundary), and entry 31 (last entry, deeper boundary).
+    for ([_]usize{ 0, 15, 16, 31 }) |k| {
+        pbuf.clearRetainingCapacity();
+        try pbuf.appendSlice(a, &sys_buf);
+        var mid: [32]u8 = undefined;
+        const user_turn = std.fmt.bufPrint(&mid, "user-session-{d:0>2}-body-xxxxxxxxx", .{k}) catch unreachable;
+        try pbuf.appendSlice(a, user_turn);
+        try pbuf.appendSlice(a, common_tail);
+        const want = try lookupNaiveRef(&cache, a, sig, .{ .bytes = pbuf.items }, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, want);
+        const got = try cache.lookup(a, sig, .{ .bytes = pbuf.items }, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, got);
+        try expectLookupEqual(want, got);
+        try testing.expect(got == .exact);
+    }
+
+    // Probe 3: strict extension of last entry (k=31) must pick the deeper boundary at entry 31 over entry 0's shallower split.
+    {
+        pbuf.clearRetainingCapacity();
+        try pbuf.appendSlice(a, &sys_buf);
+        try pbuf.appendSlice(a, "user-session-31-body-xxxxxxxxx");
+        try pbuf.appendSlice(a, common_tail);
+        try pbuf.appendSlice(a, "next assistant turn");
+        const want = try lookupNaiveRef(&cache, a, sig, .{ .bytes = pbuf.items }, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, want);
+        const got = try cache.lookup(a, sig, .{ .bytes = pbuf.items }, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, got);
+        try expectLookupEqual(want, got);
+        try testing.expect(got == .prefix);
+        try testing.expect(got.prefix.strict_extension);
+        try testing.expect(got.prefix.split_byte > sys_buf.len);
+    }
+
+    // Probe 4: different head -> miss; short prompt -> miss; origin mismatch -> miss.
+    for ([_]Str{
+        .{ .bytes = "" },
+        .{ .bytes = "short" },
+        .{ .bytes = &sys_buf, .origin = .input }, // entries are default .template
+    }) |q| {
+        const want = try lookupNaiveRef(&cache, a, sig, q, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, want);
+        const got = try cache.lookup(a, sig, q, 16, true, &dummy, alwaysSafe);
+        defer freeLookupResult(a, got);
+        try expectLookupEqual(want, got);
+    }
+}
+
+test "C7: PromptTokCache replaces think-stripped sessions in place when lcp >= 50% (saves RAM and prevents eviction)" {
+    const a = testing.allocator;
+    const sig: u64 = 0xC7_516;
+    var cache = PromptTokCache.initWithConfig(a, .{
+        .capacity = 32,
+        .max_entry_bytes = 256 * 1024,
+        .max_total_bytes = 256 * 1024,
+        .min_prompt_bytes = 0,
+        .min_reuse_bytes = 16,
+    });
+    defer cache.deinit();
+
+    var dummy: u8 = 0;
+    // Simulate 4 concurrent sessions × 15 turns with `preserve_thinking=false`:
+    // each turn strips the prior turn's `<think>...</think>` tail and appends a new turn.
+    const n_sess: usize = 4;
+    const n_turns: usize = 15;
+    var history: [n_sess]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty };
+    defer for (&history) |*h| h.deinit(a);
+    for (0..n_sess) |si| {
+        const header = try std.fmt.allocPrint(a, "<|im_start|>system\nSession {d} shared instructions payload padding 0123456789abcdef<|im_end|>\n", .{si});
+        defer a.free(header);
+        try history[si].appendSlice(a, header);
+    }
+
+    var prefix_hits: usize = 0;
+    for (0..n_turns) |turn| {
+        for (0..n_sess) |si| {
+            const turn_body = try std.fmt.allocPrint(a, "<|im_start|>user\nturn {d} request text<|im_end|>\n<|im_start|>assistant\n", .{turn});
+            defer a.free(turn_body);
+            try history[si].appendSlice(a, turn_body);
+
+            const think_tail = "<think>verbose chain of thought block</think>final answer<|im_end|>\n";
+            var full_prompt: std.ArrayList(u8) = .empty;
+            defer full_prompt.deinit(a);
+            try full_prompt.appendSlice(a, history[si].items);
+            try full_prompt.appendSlice(a, think_tail);
+
+            var toks: std.ArrayList(u32) = .empty;
+            defer toks.deinit(a);
+            var bnds: std.ArrayList(Boundary) = .empty;
+            defer bnds.deinit(a);
+            const marker = "<|im_end|>\n";
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, full_prompt.items, pos, marker)) |m_idx| {
+                const end = m_idx + marker.len;
+                for (full_prompt.items[pos..end]) |b| try toks.append(a, b);
+                try bnds.append(a, .{ .byte_start = @intCast(m_idx), .byte_end = @intCast(end), .tok_end = @intCast(toks.items.len) });
+                pos = end;
+            }
+            for (full_prompt.items[pos..]) |b| try toks.append(a, b);
+
+            const res = try cache.lookup(a, sig, .{ .bytes = full_prompt.items }, 16, true, &dummy, alwaysSafe);
+            var replace_id: ?u64 = null;
+            switch (res) {
+                .prefix => |hit| {
+                    defer a.free(hit.prefix_tokens);
+                    defer a.free(hit.prefix_boundaries);
+                    prefix_hits += 1;
+                    // Verify bit-exact prefix token parity against the full tokenization!
+                    try testing.expectEqualSlices(u32, toks.items[0..hit.prefix_tokens.len], hit.prefix_tokens);
+                    if (hit.strict_extension) replace_id = hit.entry_id;
+                },
+                .exact => |ex| a.free(ex),
+                .miss => {},
+            }
+            try cache.put(sig, .{ .bytes = full_prompt.items }, toks.items, bnds.items, replace_id);
+
+            // Commit stripped answer (no `<think>...</think>`) to history for the next turn.
+            try history[si].appendSlice(a, "final answer<|im_end|>\n");
+        }
+    }
+
+    const st = cache.statsSnapshot();
+    // All 4 sessions must occupy at most 4 slots (1 per session via in-place replacement), NOT 4 * 15 = 60!
+    try testing.expectEqual(n_sess, st.entries);
+    try testing.expectEqual(@as(usize, n_sess * (n_turns - 1)), prefix_hits);
+    try testing.expectEqual(@as(u64, n_sess * (n_turns - 1)), st.in_place_updates);
+    try testing.expectEqual(@as(u64, 0), st.evictions);
 }

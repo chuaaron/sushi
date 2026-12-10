@@ -569,7 +569,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             break :blk try sc.ints(lo_h, &.{ ci(Ls), 1 });
         } else none;
         var local_picked: A = undefined;
-        const wide_nax = indexWideNaxOn(sc, ctx, rows, q);
+        const wide_nax = indexWideNaxOn(sc, ctx, rows, Ls, q);
         if (streamsIndex(sc, ctx, Ls, tail_nb)) {
             _ = index_streams.fetchAdd(1, .monotonic);
             const raw_idx = try indexStreamWindowed(sc, rows, key_lo, tail_nb, q, wts, wscale, p0_eff, r, tail_kk, ctx.index_stream_tile, row_lo_local, wide_nax);
@@ -621,7 +621,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
     var idx: A = undefined;
     // The scan's top-k launch gives the picks already masked to each query's groups.
     var below = none;
-    const wide_nax = indexWideNaxOn(sc, ctx, rows, q);
+    const wide_nax = indexWideNaxOn(sc, ctx, rows, Ls, q);
     if (masked and mlx.mlx_array_dtype(cand.*) == .int32 and rows.pack != null) {
         const pk = rows.pack.?;
         const keys = try sc.slice(rows.buf.array, 0, 0, nb);
@@ -716,10 +716,11 @@ fn indexNaxOn(ctx: AttnCtx, pk: Rows.Pack, q: A, nb: usize, gather: bool) bool {
 }
 
 /// Whether a wide prefill scan (`Ls > NARROW_ROWS`) uses the direct-FP4 NAX indexer (`indexScoresWideNax` / `indexScoresWideGatherNax`).
-fn indexWideNaxOn(sc: *const Scope, ctx: AttnCtx, rows: *const Rows, q: A) bool {
+fn indexWideNaxOn(sc: *const Scope, ctx: AttnCtx, rows: *const Rows, Ls: usize, q: A) bool {
+    if (Ls <= NARROW_ROWS) return false;
     const pk = rows.pack orelse return false;
     return kernels.indexWideOn() and ctx.fusedOn(sc) and ctx.index_nax and ctx.qat_on and
-        dim(q, 0) > NARROW_ROWS and kernels.indexNaxFits(pk.mode, pk.group, dim(q, 1), dim(q, 2));
+        kernels.indexNaxFits(pk.mode, pk.group, dim(q, 1), dim(q, 2));
 }
 
 /// Whether `indexScores` runs the scalar kernel (a few rows), which reads packed keys as they are.
@@ -1110,19 +1111,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     {
         var hoist_sc = sc.child();
         defer hoist_sc.deinit();
-        const hoisted_comp: A = blk: {
-            if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) break :blk none;
-            if (sh.loop_window > 0 and sh.loop_window <= c.window) break :blk none;
-            const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse break :blk none);
-            const pk = comp_ref.pack orelse break :blk none;
-            if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) break :blk none;
-            const nc_total = (p0 + L) / ly.ratio;
-            const nc_cap = dim(comp_ref.buf.array, 0);
-            if (nc_total == 0 or nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) break :blk none;
-            const codes_live = try hoist_sc.slice(comp_ref.buf.array, 0, 0, nc_total);
-            const scales_live = try hoist_sc.slice(comp_ref.sbuf.array, 0, 0, nc_total);
-            break :blk try kernels.dequantCompFp4(&hoist_sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
-        };
+        const hoisted_comp: A = try tryHoistFp4Comp(&hoist_sc, ctx, st, li, ly, sh, p0, L, n_spans, one_pass);
         if (full_span) {
             const epilogue: ?kernels.Epilogue = if (fold) .{ .freqs = rope, .rd = rd, .pos0 = p0, .qat = ctx.qat_on, .og = c.o_groups } else null;
             heads[0] = try fullSpanHeads(sc, ctx, st, li, h, qr, q, kv, p0, span, sh, sp_picked, hoisted_comp, scale, epilogue);
@@ -2078,12 +2067,14 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
         const mixes: ?kernels.StageMixes = if (ride) |rs| .{ .z = rs.z, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null;
         var sp: ?kernels.HcSplit = null;
         const heads_g = try kernels.attnDsparkNax(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, mixes, &sp);
-        if (!tp.on()) if (ride) |rs| if (sp) |s| {
+        if (ride) |rs| if (sp) |s| {
             rs.out.* = .{ .pre = s.pre, .post = s.post, .comb = s.comb };
-            var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
-            const y = try attnOutGrouped(sc, ctx, li, ly, heads_g, &exp);
-            rs.expanded.* = exp.done;
-            return y;
+            if (!tp.on()) {
+                var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
+                const y = try attnOutGrouped(sc, ctx, li, ly, heads_g, &exp);
+                rs.expanded.* = exp.done;
+                return y;
+            }
         };
         return attnOutGrouped(sc, ctx, li, ly, heads_g, null);
     }
@@ -2171,9 +2162,10 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         };
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
-    // Two trellis projections in a row: at one row the second sums the first's partials where it reads its input, a
-    // dispatch fewer. From two rows that finish, repeated in every threadgroup, costs more than the dispatch it saves.
-    if (L == 1 and ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
+    // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, 4x fewer K-blocks),
+    // the second sums the first's partials where it reads its input, eliminating the intermediate finish dispatch.
+    const pair_rows_ok = L == 1 or (L <= 6 and ctx.cfg.o_groups <= 2);
+    if (pair_rows_ok and ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
         if (expand) |q| if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
             q.done = true;
             return sc.keep(x1);
@@ -2798,4 +2790,104 @@ test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned ha
         }
     }
     try testing.expect(saw_err > 10);
+}
+
+fn tryHoistFp4Comp(
+    hoist_sc: *Scope,
+    ctx: AttnCtx,
+    st: *const State,
+    li: usize,
+    ly: *const Layer,
+    sh: *const Shared,
+    p0: usize,
+    L: usize,
+    n_spans: usize,
+    one_pass: bool,
+) !A {
+    const c = ctx.cfg;
+    const H = c.heads;
+    const hd = c.head_dim;
+    if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) return none;
+    if (sh.loop_window > 0 and sh.loop_window <= c.window) return none;
+    const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse return none);
+    const pk = comp_ref.pack orelse return none;
+    if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) return none;
+    const nc_total = (p0 + L) / ly.ratio;
+    if (nc_total == 0 or comp_ref.buf.array.ctx == null or comp_ref.sbuf.array.ctx == null) return none;
+    const nc_cap = @min(dim(comp_ref.buf.array, 0), dim(comp_ref.sbuf.array, 0));
+    if (nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) return none;
+    const codes_live = try hoist_sc.slice(comp_ref.buf.array, 0, 0, nc_total);
+    const scales_live = try hoist_sc.slice(comp_ref.sbuf.array, 0, 0, nc_total);
+    return try kernels.dequantCompFp4(hoist_sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
+}
+
+test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and comp_ref.buf is unallocated" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const gpa = testing.allocator;
+
+    var cfg: Config = .{
+        .layers = 1,
+        .dim = 512,
+        .q_lora = 128,
+        .head_dim = 512,
+        .heads = 16,
+        .rope_dim = 64,
+        .index_heads = 4,
+        .index_head_dim = 64,
+        .index_topk = 8,
+        .window = 64,
+        .eps = 1e-6,
+    };
+    cfg.ratios[0] = 32;
+    cfg.kv_sources = 1;
+    cfg.index_sources = 1;
+
+    var ly: Layer = std.mem.zeroes(Layer);
+    ly.ratio = 32;
+    var ls = [_]store_mod.LState{.{
+        .win = .{ .buf = .{ .array = none }, .cap = 0, .width = 0, .dt = .bfloat16 },
+        .comp = .{
+            .width = 512,
+            .dtype = .bfloat16,
+            .pack = .{ .group = 32, .mode = .fp4_ue8m0 },
+        },
+    }};
+    const st: State = .{ .gpa = gpa, .layers = &ls };
+    const rope: Rope = .{ .freqs = none };
+    const ctx: AttnCtx = .{
+        .gpa = gpa,
+        .s = s,
+        .cfg = &cfg,
+        .layers = (&ly)[0..1],
+        .rope_plain = &rope,
+        .rope_yarn = &rope,
+        .act = .bfloat16,
+        .qat_on = false,
+        .fused = true,
+        .on_engine = false,
+        .attn_f16 = false,
+        .attn_nax = true,
+        .index_nax = false,
+        .index_nax_keys = 0,
+        .index_stream_tile = 4096,
+        .attn_epilogue = false,
+        .attn_apart = false,
+        .rows = .{},
+        .prefill_int8 = false,
+        .max_joined_rows = 16,
+        .pass_fixed = null,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+    };
+    var sh = try Shared.init(gpa, 0);
+    defer sh.deinit(gpa);
+    var sc = Scope.plain(gpa, s);
+    defer sc.deinit();
+
+    // p0=0, L=17, ratio=32 => nc_total == 0 while comp_ref.buf.array is null (unreserved State).
+    const got = try tryHoistFp4Comp(&sc, ctx, &st, 0, &ly, &sh, 0, 17, 2, true);
+    try testing.expect(got.ctx == null);
 }

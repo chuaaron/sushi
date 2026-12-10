@@ -7,7 +7,8 @@
 //! - `verdictStream(xfm, s)`, `sampledDraws(sampling, logits, rows, s)`, `vocab(xfm)`, `stageBlock(xfm)`,
 //!   `copyArm(xfm)` (null: no copy rounds), `copy_narrow`, `max_verify_rows`, `diag_env`, `row_grammar`.
 //! - optional: `draftMeasured(xfm, ctx, t1, limit, meter)`, a draft cut to the policy's `limit` drafts and marked on the
-//!   round's meter.
+//!   round's meter; `drafterWindow(xfm)`, the drafter's sliding attention window (opt-in `?usize`, defaults to `null` —
+//!   blind-zone PLD disabled).
 const std = @import("std");
 const drafter_rows = @import("drafter_rows.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -19,18 +20,27 @@ const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_plan = @import("mtp_plan.zig");
+const random = @import("tensor/random.zig");
 const sampler = @import("sampler.zig");
+const sampler_draw = @import("sampler_draw.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const Constraint = decode_constraints.Constraint;
 const DrafterStepResult = Generator.DrafterStepResult;
 const Generator = generate_mod.Generator;
 const verifyArgmax = spec_types.verifyArgmax;
-const arch_cooler = @import("arch/cooler.zig");
+const arch_cooler = @import("arch/handle.zig");
 const seen_penalty = @import("seen_penalty.zig");
 pub const RoundMeter = @import("round_meter.zig").RoundMeter;
 
 /// What a copy round may verify: the widest verify whose rows are the serial step's, and the stage block.
 pub const CopyArm = struct { exact_rows: usize, block: usize };
+
+/// Default sliding attention window for block drafters that opt into blind-zone PLD via `drafterWindow`.
+pub const default_drafter_window: usize = 4096;
+
+fn sigmoid(x: f32) f32 {
+    return 1.0 / (1.0 + @exp(-x));
+}
 
 pub fn Rounds(comptime A: type) type {
     return struct {
@@ -106,6 +116,90 @@ pub fn Rounds(comptime A: type) type {
             return null;
         }
 
+        const blind_agree_min_suffix: u32 = 4;
+        const blind_agree_max_drafts: usize = 9;
+        const blind_replace_min_suffix: u32 = 5;
+        const blind_replace_max_drafts: usize = 8;
+        const blind_uncertain_thresh: f32 = 0.65;
+        const blind_bridge_min_suffix: u32 = 4;
+        const blind_bridge_max_extra: usize = 6;
+        const blind_bridge_max_rows: usize = 12;
+
+        fn drafterWindow(xfm: *Trunk) ?usize {
+            if (comptime @hasDecl(A, "drafterWindow")) return A.drafterWindow(xfm);
+            return null;
+        }
+
+        fn copyVerifyCap(self: *const Generator, arm: CopyArm, buf_len: usize, think_room: ?u32) usize {
+            var cap: usize = @min(
+                buf_len,
+                max_verify_rows,
+                self.drafter_copy_rows orelse max_verify_rows,
+                arm.exact_rows,
+                self.max_tokens -| self.completion_tokens,
+            );
+            if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
+            if (think_room) |r| cap = @min(cap, @max(@as(usize, 1), r));
+            return cap;
+        }
+
+        const BlindAssist = struct {
+            rows: usize,
+            /// Leading drafts still authored by the neural drafter (for calibration hygiene).
+            neural_drafts: usize,
+            assisted: bool = false,
+            /// True when uncertain neural `d1` was replaced by PLD under `drafter_copy_backoff`.
+            replaced: bool = false,
+        };
+
+        /// Blind-zone (`age > drafterWindow`) PLD assist after a neural `draftPass`: when the drafter
+        /// cannot attend past its sliding window, a suffix match in the blind zone extends an agreeing
+        /// `d1` chain or replaces an uncertain `d1` under `drafter_copy_backoff`.
+        fn blindZoneAssist(
+            self: *Generator,
+            allocator: std.mem.Allocator,
+            ids: []u32,
+            conf: []const f32,
+            stage_rows: usize,
+            block_len: usize,
+            think_room: ?u32,
+            backoff_skipped: bool,
+        ) !BlindAssist {
+            const unchanged: BlindAssist = .{ .rows = stage_rows, .neural_drafts = block_len -| 1 };
+            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return unchanged;
+            if (block_len < 2 or conf.len == 0 or ids.len < 3) return unchanged;
+            const arm = A.copyArm(self.xfm) orelse return unchanged;
+            const window = drafterWindow(self.xfm) orelse return unchanged;
+            if (self.mtp_lookup.idx == null and self.prompt_ids_owned.len + self.generated_ids.items.len <= window) return unchanged;
+            const cap = copyVerifyCap(self, arm, ids.len, think_room);
+            const max_drafts_cap: usize = @min(cap -| 1, blind_agree_max_drafts);
+            if (max_drafts_cap < 2) return unchanged;
+            const idx = try self.ensureLookupIndex(allocator);
+            if (idx.toks.items.len <= window) return unchanged;
+            const match = idx.matchBest(ids[0], @intCast(max_drafts_cap)) orelse return unchanged;
+            if (match.age <= window or match.suffix < blind_agree_min_suffix or match.draft.len < 2) return unchanged;
+
+            const d1_agrees = stage_rows >= 2 and match.draft[0] == ids[1];
+            if (d1_agrees) {
+                const n: usize = @min(match.draft.len, blind_agree_max_drafts, cap -| 1);
+                if (n <= stage_rows - 1) return unchanged;
+                const neural_limit = @min(stage_rows - 1, block_len - 1);
+                var agreed: usize = 1;
+                while (agreed < neural_limit and ids[1 + agreed] == match.draft[agreed]) : (agreed += 1) {}
+                @memcpy(ids[1 .. 1 + n], match.draft[0..n]);
+                return .{ .rows = 1 + n, .neural_drafts = agreed, .assisted = true };
+            }
+
+            if (!backoff_skipped and sigmoid(conf[0]) < blind_uncertain_thresh and match.suffix >= blind_replace_min_suffix) {
+                const n: usize = @min(match.draft.len, blind_replace_max_drafts, cap -| 1);
+                if (n >= 2 and self.drafter_copy_backoff.take()) {
+                    @memcpy(ids[1 .. 1 + n], match.draft[0..n]);
+                    return .{ .rows = 1 + n, .neural_drafts = 0, .assisted = true, .replaced = true };
+                }
+            }
+            return unchanged;
+        }
+
         /// The copy arm: the context's continuation after `t1` into `drafts`, as many as a copy round verifies, or 0 for a stage
         /// round. Adaptive rounds only; a forced or seeded width keeps its rows.
         fn drafterCopyDrafts(self: *Generator, allocator: std.mem.Allocator, t1: u32, drafts: []u32) !usize {
@@ -129,20 +223,48 @@ pub fn Rounds(comptime A: type) type {
 
         /// A full stage block (or a wider block whose chosen `rows >= default_block + 1`) whose kept rows the context
         /// already holds whole is extended by the context's continuation, as many rows again at most, inside the widest
-        /// serial-exact verify. Adaptive stage rounds of an arch with copy rounds only.
+        /// serial-exact verify. Past the drafter's sliding window (`age > drafterWindow`), a shorter neural prefix
+        /// (`rows >= 3`) also bridges into a blind-zone continuation (up to 6 extra rows, total <= `min(12, cap)`).
+        /// Adaptive stage rounds of an arch with copy rounds only.
         fn extendStage(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize) !usize {
+            return extendStageWithRoom(self, allocator, ids, rows, block_len, null);
+        }
+
+        fn extendStageWithRoom(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize, think_room: ?u32) !usize {
             if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
             const arm = A.copyArm(self.xfm) orelse return rows;
-            if ((rows != block_len and rows < drafter_rows.default_block + 1) or rows <= mtp_lookup.NGRAM) return rows;
-            var cap = @min(ids.len, self.drafter_copy_rows orelse max_verify_rows, arm.exact_rows, self.max_tokens - self.completion_tokens);
-            if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
-            const extra = @min(cap -| rows, rows - 1);
-            if (extra == 0) return rows;
+            const window = drafterWindow(self.xfm);
+            const full_block_ok = (rows == block_len or rows >= drafter_rows.default_block + 1) and rows > mtp_lookup.NGRAM;
+            const blind_possible = if (window) |w|
+                rows >= 3 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > w)
+            else
+                false;
+            if (!full_block_ok and !blind_possible) return rows;
+            const cap = copyVerifyCap(self, arm, ids.len, think_room);
+            const full_extra: usize = if (full_block_ok) @min(cap -| rows, rows - 1) else 0;
+            const blind_cap: usize = @min(blind_bridge_max_rows, cap);
+            const blind_extra_max: usize = if (blind_possible) @min(blind_cap -| rows, blind_bridge_max_extra) else 0;
+            if (full_extra == 0 and blind_extra_max < 2) return rows;
             const idx = try self.ensureLookupIndex(allocator);
-            const match = idx.matchTail(ids[0..rows], @intCast(extra)) orelse return rows;
-            if (match.suffix < rows - 1) return rows;
-            @memcpy(ids[rows..][0..match.draft.len], match.draft);
-            return rows + match.draft.len;
+            const blind_extra: usize = if (window) |w| (if (blind_extra_max >= 2 and idx.toks.items.len > w) blind_extra_max else 0) else 0;
+            const query_extra: usize = @max(full_extra, blind_extra);
+            if (query_extra == 0) return rows;
+            const match = idx.matchTail(ids[0..rows], @intCast(query_extra)) orelse return rows;
+            if (full_extra > 0 and match.suffix >= rows - 1) {
+                const n: usize = @min(match.draft.len, full_extra);
+                if (n > 0) {
+                    @memcpy(ids[rows..][0..n], match.draft[0..n]);
+                    return rows + n;
+                }
+            }
+            if (window) |w| if (blind_extra >= 2 and match.age > w and match.suffix >= blind_bridge_min_suffix) {
+                const n: usize = @min(match.draft.len, blind_extra);
+                if (n >= 2) {
+                    @memcpy(ids[rows..][0..n], match.draft[0..n]);
+                    return rows + n;
+                }
+            };
+            return rows;
         }
 
         /// A block drafter drafts argmax tokens, a point mass the verify rows accept exactly at any temperature.
@@ -309,10 +431,12 @@ pub fn Rounds(comptime A: type) type {
             const fixed_rows = drafterFixedRows(self.sampling, policy.range, mlx.engine.isStream(s) and layout_exact, layout_exact);
             const adaptive = (diag == .off or diag == .log) and fixed_rows == null;
             var ids_buf: [max_drafts + 1]u32 = undefined;
+            const copy_backoff_owed_before = self.drafter_copy_backoff.owed;
             const copied: usize = if (self.drafter_copy and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
                 try drafterCopyDrafts(self, allocator, t1, ids_buf[1..])
             else
                 0;
+            const copy_backoff_skipped = copied == 0 and self.drafter_copy_backoff.owed < copy_backoff_owed_before;
             const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
             const gated = fixed_rows == null or gate_non_exact;
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) 1 else switch (diag) {
@@ -328,6 +452,18 @@ pub fn Rounds(comptime A: type) type {
             const wants_draft = copied == 0 and (policy_rows == null or policy_rows.? > 1) and (think_room == null or think_room.? > 1);
             const need_handover = wants_draft and if (comptime @hasDecl(A, "hasHandover")) !A.hasHandover(xfm, &self.ctx) else false;
             const forced: ?usize = if (need_handover or (think_room != null and think_room.? <= 1)) 1 else policy_rows;
+            const has_stochastic_draft = comptime @hasDecl(A, "draftMeasuredSampled") and @hasField(A.Draft, "logits");
+            const stochastic_on: bool = if (has_stochastic_draft)
+                spec_commit.stochasticSpecEligible(self.sampling) and
+                    (if (comptime @hasDecl(A, "stochasticDraftEnabled")) A.stochasticDraftEnabled() else true)
+            else
+                false;
+            const stochastic_base_root: u64 = if (stochastic_on)
+                (self.sampling.draw_root orelse try generate_mod.drawRoot(self.timer.io, self.sampling.seed))
+            else
+                0;
+            const stochastic_round_root: u64 = stochastic_base_root ^ ((@as(u64, self.drafter_stats.rounds) +% 1) *% 0x94D0_49BB_1331_11EB);
+            const stochastic_draw_base: u64 = self.sampling.draw;
             ids_buf[0] = t1;
             var conf_buf: [max_drafts]f32 = @splat(0);
             var block: ?A.Draft = null;
@@ -345,6 +481,11 @@ pub fn Rounds(comptime A: type) type {
                         if (f_drafts < stage_block) lim = if (lim) |l| @min(l, f_drafts) else f_drafts;
                     };
                     if (lim) |l| std.debug.assert(l > 0);
+                    if (comptime has_stochastic_draft) {
+                        if (stochastic_on) {
+                            break :blk try A.draftMeasuredSampled(xfm, &self.ctx, t1, lim, self.sampling, stochastic_round_root, stochastic_draw_base, meter);
+                        }
+                    }
                     break :blk try A.draftMeasured(xfm, &self.ctx, t1, lim, meter);
                 } else try A.draft(xfm, &self.ctx, t1);
                 block_len = block.?.ids.len;
@@ -359,11 +500,21 @@ pub fn Rounds(comptime A: type) type {
             };
             // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed.
             const stage_rows: usize = if (forced) |f| f else policy.rows(conf_buf[0 .. block_len - 1]);
-            const wanted = if (forced) |f| f else try extendStage(self, allocator, &ids_buf, stage_rows, block_len);
-            const stage_conf_len: usize = if (forced == null and wanted > stage_rows)
-                @min(block_len - 1, stage_rows - 1)
-            else
-                block_len - 1;
+            var wanted: usize = stage_rows;
+            var stage_conf_len: usize = block_len - 1;
+            var blind_replaced: bool = false;
+            // Under stochastic rejection sampling, `ids_buf[1..block_len]` must stay paired 1:1 with `block.logits_gpu`.
+            if (forced == null and !stochastic_on) {
+                const assist = try blindZoneAssist(self, allocator, &ids_buf, conf_buf[0 .. block_len - 1], stage_rows, block_len, think_room, copy_backoff_skipped);
+                if (assist.assisted) {
+                    wanted = assist.rows;
+                    stage_conf_len = assist.neural_drafts;
+                    blind_replaced = assist.replaced;
+                } else {
+                    wanted = try extendStageWithRoom(self, allocator, &ids_buf, stage_rows, block_len, think_room);
+                    if (wanted > stage_rows) stage_conf_len = @min(block_len - 1, stage_rows - 1);
+                }
+            }
             const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
             var rows: usize = drafterRowsForRoom(mtp_plan.rowsThroughId(turn, self.drafter_round_ends_at), think_room);
             if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
@@ -389,6 +540,13 @@ pub fn Rounds(comptime A: type) type {
                     return drafterPlainPipelineRun(self, allocator, &timer, ctx_before, false, keep_after_next);
                 }
             }
+            const prev_argmax = self.ctx.argmax_only;
+            self.ctx.argmax_only = prev_argmax and !rows_masked and !self.ctx.want_logprobs and
+                self.top_logprobs == null and sampler.argmaxOnlyRequest(self.sampling) and
+                sampler.isGreedyTemperature(self.sampling.temperature) and
+                (self.sampling.suppress_mask == null or self.ctx.allow_suppress) and
+                generate_mod.sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
+            defer self.ctx.argmax_only = prev_argmax;
             const logits = if (comptime @hasDecl(A, "verifyPlain"))
                 if (next_plain) try A.verifyPlain(xfm, &self.ctx, ids_buf[0]) else try A.verify(xfm, &self.ctx, ids_buf[0..rows])
             else
@@ -398,7 +556,17 @@ pub fn Rounds(comptime A: type) type {
             // An arch whose open verify holds state until `finish` gives it up if the round fails before then.
             var finished = false;
             errdefer if (!finished) if (comptime @hasDecl(A, "abort")) A.abort(xfm, &self.ctx);
-            const verdict = try sampleVerdict(self, logits, ids_buf[0..rows], if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
+            const verdict = if (comptime has_stochastic_draft) blk_v: {
+                const draft_gpu: mlx.mlx_array = if (comptime @hasField(A.Draft, "logits_gpu"))
+                    (if (block) |b| b.logits_gpu else mlx.mlx_array_new())
+                else
+                    mlx.mlx_array_new();
+                const has_draft_q = block != null and (draft_gpu.ctx != null or block.?.logits.len > 0);
+                if (stochastic_on and !rows_masked and has_draft_q and mlx.mlx_array_dtype(logits) == .float32) {
+                    break :blk_v try sampleRejectionVerdict(self, allocator, logits, ids_buf[0..rows], block.?.logits, draft_gpu, vocab, stochastic_round_root, stochastic_draw_base);
+                }
+                break :blk_v try sampleVerdict(self, logits, ids_buf[0..rows], if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
+            } else try sampleVerdict(self, logits, ids_buf[0..rows], if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
             const accepted = verdict.accepted;
             const pending = verdict.pending;
             if (meter) |m| m.mark(.verdict);
@@ -421,9 +589,10 @@ pub fn Rounds(comptime A: type) type {
             st.rows_hist[rows] += 1;
             st.drafted += rows - 1;
             st.accepted += accepted;
-            st.copy_rounds += @intFromBool(copied > 0);
-            st.copy_drafted += if (copied > 0) rows - 1 else 0;
-            st.copy_accepted += if (copied > 0) accepted else 0;
+            const copy_round = copied > 0 or (blind_replaced and rows > 1);
+            st.copy_rounds += @intFromBool(copy_round);
+            st.copy_drafted += if (copy_round) rows - 1 else 0;
+            st.copy_accepted += if (copy_round) accepted else 0;
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
             const epoch_moved = self.epoch_moved;
@@ -443,12 +612,12 @@ pub fn Rounds(comptime A: type) type {
                 else
                     ms(verify_ns);
                 if (epoch_moved) {
-                    if (copied == 0 and block != null) {
+                    if (!copy_round and block != null) {
                         const stage_verified: usize = @min(rows - 1, stage_conf_len);
                         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(stage_verified)));
                         policy.observeGroupedRound(conf_buf[0..stage_verified], @intCast(1 + stage_verified), stage_accepted);
                     }
-                } else if (copied > 0) {
+                } else if (copy_round) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
                 } else {
@@ -458,7 +627,7 @@ pub fn Rounds(comptime A: type) type {
             }
             if (meter) |m| {
                 m.mark(.publish);
-                if (drafterDiag() != .off) m.report(ctx_before, rows, accepted, if (copied > 0) "copy" else if (block != null) "stage" else "plain");
+                if (drafterDiag() != .off) m.report(ctx_before, rows, accepted, if (copy_round) "copy" else if (block != null) "stage" else "plain");
             }
             if (drafterDiag() != .off) log.info("  [drafter-round] ctx={d} rows={d} accepted={d} draft_ms={d:.1} verify_ms={d:.1} gate={s} conf={any}\n", .{
                 ctx_before,
@@ -674,6 +843,9 @@ pub fn Rounds(comptime A: type) type {
             const xfm = self.xfm;
             const streams: Streams = .{ .ops = xfm.outStream(), .greedy = A.verdictStream(xfm, xfm.outStream()), .draws = A.verdictStream(xfm, xfm.s) };
             const in: VerdictIn = .{ .logits = logits, .ids = ids, .sampling = self.sampling, .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null, .masks = masks, .streams = streams };
+            if (mlx.mlx_array_dtype(logits) == .uint32 and mlx.mlx_array_ndim(logits) == 1) {
+                return verdictOf(in);
+            }
             const run = try arch_cooler.beginSample(self.xfm, in.mix());
             const v = verdictOf(in) catch |e| {
                 run.fail();
@@ -684,6 +856,128 @@ pub fn Rounds(comptime A: type) type {
             return v;
         }
 
+        /// Exact Leviathan et al. (2023) stochastic rejection sampling: runs the one-kernel GPU path
+        /// (`sampler_draw.rejectionVerdict`) when draft logits remain on GPU (reading only `[rows, 2]` u32 back
+        /// to host), falling back to the CPU reference (`spec_commit.rejectionSampleVerdict`) otherwise.
+        pub fn sampleRejectionVerdict(
+            self: *Generator,
+            allocator: std.mem.Allocator,
+            logits: mlx.mlx_array,
+            ids: []const u32,
+            draft_logits: []const f32,
+            draft_logits_gpu: mlx.mlx_array,
+            vocab: usize,
+            draw_root: u64,
+            base_draw: u64,
+        ) !Verdict {
+            const rows = ids.len;
+            const draws_stream = A.verdictStream(self.xfm, self.xfm.s);
+            const v_dtype = mlx.mlx_array_dtype(logits);
+            if (draft_logits_gpu.ctx != null and
+                mlx.streamIsGpu(draws_stream) and
+                sampler_draw.fits(rows, v_dtype) and
+                mlx.mlx_array_dtype(draft_logits_gpu) == v_dtype)
+            {
+                const mix: sampler.Mix = .{
+                    .entry = .verdict,
+                    .rows = @intCast(rows),
+                    .suppress = self.sampling.suppress_mask != null,
+                    .greedy = false,
+                    .grammar = false,
+                };
+                const run = try arch_cooler.beginSample(self.xfm, mix);
+                const v = sampleRejectionGpu(self, logits, ids, draft_logits_gpu, draw_root, base_draw, draws_stream) catch |e| {
+                    run.fail();
+                    return e;
+                };
+                try run.end();
+                self.sampling.draw +%= v.accepted + 1;
+                return v;
+            }
+            const host = mlx.engine.enter(self.xfm.outStream());
+            defer host.end();
+            try mlx.check(mlx.mlx_array_eval(logits));
+            const verify_host = try mlx.hostResult(f32, logits, null);
+            if (verify_host.len < rows * vocab) return error.SpecDecodeUnsupported;
+            const suppress_host: ?[]const bool = if (self.sampling.suppress_mask) |sm| blk: {
+                const p = mlx.mlx_array_data_bool(sm) orelse blk2: {
+                    try mlx.check(mlx.mlx_array_eval(sm));
+                    break :blk2 mlx.mlx_array_data_bool(sm);
+                };
+                break :blk if (p) |ptr| ptr[0..@min(mlx.mlx_array_size(sm), vocab)] else null;
+            } else null;
+            const rv = try spec_commit.rejectionSampleVerdict(
+                allocator,
+                verify_host[0 .. rows * vocab],
+                draft_logits,
+                ids[1..rows],
+                vocab,
+                self.sampling,
+                suppress_host,
+                draw_root,
+                base_draw,
+            );
+            self.sampling.draw +%= rv.accepted + 1;
+            return .{ .accepted = rv.accepted, .pending = rv.pending };
+        }
+
+        fn sampleRejectionGpu(
+            self: *const Generator,
+            logits: mlx.mlx_array,
+            ids: []const u32,
+            draft_logits_gpu: mlx.mlx_array,
+            draw_root: u64,
+            base_draw: u64,
+            s: mlx.mlx_stream,
+        ) !Verdict {
+            const rows = ids.len;
+            if (rows == 0 or rows > sampler_draw.max_rows) return error.SpecDecodeUnsupported;
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            var masked = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(masked);
+            const cur = if (self.sampling.suppress_mask) |sm| blk: {
+                try sampler.applySuppressMask(&masked, logits, sm, s);
+                break :blk masked;
+            } else logits;
+            const rows2d = try spec_types.verifyRows2d(cur, @intCast(rows - 1), s);
+            defer _ = mlx.mlx_array_free(rows2d);
+            var draft_ids: [sampler_draw.max_rows]u32 = @splat(0);
+            for (0..rows - 1) |r| draft_ids[r] = ids[r + 1];
+            var keys: [sampler_draw.max_rows][6]u32 = undefined;
+            for (0..rows) |r| {
+                const ak = random.drawKey(draw_root ^ spec_commit.ACCEPT_DRAW_SALT, base_draw +% r);
+                const rk = random.drawKey(draw_root ^ spec_commit.RESIDUAL_DRAW_SALT, base_draw +% r);
+                const bk = random.drawKey(draw_root ^ spec_commit.BONUS_DRAW_SALT, base_draw +% r);
+                keys[r] = .{ ak[0], ak[1], rk[0], rk[1], bk[0], bk[1] };
+            }
+            const d_shape = mlx.getShape(draft_logits_gpu);
+            const d_rows: usize = if (d_shape.len == 2 and d_shape[0] > 0) @intCast(d_shape[0]) else 0;
+            const draft_q_rows: u32 = @intCast(@min(rows - 1, d_rows));
+            const out_arr = try sampler_draw.rejectionVerdict(
+                rows2d,
+                draft_logits_gpu,
+                draft_ids[0..rows],
+                draft_q_rows,
+                self.sampling.temperature,
+                self.sampling.top_p,
+                self.sampling.top_k,
+                self.sampling.min_p,
+                keys[0..rows],
+                s,
+            );
+            defer _ = mlx.mlx_array_free(out_arr);
+            try mlx.check(mlx.mlx_array_eval(out_arr));
+            const res = try mlx.hostResult(u32, out_arr, null);
+            if (res.len < rows * 2) return error.SpecDecodeUnsupported;
+            for (0..rows - 1) |r| {
+                if (res[r * 2] == 0) {
+                    return .{ .accepted = @intCast(r), .pending = res[r * 2 + 1] };
+                }
+            }
+            return .{ .accepted = @intCast(rows - 1), .pending = res[(rows - 1) * 2 + 1] };
+        }
+
         /// Unevaluated GPU verdict built by `verdictBegin`, so a grouped tick can evaluate every slot's verdict in one
         /// `mlx_eval` call before reading them with `verdictRead`.
         pub const LazyVerdict = struct {
@@ -692,10 +986,13 @@ pub fn Rounds(comptime A: type) type {
             greedy: bool = true,
             held: [3]mlx.mlx_array = @splat(mlx.mlx_array_new()),
             n_held: usize = 0,
+            /// Borrowed from `in.logits` when the verify head already produced `[L]` uint32 picks (not freed in `deinit`).
+            pre_picked: mlx.mlx_array = mlx.mlx_array_new(),
             verified: ?@import("spec_types.zig").CommittedArgmax = null,
             draws: mlx.mlx_array = mlx.mlx_array_new(),
 
             pub fn lazy(self: *const LazyVerdict) mlx.mlx_array {
+                if (self.pre_picked.ctx != null) return self.pre_picked;
                 return if (self.greedy) self.verified.?.lazy() else self.draws;
             }
 
@@ -708,6 +1005,12 @@ pub fn Rounds(comptime A: type) type {
 
             pub fn read(self: *const LazyVerdict, drafts: []const u32) !Verdict {
                 var accepted: u32 = 0;
+                if (self.pre_picked.ctx != null) {
+                    const best = try mlx.hostResult(u32, self.pre_picked, null);
+                    if (self.rows == 0 or best.len < self.rows or drafts.len + 1 < self.rows) return error.SpecDecodeUnsupported;
+                    while (accepted + 1 < self.rows and best[accepted] == drafts[accepted]) accepted += 1;
+                    return .{ .accepted = accepted, .pending = best[accepted] };
+                }
                 if (self.greedy) {
                     const best = try self.verified.?.result(self.rows, self.vocab);
                     while (accepted + 1 < self.rows and @as(u32, @intCast(best[accepted])) == drafts[accepted]) accepted += 1;
@@ -724,6 +1027,17 @@ pub fn Rounds(comptime A: type) type {
         pub fn verdictBegin(in: VerdictIn) !LazyVerdict {
             const s = in.streams.ops;
             const rows = in.ids.len;
+            if (mlx.mlx_array_dtype(in.logits) == .uint32 and mlx.mlx_array_ndim(in.logits) == 1) {
+                if (in.committed != null or in.masks != null or !sampler.isGreedyTemperature(in.sampling.temperature) or
+                    !sampler.argmaxOnlyRequest(in.sampling) or rows == 0 or mlx.mlx_array_size(in.logits) < rows)
+                    return error.SpecDecodeUnsupported;
+                return .{
+                    .rows = rows,
+                    .vocab = 0,
+                    .greedy = true,
+                    .pre_picked = in.logits,
+                };
+            }
             var lv: LazyVerdict = .{
                 .rows = rows,
                 .vocab = @intCast(mlx.getShape(in.logits)[2]),
@@ -998,6 +1312,9 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
         pub fn narrowVerifyMax(_: *Trunk) ?usize {
             return State.narrow_cap;
         }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
+        }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
         }
@@ -1101,6 +1418,9 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
         }
         pub fn copyArm(_: *const Trunk) ?CopyArm {
             return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
@@ -1219,6 +1539,9 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
         }
         pub fn copyArm(_: *const Trunk) ?CopyArm {
             return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
         }
         pub fn widthExact(_: *const Trunk) bool {
             return true;
@@ -1785,4 +2108,1155 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_accepted);
     try testing.expectEqual(ref_policy.calib.seen, gen.drafter_policy.calib.seen);
     try testing.expectEqual(ref_policy.calib.hit, gen.drafter_policy.calib.hit);
+}
+
+test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read validation and measuredRound argmax_only gates" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const State = struct {
+        var last_verify_argmax: bool = false;
+        var return_pre_picked: bool = false;
+        var mask_rows: bool = false;
+    };
+    const StubGrammar = struct {
+        const rg = @import("text/row_grammar.zig");
+        pub const View = rg.View;
+        pub const Plan = struct { rows: usize, masked: bool };
+        pub fn maskFor(_: anytype, _: []bool) !rg.Mask {
+            return .open;
+        }
+        pub fn plan(_: anytype, _: u32, drafts: []const u32, masks: []bool, _: usize) !Plan {
+            if (State.mask_rows) @memset(masks, true);
+            return .{ .rows = drafts.len + 1, .masked = State.mask_rows };
+        }
+    };
+    const StubAdapter = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const copy_narrow: usize = 5;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
+        pub const row_grammar = StubGrammar;
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *Draft) void {}
+        };
+        const full_ids = [_]u32{ 5, 6, 7, 8 };
+        const full_conf = [_]f32{ 2.0, 2.0, 2.0 };
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, limit: ?u32, _: ?*RoundMeter) !Draft {
+            const n_d: usize = @min(limit orelse 3, 3);
+            return .{ .ids = full_ids[0 .. n_d + 1], .conf = full_conf[0..n_d] };
+        }
+        pub fn verify(xfm: *Trunk, ctx: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            State.last_verify_argmax = ctx.argmax_only;
+            const rows: usize = ids.len;
+            if (State.return_pre_picked and ctx.argmax_only) {
+                var picks: [8]u32 = @splat(0);
+                for (0..rows) |r| picks[r] = if (r + 1 < rows) ids[r + 1] else 11;
+                const sh = [_]c_int{@intCast(rows)};
+                const raw = mlx.mlx_array_new_data(&picks, &sh, 1, .uint32);
+                defer _ = mlx.mlx_array_free(raw);
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_astype(&out, raw, .uint32, xfm.s));
+                return out;
+            }
+            const n_vocab: usize = 16;
+            var data: [8 * 16]f32 = @splat(0);
+            for (0..rows) |r| {
+                const target: usize = if (r + 1 < rows) ids[r + 1] else 11;
+                data[r * n_vocab + target] = 10.0;
+            }
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(n_vocab) };
+            const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, st: mlx.mlx_stream) !mlx.mlx_array {
+            // Greedy argmax stand-in so non-greedy measuredRound test cases can complete cleanly.
+            var idx = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(idx);
+            try mlx.check(mlx.mlx_argmax_axis(&idx, logits, 2, false, st));
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            const sh = [_]c_int{@intCast(rows)};
+            try mlx.check(mlx.mlx_reshape(&out, idx, &sh, 1, st));
+            _ = mlx.mlx_array_free(idx);
+            var out_i32 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out_i32);
+            try mlx.check(mlx.mlx_astype(&out_i32, out, .int32, st));
+            _ = mlx.mlx_array_free(out);
+            return out_i32;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 3;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    // 1. Direct pre_picked verdictBegin / LazyVerdict.read / sampleVerdict acceptance and rejections.
+    const picks_data = [_]u32{ 6, 7, 11 };
+    const picks_sh = [_]c_int{3};
+    const picks_arr = mlx.mlx_array_new_data(&picks_data, &picks_sh, 1, .uint32);
+    defer _ = mlx.mlx_array_free(picks_arr);
+    const streams: R.Streams = .{ .ops = s, .greedy = s, .draws = s };
+
+    // 1a. Valid acceptance (partial and full prefix match).
+    {
+        var lv = try R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .streams = streams });
+        defer lv.deinit();
+        try testing.expectEqual(picks_arr.ctx, lv.lazy().ctx);
+        const v_full = try lv.read(&.{ 6, 7 });
+        try testing.expectEqual(@as(u32, 2), v_full.accepted);
+        try testing.expectEqual(@as(u32, 11), v_full.pending);
+        const v_part = try lv.read(&.{ 6, 9 });
+        try testing.expectEqual(@as(u32, 1), v_part.accepted);
+        try testing.expectEqual(@as(u32, 7), v_part.pending);
+        const v_zero = try lv.read(&.{ 9, 7 });
+        try testing.expectEqual(@as(u32, 0), v_zero.accepted);
+        try testing.expectEqual(@as(u32, 6), v_zero.pending);
+        // LazyVerdict.read bounds checks: short drafts slice rejected without panic.
+        try testing.expectError(error.SpecDecodeUnsupported, lv.read(&.{6}));
+    }
+    // 1b. LazyVerdict.read direct rows == 0 and short best checks.
+    {
+        const zero_lv: R.LazyVerdict = .{ .rows = 0, .greedy = true, .pre_picked = picks_arr };
+        try testing.expectError(error.SpecDecodeUnsupported, zero_lv.read(&.{}));
+        const over_lv: R.LazyVerdict = .{ .rows = 4, .greedy = true, .pre_picked = picks_arr };
+        try testing.expectError(error.SpecDecodeUnsupported, over_lv.read(&.{ 6, 7, 8 }));
+    }
+    // 1c. verdictBegin rejections for pre_picked: committed, masks, non-greedy, penalty, call_force, constraint, rows==0, short logits.
+    {
+        const committed = [_]u32{1};
+        const masks: [48]bool = @splat(true);
+        var cf: decode_constraints.CallForce = undefined;
+        var con: Constraint = undefined;
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .committed = &committed, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .repeat_penalty = 1.1 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .masks = &masks, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.7 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.8, .top_k = 1 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .call_force = &cf }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .constraint = &con }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{}, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
+        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7, 8 }, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
+    }
+
+    // 2. measuredRound argmax_only gates + sampleVerdict pre_picked integration.
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+    const mask_a_data: [16]bool = @splat(false);
+    const mask_sh = [_]c_int{16};
+    const mask_a = mlx.mlx_array_new_data(&mask_a_data, &mask_sh, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_a);
+    const mask_b = mlx.mlx_array_new_data(&mask_a_data, &mask_sh, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_b);
+
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .argmax_only = true, .allow_suppress = true };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.drafter_on = true;
+    gen.drafter_diag = .off;
+    gen.drafter_copy = false;
+    gen.drafter_pending = false;
+    gen.drafter_round_ends_at = null;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = drafter_rows.Policy.init(.{ .max = 3 }, 3);
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    gen.opts = .{};
+    gen.sampling = .{ .temperature = 0.0 };
+    gen.top_logprobs = null;
+    gen.eos_token_ids = &.{};
+    gen.prompt_ids_owned = &.{};
+    gen.drafter_masks = .empty;
+    defer gen.drafter_masks.deinit(testing.allocator);
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.next_token_id = 5;
+    gen.pending = null;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+
+    // 2a. sampleVerdict accepts valid pre_picked and rejects invalid pre_picked.
+    {
+        const v = try R.sampleVerdict(&gen, picks_arr, &.{ 5, 6, 7 }, null);
+        try testing.expectEqual(@as(u32, 2), v.accepted);
+        try testing.expectEqual(@as(u32, 11), v.pending);
+        gen.sampling.temperature = 0.5;
+        try testing.expectError(error.SpecDecodeUnsupported, R.sampleVerdict(&gen, picks_arr, &.{ 5, 6, 7 }, null));
+        gen.sampling.temperature = 0.0;
+    }
+
+    // 2b. All gates satisfied (matching suppress_mask + allow_suppress=true): argmax_only stays true and pre_picked verdict commits.
+    xfm.suppress_mask = mask_a;
+    gen.sampling.suppress_mask = mask_a;
+    State.return_pre_picked = true;
+    State.mask_rows = false;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(State.last_verify_argmax);
+        try testing.expect(gen.ctx.argmax_only);
+        try testing.expectEqual(@as(u32, 11), gen.next_token_id);
+    }
+
+    // 2c. allow_suppress == false with active matching suppress_mask must disable argmax_only.
+    State.return_pre_picked = false;
+    gen.ctx.allow_suppress = false;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+        try testing.expect(gen.ctx.argmax_only);
+    }
+    gen.ctx.allow_suppress = true;
+
+    // 2d. Mismatched suppress_mask handles must disable argmax_only.
+    gen.sampling.suppress_mask = mask_b;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.suppress_mask = mask_a;
+
+    // 2e. Active penalty must disable argmax_only.
+    gen.sampling.repeat_penalty = 1.1;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.repeat_penalty = 1.0;
+
+    // 2f. Non-greedy temperature must disable argmax_only.
+    gen.sampling.temperature = 0.7;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.temperature = 0.0;
+
+    // 2g. want_logprobs and top_logprobs must each disable argmax_only.
+    gen.ctx.want_logprobs = true;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.ctx.want_logprobs = false;
+
+    gen.top_logprobs = 5;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.top_logprobs = null;
+
+    // 2h. call_force must disable argmax_only.
+    var cf_dummy: decode_constraints.CallForce = undefined;
+    gen.sampling.call_force = &cf_dummy;
+    {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.call_force = null;
+
+    // 2i. Grammar constraint (both rows_masked == false and rows_masked == true) must disable argmax_only.
+    const rp_mod = @import("reasoning_protocol.zig");
+    const tm_mod = @import("text/token_mask.zig");
+    const jg_mod = @import("text/json_grammar.zig");
+    var dummy_gram: jg_mod.Grammar = undefined;
+    var dummy_tb: tm_mod.TokenBytes = undefined;
+    dummy_tb.bytes = &.{};
+    dummy_tb.eos_id = null;
+    var dummy_mask_buf: [16]bool = @splat(true);
+    const dummy_proto: rp_mod.Protocol = .{};
+    var con_dummy: Constraint = .{
+        .grammar = &dummy_gram,
+        .token_bytes = &dummy_tb,
+        .mask_buf = &dummy_mask_buf,
+        .proto = &dummy_proto,
+        .pstate = .{ .phase = .reasoning },
+        .row_masks = true,
+    };
+    gen.sampling.constraint = &con_dummy;
+    for ([_]bool{ false, true }) |masked| {
+        State.mask_rows = masked;
+        gen.drafter_pending = false;
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expect(!State.last_verify_argmax);
+    }
+    gen.sampling.constraint = null;
+    gen.drafter_pending = false;
+}
+
+test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertain d1 under backoff" {
+    const State = struct {
+        var exact_rows: usize = 16;
+        var window: usize = default_drafter_window;
+    };
+    const StubAdapter = struct {
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *const @This()) void {}
+        };
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const max_verify_rows: u8 = 16;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_ASSIST";
+        pub const copy_narrow: usize = 8;
+
+        pub fn draft(_: *Trunk, _: *Trunk.ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn verify(_: *Trunk, _: *Trunk.ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *Trunk.ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 64;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 5;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = State.exact_rows, .block = 5 };
+        }
+        pub fn drafterWindow(_: *Trunk) usize {
+            return State.window;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(testing.allocator);
+    // Blind-zone site at index 0..17: 5-token prefix {10..14} + 12 continuation tokens {21..32} (p = 5).
+    try prompt.appendSlice(testing.allocator, &.{ 10, 11, 12, 13, 14, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 });
+    for (0..4100) |i| try prompt.append(testing.allocator, @intCast(1000 + i));
+    // In-window site near the tail: {40..44} + {51..58} (age <= 4096).
+    try prompt.appendSlice(testing.allocator, &.{ 40, 41, 42, 43, 44, 51, 52, 53, 54, 55, 56, 57, 58 });
+
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.tok = &empty_tok;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.spec_disabled_runtime = false;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.prompt_ids_owned = prompt.items;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11, 12, 13 });
+    gen.mtp_lookup = .{};
+    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+    State.exact_rows = 16;
+    State.window = default_drafter_window;
+
+    // 1. Agreeing d1 in blind zone extends ids[1..] up to min(match.draft.len, 9, cap - 1).
+    var ids: [17]u32 = @splat(0);
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    const hi_conf = [_]f32{ 2.0, -3.0, -3.0, -3.0, -3.0 };
+    const agree2 = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false);
+    try testing.expect(agree2.assisted);
+    try testing.expect(!agree2.replaced);
+    try testing.expectEqual(@as(usize, 10), agree2.rows);
+    try testing.expectEqual(@as(usize, 1), agree2.neural_drafts);
+    try testing.expectEqualSlices(u32, &.{ 14, 21, 22, 23, 24, 25, 26, 27, 28, 29 }, ids[0..agree2.rows]);
+
+    // 2. stage_rows == 3: neural_drafts counts only leading agreeing neural drafts (1 when d2 disagrees, 2 when d2 agrees).
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    const agree3_div = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 3, 6, null, false);
+    try testing.expect(agree3_div.assisted);
+    try testing.expectEqual(@as(usize, 10), agree3_div.rows);
+    try testing.expectEqual(@as(usize, 1), agree3_div.neural_drafts);
+
+    ids[0..6].* = .{ 14, 21, 22, 99, 99, 99 };
+    const agree3_same = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 3, 6, null, false);
+    try testing.expect(agree3_same.assisted);
+    try testing.expectEqual(@as(usize, 10), agree3_same.rows);
+    try testing.expectEqual(@as(usize, 2), agree3_same.neural_drafts);
+
+    // 3. Uncertain d1 (sigmoid(0.0) = 0.5 < 0.65) with suffix >= 5 replaces ids[1..] up to 8 drafts (9 rows).
+    ids[0..6].* = .{ 14, 99, 99, 99, 99, 99 };
+    const lo_conf = [_]f32{ 0.0, -3.0, -3.0, -3.0, -3.0 };
+    const repl = try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, false);
+    try testing.expect(repl.assisted);
+    try testing.expect(repl.replaced);
+    try testing.expectEqual(@as(usize, 9), repl.rows);
+    try testing.expectEqual(@as(usize, 0), repl.neural_drafts);
+    try testing.expectEqualSlices(u32, &.{ 14, 21, 22, 23, 24, 25, 26, 27, 28 }, ids[0..repl.rows]);
+
+    // 4. Confident d1 disagreeing is NOT replaced.
+    ids[0..6].* = .{ 14, 99, 99, 99, 99, 99 };
+    const conf_disagree = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false);
+    try testing.expect(!conf_disagree.assisted);
+    try testing.expectEqual(@as(usize, 2), conf_disagree.rows);
+
+    // 5. Backoff gating suppresses uncertain d1 replacement when backoff_skipped or owed > 0.
+    ids[0..6].* = .{ 14, 99, 99, 99, 99, 99 };
+    const skipped = try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, true);
+    try testing.expect(!skipped.assisted);
+
+    gen.drafter_copy_backoff.owed = 1;
+    const owed_skip = try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, false);
+    try testing.expect(!owed_skip.assisted);
+    try testing.expectEqual(@as(u32, 0), gen.drafter_copy_backoff.owed);
+    const owed_clear = try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, false);
+    try testing.expect(owed_clear.assisted and owed_clear.replaced);
+
+    // 6. Suffix == 4 allows agreeing d1, but does NOT fire uncertain d1 replacement (requires suffix >= 5).
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 9990, 11, 12, 13 });
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    const suf4_agree = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false);
+    try testing.expect(suf4_agree.assisted and !suf4_agree.replaced);
+    try testing.expectEqual(@as(usize, 10), suf4_agree.rows);
+
+    ids[0..6].* = .{ 14, 99, 99, 99, 99, 99 };
+    const suf4_uncertain = try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, false);
+    try testing.expect(!suf4_uncertain.assisted);
+
+    // 7. In-window match (age <= 4096) does NOT trigger either blind-zone assist arm.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 9991, 40, 41, 42, 43 });
+    ids[0..6].* = .{ 44, 51, 99, 99, 99, 99 };
+    try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
+    ids[0..6].* = .{ 44, 99, 99, 99, 99, 99 };
+    try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, false)).assisted);
+
+    // 8. Caps respected: exact_rows, rem_tokens, think_room, and drafter_copy = false.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 9992, 10, 11, 12, 13 });
+    State.exact_rows = 6;
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    const cap_exact = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false);
+    try testing.expectEqual(@as(usize, 6), cap_exact.rows);
+    State.exact_rows = 16;
+
+    gen.max_tokens = 5;
+    gen.completion_tokens = 0;
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    const cap_rem = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false);
+    try testing.expectEqual(@as(usize, 5), cap_rem.rows);
+    gen.max_tokens = 128;
+
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    const cap_room = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, 4, false);
+    try testing.expectEqual(@as(usize, 4), cap_room.rows);
+
+    gen.drafter_copy = false;
+    ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+    try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
+}
+
+test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow and respects caps" {
+    const State = struct {
+        var exact_rows: usize = 16;
+        var window: ?usize = default_drafter_window;
+    };
+    const StubAdapter = struct {
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *const @This()) void {}
+        };
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const max_verify_rows: u8 = 16;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_BRIDGE";
+        pub const copy_narrow: usize = 8;
+
+        pub fn draft(_: *Trunk, _: *Trunk.ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn verify(_: *Trunk, _: *Trunk.ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *Trunk.ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 64;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 5;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = State.exact_rows, .block = 5 };
+        }
+        pub fn drafterWindow(_: *const Trunk) ?usize {
+            return State.window;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(testing.allocator);
+    // Blind-zone 4-gram {10, 11, 12, 13} followed by 11 continuation tokens {21..31} (p = 4).
+    try prompt.appendSlice(testing.allocator, &.{ 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 });
+    for (0..4100) |i| try prompt.append(testing.allocator, @intCast(1000 + i));
+    // In-window 4-gram {40, 41, 42, 43} followed by {51..57} (age <= 4096).
+    try prompt.appendSlice(testing.allocator, &.{ 40, 41, 42, 43, 51, 52, 53, 54, 55, 56, 57 });
+
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.tok = &empty_tok;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.spec_disabled_runtime = false;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.prompt_ids_owned = prompt.items;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    try gen.generated_ids.appendSlice(testing.allocator, &.{10});
+    gen.mtp_lookup = .{};
+    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+    State.exact_rows = 16;
+
+    // 1. Blind-zone bridge fires on rows == 3 (cur_k = 3, suffix >= 4, age > 4096), capped at +6 extra rows.
+    var ids: [17]u32 = @splat(0);
+    ids[0..3].* = .{ 11, 12, 13 };
+    const ext3 = try R.extendStage(&gen, testing.allocator, &ids, 3, 6);
+    try testing.expectEqual(@as(usize, 9), ext3);
+    try testing.expectEqualSlices(u32, &.{ 11, 12, 13, 21, 22, 23, 24, 25, 26 }, ids[0..ext3]);
+
+    // 2. Blind-zone bridge caps total rows at min(12, cap) even when cap == 16 (rows == 8 -> +4 -> 12).
+    ids[0..8].* = .{ 99, 98, 97, 96, 10, 11, 12, 13 };
+    const ext8 = try R.extendStage(&gen, testing.allocator, &ids, 8, 9);
+    try testing.expectEqual(@as(usize, 12), ext8);
+    try testing.expectEqualSlices(u32, &.{ 21, 22, 23, 24 }, ids[8..ext8]);
+
+    // 3. In-window match (age <= 4096) does NOT spuriously fire on rows == 3.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{40});
+    ids[0..3].* = .{ 41, 42, 43 };
+    try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+
+    // 4. Bounds respected: exact_rows, rem_tokens, think_room, and drafter_copy = false.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 9990, 10 });
+    State.exact_rows = 8;
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 8), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    State.exact_rows = 16;
+
+    gen.max_tokens = 5;
+    gen.completion_tokens = 0;
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 5), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    // Only 1 extra token room (4 - 3 = 1 < 2): blind-zone bridge requires at least 2 draft tokens.
+    gen.max_tokens = 4;
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    gen.max_tokens = 128;
+
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 5), try R.extendStageWithRoom(&gen, testing.allocator, &ids, 3, 6, 5));
+
+    gen.drafter_copy = false;
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    gen.drafter_copy = true;
+
+    // 5. Opt-out: drafterWindow returning null (or omitted by arch) skips both blindZoneAssist and blind-zone bridging.
+    State.window = null;
+    defer State.window = default_drafter_window;
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    ids[0..6].* = .{ 13, 21, 99, 99, 99, 99 };
+    const hi_conf = [_]f32{ 2.0, -3.0, -3.0, -3.0, -3.0 };
+    try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
+
+    const NoWindowAdapter = struct {
+        pub const Draft = StubAdapter.Draft;
+        pub const row_grammar = StubAdapter.row_grammar;
+        pub const max_verify_rows = StubAdapter.max_verify_rows;
+        pub const diag_env = StubAdapter.diag_env;
+        pub const copy_narrow = StubAdapter.copy_narrow;
+        pub const draft = StubAdapter.draft;
+        pub const verify = StubAdapter.verify;
+        pub const finish = StubAdapter.finish;
+        pub const verdictStream = StubAdapter.verdictStream;
+        pub const sampledDraws = StubAdapter.sampledDraws;
+        pub const vocab = StubAdapter.vocab;
+        pub const stageBlock = StubAdapter.stageBlock;
+        pub const copyArm = StubAdapter.copyArm;
+        pub const widthExact = StubAdapter.widthExact;
+    };
+    const RNoWin = Rounds(NoWindowAdapter);
+    ids[0..3].* = .{ 11, 12, 13 };
+    try testing.expectEqual(@as(usize, 3), try RNoWin.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    ids[0..6].* = .{ 13, 21, 99, 99, 99, 99 };
+    try testing.expect(!(try RNoWin.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
+}
+
+test "drafter_round: measuredRound blind-zone assist isolates calibration and updates copy backoff" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const BlindRoundAdapter = struct {
+        pub const Draft = struct {
+            ids: []u32,
+            conf: []f32,
+            pub fn deinit(_: *const @This()) void {}
+        };
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const max_verify_rows: u8 = 16;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_ROUND";
+        pub const copy_narrow: usize = 8;
+
+        var ids_storage = [_]u32{ 14, 15, 29, 29, 29, 29 };
+        var conf_storage = [_]f32{ 6.0, -6.0, -6.0, -6.0, -6.0 };
+        var accept_all: bool = true;
+        var last_verify_rows: usize = 0;
+
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return .{ .ids = &ids_storage, .conf = &conf_storage };
+        }
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, limit: ?u32, _: ?*RoundMeter) !Draft {
+            const n_d: usize = @min(limit orelse 5, 5);
+            return .{ .ids = ids_storage[0 .. n_d + 1], .conf = conf_storage[0..n_d] };
+        }
+        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            last_verify_rows = ids.len;
+            const V: usize = 32;
+            var logits_buf: [16 * V]f32 = @splat(-10.0);
+            for (0..ids.len) |r| {
+                const target: u32 = if (accept_all and r + 1 < ids.len) ids[r + 1] else 30;
+                logits_buf[r * V + target] = 10.0;
+            }
+            const shape = [_]c_int{ 1, @intCast(ids.len), @intCast(V) };
+            const raw = mlx.mlx_array_new_data(&logits_buf, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, stream: mlx.mlx_stream) mlx.mlx_stream {
+            return stream;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 32;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 15;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(BlindRoundAdapter);
+
+    // Prompt with blind-zone site {10..14} -> {15..25} followed by 4100 filler tokens in {0..3}.
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(testing.allocator);
+    try prompt.appendSlice(testing.allocator, &.{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 });
+    for (0..4100) |i| try prompt.append(testing.allocator, @intCast(i % 4));
+
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+
+    const initGen = struct {
+        fn build(
+            xfm_p: *Trunk,
+            cache_p: *@import("trunk.zig").KVCache,
+            moe_p: *usize,
+            tok_p: *@import("text/tokenizer.zig").Tokenizer,
+            prompt_ids: []u32,
+        ) !Generator {
+            var gen: Generator = undefined;
+            gen.xfm = xfm_p;
+            gen.ctx = .{ .cache = cache_p, .moe_seq_offset = moe_p, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+            gen.tok = tok_p;
+            gen.sampling = .{ .temperature = 0.0 };
+            gen.top_logprobs = null;
+            gen.opts = .{};
+            gen.timer = io_util.Stopwatch.init(testing.io);
+            gen.eos_token_ids = &.{};
+            gen.prompt_ids_owned = prompt_ids;
+            gen.generated_ids = .empty;
+            try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11, 12, 13 });
+            gen.step = 0;
+            gen.completion_tokens = 0;
+            gen.max_tokens = 64;
+            gen.last_cache_clear_step = 0;
+            gen.consecutive_pad = 0;
+            gen.timeout_ns = 0;
+            gen.stall = .{};
+            gen.done = false;
+            gen.finish_reason = "length";
+            gen.stop_token = null;
+            gen.next_token_id = 14;
+            gen.pending = null;
+            gen.work_epoch = 1;
+            gen.drafter_on = true;
+            gen.drafter_pending = false;
+            gen.drafter_diag = .off;
+            gen.drafter_copy = true;
+            gen.drafter_copy_rows = null;
+            gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+            gen.drafter_round_ends_at = null;
+            gen.drafter_masks = .empty;
+            gen.drafter_stats = .{};
+            gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
+            gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
+            gen.spec_disabled_runtime = false;
+            gen.spec_disable_reason = .none;
+            gen.epoch_moved = false;
+            gen.mtp_regime_clock = .{};
+            gen.mtp_serial_clock = .{};
+            gen.mtp_serial_warm = 0;
+            gen.spec_round_prev_width = null;
+            gen.spec_round_prev_width2 = null;
+            gen.mtp_lookup = .{};
+            return gen;
+        }
+    }.build;
+
+    // 1. Agreeing d1 extends verify to 10 rows (1 + 9), calibrates only d1 (bin 10), leaves pruned bin 0 untouched.
+    {
+        BlindRoundAdapter.ids_storage = .{ 14, 15, 29, 29, 29, 29 };
+        BlindRoundAdapter.conf_storage = .{ 6.0, -6.0, -6.0, -6.0, -6.0 };
+        BlindRoundAdapter.accept_all = true;
+        BlindRoundAdapter.last_verify_rows = 0;
+        var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, prompt.items);
+        defer gen.generated_ids.deinit(testing.allocator);
+        defer gen.drafter_masks.deinit(testing.allocator);
+        defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+        const seen0_before = gen.drafter_policy.calib.seen[0];
+        const hit0_before = gen.drafter_policy.calib.hit[0];
+        const hit10_before = gen.drafter_policy.calib.hit[10];
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+
+        try testing.expectEqual(@as(usize, 10), BlindRoundAdapter.last_verify_rows);
+        try testing.expectEqual(@as(u32, 9), res.accepted_tokens);
+        try testing.expectEqual(seen0_before, gen.drafter_policy.calib.seen[0]);
+        try testing.expectEqual(hit0_before, gen.drafter_policy.calib.hit[0]);
+        try testing.expect(gen.drafter_policy.calib.hit[10] != hit10_before);
+        try testing.expectEqual(@as(u8, 1), gen.drafter_policy.draft_rung);
+        try testing.expectEqual(@as(u64, 0), gen.drafter_stats.copy_rounds);
+    }
+
+    // 2. Uncertain d1 replace verifies 9 rows (1 + 8), leaves calib untouched, tracks copy stats, and backs off on miss.
+    {
+        BlindRoundAdapter.ids_storage = .{ 14, 29, 29, 29, 29, 29 };
+        BlindRoundAdapter.conf_storage = .{ 0.0, -6.0, -6.0, -6.0, -6.0 };
+        BlindRoundAdapter.accept_all = false;
+        BlindRoundAdapter.last_verify_rows = 0;
+        var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, prompt.items);
+        defer gen.generated_ids.deinit(testing.allocator);
+        defer gen.drafter_masks.deinit(testing.allocator);
+        defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+        const calib_seen_before = gen.drafter_policy.calib.seen;
+        const calib_hit_before = gen.drafter_policy.calib.hit;
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+
+        try testing.expectEqual(@as(usize, 9), BlindRoundAdapter.last_verify_rows);
+        try testing.expectEqual(@as(u32, 0), res.accepted_tokens);
+        try testing.expectEqual(calib_seen_before, gen.drafter_policy.calib.seen);
+        try testing.expectEqual(calib_hit_before, gen.drafter_policy.calib.hit);
+        try testing.expectEqual(@as(u64, 1), gen.drafter_stats.copy_rounds);
+        try testing.expectEqual(@as(u64, 8), gen.drafter_stats.copy_drafted);
+        try testing.expectEqual(@as(u64, 0), gen.drafter_stats.copy_accepted);
+        try testing.expect(gen.drafter_copy_backoff.owed > 0);
+    }
+
+    // 3. Forced diagnostic width (.rows = 3) bypasses blind-zone assist.
+    {
+        BlindRoundAdapter.ids_storage = .{ 14, 15, 29, 29, 29, 29 };
+        BlindRoundAdapter.conf_storage = .{ 6.0, -6.0, -6.0, -6.0, -6.0 };
+        BlindRoundAdapter.accept_all = true;
+        BlindRoundAdapter.last_verify_rows = 0;
+        var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, prompt.items);
+        defer gen.generated_ids.deinit(testing.allocator);
+        defer gen.drafter_masks.deinit(testing.allocator);
+        defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+        gen.drafter_diag = .{ .rows = 3 };
+
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expectEqual(@as(usize, 3), BlindRoundAdapter.last_verify_rows);
+    }
+}
+
+test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while suspended" {
+    const core = @import("tensor/core.zig");
+    try mlx.requireGpu();
+
+    const State = struct {
+        var narrow_cap: usize = 5;
+    };
+    const StubAdapter = struct {
+        pub const max_verify_rows: u8 = 16;
+        pub const copy_narrow: usize = 8;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_BLIND_SUSP";
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *const @This()) void {}
+        };
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 64;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 5;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = 16, .block = 5 };
+        }
+        pub fn narrowVerifyMax(_: *Trunk) ?usize {
+            return State.narrow_cap;
+        }
+        pub fn drafterWindow(_: *const Trunk) usize {
+            return default_drafter_window;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(testing.allocator);
+    try prompt.appendSlice(testing.allocator, &.{ 10, 11, 12, 13, 14, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 });
+    for (0..4100) |i| try prompt.append(testing.allocator, @intCast(1000 + i));
+
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.tok = &empty_tok;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.spec_disabled_runtime = false;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.prompt_ids_owned = prompt.items;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 10, 11, 12, 13 });
+    gen.mtp_lookup = .{};
+    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+    const hi_conf = [_]f32{ 2.0, -3.0, -3.0, -3.0, -3.0 };
+    const lo_conf = [_]f32{ 0.0, -3.0, -3.0, -3.0, -3.0 };
+    var ids: [17]u32 = @splat(0);
+
+    try core.arenaFor(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer core.arenaRelease() catch {};
+    try core.beginWide();
+    var w_open = true;
+    errdefer if (w_open) core.abortWide();
+    {
+        const saved = try core.suspendExecution();
+        defer core.resumeExecution(saved);
+
+        State.narrow_cap = 5;
+        ids[0..6].* = .{ 14, 21, 99, 99, 99, 99 };
+        const a5 = try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false);
+        try testing.expect(a5.assisted);
+        try testing.expectEqual(@as(usize, 5), a5.rows);
+
+        ids[0..3].* = .{ 12, 13, 14 };
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 9990, 11 });
+        try testing.expectEqual(@as(usize, 5), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+
+        State.narrow_cap = 4;
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 9991, 10, 11, 12, 13 });
+        ids[0..6].* = .{ 14, 99, 99, 99, 99, 99 };
+        const r4 = try R.blindZoneAssist(&gen, testing.allocator, &ids, &lo_conf, 2, 6, null, false);
+        try testing.expect(r4.assisted and r4.replaced);
+        try testing.expectEqual(@as(usize, 4), r4.rows);
+
+        try gen.generated_ids.appendSlice(testing.allocator, &.{ 9992, 11 });
+        ids[0..3].* = .{ 12, 13, 14 };
+        try testing.expectEqual(@as(usize, 3), try R.extendStage(&gen, testing.allocator, &ids, 3, 6));
+    }
+    w_open = false;
+    try core.endWide();
+}
+
+test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P and leaves greedy untouched" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const State = struct {
+        var sampled_calls: usize = 0;
+        var greedy_calls: usize = 0;
+        var draft_row = [_]f32{ 1.2, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5 };
+        var target_row = [_]f32{ 1.2, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5 };
+        var bonus_row = [_]f32{ -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, 10.0 };
+    };
+    State.sampled_calls = 0;
+    State.greedy_calls = 0;
+
+    const StochAdapter = struct {
+        pub const max_verify_rows: u8 = 4;
+        pub const copy_narrow: usize = 4;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_STOCH";
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const Draft = struct {
+            gpa: std.mem.Allocator,
+            ids: []u32,
+            logits: []f32,
+            conf: []f32,
+            pub fn deinit(self: *Draft) void {
+                self.gpa.free(self.ids);
+                self.gpa.free(self.logits);
+                self.gpa.free(self.conf);
+            }
+        };
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, t1: u32, _: ?u32, _: ?*RoundMeter) !Draft {
+            State.greedy_calls += 1;
+            const ids = try testing.allocator.dupe(u32, &.{ t1, 0, 0 });
+            errdefer testing.allocator.free(ids);
+            const conf = try testing.allocator.dupe(f32, &.{ 5.0, 5.0 });
+            return .{ .gpa = testing.allocator, .ids = ids, .logits = &.{}, .conf = conf };
+        }
+        pub fn draftMeasuredSampled(
+            _: *Trunk,
+            _: *@import("trunk.zig").ForwardCtx,
+            t1: u32,
+            limit: ?u32,
+            sampling: sampler.SamplingParams,
+            draw_root: u64,
+            draw_base: u64,
+            _: ?*RoundMeter,
+        ) !Draft {
+            State.sampled_calls += 1;
+            const b: usize = @min(@as(usize, 2), limit orelse 2);
+            const V = State.draft_row.len;
+            const ids = try testing.allocator.alloc(u32, 1 + b);
+            errdefer testing.allocator.free(ids);
+            const lg = try testing.allocator.alloc(f32, b * V);
+            errdefer testing.allocator.free(lg);
+            const conf = try testing.allocator.alloc(f32, b);
+            errdefer testing.allocator.free(conf);
+            ids[0] = t1;
+            for (0..b) |k| {
+                @memcpy(lg[k * V .. (k + 1) * V], &State.draft_row);
+                ids[1 + k] = try spec_commit.sampleFromLogits(testing.allocator, &State.draft_row, null, sampling, draw_root, draw_base +% k);
+                conf[k] = 5.0;
+            }
+            return .{ .gpa = testing.allocator, .ids = ids, .logits = lg, .conf = conf };
+        }
+        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            const rows: usize = ids.len;
+            const V = State.target_row.len;
+            var data: [4 * 8]f32 = @splat(0);
+            for (0..rows) |r| {
+                const src = if (r + 1 < rows) &State.target_row else &State.bonus_row;
+                @memcpy(data[r * V .. (r + 1) * V], src);
+            }
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(V) };
+            const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return State.target_row.len;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 2;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StochAdapter);
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 64;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.drafter_on = true;
+    gen.drafter_diag = .{ .rows = 3 };
+    gen.drafter_copy = false;
+    gen.drafter_pending = false;
+    gen.drafter_round_ends_at = null;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = .{};
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_timing = null;
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    gen.opts = .{};
+    gen.top_logprobs = null;
+    gen.eos_token_ids = &.{};
+    gen.prompt_ids_owned = &.{};
+    gen.drafter_masks = .empty;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 256;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.next_token_id = 1;
+    gen.pending = null;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+
+    // 1. Greedy (T == 0): never invokes stochastic drafting; stays on draftMeasured.
+    gen.sampling = .{ .temperature = 0.0 };
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| {
+        defer testing.allocator.free(r.tokens);
+        try testing.expectEqual(@as(u32, 2), r.accepted_tokens);
+        try testing.expectEqual(@as(u32, 7), gen.next_token_id);
+    }
+    try testing.expectEqual(@as(usize, 1), State.greedy_calls);
+    try testing.expectEqual(@as(usize, 0), State.sampled_calls);
+    try testing.expectEqual(@as(u64, 0), gen.sampling.draw);
+
+    // 2. Unseeded stochastic (T = 1.0, top_p = 0.95) with Q == P: 100% acceptance across 10 rounds,
+    //    draw counter advances by accepted + 1 = 3 each round, bonus token 7 emitted every time.
+    gen.sampling = .{ .temperature = 1.0, .top_p = 0.95, .draw_root = 0xCAFE_BABE, .draw = 10 };
+    for (0..10) |round_i| {
+        const res = (try R.measuredRound(&gen, testing.allocator, null)) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(res.tokens);
+        try testing.expectEqual(@as(u32, 2), res.accepted_tokens);
+        try testing.expectEqual(@as(usize, 3), res.tokens.len);
+        try testing.expectEqual(@as(u32, 7), gen.next_token_id);
+        try testing.expectEqual(@as(u64, 10 + (round_i + 1) * 3), gen.sampling.draw);
+    }
+    try testing.expectEqual(@as(usize, 10), State.sampled_calls);
+    try testing.expectEqual(@as(usize, 1), State.greedy_calls);
 }

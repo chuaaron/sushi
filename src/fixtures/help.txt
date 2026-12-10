@@ -100,6 +100,12 @@ Options:
   --mcp-root <dir>    Workspace root enabling confined file reads and
                         built-in Sushi coding workers on the HTTP MCP
                         listener (off by default)
+  --mcp-legacy-tools  Advertise legacy 14-tool names in MCP tools/list
+                        instead of the default 2-tool (board + fleet) surface
+  --fast-model <id>   Optional fast model ID for background tasks such as
+                        agent context compaction (default: use the active
+                        primary model; falls back automatically if RAM
+                        headroom is insufficient)
   --ctx-size <n>      Maximum context length (default and 0: the model's max).
                         A value above the model's window is refused.
   --config-overrides <json>   JSON object deep-merged into EVERY
@@ -260,7 +266,7 @@ Options:
                           body field.
   --prefill-chunk-max <n>
                       The widest prefill chunk any forward of this model runs:
-                        512, 1024, 2048, 4096 or 8192 rows (default: the
+                        512, 1024, 2048, 4096, 8192 or 16384 rows (default: the
                         width the model's own prefill starts at; Hy4-Flash
                         and Step-5 fix 4096 at load). Any other value is
                         refused. It outranks the model's prefill_chunk_max
@@ -310,6 +316,12 @@ Options:
                         thins the restore points on SSD, which keep
                         every 8192 tokens and each prompt's end
                         (--prefix-cache-disk sizes them).
+  --wired <mode>      Keep loaded model weights, expert slabs, and arenas
+                        pinned in wired RAM via mlock on macOS so macOS's
+                        GPU wired collector cannot drop idle weights to
+                        the VM compressor: auto (default: pin what fits,
+                        warn if vm.user_wire_limit caps it), on (require
+                        pinning; refuse load if mlock fails), or off.
   --wired-margin-gib <n>
                       Extra headroom kept unplanned under iogpu.wired_limit_mb
                         (default: 0 = auto, GPU floor + 512 MiB slack; integers 0..32).

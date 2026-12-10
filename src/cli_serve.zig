@@ -8,8 +8,8 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const request_policy = @import("request_policy.zig");
-const bills = @import("bills.zig");
-const bills_machine = @import("bills_machine.zig");
+const bills = @import("billing/root.zig");
+const bills_machine = @import("billing/machine.zig");
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
@@ -22,7 +22,7 @@ const depth_bounds = @import("mtp_depth_bounds.zig");
 const chat_mod = @import("chat.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const streaming_budget = @import("billing/budget.zig");
 const loop_spec = @import("loop_spec.zig");
 const scheduler_mod = @import("scheduler.zig");
 const model_load = @import("model_load.zig");
@@ -31,7 +31,7 @@ const model_settings_mod = @import("model_settings.zig");
 const cli_mod = @import("cli.zig");
 const cli_error = @import("cli_error.zig");
 const cli_flags = @import("cli_flags.zig");
-const arch_packs = @import("arch/packs.zig");
+const arch_packs = @import("arch/config.zig");
 const bench_mod = @import("bench.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
@@ -199,6 +199,7 @@ fn applyServerSettings(
     server_state.setWiredMarginFile(srv.wired_margin_gib);
     server_state.setMaxConcurrentFile(srv.max_concurrent);
     server_state.setContinueAfterThought(model_settings_mod.continueAfterThought(launch.no_continue_after_thought, srv.continue_after_thought).value);
+    server_state.applyBoardSettings(io, srv.board);
     const hf_cache_on = model_settings_mod.hfCache(launch.hf_cache, srv.hf_cache).value;
     const serving = launch.serve_mode and launch.prompt == null and bench_run == null;
     if (serving) update_mod.startDailyCheck(io, launch.no_update_check, srv.update_check);
@@ -367,11 +368,14 @@ pub fn prepareServeEnv(
                 std.fmt.bufPrint(&url_buf, "http://[{s}]:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345"
             else
                 std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345";
+            const mcp_keys = mcp_http_server.resolveServeKeys(server_state.g_api_key, server_state.g_admin_key);
             env.mcp_server = mcp_http_server.HttpMcpServer.start(allocator, io, .{
                 .listen_port = launch.mcp_port,
                 .sushi_url = local_url,
-                .api_key = server_state.g_api_key,
+                .auth_key = mcp_keys.auth_key,
+                .upstream_api_key = mcp_keys.upstream_api_key,
                 .mcp_root = launch.mcp_root,
+                .legacy_tools = launch.mcp_legacy_tools,
             }) catch |err| {
                 log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
                 std.process.exit(1);

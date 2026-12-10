@@ -15,14 +15,14 @@ comptime {
 
 test {
     _ = @import("arch_host_stub.zig");
-    _ = @import("bills_live_test.zig");
+    _ = @import("billing/bills_live_test.zig");
     _ = @import("cooler_side.zig");
     _ = @import("cooler_warm.zig");
     _ = @import("engram.zig");
     _ = @import("exl3_flat_layout_test.zig");
     _ = @import("expert_io.zig");
     _ = @import("expert_store.zig");
-    _ = @import("expert_stream.zig");
+    _ = @import("expert_stream_test.zig");
     _ = @import("expert_stream/store.zig");
     _ = @import("expert_stream/slabs.zig");
     _ = @import("expert_stream/txn.zig");
@@ -38,7 +38,7 @@ test {
     _ = @import("model_load/weights.zig");
     _ = @import("model_load/prefix_attach.zig");
     _ = @import("model_load/cooler_lifecycle.zig");
-    _ = @import("model_registry.zig");
+    _ = @import("model_registry_test.zig");
     _ = @import("model_test.zig");
     _ = @import("ngram_store.zig");
     _ = @import("owned_weights.zig");
@@ -46,21 +46,16 @@ test {
     _ = @import("repack_stamp_test.zig");
     _ = @import("transient_peak.zig");
     _ = @import("vision_common.zig");
-    _ = @import("arch/admission.zig");
-    _ = @import("arch/arch_state.zig");
-    _ = @import("arch/config.zig");
-    _ = @import("arch/cooler.zig");
     _ = @import("arch/cooler_pipelines.zig");
+    _ = @import("arch/cooler_kit.zig");
     _ = @import("arch/drafter.zig");
     _ = @import("arch/handle.zig");
-    _ = @import("arch/life.zig");
-    _ = @import("arch/load.zig");
+    _ = @import("arch/host.zig");
     _ = @import("arch/media.zig");
     _ = @import("arch/offline.zig");
     _ = @import("arch/prefix.zig");
     _ = @import("arch/registry_test.zig");
     _ = @import("arch/sched.zig");
-    _ = @import("arch/spec.zig");
     _ = @import("arch/spec_dispatch.zig");
     _ = @import("tp.zig");
 }

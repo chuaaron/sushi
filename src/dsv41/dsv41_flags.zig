@@ -9,7 +9,7 @@ const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const source = @import("dsv41_source.zig");
-const arch_serve = @import("../arch/serve.zig");
+const arch_serve = @import("../arch/handle.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const log = @import("../log.zig");
 
@@ -48,13 +48,13 @@ pub const serve = struct {
         borrow.poolCapped(prev);
     }
     pub fn unloadModel(config: *const model.ModelConfig) void {
-        if (!@import("../bills_ledger.zig").ledgerArch(config)) borrow.unloadModelMlx(config);
+        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.unloadModelMlx(config);
     }
     pub fn enterVision(bill: u64, config: *const model.ModelConfig) void {
-        if (!@import("../bills_ledger.zig").ledgerArch(config)) borrow.enterVisionMlx(bill, config);
+        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.enterVisionMlx(bill, config);
     }
     pub fn leaveVision(config: *const model.ModelConfig) void {
-        if (!@import("../bills_ledger.zig").ledgerArch(config)) borrow.leaveVisionMlx(config);
+        if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) borrow.leaveVisionMlx(config);
     }
     pub fn plannedBorrowBytes(config: *const model.ModelConfig, exl3: bool, cache_bytes: u64) u64 {
         const c = config.dsv41 orelse return 0;

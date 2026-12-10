@@ -1,9 +1,11 @@
 //! `sushi --help`: the shared text with each enabled arch's flag lines, subcommand lines and `--think` words placed in it.
 //! MLX-free, so a host test pins the whole text. The arch parts come from each arch's `flags` slot (`arch/flags.zig`).
 const std = @import("std");
+const settings_schema = @import("settings_schema.zig");
 const registry = @import("arch/registry.zig");
 const flags = @import("arch/flags.zig");
-const packs = @import("arch/packs.zig");
+const flag_value = @import("flag_value.zig");
+const packs = @import("arch/config.zig");
 const model_settings = @import("model_settings.zig");
 
 /// Where `--think`'s words go; the marker line's indent is the paragraph's.
@@ -103,6 +105,12 @@ const shared =
     \\  --mcp-root <dir>    Workspace root enabling confined file reads and
     \\                        built-in Sushi coding workers on the HTTP MCP
     \\                        listener (off by default)
+    \\  --mcp-legacy-tools  Advertise legacy 14-tool names in MCP tools/list
+    \\                        instead of the default 2-tool (board + fleet) surface
+    \\  --fast-model <id>   Optional fast model ID for background tasks such as
+    \\                        agent context compaction (default: use the active
+    \\                        primary model; falls back automatically if RAM
+    \\                        headroom is insufficient)
     \\  --ctx-size <n>      Maximum context length (default and 0: the model's max).
     \\                        A value above the model's window is refused.
     \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -242,7 +250,7 @@ const shared =
     \\                          body field.
     \\  --prefill-chunk-max <n>
     \\                      The widest prefill chunk any forward of this model runs:
-    \\                        512, 1024, 2048, 4096 or 8192 rows (default: the
+    \\                        512, 1024, 2048, 4096, 8192 or 16384 rows (default: the
     \\                        width the model's own prefill starts at; Hy4-Flash
     \\                        and Step-5 fix 4096 at load). Any other value is
     \\                        refused. It outranks the model's prefill_chunk_max
@@ -292,6 +300,12 @@ const shared =
     \\                        thins the restore points on SSD, which keep
     \\                        every 8192 tokens and each prompt's end
     \\                        (--prefix-cache-disk sizes them).
+    \\  --wired <mode>      Keep loaded model weights, expert slabs, and arenas
+    \\                        pinned in wired RAM via mlock on macOS so macOS's
+    \\                        GPU wired collector cannot drop idle weights to
+    \\                        the VM compressor: auto (default: pin what fits,
+    \\                        warn if vm.user_wire_limit caps it), on (require
+    \\                        pinning; refuse load if mlock fails), or off.
     \\  --wired-margin-gib <n>
     \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
     \\                        (default:
@@ -424,13 +438,13 @@ fn insertBefore(comptime body: []const u8, comptime anchor: []const u8, comptime
     return body[0 .. at + 1] ++ chunk ++ body[at + 1 ..];
 }
 
-/// The archs' `--think` parts in `think_rank` order, each `field` text joined by `sep`.
-fn thinkParts(comptime field: []const u8, comptime sep: []const u8) []const u8 {
+/// The archs declaring `think_help` in `think_rank` order.
+fn thinkOrder() []const registry.Tag {
     comptime {
         const tags = std.meta.tags(registry.Tag);
         var order: [tags.len]registry.Tag = undefined;
         var n: usize = 0;
-        for (tags) |t| if (@hasDecl(flagsOf(t), field)) {
+        for (tags) |t| if (@hasDecl(flagsOf(t), "think_help")) {
             order[n] = t;
             n += 1;
         };
@@ -442,8 +456,55 @@ fn thinkParts(comptime field: []const u8, comptime sep: []const u8) []const u8 {
                 order[j - 1] = a;
             }
         }
+        const final = order[0..n].*;
+        return &final;
+    }
+}
+
+/// The archs' `--think` help paragraphs in `think_rank` order.
+fn thinkHelpText() []const u8 {
+    comptime {
         var out: []const u8 = "";
-        for (order[0..n], 0..) |t, i| out = out ++ (if (i == 0) "" else sep) ++ @field(flagsOf(t), field);
+        for (thinkOrder()) |t| out = out ++ flagsOf(t).think_help;
+        return out;
+    }
+}
+
+/// Derives one arch's `--think` refusal phrase directly from `Chat(t).effort` for table-backed
+/// archs, and validates `flagsOf(t).think_refusal` against `Chat(t).effort` for fixed-arm archs.
+fn thinkRefusalFor(comptime t: registry.Tag) []const u8 {
+    comptime {
+        const offer = registry.Chat(t).effort;
+        return switch (offer) {
+            .table => |table| blk: {
+                var out: []const u8 = table.label ++ " ";
+                if (table.off_offerable) out = out ++ "off|";
+                for (table.words, 0..) |w, i| {
+                    if (i > 0) out = out ++ "|";
+                    out = out ++ @tagName(w);
+                }
+                break :blk out;
+            },
+            .fixed => |arms| blk: {
+                if (arms.len == 0 or arms[0].effort != .off) {
+                    @compileError(@tagName(t) ++ ": fixed effort offer must begin with .off");
+                }
+                const words = flagsOf(t).think_refusal;
+                if (std.mem.indexOf(u8, words, "off") == null) {
+                    @compileError(@tagName(t) ++ ": fixed effort think_refusal must name 'off'");
+                }
+                break :blk words;
+            },
+        };
+    }
+}
+
+fn thinkRefusalParts(comptime sep: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (thinkOrder(), 0..) |t, i| {
+            out = out ++ (if (i == 0) "" else sep) ++ thinkRefusalFor(t);
+        }
         return out;
     }
 }
@@ -498,6 +559,13 @@ pub const list_usage =
     \\  --include-fixtures  Also include local test-fixture folders (tiny-models, test-fixtures).
     \\
 ;
+const memory_bill_arch_options =
+    \\  --qwen-gdn <16|32>        GDN recurrent state width
+    \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler
+    \\  --qwen-mlx-engine         Price Qwen3.8 on MLX instead of Sushi Cooler
+    \\
+;
+
 pub const memory_bill_usage =
     \\usage: sushi memory-bill <pack> [options]
     \\  Offline dry-load memory breakdown (reads config.json, shard headers, and any
@@ -505,32 +573,14 @@ pub const memory_bill_usage =
     \\  Exits 0 when the load fits, 1 on refusal (still printing the full breakdown).
     \\
     \\Options:
-    \\  --ctx-size <n>            Requested context length in tokens (0 = auto)
-    \\  --memory-budget-gb <n>    Total memory budget in GiB (0.1..512.0, 1 decimal)
-    \\  --ssd-budget-gb <n>       Legacy weights-only SSD budget in GiB (1..512)
-    \\  --kv-quant <spec>         KV width: 16/off (BF16), 8, 6, or 4
-    \\  --mtp-head-kv-quant       Apply --kv-quant to the MTP head KV cache
-    \\  --vision / --no-vision    Enable or disable the vision tower
-    \\  --vision-bf16             Keep vision tower weights in BF16
-    \\  --mtp / --no-mtp          Enable or disable the speculative MTP/drafter head
-    \\  --prefill-chunk-max <n>   Upper prefill chunk rung (512|1024|2048|4096|8192)
-    \\  --prefill-chunk-min <n>   Lower prefill chunk rung (512|1024|2048|4096|8192)
-    \\  --max-concurrent <n>      Concurrent request slots to budget (1..64, default 1)
-    \\  --prefix-cache-disk <sz>  SSD prefix cache cap (<n>{KB,MB,GB} or 0/off)
-    \\  --prefix-cache-mem <sz>   RAM prefix cache budget (<n>{KB,MB,GB} or 0/off)
-    \\  --wired-margin-gib <n>    Safety margin under iogpu.wired_limit_mb (default: 0 = auto, 0..32 GiB)
-    \\  --qwen-gdn <16|32>        GDN recurrent state width
-    \\  --drop-expert <n>         Drop n lowest-usage routed experts per layer (mult of 8)
-    \\  --ds41-mlx-engine         Price DeepSeek-V4.1 on MLX instead of Sushi Cooler
-    \\  --qwen-mlx-engine         Price Qwen3.8 on MLX instead of Sushi Cooler
-    \\  --plan-envelope <path>    Read D97 arena envelope from an explicit .plan.bin file
-    \\  --json                    Emit machine-readable JSON instead of text
+    \\
+++ settings_schema.comptimeMemoryBillOptionsHelp(memory_bill_arch_options, "--drop-expert") ++
     \\  -h, --help                Show this help text
     \\
 ;
 
-/// `--think`'s accepted words, for the refusal that names them.
-pub const think_values = thinkParts("think_refusal", ", ");
+/// `--think`'s accepted words, derived at comptime from each arch's `Chat(t).effort`.
+pub const think_values = thinkRefusalParts(", ");
 
 /// The commands the launcher takes: its own, the archs', and the rest.
 pub const known_commands = "run, pull, list, launch, mcp, kld, bench, convert, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
@@ -554,48 +604,61 @@ pub const text = blk: {
     const pull_at = std.mem.indexOf(u8, body, pull_placeholder) orelse @compileError("--help has no " ++ pull_placeholder);
     body = body[0..pull_at] ++ pull_help ++ body[pull_at + pull_placeholder.len ..];
     const at = std.mem.indexOf(u8, body, think_marker) orelse @compileError("--help has no " ++ think_marker);
-    break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkParts("think_help", "")) ++ body[at + think_marker.len ..];
+    break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkHelpText()) ++ body[at + think_marker.len ..];
 };
+
+fn helpDocuments(comptime haystack: []const u8, comptime flag: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, from, flag)) |at| : (from = at + 1) {
+        const end = at + flag.len;
+        const before_ok = at == 0 or haystack[at - 1] == ' ' or haystack[at - 1] == '\n';
+        const after_ok = end == haystack.len or haystack[end] == ' ' or haystack[end] == ',' or haystack[end] == '\n';
+        if (before_ok and after_ok) return true;
+    }
+    return false;
+}
+
+comptime {
+    @setEvalBranchQuota(50_000_000);
+    if (std.mem.indexOf(u8, text, "{{") != null) {
+        @compileError("--help text contains an unexpanded '{{' format escape");
+    }
+    for (std.meta.tags(flag_value.LaunchFlag)) |tag| {
+        const spec = flag_value.launchFlagSpec(tag);
+        if (!spec.in_help) continue;
+        if (!helpDocuments(text, spec.name)) {
+            @compileError("LaunchFlag '" ++ spec.name ++ "' is marked in_help but missing from --help");
+        }
+        if (spec.short_alias) |alias| {
+            if (!helpDocuments(text, alias)) {
+                @compileError("LaunchFlag alias '" ++ alias ++ "' is marked in_help but missing from --help");
+            }
+        }
+    }
+    for (flags.options) |opt| {
+        if (!helpDocuments(text, opt.name)) {
+            @compileError("arch_flags option '" ++ opt.name ++ "' is missing from --help");
+        }
+    }
+    for (settings_schema.model_keys) |k| {
+        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema model key flag missing from --help: " ++ f);
+        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema model neg flag missing from --help: " ++ f);
+    }
+    for (settings_schema.server_keys) |k| {
+        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema server key flag missing from --help: " ++ f);
+        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema server neg flag missing from --help: " ++ f);
+    }
+    for (settings_schema.board_keys) |k| {
+        if (k.cli_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema board key flag missing from --help: " ++ f);
+        if (k.cli_neg_flag) |f| if (!helpDocuments(text, f)) @compileError("settings_schema board neg flag missing from --help: " ++ f);
+    }
+    // Force comptime derivation & fixed-arm validation of `--think` refusal words.
+    if (thinkOrder().len > 0 and think_values.len == 0) @compileError("think_values is empty");
+}
 
 test "--help is byte for byte what it has always printed, every arch built" {
     if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text);
-}
-
-test "--help is raw text: no doubled opening brace survives into it" {
-    try std.testing.expect(std.mem.indexOf(u8, text, "{{") == null);
-}
-
-test "the --think words follow each arch's effort offer" {
-    inline for (comptime std.meta.tags(registry.Tag)) |t| {
-        if (comptime @hasDecl(flagsOf(t), "think_help")) {
-            const offer = registry.Chat(t).effort;
-            const words = flagsOf(t).think_refusal;
-            switch (offer) {
-                .table => |table| {
-                    try std.testing.expect(std.mem.startsWith(u8, words, table.label));
-                    var rest: []const u8 = words[table.label.len + 1 ..];
-                    if (table.off_offerable) {
-                        try std.testing.expect(std.mem.startsWith(u8, rest, "off|"));
-                        rest = rest["off|".len..];
-                    }
-                    for (table.words, 0..) |w, i| {
-                        if (i > 0) {
-                            try std.testing.expect(rest[0] == '|');
-                            rest = rest[1..];
-                        }
-                        try std.testing.expect(std.mem.startsWith(u8, rest, @tagName(w)));
-                        rest = rest[@tagName(w).len..];
-                    }
-                    try std.testing.expectEqual(@as(usize, 0), rest.len);
-                },
-                .fixed => |arms| {
-                    try std.testing.expect(arms.len > 0 and arms[0].effort == .off);
-                    try std.testing.expect(std.mem.indexOf(u8, words, "off") != null);
-                },
-            }
-        }
-    }
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {

@@ -208,7 +208,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("looped_softmax_precise_{s}", .{t});
     }
 
-
     // matmul.zig: dot, gemv, gemv_wide, steel_gemm_fused{,_nax}, steel_gemm_splitk{,_nax}
     for (floats) |t| {
         check.fmt("dot_product_{s}_it32_tg512_sg16", .{t});
@@ -240,7 +239,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         }
     }
     const classes = [_]device.Class{ .g, .p, .s, .c, .d };
-    const edge_sizes = [_]usize{ 16, 512, 1024, 2048, 2049, 4096, 8192, 12288, 1 << 20 };
+    const edge_sizes = [_]usize{ 16, 32, 64, 512, 1024, 2048, 2049, 4096, 8192, 12288, 1 << 20 };
     const dtypes = [_]Dtype{ .float16, .bfloat16, .float32 };
     for (classes) |class| {
         const g: matmul.Gpu = .{ .class = class, .gen = 17, .nax = true, .tf32 = true };
@@ -288,6 +287,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("affine_qmm_t_fc_{s}", .{ct});
         for ([_]usize{ 32, 64 }) |bm| {
             check.fmt("affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+            check.fmt("affine_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
         check.fmt("fp_gather_qmv_fc_{s}", .{ct});
         check.fmt("fp_gather_qmv_fast_fc_{s}", .{ct});
@@ -303,6 +303,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("fp_qmm_t_fc_{s}", .{ct});
         for ([_]usize{ 32, 64 }) |bm| {
             check.fmt("fp_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+            check.fmt("fp_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
     }
 
@@ -1870,7 +1871,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "FZ_AY", .value = .{ .int = 18 } },
             .{ .name = "FZ_BX", .value = .{ .int = 40 } },
             .{ .name = "FZ_BY", .value = .{ .int = 3 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 1440 } },
+            .{ .name = "FZ_NA", .value = .{ .int = 720 } },
             .{ .name = "FZ_NB", .value = .{ .int = 120 } },
             .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
@@ -2693,7 +2694,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 true,
                 false,
             );
-            var pcfg: kernel_mod.Config = .{ .grid = .{ (6 + 3) * 32, 1, 1 }, .group = .{ 32, 1, 1 } };
+            var pcfg: kernel_mod.Config = .{ .grid = .{ (3 + 3) * 32, 1, 1 }, .group = .{ 32, 1, 1 } };
             try pcfg.addOutput(&.{ 6, 128 }, .float16);
             try pcfg.addOutput(&.{ 3, 128 }, .float16);
             try pcfg.addOutput(&.{ 3, 128 }, .float16);
@@ -2705,7 +2706,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             try pcfg.addTemplate("FZ_AY", .{ .int = 3 });
             try pcfg.addTemplate("FZ_BX", .{ .int = 1 });
             try pcfg.addTemplate("FZ_BY", .{ .int = 3 });
-            try pcfg.addTemplate("FZ_NA", .{ .int = 6 });
+            try pcfg.addTemplate("FZ_NA", .{ .int = 3 });
             try pcfg.addTemplate("FZ_NB", .{ .int = 3 });
             try pcfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
             var pout: [3]*Tensor = undefined;
@@ -4366,7 +4367,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     }
 }
 
-test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {
+test "stock metallib: affine FC PSO occupancy across all 1296 specializations and archive.bin round-trip" {
     try @import("../mlx.zig").requireGpu();
     const cache = @import("pipeline_cache.zig");
     const quantized = @import("quantized.zig");
@@ -4405,7 +4406,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
 
         var probes: std.ArrayList(Probe) = .empty;
         defer probes.deinit(testing.allocator);
-        try probes.ensureTotalCapacity(testing.allocator, 1152);
+        try probes.ensureTotalCapacity(testing.allocator, 1296);
 
         const groups = [_]i32{ 32, 64, 128 };
         const all_bits = [_]i32{ 2, 3, 4, 5, 6, 8 };
@@ -4444,9 +4445,12 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
                     const fl = [_]metal.Flag{.{ .index = stock.affine_fc_aligned, .value = al }};
                     try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_fc_{s}", .{ct}), &fl, &gb));
                     try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_splitk_fc_{s}", .{ct}), &fl, &gb));
-                    if (has_nax) for ([_]usize{ 32, 64 }) |bm| {
-                        try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
-                    };
+                    if (has_nax) {
+                        for ([_]usize{ 32, 64 }) |bm| {
+                            try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
+                            try probes.append(testing.allocator, try Probe.make(try stock.named(&nb, "affine_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
+                        }
+                    }
                 }
                 for ([_]bool{ false, true }) |al_n| for ([_]bool{ false, true }) |al_k| {
                     const fl = [_]metal.Flag{
@@ -4469,7 +4473,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             };
         };
 
-        const expected_total: usize = if (has_nax) 1152 else 720;
+        const expected_total: usize = if (has_nax) 1296 else 720;
         try testing.expectEqual(expected_total, probes.items.len);
 
         const Ctx = struct {
@@ -4534,8 +4538,8 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
             "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_0",
             "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_128_batch_0",
-            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
-            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
+            "affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true",
+            "affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_false",
             "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0",
             "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_bm32_bn64_bk64_wm2_wn2_alN_false_batch_0",
             "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_4_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t",
@@ -9127,5 +9131,262 @@ test "stock loop_ops: v4 delta_rms_match wide-prefill keeps full f32 projection 
             }
         }
         try testing.expect(max_e <= 2e-5);
+    }
+}
+
+test "stock F1: Split-K NAX dense matmul and quantized gather NAX partial row/col tiles match reference without barrier divergence" {
+    const mlx = @import("../mlx.zig");
+    const quantized = @import("quantized.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    // 1. Dense BF16/FP16 Split-K NAX with unaligned M in 17..31 (BM=32, WM=2, SM=16),
+    //    33..63 (BM=64, WM=2, SM=32), and unaligned N (33 <= N % 64 <= 63) at K=1024.
+    const DenseCase = struct { m: usize, n: usize, k: usize, dt: Dtype, tol: f64 };
+    const dense_cases = [_]DenseCase{
+        .{ .m = 8, .n = 97, .k = 1024, .dt = .bfloat16, .tol = 0.25 }, // BM=16, WM=1, WN=2, N%64=33
+        .{ .m = 17, .n = 128, .k = 1024, .dt = .bfloat16, .tol = 0.25 }, // BM=32, WM=2, SM=16 (warp 0..1 full, warp 2..3 tail=1)
+        .{ .m = 20, .n = 109, .k = 1024, .dt = .bfloat16, .tol = 0.25 }, // BM=32, WM=2, WN=2, M=20, N%64=45
+        .{ .m = 31, .n = 127, .k = 1024, .dt = .float16, .tol = 0.05 }, // BM=32, M=31, N%64=63
+        .{ .m = 33, .n = 128, .k = 1024, .dt = .bfloat16, .tol = 0.25 }, // BM=64, WM=2, SM=32 (warp 0..1 full, warp 2..3 tail=1)
+        .{ .m = 47, .n = 109, .k = 1024, .dt = .bfloat16, .tol = 0.25 }, // BM=64, M=47, N%64=45
+        .{ .m = 63, .n = 97, .k = 1024, .dt = .float16, .tol = 0.05 }, // BM=64, M=63, N%64=33
+    };
+    for (dense_cases, 0..) |c, ci| {
+        const a_f32 = try alloc.alloc(f32, c.m * c.k);
+        defer alloc.free(a_f32);
+        const b_f32 = try alloc.alloc(f32, c.n * c.k);
+        defer alloc.free(b_f32);
+        loopFillDeterministic(a_f32, 0xF100 + ci * 13, 0.25);
+        loopFillDeterministic(b_f32, 0xF101 + ci * 13, 0.25);
+
+        const a_raw = try alloc.alloc(u16, c.m * c.k);
+        defer alloc.free(a_raw);
+        const b_raw = try alloc.alloc(u16, c.n * c.k);
+        defer alloc.free(b_raw);
+        for (a_f32, a_raw) |v, *dst| {
+            dst.* = if (c.dt == .bfloat16) @truncate(@as(u32, @bitCast(v)) >> 16) else @bitCast(@as(f16, @floatCast(v)));
+        }
+        for (b_f32, b_raw) |v, *dst| {
+            dst.* = if (c.dt == .bfloat16) @truncate(@as(u32, @bitCast(v)) >> 16) else @bitCast(@as(f16, @floatCast(v)));
+        }
+
+        const a_t = try core.fromHost(std.mem.sliceAsBytes(a_raw), c.dt, &.{ @intCast(c.m), @intCast(c.k) });
+        defer core.release(a_t);
+        const b_t = try core.fromHost(std.mem.sliceAsBytes(b_raw), c.dt, &.{ @intCast(c.n), @intCast(c.k) });
+        defer core.release(b_t);
+        const bt_t = try ops.transpose(b_t, &.{ 1, 0 });
+        defer core.release(bt_t);
+
+        const y_t = try matmul.matmul(a_t, bt_t);
+        defer core.release(y_t);
+        const y_bytes = try core.hostBytes(y_t);
+        const y_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, y_bytes));
+
+        var max_err: f64 = 0;
+        for (0..c.m) |row| {
+            for (0..c.n) |col| {
+                var acc: f64 = 0;
+                for (0..c.k) |kk| {
+                    const av: f64 = if (c.dt == .bfloat16)
+                        @as(f32, @bitCast(@as(u32, a_raw[row * c.k + kk]) << 16))
+                    else
+                        @floatCast(@as(f16, @bitCast(a_raw[row * c.k + kk])));
+                    const bv: f64 = if (c.dt == .bfloat16)
+                        @as(f32, @bitCast(@as(u32, b_raw[col * c.k + kk]) << 16))
+                    else
+                        @floatCast(@as(f16, @bitCast(b_raw[col * c.k + kk])));
+                    acc += av * bv;
+                }
+                const got: f64 = if (c.dt == .bfloat16)
+                    @as(f32, @bitCast(@as(u32, y_u16[row * c.n + col]) << 16))
+                else
+                    @floatCast(@as(f16, @bitCast(y_u16[row * c.n + col])));
+                const e = @abs(got - acc);
+                if (e > max_err) max_err = e;
+            }
+        }
+        errdefer std.debug.print("F1 dense split-K NAX case {d} (M={d} N={d} K={d}): max_err={e:.4} tol={e:.4}\n", .{ ci, c.m, c.n, c.k, max_err, c.tol });
+        try testing.expect(max_err <= c.tol);
+    }
+
+    // 2. Quantized Gather NAX (`affine_gather_qmm_rhs_nax_fc_nt` and `fp_gather_qmm_rhs_nax_fc`)
+    //    with partial expert row tiles `SM <= tgp_bm < BM` (both BM=32/SM=16 and BM=64/SM=32)
+    //    and unaligned N/K.
+    const GatherCase = struct { e0_rows: usize, e1_rows: usize, n: usize, k: usize };
+    const gather_cases = [_]GatherCase{
+        .{ .e0_rows = 20, .e1_rows = 25, .n = 128, .k = 128 }, // BM=32, SM=16, aligned N/K
+        .{ .e0_rows = 20, .e1_rows = 25, .n = 109, .k = 96 }, // BM=32, SM=16, unaligned N/K
+        .{ .e0_rows = 40, .e1_rows = 55, .n = 109, .k = 128 }, // BM=64, SM=32, unaligned N
+    };
+    for (gather_cases, 0..) |gc, gi| {
+        const total_m = gc.e0_rows + gc.e1_rows;
+        const w_f32 = try alloc.alloc(f32, 2 * gc.n * gc.k);
+        defer alloc.free(w_f32);
+        const x_f32 = try alloc.alloc(f32, total_m * gc.k);
+        defer alloc.free(x_f32);
+        loopFillDeterministic(w_f32, 0xF200 + gi * 17, 0.5);
+        loopFillDeterministic(x_f32, 0xF201 + gi * 17, 0.5);
+
+        const w_u16 = try alloc.alloc(u16, w_f32.len);
+        defer alloc.free(w_u16);
+        const x_u16 = try alloc.alloc(u16, x_f32.len);
+        defer alloc.free(x_u16);
+        for (w_f32, w_u16) |v, *dst| dst.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+        for (x_f32, x_u16) |v, *dst| dst.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+
+        const ids = try alloc.alloc(u32, total_m);
+        defer alloc.free(ids);
+        for (0..gc.e0_rows) |i| ids[i] = 0;
+        for (gc.e0_rows..total_m) |i| ids[i] = 1;
+
+        const w_bf16 = try core.fromHost(std.mem.sliceAsBytes(w_u16), .bfloat16, &.{ 2, @intCast(gc.n), @intCast(gc.k) });
+        defer core.release(w_bf16);
+        const x_bf16 = try core.fromHost(std.mem.sliceAsBytes(x_u16), .bfloat16, &.{ @intCast(total_m), 1, @intCast(gc.k) });
+        defer core.release(x_bf16);
+        const idx_t = try core.fromHost(std.mem.sliceAsBytes(ids), .uint32, &.{@intCast(total_m)});
+        defer core.release(idx_t);
+
+        // 2a. Affine 4-bit (group=32, hits affine_gather_qmm_rhs_nax_fc_nt).
+        {
+            const q = try stock.quantize(w_bf16, 32, 4);
+            defer for (q) |t| core.release(t);
+            const deq = try stock.dequantize(q[0], q[1], q[2], 32, 4, .affine, null, .bfloat16);
+            defer core.release(deq);
+            const deq_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(deq)));
+            const deq_copy = try alloc.dupe(u16, deq_u16);
+            defer alloc.free(deq_copy);
+
+            const got_t = try quantized.gatherQmm(x_bf16, q[0], q[1], q[2], null, idx_t, .affine, 32, 4, true);
+            defer core.release(got_t);
+            const got_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(got_t)));
+
+            var max_err: f64 = 0;
+            for (0..total_m) |row| {
+                const e = ids[row];
+                for (0..gc.n) |col| {
+                    var acc: f64 = 0;
+                    for (0..gc.k) |kk| {
+                        const av: f64 = @as(f32, @bitCast(@as(u32, x_u16[row * gc.k + kk]) << 16));
+                        const wv: f64 = @as(f32, @bitCast(@as(u32, deq_copy[(e * gc.n + col) * gc.k + kk]) << 16));
+                        acc += av * wv;
+                    }
+                    const gv: f64 = @as(f32, @bitCast(@as(u32, got_u16[row * gc.n + col]) << 16));
+                    const err = @abs(gv - acc);
+                    if (err > max_err) max_err = err;
+                }
+            }
+            errdefer std.debug.print("F1 affine gather NAX case {d}: max_err={e:.4}\n", .{ gi, max_err });
+            try testing.expect(max_err <= 0.25);
+        }
+
+        // 2b. MXFP4 (group=32, 4-bit, hits fp_gather_qmm_rhs_nax_fc -> fp_gather_qmm_rhs_nax_body).
+        {
+            const qw_words = try alloc.alloc(u32, 2 * gc.n * (gc.k / 8));
+            defer alloc.free(qw_words);
+            const qs_bytes = try alloc.alloc(u8, 2 * gc.n * (gc.k / 32));
+            defer alloc.free(qs_bytes);
+            for (qw_words, 0..) |*word, i| {
+                const seed: u32 = @truncate((i *% 2654435761) ^ (gi *% 0x9E3779B9) ^ 0x5A3C_A519);
+                word.* = seed;
+            }
+            for (qs_bytes, 0..) |*sc, i| {
+                // E8M0 exponent around 2^-3 .. 2^-1 (124..126) so values stay well-scaled in BF16.
+                sc.* = @intCast(124 + ((i + gi) % 3));
+            }
+
+            const qw_t = try core.fromHost(
+                std.mem.sliceAsBytes(qw_words),
+                .uint32,
+                &.{ 2, @intCast(gc.n), @intCast(gc.k / 8) },
+            );
+            defer core.release(qw_t);
+            const qs_t = try core.fromHost(
+                qs_bytes,
+                .uint8,
+                &.{ 2, @intCast(gc.n), @intCast(gc.k / 32) },
+            );
+            defer core.release(qs_t);
+
+            const deq = try stock.dequantize(qw_t, qs_t, null, 32, 4, .mxfp4, null, .bfloat16);
+            defer core.release(deq);
+            const deq_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(deq)));
+            const deq_copy = try alloc.dupe(u16, deq_u16);
+            defer alloc.free(deq_copy);
+
+            const got_t = try quantized.gatherQmm(x_bf16, qw_t, qs_t, null, null, idx_t, .mxfp4, 32, 4, true);
+            defer core.release(got_t);
+            const got_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(got_t)));
+
+            var max_err: f64 = 0;
+            for (0..total_m) |row| {
+                const e = ids[row];
+                for (0..gc.n) |col| {
+                    var acc: f64 = 0;
+                    for (0..gc.k) |kk| {
+                        const av: f64 = @as(f32, @bitCast(@as(u32, x_u16[row * gc.k + kk]) << 16));
+                        const wv: f64 = @as(f32, @bitCast(@as(u32, deq_copy[(e * gc.n + col) * gc.k + kk]) << 16));
+                        acc += av * wv;
+                    }
+                    const gv: f64 = @as(f32, @bitCast(@as(u32, got_u16[row * gc.n + col]) << 16));
+                    const err = @abs(gv - acc);
+                    if (err > max_err) max_err = err;
+                }
+            }
+            errdefer std.debug.print("F1 mxfp4 gather NAX case {d}: max_err={e:.4}\n", .{ gi, max_err });
+            try testing.expect(max_err <= 0.25);
+        }
+    }
+
+    // 3. MXFP4 `fp_qmm_t_nax_fc` (non-split-K NAX via `m > 64` or wide `N`) with unaligned M/N tail warps.
+    {
+        const m: usize = 81; // BM=64, SM=32 -> tile 1 has 17 rows (warp 0..1 partial=17, warp 2..3 inactive=-15)
+        const n: usize = 109;
+        const k: usize = 128;
+        const x_f32 = try alloc.alloc(f32, m * k);
+        defer alloc.free(x_f32);
+        loopFillDeterministic(x_f32, 0xF301, 0.5);
+        const x_u16 = try alloc.alloc(u16, m * k);
+        defer alloc.free(x_u16);
+        for (x_f32, x_u16) |v, *dst| dst.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+        const qw_words = try alloc.alloc(u32, n * (k / 8));
+        defer alloc.free(qw_words);
+        const qs_bytes = try alloc.alloc(u8, n * (k / 32));
+        defer alloc.free(qs_bytes);
+        for (qw_words, 0..) |*word, i| word.* = @truncate((i *% 2654435761) ^ 0x5A3C_A519);
+        for (qs_bytes, 0..) |*sc, i| sc.* = @intCast(124 + (i % 3));
+
+        const x_t = try core.fromHost(std.mem.sliceAsBytes(x_u16), .bfloat16, &.{ @intCast(m), @intCast(k) });
+        defer core.release(x_t);
+        const qw_t = try core.fromHost(std.mem.sliceAsBytes(qw_words), .uint32, &.{ @intCast(n), @intCast(k / 8) });
+        defer core.release(qw_t);
+        const qs_t = try core.fromHost(qs_bytes, .uint8, &.{ @intCast(n), @intCast(k / 32) });
+        defer core.release(qs_t);
+
+        const deq = try stock.dequantize(qw_t, qs_t, null, 32, 4, .mxfp4, null, .bfloat16);
+        defer core.release(deq);
+        const deq_copy = try alloc.dupe(u16, @as([]const u16, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(deq)))));
+        defer alloc.free(deq_copy);
+
+        const got_t = try quantized.quantizedMatmul(x_t, qw_t, qs_t, null, .mxfp4, 32, 4);
+        defer core.release(got_t);
+        const got_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(got_t)));
+
+        var max_err: f64 = 0;
+        for (0..m) |row| {
+            for (0..n) |col| {
+                var acc: f64 = 0;
+                for (0..k) |kk| {
+                    const av: f64 = @as(f32, @bitCast(@as(u32, x_u16[row * k + kk]) << 16));
+                    const wv: f64 = @as(f32, @bitCast(@as(u32, deq_copy[col * k + kk]) << 16));
+                    acc += av * wv;
+                }
+                const gv: f64 = @as(f32, @bitCast(@as(u32, got_u16[row * n + col]) << 16));
+                const err = @abs(gv - acc);
+                if (err > max_err) max_err = err;
+            }
+        }
+        errdefer std.debug.print("F1 mxfp4 qmm_t_nax_fc (M=81 N=109 K=128): max_err={e:.4}\n", .{max_err});
+        try testing.expect(max_err <= 0.25);
     }
 }

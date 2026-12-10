@@ -2,10 +2,10 @@
 //! pool-classed fixed SWA-512 rings and pending buffers, growable row-store bounds (`row_store.capBound`), and
 //! closed-form `ledger.RequestTerms` (`docs/step5-arch.md` §3.4).
 const std = @import("std");
-const ledger = @import("../ledger.zig");
+const ledger = @import("../billing/ledger.zig");
 const model_mod = @import("../model.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const server_state = @import("../server_state.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const plan_region = @import("../tensor/plan/plan_region.zig");
@@ -340,12 +340,60 @@ pub fn affineSplitKPartialsBytes(rows: u64, out_w: u64, in_w: u64, group: u64, x
     const m_tiles = (rows +| 31) / 32;
     const tiles_prod = n_tiles *| m_tiles;
     if (tiles_prod == 0) return 0;
-    var split: u64 = @max(@as(u64, 1), 512 / tiles_prod);
+    var split_simd: u64 = @max(@as(u64, 1), 512 / tiles_prod);
     const k_align: u64 = if (group > 32) group else 32;
-    split = @min(split, in_w / k_align);
-    while (split > 1 and in_w % (split *| k_align) != 0) split -= 1;
-    split = @max(split, 1);
-    return if (split > 1) split *| rows *| out_w *| x_bytes else 0;
+    split_simd = @min(split_simd, in_w / k_align);
+    while (split_simd > 1 and in_w % (split_simd *| k_align) != 0) split_simd -= 1;
+    split_simd = @max(split_simd, 1);
+
+    var split_nax: u64 = 1;
+    if (rows <= 64 and in_w >= 64 and in_w % 64 == 0) {
+        const tiles_nax = (out_w +| 63) / 64;
+        if (tiles_nax > 0 and tiles_nax < 256 and !(in_w < 512 and tiles_nax >= 64)) {
+            var s = @min(@as(u64, 16), @max(@as(u64, 1), (320 +| tiles_nax - 1) / tiles_nax));
+            if (s == 3 and tiles_nax < 128) s = 4;
+            if (tiles_nax *| s == 160) s = @min(@as(u64, 16), s *| 2);
+            const k_align_nax: u64 = @max(group, @as(u64, 64));
+            s = @min(s, in_w / k_align_nax);
+            while (s > 1 and in_w % (s *| k_align_nax) != 0) s -= 1;
+            split_nax = @max(s, 1);
+        }
+    }
+    const simd_bytes: u64 = if (split_simd > 1) split_simd *| rows *| out_w *| x_bytes else 0;
+    const nax_bytes: u64 = if (split_nax > 1) split_nax *| rows *| out_w *| 4 else 0;
+    return @max(simd_bytes, nax_bytes);
+}
+
+/// Host-tier mirror of `tensor/matmul.splitKNaxPartialsBytesMost`: worst-case FP32 split-K NAX
+/// partials for dense `[rows, in_w] @ [in_w, out_w]` on Class.d, covering both the `M = 4..64`
+/// small-M regime and the general high-`K` `steelPath` branch for any `M >= 4`.
+pub fn denseSplitKNaxPartialsBytes(rows: u64, out_w: u64, in_w: u64) u64 {
+    if (rows < 4 or out_w == 0 or in_w == 0) return 0;
+    const big = @max(rows, out_w);
+    const high_k = in_w >= 3 *| big or (big <= 1024 and in_w > 2 *| big);
+    const small_m = rows <= 64 and in_w >= 1024 and (out_w +| 63) / 64 < 256;
+    if (!high_k and !small_m) return 0;
+    if (rows <= 64 and in_w >= 1024) {
+        const tiles_n = (out_w +| 63) / 64;
+        var want: u64 = if (tiles_n <= 16) 16 else if (tiles_n <= 48) 8 else if (tiles_n < 256) 4 else 2;
+        if (tiles_n *| want == 160) want *|= 2;
+        const parts = @min(want, @max(@as(u64, 2), in_w / 256));
+        const raw_part = (in_w +| parts - 1) / parts;
+        const part_size = @max(@as(u64, 256), (raw_part +| 31) / 32 *| 32);
+        const parts_n = (in_w +| part_size - 1) / part_size;
+        return @max(parts_n, @max(@as(u64, 3), want)) *| rows *| out_w *| 4;
+    }
+    var part_size: u64 = if (rows <= 2048 and out_w <= 2048) 2048 else 4096;
+    if (in_w <= 1024) {
+        part_size = in_w / 2;
+    } else if (in_w <= 2048) {
+        part_size = 1024;
+    } else if (in_w <= 4096) {
+        part_size = 2048;
+    }
+    if (part_size == 0) return 0;
+    const parts_n = (in_w +| part_size - 1) / part_size;
+    return @max(parts_n, @as(u64, 3)) *| rows *| out_w *| 4;
 }
 
 fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: u64) u64 {
@@ -354,9 +402,9 @@ fn affineLinearBytes(v: step5_config.VisionConfig, rows: u64, in_w: u64, out_w: 
         if (q.group > 0 and in_w % q.group == 0)
             affineSplitKPartialsBytes(rows, out_w, in_w, q.group, bf16b)
         else
-            0
+            denseSplitKNaxPartialsBytes(rows, out_w, in_w)
     else
-        0;
+        denseSplitKNaxPartialsBytes(rows, out_w, in_w);
     return 4 *| rows *| out_w +| partials;
 }
 
@@ -593,11 +641,13 @@ test "step5 bill: visionEncodeArenaFloor and chunkTransientFloor price the D97 e
     try testing.expect(floor_bf16 < 3_500 * MiB);
     try testing.expectEqual(@as(?u64, floor_bf16), chunkTransientFloor(&config));
 
-    // Affine q8 vision quant adds split-K partials without divide-by-zero; zero patches / zero group stay safe.
+    // At 52x52 (`n_seq = 2704`), BF16 `c_proj` (`8960 -> 1536`) triggers high-K Split-K NAX (`8960 >= 3 * 2704`)
+    // whereas affine q8 runs single-pass `qmm` (`floor_q8 <= floor_bf16`); at small grids (`n = 16`), q8 splits too.
     var q8_cfg = config;
     q8_cfg.step5.?.vision_config.?.quant = .{ .bits = 8, .group = 64 };
     const floor_q8 = visionEncodeArenaFloor(&q8_cfg);
-    try testing.expect(floor_q8 >= floor_bf16);
+    try testing.expect(floor_q8 >= 2_400 * MiB and floor_q8 <= floor_bf16);
+    try testing.expect(encodeArenaBytes(&c, q8_cfg.step5.?.vision_config.?, 16) > 0);
     try testing.expectEqual(@as(u64, 0), encodeArenaBytes(&c, c.vision_config.?, 0));
     var v_zero_g = c.vision_config.?;
     v_zero_g.quant = .{ .bits = 8, .group = 0 };
@@ -663,4 +713,35 @@ test "R5B-04b: step5 checkpointCap keeps copy_cap when RAM and SSD prefix tiers 
 
     const terms = ledgerTerms(&cfg, 8, 4096).?;
     try testing.expectEqual(server_state.disk_writer_permit_bytes, terms.copy_cap);
+}
+
+test "step5: scores_picked_keys gives chunkCeiling == 16384 and accepts prefill_chunk_min = 16384 despite head_dim == 192" {
+    const a = testing.allocator;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const model_parse = @import("../model_parse.zig");
+    const arch_flags = @import("../arch/flags.zig");
+    const model_settings = @import("../model_settings.zig");
+    const saved = settings_resolve.launch;
+    defer settings_resolve.launch = saved;
+    settings_resolve.launch = .{};
+
+    const json = try step5_config.allocReleaseConfigJson(a);
+    defer a.free(json);
+    var cfg = try model_parse.parseConfigFromJson(a, json);
+    defer cfg.deinit(a);
+    try testing.expectEqual(@as(u32, 192), cfg.head_dim);
+    try testing.expectEqual(@as(u32, 0), cfg.prefillScoreHeadDim());
+    try testing.expectEqual(@as(u32, 16384), settings_resolve.chunkCeiling(&cfg));
+
+    cfg.overrides.prefill_chunk_min = 16384;
+    const picked = settings_resolve.chunkBounds(&cfg);
+    try testing.expect(picked == .bounds);
+    try testing.expectEqual(@as(u32, 16384), picked.bounds.min);
+    try testing.expectEqual(@as(u32, 16384), picked.bounds.max);
+    try testing.expect(picked.bounds.raised_by_min);
+
+    var buf: [200]u8 = undefined;
+    const fit = arch_flags.settingsFit(&cfg);
+    try testing.expectEqual(@as(u32, 16384), fit.prefill_chunk_ceiling);
+    try testing.expect(model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .integer = 16384 } }}, &buf) == null);
 }

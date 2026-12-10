@@ -1,43 +1,18 @@
-//! A drafter round's verify width: how many of a drafted block's rows a round verifies, and when a request stops
-//! drafting. Pure data, no MLX; the generator's drafter-round state is typed by it, the rounds themselves are the
-//! drafting arch's.
-//!
-//! The row choice and the confidence calibration are `dflash_policy`'s, the stop switch is `spec_cost_gate`'s. The
-//! drafter's own part is the price of a verify, which grows with context and with every added row (each row's routed
-//! experts are their own GEMVs), so it is fitted from the rounds the request runs.
+//! A drafter round's verify width and solo cost policy. Pure data, no MLX; canonical types,
+//! cost model, and width picker live in `src/spec/{types,cost_model,planner}.zig`.
 const std = @import("std");
-const dflash_policy = @import("dflash_policy.zig");
-const spec_cost_gate = @import("spec_cost_gate.zig");
-const depth_bounds = @import("mtp_depth_bounds.zig");
+const cost_model = @import("spec/cost_model.zig");
 const mtp_plan = @import("mtp_plan.zig");
+const planner = @import("spec/planner.zig");
 const sampler = @import("sampler.zig");
+const spec_cost_gate = @import("spec_cost_gate.zig");
+const spec_types = @import("spec/types.zig");
 
-const max_rows = dflash_policy.MAX_ROWS;
-
-/// Drafts a sampled drafter round can verify, with room past a stage block.
-pub const max_drafts = 16;
-
-/// The block a drafter-round policy assumes before a model says its own.
-pub const default_block: u32 = 5;
-
-/// Forces the verify width of a request's rounds (the arch's diagnostic switch, and the tests).
-pub const Diag = union(enum) { off, log, sweep, rows: u8 };
-
-/// Parses a block-drafter diagnostic env value (`sweep`, `log`, or a clamped row count).
-pub fn parseDiag(v: []const u8, max_verify_rows: u8) Diag {
-    if (std.mem.eql(u8, v, "sweep")) return .sweep;
-    if (std.mem.eql(u8, v, "log")) return .log;
-    return if (std.fmt.parseInt(u8, v, 10)) |n| .{ .rows = std.math.clamp(n, 1, max_verify_rows) } else |_| .off;
-}
-
-/// How a forced commit leaves a drafter-round request.
-pub const Resume = union(enum) {
-    /// The slot decodes plain: not a drafter-round slot, its rounds already off, or a grammar owns the ticks.
-    refused,
-    stopped,
-    /// The closer `commitForcedTokens` left pending, published now: drafter rounds follow.
-    resumed: u32,
-};
+pub const max_drafts = spec_types.max_drafts;
+pub const default_block = spec_types.default_block;
+pub const Diag = spec_types.Diag;
+pub const parseDiag = spec_types.parseDiag;
+pub const Resume = spec_types.Resume;
 
 /// A block drafter drafts argmax tokens, a point mass the verify rows accept exactly at any temperature. Penalties
 /// shift the rows as in an MTP round, and a thinking bound fires between rounds (`thinkBoundTick`), after which the
@@ -46,325 +21,12 @@ pub fn eligible(sampling: sampler.SamplingParams) bool {
     return !mtp_plan.mtpUnsupported(sampling);
 }
 
-/// Verify ms: `plain_ms` for the one-row step and `step_ms` for each row added to it (the decode kernels and the routed
-/// experts both scale with rows from one row up). Each estimate moves by a bounded share per sample, so a cold
-/// expert cache or a stall cannot pose as the machine's speed, and `step_ms` drifts back to its prior while no round
-/// is measuring it, so a bad estimate cannot keep every wider verify out of reach.
-pub const Cost = struct {
-    plain_ms: f32 = 28,
-    verify_overhead_ms: ?f32 = null,
-    pipelined_plain: bool = false,
-    step_ms: f32 = prior_step,
-    draft_ms: f32 = 6,
-    /// The step `tick` drifts back to.
-    prior: f32 = prior_step,
+pub const Cost = cost_model.SoloCost;
+pub const Range = planner.Range;
+pub const CostPriors = cost_model.SoloCostPriors;
+pub const Policy = planner.SoloPolicy;
 
-    /// One added row on the real pack at 1k to 16k of context.
-    const prior_step: f32 = 9;
-    const ema: f32 = 0.85;
-    const drift: f32 = 0.03;
-
-    fn bounded(old: f32, sample: f32) f32 {
-        return ema * old + (1 - ema) * std.math.clamp(sample, old * 0.7, old * 1.5);
-    }
-
-    pub fn verifyBase(self: *const Cost) f32 {
-        return self.plain_ms + (self.verify_overhead_ms orelse 0);
-    }
-
-    /// A one-row step's wall ms.
-    pub fn observePlain(self: *Cost, ms: f32) void {
-        if (!std.math.isFinite(ms) or ms <= 0) return;
-        if (self.pipelined_plain) {
-            self.observeVerifyBase(ms);
-            return;
-        }
-        self.plain_ms = bounded(self.plain_ms, ms);
-    }
-
-    pub fn observePipelinedPlain(self: *Cost, ms: f32) void {
-        if (!std.math.isFinite(ms) or ms <= 0) return;
-        self.plain_ms = bounded(self.plain_ms, ms);
-        self.pipelined_plain = true;
-    }
-
-    pub fn observeVerifyBase(self: *Cost, ms: f32) void {
-        if (!std.math.isFinite(ms) or ms <= 0) return;
-        if (!self.pipelined_plain) {
-            self.plain_ms = bounded(self.plain_ms, ms);
-            return;
-        }
-        const overhead = @min(@max(ms - self.plain_ms, 0), self.plain_ms * 0.5);
-        self.verify_overhead_ms = if (self.verify_overhead_ms) |old|
-            ema * old + (1 - ema) * overhead
-        else
-            overhead;
-    }
-
-    /// A drafted round that verified `rows` rows in `verify_ms` after a draft of `draft_ms`.
-    pub fn observeRound(self: *Cost, rows: u32, verify_ms: f32, draft_ms: f32) void {
-        if (std.math.isFinite(draft_ms) and draft_ms > 0) self.draft_ms = bounded(self.draft_ms, draft_ms);
-        if (!std.math.isFinite(verify_ms) or verify_ms <= 0) return;
-        if (rows < 2) {
-            self.observeVerifyBase(verify_ms);
-            return;
-        }
-        const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
-        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, 1)), 1, 40);
-    }
-
-    /// Any tick: the step moves back toward its prior.
-    pub fn tick(self: *Cost) void {
-        self.step_ms += drift * (self.prior - self.step_ms);
-    }
-
-    /// Round ms by rows of a block that is already drafted: the draft is spent whatever the row choice, so the
-    /// one-row round carries it too.
-    pub fn costs(self: *const Cost) dflash_policy.Costs {
-        var out: dflash_policy.Costs = undefined;
-        out[0] = 0;
-        out[1] = self.plain_ms + self.draft_ms;
-        const base = self.verifyBase();
-        for (2..max_rows + 1) |r| out[r] = self.draft_ms + base + self.step_ms * @as(f32, @floatFromInt(r - 1));
-        return out;
-    }
-
-    /// The ms of a `rows`-row verify forward, as this cost models it.
-    pub fn verifyMs(self: *const Cost, rows: u32) f32 {
-        return self.verifyBase() + self.step_ms * @as(f32, @floatFromInt(rows -| 1));
-    }
-};
-
-/// The verify widths `--mtp-min-depth` / `--mtp-max-depth` leave a round: depth is the drafts a round verifies, so a
-/// width is depth + 1. A depth past the checkpoint's block clamps to it (`clamped`), never an error.
-pub const Range = struct {
-    min_rows: u32 = 1,
-    max_rows: u32,
-    clamped: bool = false,
-
-    pub fn of(b: depth_bounds.Bounds, block_drafts: u32) Range {
-        const cap = if (b.max == 0) block_drafts else @min(b.max, block_drafts);
-        if (b.pinned()) |d| {
-            const rows = @min(d, block_drafts) + 1;
-            return .{ .min_rows = rows, .max_rows = rows, .clamped = d > block_drafts };
-        }
-        const floor: u32 = if (b.min <= 1) 0 else @min(b.min, cap);
-        return .{ .min_rows = floor + 1, .max_rows = cap + 1, .clamped = (b.max > block_drafts) or (b.min > block_drafts) };
-    }
-
-    /// A floor above one row: every drafted round verifies at least that, so no plain step is ever scheduled.
-    fn floored(self: Range) bool {
-        return self.min_rows > 1;
-    }
-};
-
-/// Optional initial cost priors for `Policy.initWithPriors` (e.g. resident loads with lower marginal row cost).
-pub const CostPriors = struct {
-    plain_ms: f32 = 28,
-    step_ms: f32 = Cost.prior_step,
-    draft_ms: f32 = 6,
-};
-
-pub const Policy = struct {
-    pub const short_drafts: u32 = 2;
-    /// Adaptive solo draft-width ladder used when a model's block exceeds `default_block` (5),
-    /// starting at rung 1 (5 drafts) so prose/cold starts pay low draft latency and widening up
-    /// to full block only on high-acceptance streaks.
-    pub const draft_ladder = [_]u32{ 2, 5, 8, 12, 15 };
-    const ladder_up_thresh = [_]u32{ 2, 5, 7, 10, std.math.maxInt(u32) };
-    const ladder_down_thresh = [_]u32{ 0, 1, 4, 6, 9 };
-    const ladder_start_rung: u8 = 1;
-    const ladder_down_streak: u8 = 2;
-
-    pub const gate_cfg: spec_cost_gate.EpisodeConfig = .{
-        .episode_reprice = true,
-        .fast_backoff = .{},
-    };
-
-    low_stages: u2 = 0,
-    draft_rung: u8 = ladder_start_rung,
-    rung_low_streak: u8 = 0,
-    gate: spec_cost_gate.EpisodeGate = spec_cost_gate.EpisodeGate.init(gate_cfg),
-    calib: dflash_policy.Calibration = identityCalibration(),
-    cost: Cost = .{},
-    /// Online acceptance prior across grouped DSpark rounds, tracked as decayed hits/trials to avoid stopping-time bias.
-    group_prior_hits: f32 = group_prior_init,
-    group_prior_trials: f32 = 1.0,
-    group_accept_prior: f32 = group_prior_init,
-    range: Range = .{ .max_rows = default_block + 1 },
-
-    const group_prior_init: f32 = 0.75;
-    const group_prior_min: f32 = 0.05;
-    const group_prior_max: f32 = 0.98;
-    const group_prior_ema: f32 = 0.75;
-
-    pub fn init(bounds: depth_bounds.Bounds, block_drafts: u32) Policy {
-        return initWithPriors(bounds, block_drafts, null);
-    }
-
-    pub fn initWithPriors(bounds: depth_bounds.Bounds, block_drafts: u32, priors: ?CostPriors) Policy {
-        var p: Policy = .{ .range = Range.of(bounds, block_drafts) };
-        if (priors) |pr| {
-            p.cost.plain_ms = pr.plain_ms;
-            p.cost.step_ms = pr.step_ms;
-            p.cost.prior = pr.step_ms;
-            p.cost.draft_ms = pr.draft_ms;
-        }
-        return p;
-    }
-
-    fn ladderTopRung(max_drafts_allowed: u32) u8 {
-        for (draft_ladder, 0..) |w, i| {
-            if (w >= max_drafts_allowed) return @intCast(i);
-        }
-        return @intCast(draft_ladder.len - 1);
-    }
-
-    fn updateDraftLadder(self: *Policy, accepted: u32) void {
-        const max_d: u32 = self.range.max_rows -| 1;
-        if (max_d <= default_block or self.range.min_rows != 1) return;
-        const top = ladderTopRung(max_d);
-        if (self.draft_rung > top) self.draft_rung = top;
-        const r = self.draft_rung;
-        if (r < top and accepted >= ladder_up_thresh[r]) {
-            self.draft_rung = r + 1;
-            self.rung_low_streak = 0;
-        } else if (r > 0 and accepted < ladder_down_thresh[r]) {
-            self.rung_low_streak +|= 1;
-            if (self.rung_low_streak >= ladder_down_streak) {
-                self.draft_rung = r - 1;
-                self.rung_low_streak = 0;
-            }
-        } else {
-            self.rung_low_streak = 0;
-        }
-    }
-
-    /// Whether this tick drafts a block or is a plain one-row step. A draft costs its forward whether or not any
-    /// row is kept, so drafts that lose against plain steps back the next ones off, doubling to a cap. One
-    /// dismissed block does not: blocks are bimodal, and the next one pays whatever the plain steps in between.
-    pub fn next(self: *Policy) spec_cost_gate.Action {
-        self.cost.tick();
-        if (self.range.floored()) return .round;
-        return self.gate.next();
-    }
-
-    pub fn draftLimit(self: *const Policy) ?u32 {
-        if (self.range.min_rows != 1) return null;
-        const max_d: u32 = self.range.max_rows -| 1;
-        if (max_d > default_block) {
-            const top = ladderTopRung(max_d);
-            const r = @min(self.draft_rung, top);
-            return if (r >= top) null else draft_ladder[r];
-        }
-        return if (self.low_stages == 3) short_drafts else null;
-    }
-
-    /// Pre-draft limit for a solo round: honors `draftLimit()` (when `forced == null`), clamps to
-    /// `range.max_rows -| 1` when `--mtp-max-depth` sits below `block_drafts`, and clamps to
-    /// `rem_tokens -| 1` when the remaining generation budget leaves fewer drafts than `block_drafts`.
-    /// Return contract:
-    /// - `null`: draft the full block (`.rows`/`.sweep` diagnostics, or uncapped).
-    /// - `0`: skip drafting and run a plain 1-row step (callers must not pass `0` to `draftMeasured`).
-    /// - `1..block_drafts`: clamp the solo draft width to this many drafts.
-    pub fn draftCap(self: *const Policy, diag: Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
-        return switch (diag) {
-            .rows, .sweep => null,
-            .off, .log => {
-                var lim: ?u32 = if (forced == null) self.draftLimit() else null;
-                var cap_d: u32 = self.range.max_rows -| 1;
-                if (rem_tokens) |rem| cap_d = @min(cap_d, rem -| 1);
-                if (cap_d < block_drafts) {
-                    lim = if (lim) |l| @min(l, cap_d) else cap_d;
-                }
-                return lim;
-            },
-        };
-    }
-
-    /// Rows (t1 included) to verify of a block whose drafts carry confidence logits `conf`.
-    pub fn rows(self: *const Policy, conf: []const f32) u32 {
-        var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
-        for (conf[0..n], p[0..n]) |c, *o| o.* = self.calib.probability(sigmoid(c));
-        const costs = self.cost.costs();
-        const chosen = dflash_policy.chooseRows(p[0..@min(n, self.range.max_rows - 1)], &costs).rows;
-        return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
-    }
-
-    /// A drafted round that verified `verified` rows and kept `accepted` of their drafts.
-    pub fn observeRound(self: *Policy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
-        var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
-        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
-        self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
-        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
-        self.updateDraftLadder(stage_accepted);
-        self.calib.observeRound(p[0..n], verified - 1, accepted);
-        self.cost.observeRound(verified, verify_ms, draft_ms);
-        const round_ms: f32 = draft_ms + verify_ms;
-        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
-    }
-
-    /// A grouped drafted round that verified `verified` rows and kept `accepted` of their drafts: calibrates the
-    /// request's acceptance model without feeding N-slot batch wall times into its solo cost model or solo cost gate.
-    pub fn observeGroupedRound(self: *Policy, conf: []const f32, verified: u32, accepted: u32) void {
-        var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
-        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
-        self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
-        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
-        self.updateDraftLadder(stage_accepted);
-        if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
-    }
-
-    /// Updates the slot's grouped draft acceptance prior via decayed hits/trials, ignoring invalid samples.
-    pub fn observeGroupPrior(self: *Policy, hits: f32, trials: f32) void {
-        if (!std.math.isFinite(hits) or !std.math.isFinite(trials) or trials <= 0) return;
-        const h = std.math.clamp(hits, @as(f32, 0.0), trials);
-        self.group_prior_hits = self.group_prior_hits * group_prior_ema + h;
-        self.group_prior_trials = self.group_prior_trials * group_prior_ema + trials;
-        self.group_accept_prior = std.math.clamp(
-            self.group_prior_hits / self.group_prior_trials,
-            group_prior_min,
-            group_prior_max,
-        );
-    }
-
-    /// A plain one-row step.
-    pub fn observePlain(self: *Policy, ms: f32) void {
-        self.cost.observePlain(ms);
-        self.gate.observePlain(ms);
-    }
-
-    pub fn observePipelinedPlain(self: *Policy, ms: f32) void {
-        self.cost.observePipelinedPlain(ms);
-        self.gate.observePlain(ms);
-    }
-
-    pub fn nextIsPlainAfter(self: *const Policy, steps: u32) bool {
-        if (self.range.floored()) return false;
-        return self.gate.nextIsPlainAfter(steps);
-    }
-
-    pub fn nextIsPlainAfterPlain(self: *const Policy) bool {
-        return self.nextIsPlainAfter(1);
-    }
-
-    pub fn resetGate(self: *Policy) void {
-        self.gate = spec_cost_gate.EpisodeGate.init(gate_cfg);
-    }
-};
-
-/// The confidence head's logit is a calibrated probability (the rounds measured bins of it landing within a few
-/// points), so each bin starts as that many pseudo-rounds at its centre instead of the selector's fitted prior.
-fn identityCalibration() dflash_policy.Calibration {
-    return .{ .identity_prior = true, .seen = @splat(30) };
-}
-
-fn sigmoid(x: f32) f32 {
-    return 1 / (1 + @exp(-x));
-}
+const sigmoid = planner.sigmoidF32;
 
 const testing = std.testing;
 
@@ -1041,4 +703,94 @@ test "drafter rows: initWithPriors keeps resident step_ms drift near resident pr
     const conf15: [15]f32 = @splat(hi);
     try testing.expect(res.rows(&conf15) >= 8);
     try testing.expect(res.rows(&conf15) > def.rows(&conf15));
+}
+
+test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-confidence without corrupting k=0 and widen rows" {
+    var p = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
+    // Start neutral on both to isolate pure online split learning from the initial tail prior.
+    p.calib = planner.identityCalibration();
+    p.calib_tail = .{ .identity_prior = true, .seen = @splat(6) };
+    const c_mid = logit(0.55);
+    const block = [_]f32{ c_mid, c_mid, c_mid, c_mid, c_mid };
+    const before_rows = p.rows(&block);
+
+    // 16 rounds where k=0 accepts 50% (matching raw ~0.55) while reached tail drafts (k>=1) accept 100%.
+    for (0..16) |i| {
+        if (i % 2 == 0) {
+            p.observeRound(&block, 6, 5, 3.0, 24.0 + 5 * 2.5);
+        } else {
+            p.observeRound(&block, 6, 0, 3.0, 24.0 + 5 * 2.5);
+        }
+    }
+    try testing.expectApproxEqAbs(@as(f32, 0.55), p.calib.probability(0.55), 0.06);
+    try testing.expect(p.calib_tail.probability(0.55) > 0.80);
+    try testing.expect(p.rows(&block) > before_rows);
+
+    // Stopping-time isolation: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
+    var iso = Policy{};
+    const c0 = logit(0.95);
+    const c1 = logit(0.55);
+    const c2 = logit(0.20);
+    const tail_seen_before = iso.calib_tail.seen;
+    iso.observeRound(&.{ c0, c1, c2 }, 4, 0, 3.0, 31.5);
+    try testing.expectEqual(tail_seen_before, iso.calib_tail.seen);
+    const tail_bin0_before = iso.calib_tail.seen[0];
+    iso.observeRound(&.{ c0, c1, c2 }, 4, 1, 3.0, 31.5);
+    try testing.expectEqual(tail_bin0_before, iso.calib_tail.seen[0]);
+    try testing.expect(iso.calib_tail.seen[1] > tail_seen_before[1]);
+
+    // Unbiased tail prior on a fresh Policy starts at raw confidence and adapts downward when tail drafts miss.
+    var over = Policy{};
+    try testing.expectApproxEqAbs(@as(f32, 0.55), over.calib_tail.probability(0.55), 1e-4);
+    for (0..20) |_| over.observeRound(&.{ c0, c1, c1 }, 4, 1, 3.0, 31.5);
+    try testing.expect(over.calib_tail.probability(0.55) < 0.40);
+}
+
+test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and only counts zero-accept rounds" {
+    const conf = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5 };
+    // Fast TP4 resident drafter (draft_ms / plain_ms = 1.4 / 11.5 < 0.20): never clamps to short_drafts.
+    var tp4 = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 });
+    for (0..5) |_| tp4.observeRound(&conf, 4, 0, 1.2, 13.5);
+    try testing.expectEqual(@as(u2, 3), tp4.low_stages);
+    try testing.expectEqual(@as(?u32, null), tp4.draftLimit());
+
+    // Slow/streamed drafter (draft_ms / plain_ms = 6 / 28 >= 0.20): accepted == 1 never advances low_stages,
+    // 3 consecutive zero-accept rounds clamp to short_drafts, and a single accepted draft clears the clamp.
+    var slow = Policy.init(.{}, 5);
+    for (0..6) |_| slow.observeRound(&conf, 4, 1, 6.0, 55.0);
+    try testing.expectEqual(@as(u2, 0), slow.low_stages);
+    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
+    for (0..3) |_| slow.observeRound(&conf, 4, 0, 6.0, 55.0);
+    try testing.expectEqual(@as(?u32, Policy.short_drafts), slow.draftLimit());
+    slow.observeRound(&conf, 3, 1, 6.0, 46.0);
+    try testing.expectEqual(@as(u2, 0), slow.low_stages);
+    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
+}
+
+test "drafter rows: long-context serial probe syncs plain_ms upward and clears pre-probe step_ms inflation" {
+    // Request starts at 32k context with 4k TP4 priors (plain=11.5, step=0.65, draft=1.4),
+    // while actual 32k timings are plain=16.0, step=0.65, draft=1.2.
+    var p = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 });
+    const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
+    for (0..25) |_| {
+        switch (p.next()) {
+            .plain => p.observePipelinedPlain(16.0),
+            .round => {
+                const r = p.rows(&conf);
+                const verify_ms = 16.0 + 0.65 * @as(f32, @floatFromInt(r - 1));
+                p.observeRound(&conf, r, @min(r - 1, 3), 1.2, verify_ms);
+            },
+        }
+    }
+    try testing.expectApproxEqAbs(@as(f32, 16.0), p.cost.plain_ms, 0.2);
+    try testing.expect(p.cost.step_ms < 0.85);
+    try testing.expect(p.rows(&conf) >= 5);
+}
+
+test "drafter rows: observeRound tolerates verified == 0 without underflow and non-finite conf logits" {
+    var p = Policy{};
+    p.observeRound(&.{ std.math.nan(f32), 2.0 }, 0, 0, 5.0, 20.0);
+    p.observeRound(&.{ std.math.nan(f32), 2.0 }, 3, 0, 5.0, 25.0);
+    for (p.calib.hit) |h| try testing.expect(std.math.isFinite(h));
+    for (p.calib_tail.hit) |h| try testing.expect(std.math.isFinite(h));
 }

@@ -250,6 +250,7 @@ pub const NaxTuned = struct {
     groups: c_int,
     kph: c_int,
     nsplit: c_int,
+    ultra_all: ?NaxSplit = null,
     ultra_k5: ?NaxSplit = null,
     ultra_k6: ?NaxSplit = null,
     skip_ultra: bool = false,
@@ -262,14 +263,26 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 4, .nsplit = 1, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
-    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
-    .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_all = .{ .kph = 1, .nsplit = 8 } },
+    .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 4 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
     .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
+};
+
+/// K5 (`n == 80`) TP2/TP4 dense trunk overrides on `Class.d` GPUs (measured on 64-core M5 Ultra).
+pub const NAX_ULTRA_K5 = [_]NaxTuned{
+    // DeepSeek-V4.1 TP4 (wq_b, wo_a, wo_b)
+    .{ .in_dim = 1280, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 2048, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    // DeepSeek-V4.1 TP2 (wq_b, wo_a, wo_b)
+    .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
+    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
 };
 
 /// K6 (`n == 96`) dense trunk overrides on `Class.d` GPUs.
@@ -323,6 +336,17 @@ pub fn pairSplitCount(in_dim: c_int, force: ?u32) u32 {
         if (blocks % s == 0 and 2 * @as(u64, dim / s) <= PAIR_PREPARED_CAP) return s;
     }
     return base;
+}
+
+/// Pair-GEMV K-split count for a specific bank geometry and GPU profile. On 64-core desktop GPUs (`Class.d`),
+/// TP4-narrow `5120 -> <=640` banks expose only 16..20 output tile-pairs per slot; 4 K-splits hide DRAM
+/// latency better than 2 across decode and verify widths while keeping a constant split order across rows.
+pub fn pairSplitCountForGeo(geo: Geometry, profile: device.Profile, force: ?u32) u32 {
+    if (force != null) return pairSplitCount(geo.hidden, force);
+    if (profile.class == .d and geo.hidden == 5120 and geo.inter > 0 and geo.inter <= 640) {
+        return pairSplitCount(geo.hidden, 4);
+    }
+    return pairSplitCount(geo.hidden, null);
 }
 
 /// Whole H128 blocks (`in_tiles % 8 == 0`) and even output tile counts (`out_tiles % 2 == 0`).
@@ -402,11 +426,12 @@ pub fn raggedGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, ov
     return GROUP_BUCKETS[0];
 }
 
-/// Whether multi-row NAX matmul2d(16, 32, 16) runs for the ungated shared expert (`rows` in `3..16`,
+/// Whether multi-row NAX matmul2d(16, 32, 16) runs for the ungated shared expert (`rows` in `1..16`,
 /// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present, NAX available).
+/// Running the same fixed-split NAX path from `rows == 1` up keeps rows bit-exact across widths.
 pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_shared_scales: bool, overrides: Overrides) bool {
     return naxAvailable(profile, overrides) and !overrides.shared_nax_off and
-        rows >= 3 and rows <= ROWS_NAX_BF16_MAX and
+        rows >= 1 and rows <= ROWS_NAX_BF16_MAX and
         geo.hidden > 0 and geo.inter >= 512 and
         @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
         has_shared_scales;
@@ -461,6 +486,10 @@ pub fn routedNaxPrefillOn(
     };
     if (rows < ROUTED_NAX_MIN_ROWS or rows > max_rows) return false;
     if (nslots < ROUTED_NAX_MIN_SLOTS) return false;
+    // Empirical M5 Ultra (Class.d) crossover: on large sparse expert pools (E >= 384, e.g. DS4.1 top_k=6),
+    // decode-width `rows <= 16` with `nslots < 128` has low per-expert reuse (`mean_mult <= 1.8`) so
+    // single-dispatch `group = 2` SIMD decode beats multi-group sorted BF16 NAX by 1.21x-1.60x.
+    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.experts >= 384 and nslots < 128) return false;
     if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
     if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
     if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
@@ -592,7 +621,7 @@ pub fn decodePolicy(
         .down_base_layout = down_base,
         .pair_layout = groupedLayout(pair_base, group),
         .down_layout = groupedLayout(down_base, group),
-        .pair_nsplit = pairSplitCount(geo.hidden, overrides.pair_splits),
+        .pair_nsplit = pairSplitCountForGeo(geo, profile, overrides.pair_splits),
         .shared_nax = shared_nax,
         .shared_pair_nsplit = if (shared_nax) sharedPairNsplit(geo.hidden) else 1,
         .shared_down_nsplit = if (shared_nax) sharedDownNsplit(geo.inter) else 1,
@@ -727,10 +756,15 @@ fn rowsLaunch(
             if (t.skip_ultra and profile.class == .d) break;
             const base: NaxSplit = .{ .kph = t.kph, .nsplit = t.nsplit };
             const g = if (profile.class == .d)
-                (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse base
+                (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse t.ultra_all orelse base
             else
                 base;
             return .{ .tgrp = 4, .kph = g.kph, .nsplit = g.nsplit, .chunk = rowsChunk(in_dim, rows, g.nsplit), .nax = true };
+        }
+    };
+    if (nax and n == 80 and profile.class == .d) for (NAX_ULTRA_K5) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
         }
     };
     if (nax and n == 96 and profile.class == .d) for (NAX_ULTRA_K6) |t| {
@@ -898,7 +932,7 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
                 try t.expect(p_uf.shared_first);
                 const want_uf_group: c_int = if (want_uf_elig and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
                 try t.expectEqual(want_uf_group, p_uf.group);
-                const want_snax = want_uf_elig and is_nax and rows >= 3 and c.want_nax_3;
+                const want_snax = want_uf_elig and is_nax and rows >= 1 and c.want_nax_3;
                 try t.expectEqual(want_snax, p_uf.shared_nax);
                 try t.expectEqual(if (want_snax) c.want_pair_nsplit else 1, p_uf.shared_pair_nsplit);
                 try t.expectEqual(if (want_snax) c.want_down_nsplit else 1, p_uf.shared_down_nsplit);
@@ -932,9 +966,9 @@ test "exl3 policy: shared NAX guards, splits, row spans, OS floor, QA withhold, 
     const g_512: Geometry = .{ .hidden = 5120, .inter = 512, .topk = 8 };
     const g_384: Geometry = .{ .hidden = 5120, .inter = 384, .topk = 8 };
 
-    // Rows boundary: 3..16 active on M5 NAX for TP1/TP2/512; 1, 2, 17 off; TP4 (576%128!=0) and 384 (<512) always off.
+    // Rows boundary: 1..16 active on M5 NAX for TP1/TP2/512; 17 off; TP4 (576%128!=0) and 384 (<512) always off.
     for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16, 17 }) |rows| {
-        const in_band = rows >= 3 and rows <= 16;
+        const in_band = rows >= 1 and rows <= 16;
         try t.expectEqual(in_band, sharedNaxActive(g_tp1, rows, prof_m5_max, true, .{}));
         try t.expectEqual(in_band, sharedNaxActive(g_tp2, rows, prof_m5_ultra, true, .{}));
         try t.expectEqual(in_band, sharedNaxActive(g_512, rows, prof_m5_max, true, .{}));
@@ -1050,6 +1084,16 @@ test "exl3 policy: overrides, tile-major funnel gate, prefill-only gate, topk ca
         try t.expectEqual(m, gatedFoldMode(g_narrow, 1, .{ .gated_fold = m }));
         try t.expectEqual(GatedFoldMode.fused, gatedFoldMode(.{ .hidden = 5120, .inter = 576 }, 1, .{ .gated_fold = m }));
     }
+
+    // pair_splits override supersedes the Class.d 5120 -> <=640 default (4) across all ragged modes
+    // (while still clamping to PAIR_PREPARED_CAP when forced below the TG buffer cap).
+    const g_tp4: Geometry = .{ .hidden = 5120, .inter = 640, .experts = 384, .topk = 6, .tile_major = true };
+    for ([_]SharedMode{ .none, .ungated_fused, .gated_rider }) |mode| {
+        try t.expectEqual(@as(u32, 4), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{}).pair_nsplit);
+        try t.expectEqual(@as(u32, 2), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{ .pair_splits = 2 }).pair_nsplit);
+        try t.expectEqual(@as(u32, 8), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{ .pair_splits = 8 }).pair_nsplit);
+        try t.expectEqual(@as(u32, 2), decodePolicy(mode, g_tp4, 2, 12, prof_m5_ultra, true, .{ .pair_splits = 1 }).pair_nsplit);
+    }
 }
 
 test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout, and one-row coop" {
@@ -1101,6 +1145,12 @@ test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout
     try t.expectEqual(@as(u32, 2), pairSplitCount(4096, 1));
     try t.expectEqual(@as(u32, 1), pairSplitCount(0, null));
     try t.expectEqual(@as(u32, 1), pairSplitCount(192, null));
+    try t.expectEqual(@as(u32, 4), pairSplitCountForGeo(.{ .hidden = 5120, .inter = 640 }, prof_m5_ultra, null));
+    try t.expectEqual(@as(u32, 4), pairSplitCountForGeo(.{ .hidden = 5120, .inter = 576 }, prof_m5_ultra, null));
+    try t.expectEqual(@as(u32, 2), pairSplitCountForGeo(.{ .hidden = 5120, .inter = 1152 }, prof_m5_ultra, null));
+    try t.expectEqual(@as(u32, 2), pairSplitCountForGeo(.{ .hidden = 5120, .inter = 2304 }, prof_m5_ultra, null));
+    try t.expectEqual(@as(u32, 2), pairSplitCountForGeo(.{ .hidden = 5120, .inter = 640 }, prof_m5_max, null));
+    try t.expectEqual(@as(u32, 2), pairSplitCountForGeo(.{ .hidden = 5120, .inter = 640 }, prof_m5_ultra, 2));
 
     // gemvLayout and oneRowCoopServes.
     try t.expectEqual(GemvLayout{ .funnel = true, .tiles = 2 }, gemvLayout(40, false));
@@ -1152,6 +1202,13 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const p = device.current();
         const k5 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(k5.nax and k5.kph == 1 and k5.nsplit == 20);
+        const engram_u = rowsGeometry(6144, 25600, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(engram_u.nax and engram_u.kph == 2 and engram_u.nsplit == 4);
+        // 8192 -> 5120 (`wo_b`) avoids the 160-TG (40x4) cliff across all rates (K4/K5/K6 -> 40x8 = 320 TGs) on Class.d.
+        for ([_]c_int{ 64, 80, 96 }) |rate_n| {
+            const wob = rowsGeometry(8192, 5120, 4, 1, rate_n, exact_wide, p, null, null, .{});
+            try t.expect(wob.nax and wob.kph == 1 and wob.nsplit == 8);
+        }
         const lm_u = rowsGeometry(5120, 129280, 9, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax = true }, p, null, null, .{});
         try t.expect(lm_u.nax and lm_u.kph == 2 and lm_u.nsplit == 1 and rowsFolds(lm_u));
         const skip_u = rowsGeometry(6144, 2560, 4, 1, 64, exact_wide, p, null, null, .{});
@@ -1159,6 +1216,39 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const uk6 = rowsGeometry(1024, 16384, 1, 1, 96, exact_wide, p, null, null, .{});
         try t.expect(uk6.nax and uk6.kph == 4 and uk6.nsplit == 1 and rowsFolds(uk6));
         try t.expect(rowsGeometry(1024, 16384, 1, 1, 64, exact_wide, p, null, null, .{}).nsplit > 1);
+        // NAX_ULTRA_K5: DS4.1 TP4 & TP2 K5 dense trunk shapes (unr == 2 across rows 1..16).
+        const tp4_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp4_qb.nax and tp4_qb.kph == 4 and tp4_qb.nsplit == 1 and rowsFolds(tp4_qb));
+        const tp4_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp4_oa.nax and tp4_oa.kph == 4 and tp4_oa.nsplit == 4);
+        const tp4_ob = rowsGeometry(2048, 5120, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp4_ob.nax and tp4_ob.kph == 2 and tp4_ob.nsplit == 4);
+        const tp2_qb = rowsGeometry(1280, 16384, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp2_qb.nax and tp2_qb.kph == 4 and tp2_qb.nsplit == 1 and rowsFolds(tp2_qb));
+        const tp2_oa = rowsGeometry(4096, 1024, 4, 4, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp2_oa.nax and tp2_oa.kph == 4 and tp2_oa.nsplit == 4);
+        const tp2_ob = rowsGeometry(4096, 5120, 4, 1, 80, exact_wide, p, null, null, .{});
+        try t.expect(tp2_ob.nax and tp2_ob.kph == 2 and tp2_ob.nsplit == 4);
+        for (NAX_ULTRA_K5) |entry| {
+            for (1..17) |r| {
+                const g = rowsGeometry(entry.in_dim, entry.out_dim, @intCast(r), entry.groups, 80, exact_wide, p, null, null, .{});
+                try t.expect(g.nax and g.kph == entry.kph and g.nsplit == entry.nsplit and g.unr == 2);
+            }
+        }
+        // K3/K4/K6 (n=48, 64, 96) stay off NAX_ULTRA_K5.
+        for ([_]c_int{ 48, 64, 96 }) |other_n| {
+            try t.expect(rowsGeometry(1280, 8192, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
+            try t.expect(rowsGeometry(1280, 16384, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
+            try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, other_n, exact_wide, p, null, null, .{}).kph);
+        }
+        // Non-Ultra NAX (M5 Max g17s) and non-NAX Class.d (M2 Ultra g15d) stay off NAX_ULTRA_K5.
+        const max_qb = rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, prof_m5_max, null, null, .{});
+        try t.expect(max_qb.nax and max_qb.kph == 1 and max_qb.nsplit > 1);
+        const max_oa = rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, prof_m5_max, null, null, .{});
+        try t.expect(max_oa.nax and max_oa.kph == 1);
+        const prof_m2_ultra = device.Profile.from("applegpu_g15d", ok_os, false);
+        try t.expect(!rowsGeometry(1280, 8192, 4, 1, 80, exact_wide, prof_m2_ultra, null, null, .{}).nax);
+        try t.expect(!rowsGeometry(4096, 1024, 4, 2, 80, exact_wide, prof_m2_ultra, null, null, .{}).nax);
     }
 
     // M1..M4 SIMD: NAX stays off even under nax_force = true, rowsMax lifts to ROWS_SMAT_MAX (16) while
@@ -1223,7 +1313,9 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
         try t.expectEqual(rows >= 9 and rows <= 32, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 32, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.ungated_fused, g_wide8, rows, rows * 8, prof_m5_ultra, true, .{}).routed_nax_prefill);
-        try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{}).routed_nax_prefill);
+        try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{}).routed_nax_prefill);
+        // On Class.d (64-core Ultra), sparse E=384 topk=6 stays on SIMD decode at rows=16 (96 < 128 slots).
+        try t.expect(!decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{}).routed_nax_prefill);
         // .gated_rider never redirects to routed NAX prefill.
         try t.expect(!routedNaxPrefillOn(.gated_rider, g_lat, rows, rows * 16, prof_m5_ultra, .{}));
     }
@@ -1312,7 +1404,9 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expectEqual(@as(c_int, 2), dp_lo.pair_layout.tiles);
         try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, true, false, true, true, true, true));
         try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, true, false, false, true, true, true));
-        try t.expectEqual(if (rows == 16) RaggedDecodeArm.sorted_nax else RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, false, false, false, true, true, true));
+        try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_lo, rows, nslots, 6, 7, false, false, false, true, true, true));
+        const dp_max = decodePolicy(.none, g_wide6, rows, nslots, prof_m5_max, false, .{});
+        try t.expectEqual(if (rows == 16) RaggedDecodeArm.sorted_nax else RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_max, rows, nslots, 6, 7, false, false, false, true, true, true));
     }
 
     // 9..16 rows on .ungated_fused unlock shared_nax when shared_nax_off is false (stochastic joined serving),
@@ -1322,7 +1416,9 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expect(dp_nax.eligible);
         try t.expect(dp_nax.shared_nax);
         try t.expectEqual(@as(c_int, 2), dp_nax.group);
-        try t.expectEqual(rows == 16, dp_nax.routed_nax_prefill);
+        try t.expect(!dp_nax.routed_nax_prefill);
+        const dp_max = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{ .shared_nax_off = false });
+        try t.expectEqual(rows == 16, dp_max.routed_nax_prefill);
         const dp_exact = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = true });
         try t.expect(dp_exact.eligible);
         try t.expect(!dp_exact.shared_nax);

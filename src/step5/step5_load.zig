@@ -4,225 +4,120 @@
 const std = @import("std");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const log = @import("../log.zig");
 const census = @import("step5_census.zig");
 const step5_config = @import("step5_config.zig");
-const weights_where = @import("../weights_where.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
+const catalog_loader = @import("../arch/catalog_loader.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const ModelConfig = model.ModelConfig;
 
-const pad_prefix = @import("sushi_exl3").group_layout.pad_prefix;
-
-const Keep = struct { config: *const ModelConfig, vision: bool, mtp: bool, unknown: usize = 0 };
-
-fn isTransientEntry(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
-    if (!k.config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
-    // Dense BF16 Q/K/V weights are packed into `qkv_packed`/`kv_packed` on GPU and dropped during `Model.initWith`;
-    // keep them out of shared WeightArena slabs so their pages unmap immediately on drop.
-    if (entry.dtype == .bfloat16 and (std.mem.endsWith(u8, entry.name, ".self_attn.q_proj.weight") or
-        std.mem.endsWith(u8, entry.name, ".self_attn.k_proj.weight") or
-        std.mem.endsWith(u8, entry.name, ".self_attn.v_proj.weight"))) return true;
-    if (std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) return true;
-    return false;
-}
-
 /// Net resident bytes held after `Model.initWith` transforms `entry` (F32 `sparse_indexer_w` is cached as BF16
 /// in `fwd.Indexer.w_bf16`, and BF16 Q/K/V packed views drop their originals with zero net delta).
-/// Delegates to `arch.memory_bill.entryHeldBytes` as the single source of truth so host-tier `arch.memory_bill`
-/// stays MLX-free while loader and bill accounting never drift.
 pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) u64 {
-    const mb = @import("arch.zig").memory_bill;
-    if (comptime @hasDecl(mb, "entryHeldBytes")) return mb.entryHeldBytes(entry);
     if (entry.dtype == .float32 and std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) {
         return entry.nbytes / 2;
     }
     return entry.nbytes;
 }
 
+const CatalogSpec = struct {
+    pub const OwnConfig = step5_config.Config;
+    pub const log_name = "step5_vl";
+    pub const load_tag = "step5";
+    pub const UnknownErr = error.Step5TensorUnknown;
+    pub const ConfigMissingErr = error.Step5ConfigMissing;
+    pub const index_head_markers: []const []const u8 = &.{ ".eh_proj.weight\"", ".eh_proj.trellis\"" };
+
+    pub fn ownConfig(config: *const ModelConfig) ?*const OwnConfig {
+        return if (config.step5) |*c| c else null;
+    }
+
+    pub fn hasMtpConfig(c: *const OwnConfig) bool {
+        return c.num_nextn_predict_layers > 0;
+    }
+
+    pub fn drafterOn(config: *const ModelConfig) bool {
+        return @import("arch.zig").drafterOn(config);
+    }
+
+    pub fn bucketOf(c: *const OwnConfig, key: []const u8) !catalog_loader.Bucket {
+        return switch ((try census.roleOf(c, key)).role) {
+            .ssmax_unused => .skip,
+            .routed_expert => .routed_expert,
+            .vision, .projector => .vision,
+            .mtp => .mtp,
+            else => .trunk,
+        };
+    }
+
+    pub fn isTransientEntry(entry: *const catalog_mod.TensorEntry, config: *const ModelConfig) bool {
+        if (!config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
+        // Dense BF16 Q/K/V weights are packed into `qkv_packed`/`kv_packed` on GPU and dropped during `Model.initWith`;
+        // keep them out of shared WeightArena slabs so their pages unmap immediately on drop.
+        if (entry.dtype == .bfloat16 and (std.mem.endsWith(u8, entry.name, ".self_attn.q_proj.weight") or
+            std.mem.endsWith(u8, entry.name, ".self_attn.k_proj.weight") or
+            std.mem.endsWith(u8, entry.name, ".self_attn.v_proj.weight"))) return true;
+        if (std.mem.endsWith(u8, entry.name, ".self_attn.sparse_indexer_w.weight")) return true;
+        return false;
+    }
+
+    pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
+        return @import("step5_load.zig").entryHeldBytes(entry);
+    }
+
+    pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
+        for (catalog.tensors) |*entry| {
+            if (std.mem.endsWith(u8, entry.name, ".eh_proj.weight") or std.mem.endsWith(u8, entry.name, ".eh_proj.trellis")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
+        if (!embed_bank or !@import("../tensor/api.zig").noGpuBackend()) return 0;
+        const stq = @import("step5_stq.zig");
+        return stq.EmbedGather.cacheBytes(config.step5.?.hidden_size, stq.EmbedGather.block_cache_bytes);
+    }
+};
+
+const Loader = catalog_loader.CatalogLoader(CatalogSpec);
+
+pub const kept = Loader.kept;
+pub const keptWith = Loader.keptWith;
+pub const catalogResidentSplit = Loader.catalogResidentSplit;
+pub const streamedSplitFromCatalog = Loader.streamedSplitFromCatalog;
+pub const streamedSplit = Loader.streamedSplit;
+pub const residentLoadBytesFromCatalog = Loader.residentLoadBytesFromCatalog;
+pub const residentLoadBytes = Loader.residentLoadBytes;
+pub const shipsHeadFromCatalog = Loader.shipsHeadFromCatalog;
+pub const shipsHead = Loader.shipsHead;
+
 pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
-    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .mtp = @import("arch.zig").drafterOn(config) };
-    var w = try weights_where.loadWhereFromCatalogWithTransient("step5", allocator, catalog, &k, keeps, isTransientEntry);
-    errdefer w.deinit();
-    if (k.unknown > 0) return error.Step5TensorUnknown;
-    return w;
+    return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weightsFromCatalog(allocator, catalog, config, load_vision);
 }
 
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return try weightsFromCatalog(allocator, cat, config, load_vision);
-    }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
-    defer cat.deinit();
-    return try weightsFromCatalog(allocator, &cat, config, load_vision);
+    return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weights(io, allocator, model_dir, config, load_vision);
 }
 
-/// The stored bytes `weights` holds, computed purely in memory from `catalog` (zero syscalls).
-pub fn residentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    const c = config.step5 orelse return error.Step5ConfigMissing;
-    var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .mtp = mtp_on and c.num_nextn_predict_layers > 0 };
-    var total: u64 = 0;
-    var embed_bank = false;
-    var matched_shards: usize = 0;
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
-        matched_shards += 1;
-        for (catalog.shardTensors(@intCast(si))) |*entry| {
-            if (!keeps(entry.name, &k)) continue;
-            if (std.mem.eql(u8, entry.name, "model.embed_tokens.trellis")) embed_bank = true;
-            total +|= entryHeldBytes(entry);
-        }
-    }
-    if (matched_shards == 0) return error.NoWeightFiles;
-    if (k.unknown > 0) return error.Step5TensorUnknown;
-    return total +| embedCacheBytes(config, embed_bank);
-}
+const UbenchSpec = struct {
+    pub const arch_field = "step5";
+    pub const Model = @import("step5_model.zig").Model;
+    pub const ModelMissingErr = error.Step5ModelMissing;
+    pub const PointMismatchErr = error.Step5PointMismatch;
+};
 
-pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return try residentLoadBytesFromCatalog(cat, config, load_vision, mtp_on);
-    }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
-    defer cat.deinit();
-    return try residentLoadBytesFromCatalog(&cat, config, load_vision, mtp_on);
-}
-
-fn embedCacheBytes(config: *const ModelConfig, embed_bank: bool) u64 {
-    if (!embed_bank or !@import("../mlx.zig").noGpuBackend()) return 0;
-    const stq = @import("step5_stq.zig");
-    return stq.EmbedGather.cacheBytes(config.step5.?.hidden_size, stq.EmbedGather.block_cache_bytes);
-}
-
-fn keeps(key: []const u8, k: *Keep) bool {
-    return keptWith(&k.config.step5.?, k.config.expert_streaming, k.vision, k.mtp, key) catch {
-        log.err("step5_vl: the pack holds {s}, a tensor the release does not ship\n", .{key});
-        k.unknown += 1;
-        return false;
-    };
-}
-
-/// Whether `catalog` ships Step-5 MTP layers (`eh_proj.{weight,trellis}` exists only on MTP layers).
-pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
-    for (catalog.tensors) |*entry| {
-        if (std.mem.endsWith(u8, entry.name, ".eh_proj.weight") or std.mem.endsWith(u8, entry.name, ".eh_proj.trellis")) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Whether the pack in `model_dir` ships Step-5 MTP weights (handles both indexed multi-shard packs and single-file fixtures).
-pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| return shipsHeadFromCatalog(cat);
-    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
-    defer dir.close(io);
-    if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20))) |raw| {
-        defer allocator.free(raw);
-        return std.mem.indexOf(u8, raw, ".eh_proj.weight\"") != null or std.mem.indexOf(u8, raw, ".eh_proj.trellis\"") != null;
-    } else |_| {}
-    var cat = CheckpointCatalog.open(allocator, io, model_dir) catch return false;
-    defer cat.deinit();
-    return shipsHeadFromCatalog(&cat);
-}
-
-/// Pure in-memory streamed resident split over `catalog` (zero syscalls).
-pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model_weights.ResidentSplit {
-    const c = &config.step5.?;
-    const want_vision = config.has_vision;
-    const want_mtp = c.num_nextn_predict_layers > 0;
-    var trunk: u64 = 0;
-    var mtp: u64 = 0;
-    var vision_bytes: u64 = 0;
-    var embed_bank = false;
-    var unknown: usize = 0;
-    var matched_shards: usize = 0;
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
-        matched_shards += 1;
-        for (catalog.shardTensors(@intCast(si))) |*entry| {
-            const key = entry.name;
-            if (std.mem.startsWith(u8, key, pad_prefix)) continue;
-            const role = (census.roleOf(c, key) catch {
-                log.err("step5_vl: the pack holds {s}, a tensor the release does not ship\n", .{key});
-                unknown += 1;
-                continue;
-            }).role;
-            const bucket: ?*u64 = switch (role) {
-                .routed_expert, .ssmax_unused => null,
-                .vision, .projector => if (want_vision) &vision_bytes else null,
-                .mtp => if (want_mtp) &mtp else null,
-                else => &trunk,
-            };
-            const dst = bucket orelse continue;
-            if (std.mem.eql(u8, key, "model.embed_tokens.trellis")) embed_bank = true;
-            dst.* +|= entryHeldBytes(entry);
-        }
-    }
-    if (matched_shards == 0) return error.NoWeightFiles;
-    if (unknown > 0) return error.Step5TensorUnknown;
-    return .{ .trunk = trunk +| embedCacheBytes(config, embed_bank), .mtp = mtp, .vision = vision_bytes };
-}
-
-/// What a streamed load of `config` keeps resident, for preflight sizing.
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model_weights.ResidentSplit {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return streamedSplitFromCatalog(cat, config);
-    }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
-    defer cat.deinit();
-    return streamedSplitFromCatalog(&cat, config);
-}
-
-/// Whether a load keeps `key` resident without MTP (`keptWith(..., false, key)`).
-pub fn kept(c: *const step5_config.Config, streamed: bool, vision: bool, key: []const u8) !bool {
-    return keptWith(c, streamed, vision, false, key);
-}
-
-/// Whether a load keeps `key` resident: routed experts stream when `streamed`, vision + projector follow `vision`,
-/// MTP layers `num_hidden_layers..total` follow `mtp`, and unused `ssmax_s` is always excluded.
-pub fn keptWith(c: *const step5_config.Config, streamed: bool, vision: bool, mtp: bool, key: []const u8) !bool {
-    if (std.mem.startsWith(u8, key, pad_prefix)) return false;
-    return switch ((try census.roleOf(c, key)).role) {
-        .routed_expert => !streamed,
-        .vision, .projector => vision,
-        .mtp => mtp,
-        .ssmax_unused => false,
-        else => true,
-    };
-}
-
-/// The prefill meter's mark (`arch/load.zig` `ubenchMark`).
 pub fn ubenchMark(xfm: *@import("../trunk.zig").Trunk) !bool {
-    const st = &xfm.arch_state.step5;
-    const m = st.model orelse return false;
-    const own: ?@import("step5_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-    defer if (own) |l| l.end();
-    st.ubench_mark = try m.mark();
-    return true;
+    return @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchMark(xfm);
 }
 
 pub fn ubenchRollback(xfm: *@import("../trunk.zig").Trunk, ctx: *@import("../trunk.zig").ForwardCtx) !void {
-    const st = &xfm.arch_state.step5;
-    const m = st.model orelse return error.Step5ModelMissing;
-    const own: ?@import("step5_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-    defer if (own) |l| l.end();
-    const mk = &(st.ubench_mark orelse return error.Step5PointMismatch);
-    try m.rollbackTo(mk, &.{});
-    ctx.cache.step = m.reqConst().pos;
+    return @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchRollback(xfm, ctx);
 }
 
 pub fn ubenchDropMark(xfm: *@import("../trunk.zig").Trunk) void {
-    const st = &xfm.arch_state.step5;
-    if (st.ubench_mark) |*mk| {
-        if (st.model) |m| {
-            const own: ?@import("step5_model.zig").Model.Lent = if (m.serves_requests and m.bound == null) m.lendOwn() else null;
-            defer if (own) |l| l.end();
-            m.dropMark(mk);
-        }
-        st.ubench_mark = null;
-    }
+    @import("../arch/cooler_kit.zig").UbenchMarks(UbenchSpec).ubenchDropMark(xfm);
 }
 
 test "step5 load: release resident bytes across all 2,449 tensors match census (streamed, resident, vision)" {
@@ -253,7 +148,7 @@ test "step5 load: release resident bytes across all 2,449 tensors match census (
 
 test "step5 load: streamed load keeps vision on by default and supports streamed MTP-3 on bf16_split and exl3_k4" {
     const model_load_settings = @import("../model_load/settings.zig");
-    const admission = @import("../arch/admission.zig");
+    const admission = @import("../arch/config.zig");
     const config = ModelConfig{ .model_type = "step5_vl", .has_vision = true };
     try std.testing.expect(model_load_settings.visionDefaultOn(&config, true));
     try std.testing.expect(model_load_settings.coldLoadVision(&config, true));
@@ -321,4 +216,61 @@ test "step5 load: streamedSplitFromCatalog, residentLoadBytesFromCatalog, and ar
         const res_cli = (try @import("arch.zig").memory_bill.catalogResidentSplit(a, &cat, &cfg_res, false, vis, mtp_on, false)).?;
         try std.testing.expectEqual(res_load, res_cli.trunk + res_cli.vision + res_cli.mtp);
     };
+}
+
+test "L9 differential parity: SIMD f32SliceToBf16Rne matches scalar RNE across NaN, Inf, subnormals, ties, overflow, and tail lengths" {
+    const step5_model = @import("step5_model.zig");
+    const scalarRne = struct {
+        fn f(v: f32) u16 {
+            const bits: u32 = @bitCast(v);
+            if ((bits & 0x7f80_0000) == 0x7f80_0000) {
+                const low = bits & 0x007f_ffff;
+                return @truncate((bits >> 16) | (if (low != 0) @as(u32, 0x0040) else 0));
+            }
+            const lsb = (bits >> 16) & 1;
+            const rounded = bits +% (0x7fff + lsb);
+            return @truncate(rounded >> 16);
+        }
+    }.f;
+
+    const edge_bits = [_]u32{
+        0x0000_0000, 0x8000_0000, // +0, -0
+        0x0000_0001, 0x0000_7fff, 0x0000_8000, 0x0000_8001, // subnormal ties (even LSB)
+        0x0001_7fff, 0x0001_8000, 0x0001_8001, // subnormal ties (odd LSB)
+        0x8000_7fff, 0x8000_8000, 0x8001_8000, // negative subnormal ties
+        0x3f80_0000, 0x3f80_7fff, 0x3f80_8000, 0x3f80_8001, // 1.0 ties (even LSB)
+        0x3f81_7fff, 0x3f81_8000, 0x3f81_8001, // odd LSB ties
+        0xbf80_8000, 0xbf81_8000, // negative normal ties
+        0x7f7f_7fff, 0x7f7f_8000, 0x7f7f_ffff, // max finite -> overflow to +Inf
+        0xff7f_7fff, 0xff7f_8000, 0xff7f_ffff, // -max finite -> overflow to -Inf
+        0x7f80_0000, 0xff80_0000, // +Inf, -Inf
+        0x7f80_0001, 0x7f80_7fff, 0x7f80_ffff, 0x7fc0_0000, 0x7fff_ffff, // +sNaN/+qNaN
+        0xff80_0001, 0xff80_ffff, 0xffc0_0000, 0xffff_ffff, // -sNaN/-qNaN
+    };
+
+    // 1. All lengths 0..edge_bits.len (exercises empty, tail-only, exact multiples of 8, and unaligned dst).
+    var src_edge: [edge_bits.len]f32 = undefined;
+    for (edge_bits, 0..) |b, i| src_edge[i] = @bitCast(b);
+    var dst_raw: [edge_bits.len * 2 + 2]u8 = undefined;
+    for (0..edge_bits.len + 1) |len| {
+        const dst = std.mem.bytesAsSlice(u16, dst_raw[1 .. 1 + len * 2]); // intentionally align(1)
+        step5_model.f32SliceToBf16Rne(dst, src_edge[0..len]);
+        for (0..len) |i| {
+            try std.testing.expectEqual(scalarRne(src_edge[i]), dst[i]);
+        }
+    }
+
+    // 2. Broad PRNG differential sweep (4099 elements, non-multiple of 8).
+    const a = std.testing.allocator;
+    const n: usize = 4099;
+    const src = try a.alloc(f32, n);
+    defer a.free(src);
+    const got = try a.alloc(u16, n);
+    defer a.free(got);
+    var rng = std.Random.DefaultPrng.init(0xbf16_2026);
+    for (src) |*v| v.* = @bitCast(rng.random().int(u32));
+    step5_model.f32SliceToBf16Rne(got, src);
+    for (src, got) |v, g| {
+        try std.testing.expectEqual(scalarRne(v), g);
+    }
 }

@@ -1,15 +1,15 @@
 //! DeepSeek-V4.1's own terms of the bill: the compressed state, the restore points and the forward cap.
 const std = @import("std");
 const model_mod = @import("../model.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_ledger = @import("../bills_ledger.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_server_state = @import("../server_state.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
-const ledger = @import("../ledger.zig");
+const ledger = @import("../billing/ledger.zig");
 const engram = @import("../engram_store.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const sched = @import("../arch/sched.zig");
@@ -264,7 +264,11 @@ pub fn slotRing(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 }
 
 pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
-    return config.prefillStartWidth();
+    const sr = @import("../settings_resolve.zig");
+    return switch (sr.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given) @min(b.max, dsv41_config.widest_chunk) else config.prefillStartWidth(),
+        .refused => config.prefillStartWidth(),
+    };
 }
 
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
@@ -433,7 +437,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 /// (`8192 -> 4096 -> 2048 -> 1024 -> 512`) on tighter hosts.
 pub fn ledgerWideChunkMax(config: *const model_mod.ModelConfig) ?u32 {
     _ = config;
-    return dsv41_config.widest_chunk;
+    return dsv41_config.default_wide_chunk;
 }
 
 /// Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`SUSHI_DSV41_CED_CP_STRIDE`,

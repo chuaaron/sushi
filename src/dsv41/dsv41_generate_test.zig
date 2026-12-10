@@ -2473,7 +2473,7 @@ test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leav
     try fx.open(dir);
     defer fx.deinit();
     // A served load's warm ends sealed (`arch_cooler.warmEnded`); the fixture runs only DeepSeek's own warm.
-    @import("../arch/cooler.zig").warmEnded(&fx.xfm);
+    @import("../arch/handle.zig").warmEnded(&fx.xfm);
     dsv41_borrow.warm_budget_override = 0;
     var failed: EngineFixture = undefined;
     const got = failed.openWarmed(dir);
@@ -2659,7 +2659,7 @@ test "dsv41 DSpark: on the real pack each row of a wide verify is the bits of it
     config.has_vision = false;
     const budget: u64 = 40 << 30;
     const model_load_streaming = @import("../model_load/streaming.zig");
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     const plan = try model_load_streaming.planExpertStreamingWith(io, a, &config, dir, budget, false, 0);
     streaming_budget.applyStreamingPlan(&config, plan, budget);
     config.expert_source_dir = try a.dupe(u8, dir);
@@ -2710,6 +2710,8 @@ test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores
     defer tmp.cleanup();
     var path_buf: [512]u8 = undefined;
     const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var mlx_state: std.ArrayList(u8) = .empty;
+    defer mlx_state.deinit(a);
     {
         var fx: EngineFixture = undefined;
         try fx.openMlx(dir);
@@ -2720,6 +2722,7 @@ test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores
         try fx.xfm.resetCache();
         var ctx = fx.xfm.defaultCtx();
         _ = mlx.mlx_array_free(try forwardIds(&fx.xfm, &ctx, prompt[0..point]));
+        mlx_state = try stateBytes(a, fx.model(), point);
         ctx.cache.step = point;
         const cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &fx.xfm.defaultCtx(), point, true)).?;
@@ -2748,7 +2751,45 @@ test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores
     try testing.expectEqual(@as(usize, point), res.matched);
     var got = try stateBytes(a, fx.model(), point);
     defer got.deinit(a);
-    try testing.expectEqualSlices(u8, want.items, got.items);
+    // 1. Cross-route SSD roundtrip (MLX write -> Cooler restore) is bit-exact over every state array.
+    try testing.expectEqualSlices(u8, mlx_state.items, got.items);
+    // 2. Against Cooler's own cold state: all backbone layers match bit-exact, and DSpark rings match within
+    // BF16 rounding (Cooler's CED decoder layers run Cooler-only `hcStageFast`, whose 256-thread partial reduction
+    // differs by ~1 f32 ULP from MLX's `hcStage` per `dsv41_kernels_test.zig`).
+    try testing.expectEqual(want.items.len, got.items.len);
+    var cp = try dsv41_prefix.capture(a, fx.model(), point);
+    defer cp.deinit(a);
+    const backbone_layers = fx.model().cfg.layers * 4;
+    var off: usize = 0;
+    for (cp.layers, 0..) |l, li| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }) |x| {
+        if (x.ctx == null) continue;
+        const n = mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x);
+        if (li < backbone_layers) {
+            try testing.expectEqualSlices(u8, want.items[off .. off + n], got.items[off .. off + n]);
+        } else if (mlx.mlx_array_dtype(x) == .bfloat16) {
+            const count = n / 2;
+            var max_abs: f32 = 0;
+            var dot: f64 = 0;
+            var nw: f64 = 0;
+            var ng: f64 = 0;
+            for (0..count) |j| {
+                const wb: u32 = @as(u32, std.mem.readInt(u16, want.items[off + j * 2 ..][0..2], .little)) << 16;
+                const gb: u32 = @as(u32, std.mem.readInt(u16, got.items[off + j * 2 ..][0..2], .little)) << 16;
+                const wf: f32 = @bitCast(wb);
+                const gf: f32 = @bitCast(gb);
+                max_abs = @max(max_abs, @abs(wf - gf));
+                dot += @as(f64, wf) * @as(f64, gf);
+                nw += @as(f64, wf) * @as(f64, wf);
+                ng += @as(f64, gf) * @as(f64, gf);
+            }
+            const cos = dot / @sqrt(nw * ng);
+            try testing.expect(max_abs <= 0.125 and cos >= 0.9999);
+        } else {
+            try testing.expectEqualSlices(u8, want.items[off .. off + n], got.items[off .. off + n]);
+        }
+        off += n;
+    };
+    try testing.expectEqual(want.items.len, off);
 }
 
 test "dsv41 engine: a Cooler load of the release's layout builds the DSpark expert banks in owned memory, out of the forward pool (DSV41_TINY)" {
@@ -2865,7 +2906,7 @@ test "dsv41 engine: a fully resident load the user put on MLX keeps one request 
     try testing.expectEqual(@as(usize, 1), rows.rows);
     try testing.expect(std.mem.indexOf(u8, rows.why.?, "MLX") != null);
     try testing.expect(!sched.batches(&fx.config));
-    try testing.expectEqual(@as(u64, 0), @import("../bills_mlx.zig").admissionCommitBytes(&fx.config, 64, 8, 16, 2048, .{}));
+    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 64, 8, 16, 2048, .{}));
     try fx.load(dir);
     defer fx.deinit();
     try testing.expect(!fx.model().serves_rows);
@@ -4458,8 +4499,8 @@ test "dsv41 engine: consecutive low acceptance shortens the stage draft and a re
     const late = mlx.engine.latePipelines();
     for (0..3) |phase| {
         const policy = &gen.drafter_policy;
-        if (phase == 1) for (0..3) |_| policy.observeRound(&.{ 0, 0, 0, 0 }, 2, 0, 1, 1);
-        if (phase == 2) policy.observeRound(&.{ 0, 0 }, 3, 2, 1, 1);
+        if (phase == 1) for (0..3) |_| policy.observeRound(&.{ 0, 0, 0, 0 }, 2, 0, 6, 28);
+        if (phase == 2) policy.observeRound(&.{ 0, 0 }, 3, 2, 6, 28);
         policy.resetGate();
         var meter = dsv41_dspark.RoundMeter.init(io);
         meter.fence_draft = true;
@@ -6026,8 +6067,10 @@ test "dsv41 generator: DSpark rounds under a grammar emit serial decode's tokens
             defer got.deinit(a);
             try testing.expectEqualSlices(u32, base.tokens.items, got.tokens.items);
             try testing.expectEqualStrings(base.payload, got.payload);
-            // The planner's own width may draft nothing on this checkpoint; a forced width always drafts.
-            try testing.expect(got.rounds > 0 and (mode == null or got.drafted > 0));
+            // The planner's own width may draft nothing on this checkpoint, and when the strict JSON schema is active
+            // from token 0 (`c == null`), `row_grammar.plan` may legitimately trim every random draft to 1 row; behind
+            // a reasoning boundary (`c != null`) a forced width always drafts.
+            try testing.expect(got.rounds > 0 and (mode == null or c == null or got.drafted > 0));
             try expectAnswer(a, got);
         }
     }
@@ -6745,7 +6788,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     defer slot.cache.deinit();
     const scheduler = @import("../scheduler.zig");
     // DeepSeek commits no growth at admission, so a slot's outstanding growth is none either way: the bill is the total.
-    try testing.expectEqual(@as(u64, 0), @import("../bills_mlx.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
+    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
     var main_running: u64 = 0;
     var main_parked: u64 = 0;
     // Main's path (no slot request) first, then the slots' over the same turns: the same bytes.
@@ -6756,7 +6799,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     for ([_]bool{ false, true }) |slots| {
         var hc = pc.HotPrefixCache.init(a, 4);
         defer hc.deinit();
-        slot.request = if (slots) @import("../arch/arch_state.zig").SlotRequest.of(.dsv41, .{}) else null;
+        slot.request = if (slots) @import("../arch/handle.zig").SlotRequest.of(.dsv41, .{}) else null;
         defer if (slot.request) |*r| r.deinit();
         var unused: dsv41_model.Request = .{};
         const first = if (slot.request) |*r| r.as(.dsv41).? else &unused;
@@ -7193,7 +7236,7 @@ test "dsv41 engine: a wide forward's in-use peak is its cap's shape sum, a resid
                     try testing.expect(!fx.config.dsv41.?.spill_pools);
                 }
                 // The context term: a grow's slack and its copy, which a chunk at the start of a request does not make.
-                const bill_margin = @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+                const bill_margin = @import("../billing/policy.zig").BILL_MARGIN_BYTES;
                 const growth = cap - wide_bytes.bytes(c, w, seq) - bill_margin;
                 errdefer std.debug.print("{s} {d} rows: peak {d}, cap {d} (shape sum {d}, growth {d})\n", .{ env, w, peak, cap, wide_bytes.bytes(c, w, seq), growth });
                 try testing.expect(peak <= cap - bill_margin);
@@ -7369,7 +7412,11 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
         if (case.shallow) {
             gen.drafter_policy.cost = .{ .plain_ms = 15, .step_ms = 3.3, .draft_ms = 2.7 };
             gen.drafter_policy.calib = .{ .hit = @splat(400), .seen = @splat(1000) };
-        } else gen.drafter_policy.calib.hit = @splat(1000);
+            gen.drafter_policy.calib_tail = gen.drafter_policy.calib;
+        } else {
+            gen.drafter_policy.calib.hit = @splat(1000);
+            gen.drafter_policy.calib_tail.hit = @splat(1000);
+        }
         const result = (try spec_dispatch.nextDrafterRound(&gen, a)).?;
         defer a.free(result.tokens);
         try testing.expectEqual(@as(u32, 0), gen.drafter_stats.copy_rounds);
@@ -7458,8 +7505,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             try testing.expectEqual(p.narrow, p.narrow.max(single_n));
             try testing.expectEqual(wide, wide.max(single_w));
             try testing.expect(dsv.dry_greedy_heads_for_test > greedy_heads);
-            for ([_]plans.Phase{ .draft, .draft_batch }) |phase| try testing.expectEqual(previous.get(phase), plans.sharded_probes_for_test.get(phase));
-            for ([_]plans.Phase{ .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
+            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.sharded_probes_for_test.get(phase) > previous.get(phase));
         }
         m.recorded = null;
         m.plans = p;
@@ -7492,7 +7538,6 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
     const step = ctx.cache.step;
     {
         const full_inter = m.cfg.moe_inter;
-        const full_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
         if (adaptive) {
             try mode.rebindTpMode(m, 0, 2);
             defer mode.rebindTpMode(m, 0, 1) catch unreachable;
@@ -7504,6 +7549,9 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 tp.size = old_size;
                 tp.rank = old_rank;
             }
+            // Warm all three greedy-head PSOs before pool refusal / seal, then verify 0 late compiles.
+            try dsv41_warm.warmOwnGreedyHead(m);
+            const pso_after_warm = core.pipelines;
             const gate = core.poolGate();
             try core.closePool(.refuse);
             defer core.closePool(gate) catch {};
@@ -7523,12 +7571,82 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             try mlx.check(mlx.mlx_array_eval(pick));
             try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick));
             try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(pick));
+
+            // Multi-row sharded dsv41VerifyImpl with argmax_only=true: unmasked, masked, undersized-mask
+            // leader fallback, and follower error when allow_suppress cannot prepare its slice.
+            {
+                const verify_ids = [_]u32{ ids[0], ids[1], ids[2] };
+                var vcache = ctx.cache.*;
+                vcache.step = plain.position();
+                var vctx = ctx;
+                vctx.cache = &vcache;
+                vctx.arch_ctx.dsv41.request = &plain;
+                vctx.argmax_only = true;
+                vctx.allow_suppress = true;
+                const prev_sm = fx.xfm.suppress_mask;
+                defer fx.xfm.suppress_mask = prev_sm;
+
+                // 1. Unmasked greedy verify returns [L] uint32 with 0 late PSOs.
+                fx.xfm.suppress_mask = null;
+                const vpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
+                defer _ = mlx.mlx_array_free(vpick);
+                try mlx.check(mlx.mlx_array_eval(vpick));
+                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(vpick));
+                try testing.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(vpick));
+                try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(vpick));
+                const unmasked_top0 = (mlx.mlx_array_data_uint32(vpick) orelse return error.TestUnexpectedResult)[0];
+                try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
+                // Rewind plain state back to `vcache.step`? No, finishVerify advanced by 1; update vcache.step!
+                vcache.step = plain.position();
+
+                // 2. Masked greedy verify suppressing `unmasked_top0` returns [L] uint32 with 0 late PSOs
+                //    and never picks the suppressed token id.
+                const mask_buf = try testing.allocator.alloc(bool, m.cfg.vocab);
+                defer testing.allocator.free(mask_buf);
+                @memset(mask_buf, false);
+                if (unmasked_top0 < mask_buf.len) mask_buf[unmasked_top0] = true;
+                const mask_sh = [_]c_int{@intCast(m.cfg.vocab)};
+                const full_mask = mlx.mlx_array_new_data(mask_buf.ptr, &mask_sh, 1, .bool_);
+                defer _ = mlx.mlx_array_free(full_mask);
+                fx.xfm.suppress_mask = full_mask;
+                const mpick = try dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids);
+                defer _ = mlx.mlx_array_free(mpick);
+                try mlx.check(mlx.mlx_array_eval(mpick));
+                try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(mpick));
+                try testing.expectEqual(verify_ids.len, mlx.mlx_array_size(mpick));
+                try testing.expectEqual(pso_after_warm, core.pipelines);
+                const masked_data = mlx.mlx_array_data_uint32(mpick) orelse return error.TestUnexpectedResult;
+                for (0..verify_ids.len) |r| try testing.expect(masked_data[r] != unmasked_top0);
+                try dsv41_serving.dsv41FinishImpl(&fx.xfm, &vctx, 0);
+                vcache.step = plain.position();
+
+                // 3. Undersized suppress_mask on leader (prepareSuppressSlice == false): must NOT bypass
+                //    suppression; resolveGreedyHead forces greedy_head=false so ranks stay on allGatherVocab.
+                const tiny_mask_data = [_]bool{true};
+                const tiny_mask_sh = [_]c_int{1};
+                const tiny_mask = mlx.mlx_array_new_data(&tiny_mask_data, &tiny_mask_sh, 1, .bool_);
+                defer _ = mlx.mlx_array_free(tiny_mask);
+                fx.xfm.suppress_mask = tiny_mask;
+                const gh = try dsv41_serving.resolveGreedyHead(&fx.xfm, m, &vctx);
+                try testing.expect(!gh.greedy_head);
+                try testing.expect(!gh.use_suppress);
+
+                // 4. TP follower with allow_suppress=true and missing/undersized suppress_mask must fail
+                //    with Dsv41InvalidTpPayload rather than silently running unmasked.
+                tp.rank = 1;
+                defer tp.rank = 0;
+                fx.xfm.suppress_mask = null;
+                try testing.expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                fx.xfm.suppress_mask = tiny_mask;
+                try testing.expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+            }
             const draft_base = Peak.begin();
+            const sharded_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
             var local = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);
             defer local.deinit();
-            try testing.expectEqual(full_inter, dsv41_serving.projection_for_test.inter);
-            try testing.expectEqual(full_cap, dsv41_serving.projection_for_test.cap);
-            try Peak.check(draft_base, full_cap);
+            try testing.expectEqual(full_inter / 2, dsv41_serving.projection_for_test.inter);
+            try testing.expectEqual(sharded_cap, dsv41_serving.projection_for_test.cap);
+            try Peak.check(draft_base, sharded_cap);
         }
         const base = Peak.begin();
         var draft = try dsv41_serving.dsv41DraftMeasured(&fx.xfm, &ctx, ids[0], 1, null);

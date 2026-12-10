@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
+const wired_pin = @import("wired_pin.zig");
 const load_clock = @import("load_clock.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
@@ -13,7 +14,7 @@ const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
-const arch_load = @import("arch/load.zig");
+const arch_load = @import("arch/handle.zig");
 const model = @import("model.zig");
 const ModelConfig = model.ModelConfig;
 
@@ -480,7 +481,7 @@ pub fn loadWeightsForConfigWithCatalog(
     }
     if (config.expert_layout == .exl3_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
     if (config.expert_layout == .exl3_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateExl3Catalog(catalog, allocator, config);
-    const scope = try @import("arch/cooler.zig").LoadScope.weights(config);
+    const scope = try @import("arch/handle.zig").LoadScope.weights(config);
     defer scope.end();
     if (try arch_load.weights(io, allocator, catalog.dir_path, config, load_vision)) |weights| return weights;
     return loadWeightsGenericFromCatalog(io, allocator, catalog, config, load_vision);
@@ -675,19 +676,25 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
     defer arena.deinit();
 
     var total_bytes: u64 = 0;
+    var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
+        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms)) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
             p.slot = try arena.reserve(nbytes);
+            has_deferred_pins = true;
+        } else if (transient) {
+            p.region = try ownedRegionUnpinned(nbytes);
         } else {
-            p.region = try ownedRegion(nbytes);
+            p.region = try ownedRegionDeferredPin(nbytes);
+            has_deferred_pins = true;
         }
         total_bytes += nbytes;
     }
 
-    try arena.allocateRegions();
+    try arena.allocateRegionsDeferred();
 
     var reads: std.ArrayList(expert_io.ReadOp) = .empty;
     defer reads.deinit(allocator);
@@ -735,6 +742,8 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
         };
         try installLoadedTensor(allocator, &weights, p.key, wrapped.array, s, fused_transforms);
     }
+
+    if (has_deferred_pins) scheduleAsyncPin();
 
     // Incomplete-checkpoint guard. A dir with config/tokenizer but no (or no
     // usable) *.safetensors is the classic interrupted-download shape: the
@@ -905,16 +914,42 @@ pub fn readTensorArray(pool: *expert_io.IoPool, fd: std.c.fd_t, offset: u64, len
     return wrapFilledRegion(region, len, shape, dtype);
 }
 
-pub const MappedRegion = struct { ptr: [*]align(std.heap.page_size_min) u8, len: usize };
+pub const MappedRegion = struct {
+    ptr: [*]align(std.heap.page_size_min) u8,
+    len: usize,
+    pin_state: wired_pin.PinState = .none,
+    /// True when the region was allocated with deferred pinning (`ownedRegionDeferredPin`)
+    /// and should be pinned asynchronously on the single-threaded background pin worker.
+    wants_pin: bool = false,
+    /// Protected by `span_mu`: true while the background pin worker is mid-`mlock(2)` outside `span_mu`.
+    pin_busy: bool = false,
+    /// Protected by `span_mu`: set by `unmapRegion` when unmapped while `pin_busy`, handing final
+    /// `destroyRegion` off to the pin worker as soon as `mlock(2)` returns.
+    unmap_pending: bool = false,
+};
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
 /// Kept sorted by `lo` so `ownsPointer` and `unmapRegion` are O(log S) over ~4–64 slabs.
-const Span = struct { lo: usize, hi: usize };
-var span_lock: std.atomic.Value(bool) = .init(false);
+const Span = struct { lo: usize, hi: usize, region: *MappedRegion };
+/// `pthread_mutex_t` (not a busy-wait spinlock) so concurrent `unmapRegion` / `/props` callers sleep
+/// cleanly if `retryUnpinned` is mid-`mlock(2)`, and `retryUnpinned` releases the mutex between regions.
+var span_mu: std.c.pthread_mutex_t = .{};
 var spans: std.ArrayList(Span) = .empty;
 
+/// Single-threaded background `mlock(2)` worker state. Strictly 1 worker thread at a time because
+/// XNU `mlock(2)` serializes on the per-process `vm_map` write lock (multi-thread `mlock` regresses).
+var bg_pin_mu: std.c.pthread_mutex_t = .{};
+var bg_pin_thread: ?std.Thread = null;
+var bg_pin_running: bool = false;
+var bg_pin_rescan: bool = false;
+var bg_pin_stop: std.atomic.Value(bool) = .init(false);
+
 fn lockSpans() void {
-    while (span_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    _ = std.c.pthread_mutex_lock(&span_mu);
+}
+
+fn unlockSpans() void {
+    _ = std.c.pthread_mutex_unlock(&span_mu);
 }
 
 fn spanLowerBound(items: []const Span, addr: usize) usize {
@@ -931,16 +966,153 @@ fn spanLowerBound(items: []const Span, addr: usize) usize {
     return lo;
 }
 
-fn trackRegion(region: *const MappedRegion) !void {
+fn trackRegion(region: *MappedRegion) !void {
     const lo = @intFromPtr(region.ptr);
     const hi = lo + region.len;
     {
         lockSpans();
-        defer span_lock.store(false, .release);
+        defer unlockSpans();
         const idx = spanLowerBound(spans.items, lo);
-        try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi });
+        try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
     }
     _ = model.owned_bytes.fetchAdd(region.len, .monotonic);
+}
+
+fn pinPendingSpans(check_stop: bool) void {
+    var next_lo: usize = 0;
+    while (!check_stop or !bg_pin_stop.load(.acquire)) {
+        lockSpans();
+        const start = spanLowerBound(spans.items, next_lo);
+        var found: ?Span = null;
+        for (spans.items[start..]) |sp| {
+            if (sp.region.wants_pin and sp.region.pin_state == .none and !sp.region.pin_busy and !sp.region.unmap_pending) {
+                sp.region.wants_pin = false;
+                sp.region.pin_busy = true;
+                found = sp;
+                break;
+            }
+        }
+        const sp = found orelse {
+            unlockSpans();
+            return;
+        };
+        const ptr = sp.region.ptr;
+        const len = sp.region.len;
+        const advance_hi = sp.hi;
+        unlockSpans();
+
+        // Execute `mlock(2)` without holding `span_mu` so concurrent `trackRegion`/`unmapRegion`/
+        // `ownsPointer` on other regions never stall behind a ~6 ms slab pin.
+        const st = wired_pin.pin(ptr, len);
+
+        lockSpans();
+        sp.region.pin_state = st;
+        sp.region.pin_busy = false;
+        const destroy_now = sp.region.unmap_pending;
+        unlockSpans();
+
+        if (destroy_now) destroyRegion(sp.region);
+        if (advance_hi <= next_lo) return;
+        next_lo = advance_hi;
+    }
+}
+
+fn bgPinWorker() void {
+    while (true) {
+        pinPendingSpans(true);
+        _ = std.c.pthread_mutex_lock(&bg_pin_mu);
+        if (bg_pin_rescan and !bg_pin_stop.load(.acquire)) {
+            bg_pin_rescan = false;
+            _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+            continue;
+        }
+        bg_pin_running = false;
+        _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+        return;
+    }
+}
+
+/// Starts (or wakes for rescan) the single-threaded background `mlock(2)` worker so deferred
+/// weight pins overlap with `initTrunk` / post-read setup instead of stalling before NVMe I/O.
+pub fn scheduleAsyncPin() void {
+    if (wired_pin.getMode() == .off) return;
+    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
+    if (bg_pin_running) {
+        bg_pin_rescan = true;
+        _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+        return;
+    }
+    const old_thread = bg_pin_thread;
+    bg_pin_thread = null;
+    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+
+    if (old_thread) |th| th.join();
+
+    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
+    if (bg_pin_running) {
+        bg_pin_rescan = true;
+        _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+        return;
+    }
+    bg_pin_stop.store(false, .release);
+    bg_pin_rescan = false;
+    bg_pin_running = true;
+    bg_pin_thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, bgPinWorker, .{}) catch blk: {
+        bg_pin_running = false;
+        break :blk null;
+    };
+    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+}
+
+/// Joins the background pin worker (if any) and finishes pinning any remaining deferred regions
+/// synchronously (called by `settleWiredPin` before retrying failed pins and checking `--wired on`).
+pub fn joinAndPinPending() void {
+    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
+    const th = bg_pin_thread;
+    bg_pin_thread = null;
+    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    if (th) |t| t.join();
+    pinPendingSpans(false);
+}
+
+/// Cancels any in-flight background pin sweep and joins the worker thread (used on load error
+/// teardown before unmapping weights so no worker races with shutdown or wastes `mlock` work).
+pub fn cancelAndJoinAsyncPin() void {
+    bg_pin_stop.store(true, .release);
+    _ = std.c.pthread_mutex_lock(&bg_pin_mu);
+    const th = bg_pin_thread;
+    bg_pin_thread = null;
+    _ = std.c.pthread_mutex_unlock(&bg_pin_mu);
+    if (th) |t| t.join();
+    bg_pin_stop.store(false, .release);
+}
+
+/// Retries `mlock` on any live tracked weight region that failed to pin during transient load-time peak.
+/// Unlocks between regions using a monotonic `next_lo` cursor so concurrent `unmapRegion` callbacks
+/// (which free dropped load-time weights and release wire quota) can interleave without starving or UAF.
+pub fn retryUnpinned() void {
+    if (wired_pin.unpinnedBytes() == 0) return;
+    var next_lo: usize = 0;
+    while (true) {
+        lockSpans();
+        const start = spanLowerBound(spans.items, next_lo);
+        var found: ?Span = null;
+        for (spans.items[start..]) |sp| {
+            if (sp.region.pin_state == .failed and !sp.region.pin_busy) {
+                found = sp;
+                break;
+            }
+        }
+        const sp = found orelse {
+            unlockSpans();
+            return;
+        };
+        const advance_hi = sp.hi;
+        _ = wired_pin.retryPin(sp.region.ptr, sp.region.len, &sp.region.pin_state);
+        unlockSpans();
+        if (advance_hi <= next_lo or wired_pin.unpinnedBytes() == 0) return;
+        next_lo = advance_hi;
+    }
 }
 
 /// Does `ptr` lie inside a live owned region? A test helper and the load log's audit.
@@ -952,7 +1124,7 @@ pub fn ownedBytesTotal() u64 {
 pub fn ownsPointer(ptr: ?*const anyopaque) bool {
     const at = @intFromPtr(ptr orelse return false);
     lockSpans();
-    defer span_lock.store(false, .release);
+    defer unlockSpans();
     // Upper bound: first span with `lo > at`; candidate containing `at` is immediately before it.
     var lo: usize = 0;
     var hi: usize = spans.items.len;
@@ -971,7 +1143,7 @@ pub fn ownsPointer(ptr: ?*const anyopaque) bool {
 
 pub fn ownedRegionCount() usize {
     lockSpans();
-    defer span_lock.store(false, .release);
+    defer unlockSpans();
     return spans.items.len;
 }
 
@@ -1060,6 +1232,16 @@ pub const WeightArena = struct {
         }
     }
 
+    /// Planned mode phase 2 (deferred pin): `mmap` slabs without synchronous `mlock(2)` before NVMe I/O;
+    /// caller calls `scheduleAsyncPin()` after `readBatch` + `commitToEngine()` so the single-threaded
+    /// background pin worker overlaps `mlock(2)` with `initTrunk`.
+    pub fn allocateRegionsDeferred(self: *WeightArena) !void {
+        for (self.slabs.items) |*s| {
+            if (s.region != null or s.core_slab != null) continue;
+            s.region = try ownedRegionDeferredPin(s.planned_len);
+        }
+    }
+
     /// Returns the writable slice for `slot` (`nbytes` long) to fill via `IoPool` or `@memcpy`.
     pub fn sliceBytes(self: *const WeightArena, slot: Slot, nbytes: usize) []u8 {
         const s = &self.slabs.items[slot.slab_idx];
@@ -1130,20 +1312,40 @@ pub const WeightArena = struct {
     }
 };
 
-/// A zeroed, page-rounded anonymous mapping of at least `len` bytes (a mapping cannot be empty).
-pub fn ownedRegion(len: usize) !*MappedRegion {
+fn allocMappedRegion(len: usize, pin_now: bool, wants_pin: bool) !*MappedRegion {
     const page: usize = @intCast(expert_io.pageSize());
     const clamped = @max(len, 1);
     if (clamped > std.math.maxInt(usize) - (page - 1)) return error.OutOfMemory;
     const size: usize = @intCast(expert_io.pageRoundUp(clamped));
     const mapped = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped));
+    var pin_state: wired_pin.PinState = if (pin_now) wired_pin.pin(ptr, size) else .none;
     const region = std.heap.c_allocator.create(MappedRegion) catch {
+        wired_pin.unpin(ptr, size, &pin_state);
         _ = std.c.munmap(@alignCast(mapped), size);
         return error.OutOfMemory;
     };
-    region.* = .{ .ptr = @ptrCast(@alignCast(mapped)), .len = size };
+    region.* = .{ .ptr = ptr, .len = size, .pin_state = pin_state, .wants_pin = wants_pin };
     return region;
+}
+
+/// A zeroed, page-rounded anonymous mapping of at least `len` bytes (a mapping cannot be empty),
+/// immediately pinned via `wired_pin.pin`.
+pub fn ownedRegion(len: usize) !*MappedRegion {
+    return allocMappedRegion(len, true, false);
+}
+
+/// Like `ownedRegion`, skipping `mlock(2)` completely for transient load-time source tensors
+/// that will be dropped during `initTrunk`.
+pub fn ownedRegionUnpinned(len: usize) !*MappedRegion {
+    return allocMappedRegion(len, false, false);
+}
+
+/// Like `ownedRegion`, deferring `mlock(2)` until `scheduleAsyncPin()` / `joinAndPinPending()`
+/// runs after NVMe `readBatch` populates the pages across 8 workers.
+pub fn ownedRegionDeferredPin(len: usize) !*MappedRegion {
+    return allocMappedRegion(len, false, true);
 }
 
 /// A weight a Cooler load built with an op, moved from the engine's pool into an owned region in place: every handle
@@ -1227,8 +1429,9 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
     }
 }
 
-/// Releases a region that was never wrapped.
+/// Releases a region that was never wrapped (also called by `unmapRegion` after span removal).
 pub fn destroyRegion(region: *MappedRegion) void {
+    wired_pin.unpin(region.ptr, region.len, &region.pin_state);
     _ = std.c.munmap(region.ptr, region.len);
     std.heap.c_allocator.destroy(region);
 }
@@ -1277,15 +1480,20 @@ pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
     const region: *MappedRegion = @ptrCast(@alignCast(payload.?));
     _ = model.owned_bytes.fetchSub(region.len, .monotonic);
     const lo = @intFromPtr(region.ptr);
+    var defer_destroy = false;
     {
         lockSpans();
-        defer span_lock.store(false, .release);
+        defer unlockSpans();
         const idx = spanLowerBound(spans.items, lo);
         if (idx < spans.items.len and spans.items[idx].lo == lo) {
             _ = spans.orderedRemove(idx);
         }
+        if (region.pin_busy) {
+            region.unmap_pending = true;
+            defer_destroy = true;
+        }
     }
-    destroyRegion(region);
+    if (!defer_destroy) destroyRegion(region);
 }
 
 /// Wraps an already-filled `MappedRegion` as a `TensorArray` (taking ownership of `region` on every path).
@@ -1450,19 +1658,25 @@ fn loadSafetensorsFileMode(
     defer arena.deinit();
     var total_bytes: u64 = 0;
 
+    var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes = p.entry.nbytes;
+        const transient = isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming)) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
             p.slot = try arena.reserve(nbytes);
+            has_deferred_pins = true;
+        } else if (transient) {
+            p.region = try ownedRegionUnpinned(nbytes);
         } else {
-            p.region = try ownedRegion(nbytes);
+            p.region = try ownedRegionDeferredPin(nbytes);
+            has_deferred_pins = true;
         }
         total_bytes += nbytes;
     }
 
-    try arena.allocateRegions();
+    try arena.allocateRegionsDeferred();
 
     var reads: std.ArrayList(expert_io.ReadOp) = .empty;
     defer reads.deinit(allocator);
@@ -1498,6 +1712,7 @@ fn loadSafetensorsFileMode(
         };
         try installLoadedTensor(allocator, weights, p.key, loaded.array, s, fused_streaming);
     }
+    if (has_deferred_pins) scheduleAsyncPin();
 }
 
 /// True if the safetensors weight `key` should be retained for the text

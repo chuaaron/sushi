@@ -2,9 +2,9 @@
 //! binding, and the load lines.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_machine = @import("../bills_machine.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_machine = @import("../billing/machine.zig");
 const log = @import("../log.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -12,7 +12,7 @@ const dflash_mod = @import("../dflash.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
-const arch_load = @import("../arch/load.zig");
+const arch_load = @import("../arch/handle.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const diagnostic = @import("glm5_diagnostic.zig");
 const dflash_cache = @import("glm5_dflash_cache.zig");
@@ -26,7 +26,7 @@ const ModelConfig = model_mod.ModelConfig;
 const Trunk = trunk_mod.Trunk;
 
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
-    return diagnostic.loadWeightsBoundedWithVision(io, allocator, model_dir, mlx.gpuStream(), config.expert_streaming, std.math.maxInt(u64), load_vision and config.glm5_vision);
+    return diagnostic.loadWeightsForLayers(io, allocator, model_dir, config.num_hidden_layers, config.expert_streaming, std.math.maxInt(u64), load_vision and config.glm5_vision);
 }
 
 pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {

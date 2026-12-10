@@ -27,6 +27,9 @@ const Fixture = struct {
         errdefer f.w.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
+        const own_was = mlx.engine.own_weights;
+        if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+        defer mlx.engine.own_weights = own_was;
         try model_weights.loadSafetensorsFile(a, &f.w, path.ptr, s, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
@@ -117,6 +120,9 @@ fn openStq(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream) !struct {
     }) |shard| {
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}.safetensors", .{ dir, shard }, 0);
         defer a.free(path);
+        const own_was = mlx.engine.own_weights;
+        if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+        defer mlx.engine.own_weights = own_was;
         try model_weights.loadSafetensorsFile(a, &w, path.ptr, s, true);
     }
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -187,7 +193,7 @@ test "hy4 dfly: a plain round of a DFly2 request makes no more launches, waits o
     const ids = try hy4_contract.prompt(a, h.dir);
     defer a.free(ids);
     const p = ids[0..24];
-    const Run = struct { dispatches: u64, waits: u64, submits: u64, updates_copied: u64, pool_bytes_delta: i64, in_flight: usize, toks: [4]u32 };
+    const Run = struct { dispatches: u64, waits: u64, submits: u64, kicks: u64, handovers: u64, updates_copied: u64, pool_bytes_delta: i64, in_flight: usize, toks: [4]u32 };
     const dfly: Run = blk: {
         const ld = h.ld;
         const turn = arch_handle.turnFor(ld.h, &ld.config);
@@ -217,6 +223,8 @@ test "hy4 dfly: a plain round of a DFly2 request makes no more launches, waits o
             .dispatches = s1.dispatches - s0.dispatches,
             .waits = s1.waits - s0.waits,
             .submits = s1.submits - s0.submits,
+            .kicks = s1.kicks - s0.kicks,
+            .handovers = s1.handovers - s0.handovers,
             .updates_copied = s1.updates_copied - s0.updates_copied,
             .pool_bytes_delta = @as(i64, @intCast(s1.pool_bytes)) - @as(i64, @intCast(s0.pool_bytes)),
             .in_flight = in_flight,
@@ -254,15 +262,17 @@ test "hy4 dfly: a plain round of a DFly2 request makes no more launches, waits o
             .dispatches = s1.dispatches - s0.dispatches,
             .waits = s1.waits - s0.waits,
             .submits = s1.submits - s0.submits,
+            .kicks = s1.kicks - s0.kicks,
+            .handovers = s1.handovers - s0.handovers,
             .updates_copied = s1.updates_copied - s0.updates_copied,
             .pool_bytes_delta = @as(i64, @intCast(s1.pool_bytes)) - @as(i64, @intCast(s0.pool_bytes)),
             .in_flight = in_flight,
             .toks = toks,
         };
     };
-    errdefer std.debug.print("hy4 dfly plain step: plain(dispatches={d}, waits={d}, submits={d}, updates_copied={d}, pool_delta={d}, in_flight={d}) vs dfly(dispatches={d}, waits={d}, submits={d}, updates_copied={d}, pool_delta={d}, in_flight={d})\n", .{
-        plain.dispatches, plain.waits, plain.submits, plain.updates_copied, plain.pool_bytes_delta, plain.in_flight,
-        dfly.dispatches,  dfly.waits,  dfly.submits,  dfly.updates_copied,  dfly.pool_bytes_delta,  dfly.in_flight,
+    errdefer std.debug.print("hy4 dfly plain step: plain(dispatches={d}, waits={d}, submits={d}, kicks={d}, handovers={d}, updates_copied={d}, pool_delta={d}, in_flight={d}) vs dfly(dispatches={d}, waits={d}, submits={d}, kicks={d}, handovers={d}, updates_copied={d}, pool_delta={d}, in_flight={d})\n", .{
+        plain.dispatches, plain.waits, plain.submits, plain.kicks, plain.handovers, plain.updates_copied, plain.pool_bytes_delta, plain.in_flight,
+        dfly.dispatches,  dfly.waits,  dfly.submits,  dfly.kicks,  dfly.handovers,  dfly.updates_copied,  dfly.pool_bytes_delta,  dfly.in_flight,
     });
     try testing.expectEqualSlices(u32, &plain.toks, &dfly.toks);
     try testing.expectEqual(@as(usize, 4), plain.in_flight);
@@ -270,7 +280,11 @@ test "hy4 dfly: a plain round of a DFly2 request makes no more launches, waits o
     try testing.expectEqual(plain.waits, dfly.waits);
     try testing.expect(dfly.updates_copied <= plain.updates_copied);
     try testing.expect(dfly.dispatches <= plain.dispatches);
-    try testing.expect(dfly.submits <= plain.submits);
+    try testing.expect(dfly.handovers <= plain.handovers);
+    // Exclude hardware-timing early kicks (`gpuIdle()` in `pass.zig`), which depend on whether the GPU finishes
+    // a pass before the CPU schedules the next dispatch; all deterministic submits (handovers, freed/bound kicks,
+    // wait commits) must stay bounded by plain decode.
+    try testing.expect(dfly.submits - dfly.kicks <= plain.submits - plain.kicks);
 }
 
 test "hy4 dfly: a plain stretch hands over fresh hidden and picks to the retrial draft round (HY4_STQ_TINY)" {
@@ -442,9 +456,9 @@ test "hy4 dfly: coolerPipelineScope distinguishes DFly2 on vs off (HY4_STQ_TINY)
 }
 
 test "hy4 bill: warmNeedBytes and warmRequestBill bill Hy4 DFly2 warm request with drafting on" {
-    const bills = @import("../bills.zig");
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills = @import("../billing/root.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const c = try hy4_config.parseText(hy4_config.release_config);
     var mc = @import("../model.zig").ModelConfig{
         .model_type = "hy_v4_flash",
@@ -477,7 +491,7 @@ test "hy4 bill: a 3-slot streamed load's ledger lines hold what it holds after e
     const a = testing.allocator;
     const contract = @import("../cooler_contract_test.zig");
     const hy4_contract = @import("hy4_contract.zig");
-    const static_bill = @import("../static_bill.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     hy4_held.releaseHeld();
     var ld: contract.Load = undefined;
     try ld.prepare(hy4_contract, dir, true);
