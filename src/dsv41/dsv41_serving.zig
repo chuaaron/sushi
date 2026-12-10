@@ -27,6 +27,7 @@ const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const load_clock = @import("../load_clock.zig");
 const sampler = @import("../sampler.zig");
+const sampler_draw = @import("../sampler_draw.zig");
 const seen_penalty = @import("../seen_penalty.zig");
 const spec_types = @import("../spec_types.zig");
 const io_util_mod = @import("../io_util.zig");
@@ -91,7 +92,7 @@ fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig
     const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
     const catalog_mod = @import("../checkpoint_catalog.zig");
     const cat = catalog_mod.CheckpointCatalog.currentFor(dir);
-    const traits = @import("../arch/admission.zig").expertStream(config);
+    const traits = @import("../arch/config.zig").expertStream(config);
     const expert_usage = @import("../expert_usage.zig");
     const drop: ?*expert_usage.Drop = if (config.drop_expert == 0) null else blk: {
         if (!traits.drop_expert) return error.LaunchFlagUnsupported;
@@ -178,11 +179,11 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     shell.expert_stream = engine;
     if (dsv41_borrow.keepsScales(&config) and !engine.plan.resident) try engine.keepScales();
     // Overlap bulk expert SSD reads with `prepareGemmNax` and `dsv41_model.init()` (neither reads routed expert slabs).
-    // When STQ expert prefetch is enabled (`ssdPrefetchPct() > 0`), defer cache warming until after `probeReadRate()`
-    // so the read-rate probe runs on an empty layer-0 cache and leaves counters/cache state bit-identical.
+    // `probeReadRate()` safely probes layer 0 even after async cache warming (`warm_done_async` is cleared so
+    // `warmCache()` repairs only layer 0's displaced slots while layers 1..N-1 stay 100% hit).
     if (engine.plan.resident) {
         try engine.startAsyncResidentLoad();
-    } else if (!skip_warm and (!stq or config.ssdPrefetchPct() == 0)) {
+    } else if (!skip_warm) {
         try engine.startAsyncWarmCache();
     }
     if (own_decode) {
@@ -578,6 +579,26 @@ pub fn warmSampledVerdict(mdl: *dsv41_model.Model) !void {
         const draws = try sampledDraws(.{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .suppress_mask = mask, .draw_root = warm_root }, logits, rows, s);
         defer _ = mlx.mlx_array_free(draws);
         try mlx.check(mlx.mlx_array_eval(draws));
+        if (rows == 1) {
+            var as_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(as_i32);
+            try mlx.check(mlx.mlx_astype(&as_i32, draws, .int32, s));
+            try mlx.check(mlx.mlx_array_eval(as_i32));
+        }
+        if (rows >= 2 and rows <= sampler_draw.max_rows) {
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            const rows2d = try spec_types.verifyRows2d(logits, @intCast(rows - 1), s);
+            defer _ = mlx.mlx_array_free(rows2d);
+            var d_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(d_logits);
+            try mlx.check(mlx.mlx_zeros(&d_logits, &[_]c_int{ @intCast(rows - 1), vocab }, 2, .float32, s));
+            const draft_ids: [sampler_draw.max_rows]u32 = @splat(0);
+            const keys: [sampler_draw.max_rows][6]u32 = @splat(.{ 1, 2, 3, 4, 5, 6 });
+            const rej = try sampler_draw.rejectionVerdict(rows2d, d_logits, draft_ids[0..rows], @intCast(rows - 1), 0.8, 0.95, 40, 0, keys[0..rows], s);
+            defer _ = mlx.mlx_array_free(rej);
+            try mlx.check(mlx.mlx_array_eval(rej));
+        }
     }
 }
 
@@ -771,6 +792,26 @@ const ProjectionBudget = struct {
 
 /// A forward over one request's state, which `cache.step` mirrors. Logits are the last row. A slot's forward runs its
 /// request's state; a context without one (a load's warm, the CLI) runs the state lent around it, else the model's own.
+/// Resolves sharded greedy-head and suppress-mask state in lockstep across TP ranks:
+/// - On a leader / single rank, if suppression was requested (`ctx.allow_suppress` and `self.suppress_mask != null`)
+///   yet `prepareSuppressSlice` fails, falls back to `greedy_head = false` before broadcasting flags so all ranks
+///   stay on `allGatherVocab` instead of silently bypassing suppression.
+/// - On a TP follower, if the leader requested masked greedy head (`argmax_only` + `allow_suppress`) and the
+///   follower cannot prepare its local suppress slice, fails loudly with `Dsv41InvalidTpPayload`.
+pub fn resolveGreedyHead(self: *Trunk, m: *dsv41_model.Model, ctx: *const ForwardCtx) !struct { greedy_head: bool, use_suppress: bool } {
+    var greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
+    const use_suppress = if (greedy_head and ctx.allow_suppress) blk_sup: {
+        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
+        break :blk_sup false;
+    } else false;
+    if ((tp.on() and !tp.isLead()) or (tp.isFollower() and m.vocabSharded())) {
+        if (ctx.argmax_only and ctx.allow_suppress and !use_suppress) return error.Dsv41InvalidTpPayload;
+    } else if (greedy_head and ctx.allow_suppress and self.suppress_mask != null and !use_suppress) {
+        greedy_head = false;
+    }
+    return .{ .greedy_head = greedy_head, .use_suppress = use_suppress };
+}
+
 pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *dsv41_model.Model) !mlx.mlx_array {
     const req_opt = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req_opt);
@@ -815,12 +856,10 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
+    const gh = try resolveGreedyHead(self, m, ctx);
     m.want_logprobs = ctx.want_logprobs;
-    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
-        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
-        break :blk_sup false;
-    } else false;
+    m.greedy_head = gh.greedy_head;
+    m.use_suppress = gh.use_suppress;
     defer {
         m.want_logprobs = prev_want_lp;
         m.greedy_head = prev_greedy;
@@ -911,12 +950,10 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
+    const gh = try resolveGreedyHead(self, m, ctx);
     m.want_logprobs = ctx.want_logprobs;
-    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
-        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
-        break :blk_sup false;
-    } else false;
+    m.greedy_head = gh.greedy_head;
+    m.use_suppress = gh.use_suppress;
     defer {
         m.want_logprobs = prev_want_lp;
         m.greedy_head = prev_greedy;
@@ -1091,7 +1128,7 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.group(m, reqs, widths);
     defer budget.end();
@@ -1239,39 +1276,105 @@ pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, 
     try dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
 }
 
+var stochastic_draft_env: ?bool = null;
+/// Test hook: overrides `stochasticDraftEnabled()` when non-null.
+pub var stochastic_draft_for_test: ?bool = null;
+
+/// True unless `SUSHI_DSV41_STOCHASTIC_DRAFT=0` explicitly disables stochastic DSpark drafting.
+pub fn stochasticDraftEnabled() bool {
+    if (comptime @import("builtin").is_test) {
+        if (stochastic_draft_for_test) |v| return v;
+    }
+    if (stochastic_draft_env) |v| return v;
+    const v = if (std.c.getenv("SUSHI_DSV41_STOCHASTIC_DRAFT")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+    } else true;
+    stochastic_draft_env = v;
+    return v;
+}
+
 /// DeepSeek-V4.1's DSpark round on the request's state (`ctx.cache.step` mirrors it): the drafter's block from `t1`.
 pub fn dsv41DraftImpl(self: *Trunk, ctx: *ForwardCtx, t1: u32) !dsv41_forward.Draft {
     return dsv41DraftMeasured(self, ctx, t1, null, null);
 }
 
 pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
+    return dsv41DraftMeasuredHeads(self, ctx, t1, .conf, limit, meter);
+}
+
+fn dsv41DraftMeasuredHeads(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    t1: u32,
+    heads_wanted: dsv41_forward.Heads,
+    limit: ?u32,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+) !dsv41_forward.Draft {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
     const req = dsv41_state.requestOf(ctx);
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.isLost()) return error.TpLost;
-    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
     defer if (local) |scope_local| scope_local.end();
     const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
     defer budget.end();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;
-        const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        try tp.lead(.draft, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = limit orelse 0, .flags = @intFromBool(limit != null) }, &.{t1});
+        const w = encodeDraftWire(req, t1, limit, heads_wanted == .full);
+        try tp.lead(.draft, w.hdr, w.body[0..w.len]);
     }
     m.s = self.s;
     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
-    if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, .conf, limit, meter);
-    return dsv41_forward.draftMeasured(m, t1, .conf, limit, meter);
+    if (m.plans != null) return @import("dsv41_plan.zig").runDraft(m, t1, heads_wanted, limit, meter);
+    return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
 }
 
-/// Advances the request by `ids` (`[t1, drafts...]`) as a chunk `dsv41Finish` trims; the logits of every row,
-/// f32 `[1, L, vocab]`.
+pub fn dsv41DraftMeasuredSampled(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    t1: u32,
+    limit: ?u32,
+    sampling: sampler.SamplingParams,
+    draw_root: u64,
+    draw_base: u64,
+    meter: ?*@import("../round_meter.zig").RoundMeter,
+) !dsv41_forward.Draft {
+    const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
+    ProjectionBudget.trimIfPending(m);
+    const req = dsv41_state.requestOf(ctx);
+    const scope = try dsv41_model.enterForward(m, req);
+    defer scope.endForward();
+    if (tp.isLost()) return error.TpLost;
+    const local = if (m.adaptive_tp and tp.isLead() and tp.size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m)) try @import("dsv41_mode.zig").pushLocalFullWidth(m) else null;
+    defer if (local) |scope_local| scope_local.end();
+    const budget = try ProjectionBudget.one(m, req, limit orelse m.cfg.dspark.block);
+    defer budget.end();
+    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try syncReqStateIfNeeded(m, req, 0);
+        if (req) |r| r.tp_led = true;
+        const w = encodeDraftWire(req, t1, limit, true);
+        try tp.lead(.draft, w.hdr, w.body[0..w.len]);
+    }
+    m.s = self.s;
+    if (m.bound) |r| if (m.logits_fixed[0] != null and r.logits_fixed[0] == null) try m.makeRequestLogits(r);
+    if (m.onEngine()) _ = dsv41_model.ownBegin(m);
+    defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
+    mlx.engine.phase(2);
+    defer mlx.engine.phase(0);
+    const dsamp: dsv41_forward.DraftSample = .{ .sampling = sampling, .draw_root = draw_root, .draw_base = draw_base };
+    if (m.plans != null) return @import("dsv41_plan.zig").runDraftSampled(m, t1, limit, dsamp, meter);
+    return dsv41_forward.draftMeasuredSampled(m, t1, limit, dsamp, meter);
+}
+
+/// Advances the request by `ids` (`[t1, drafts...]`) as a chunk `dsv41Finish` trims; returns f32 `[1, L, vocab]`
+/// logits, or `[L]` uint32 global argmax token ids when sharded greedy verify applies (`ctx.argmax_only`).
 pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.mlx_array {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
@@ -1283,6 +1386,18 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     const st = try dsv41_model.ensureState(m);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
     if (st.reach < st.n + ids.len) try dsv41_model.reserveNew(m, st.n + ids.len);
+    const prev_want_lp = m.want_logprobs;
+    const prev_greedy = m.greedy_head;
+    const prev_use_sup = m.use_suppress;
+    const gh = try resolveGreedyHead(self, m, ctx);
+    m.want_logprobs = ctx.want_logprobs;
+    m.greedy_head = gh.greedy_head;
+    m.use_suppress = gh.use_suppress;
+    defer {
+        m.want_logprobs = prev_want_lp;
+        m.greedy_head = prev_greedy;
+        m.use_suppress = prev_use_sup;
+    }
     const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null and m.plans == null) .{} else try ProjectionBudget.one(m, req, ids.len);
     defer budget.end();
     if (tp.isLost()) return error.TpLost;
@@ -1290,7 +1405,8 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
         try syncReqStateIfNeeded(m, req, st.n + ids.len + 64);
         if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len) }, ids);
+        const vflags: u32 = (@as(u32, @intFromBool(m.greedy_head)) << 0) | (@as(u32, @intFromBool(m.use_suppress)) << 1);
+        try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len), .flags = vflags }, ids);
     }
     const prev_borrowable = m.borrowable_pools;
     defer m.borrowable_pools = prev_borrowable;
@@ -1311,6 +1427,11 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     if (budget.wasUncapped()) try mlx.check(mlx.mlx_array_eval(all));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
+    // Sharded greedy verify already reduced `[L]` global argmax token ids across ranks (`uint32`); pass through.
+    if (m.vocabSharded() and mlx.mlx_array_dtype(all) == .uint32 and mlx.mlx_array_ndim(all) == 1) {
+        try mlx.check(mlx.mlx_reshape(&out, all, &[_]c_int{@intCast(ids.len)}, 1, verdictStream(self, self.s)));
+        return out;
+    }
     // On the stream that made the logits: MLX's would wait for the head here, ahead of the verdict built on them.
     try mlx.check(mlx.mlx_reshape(&out, all, &[_]c_int{ 1, @intCast(ids.len), @intCast(m.cfg.vocab) }, 3, verdictStream(self, self.s)));
     return out;
@@ -1359,10 +1480,9 @@ fn reqIdOf(req: ?*dsv41_model.Request) u64 {
 }
 
 fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal: usize) !void {
-    const r = req orelse return;
-    const st = &(r.state orelse return);
+    const st = if (req) |r| &(r.state orelse return) else &(m.dec_state orelse return);
     if (!st.tp_sync_needed or st.n == 0) return;
-    try leadRestoreState(m, r, st, @max(goal, st.reach));
+    try leadRestoreState(m, req, st, @max(goal, st.reach));
     st.tp_sync_needed = false;
 }
 
@@ -1373,17 +1493,22 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
     defer m.gpa.free(bytes);
     const total_u64: u64 = bytes.len;
     const hist = st.hist.items;
-    const body = try m.gpa.alloc(u32, 4 + hist.len);
+    const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
+    const meta_words: usize = if (step.flags == 0) 4 else 5;
+    const body = try m.gpa.alloc(u32, meta_words + hist.len);
     defer m.gpa.free(body);
     body[0] = @truncate(rid);
     body[1] = @truncate(rid >> 32);
     body[2] = @truncate(total_u64);
     body[3] = @truncate(total_u64 >> 32);
-    @memcpy(body[4..], hist);
+    if (step.flags != 0) body[4] = step.profile_idx;
+    @memcpy(body[meta_words..], hist);
     try tp.lead(.restore_state, .{
         .pos = @intCast(st.n),
         .rows = @intCast(hist.len),
         .arg = @intCast(@min(goal, std.math.maxInt(u32))),
+        .flags = step.flags,
+        .strength_bits = step.strength_bits,
     }, body);
     try tp.bcastBytes(bytes);
 }
@@ -1487,19 +1612,91 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
     try tp.lead(.forward_rows, .{ .rows = @intCast(segs.len) }, body);
 }
 
+const draft_batch_entry_words: usize = 7;
+/// `.draft` header bit (above `tp.Header.flag_*` bits 0..3): full-vocab Markov heads (allGatherVocab, no packed argmax).
+const draft_flag_full_heads: u32 = 1 << 4;
+
+fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32, full_heads: bool) struct { hdr: tp.Header, body: [2]u32, len: usize } {
+    const rid = reqIdOf(req);
+    const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
+    const full_flag: u32 = if (full_heads) draft_flag_full_heads else 0;
+    return .{
+        .hdr = .{
+            .pos = @truncate(rid),
+            .arg = @truncate(rid >> 32),
+            .rows = limit orelse 0,
+            .flags = @as(u32, @intFromBool(limit != null)) | step.flags | full_flag,
+            .strength_bits = step.strength_bits,
+        },
+        .body = .{ t1, step.profile_idx },
+        .len = if (step.flags != 0) 2 else 1,
+    };
+}
+
+fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, limit: ?u32, full_heads: bool, t1: u32, active: ?ablation.Active } {
+    const min_words: usize = if (hdr.hasAblate()) 2 else 1;
+    if (payload.len < min_words) return error.Dsv41InvalidTpPayload;
+    const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
+    const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[1] else 0);
+    if (rid == 0 and active != null) return error.Dsv41InvalidTpPayload;
+    return .{
+        .rid = rid,
+        .limit = if ((hdr.flags & 1) != 0) hdr.rows else null,
+        .full_heads = (hdr.flags & draft_flag_full_heads) != 0,
+        .t1 = payload[0],
+        .active = active,
+    };
+}
+
+fn encodeDraftBatchEntry(dst: []u32, rid: u64, t1: u32, width: u32, active: ?ablation.Active) void {
+    const step = ablation.tpStepPayload(active);
+    dst[0..draft_batch_entry_words].* = .{
+        @truncate(rid),
+        @truncate(rid >> 32),
+        t1,
+        width,
+        step.flags,
+        step.strength_bits,
+        step.profile_idx,
+    };
+}
+
+fn decodeDraftBatchEntry(m: *const dsv41_model.Model, src: []const u32) !struct { rid: u64, t1: u32, width: u32, active: ?ablation.Active } {
+    if (src.len < draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
+    return .{
+        .rid = @as(u64, src[0]) | (@as(u64, src[1]) << 32),
+        .t1 = src[2],
+        .width = src[3],
+        .active = try activeFromStep(m, src[4], src[5], src[6]),
+    };
+}
+
+fn decodeRestoreStateWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, total_bytes: usize, hist: []const u32, active: ?ablation.Active } {
+    const meta_words: usize = if (hdr.hasAblate()) 5 else 4;
+    if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
+    const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
+    const total_u64: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
+    const hist_len: usize = hdr.rows;
+    if (payload.len - meta_words < hist_len) return error.Dsv41InvalidTpPayload;
+    const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[4] else 0);
+    if (rid == 0 and active != null) return error.Dsv41InvalidTpPayload;
+    return .{
+        .rid = rid,
+        .total_bytes = @intCast(total_u64),
+        .hist = payload[meta_words..][0..hist_len],
+        .active = active,
+    };
+}
+
 fn leadDraftBatch(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, planned: bool) !void {
-    const body = try gpa.alloc(u32, 1 + reqs.len * 4);
+    const body = try gpa.alloc(u32, 1 + reqs.len * draft_batch_entry_words);
     defer gpa.free(body);
     body[0] = @intCast(reqs.len);
     var at: usize = 1;
     for (reqs, t1s, widths) |r, t1, w| {
         r.tp_led = true;
-        const rid: u64 = @intFromPtr(r);
-        body[at] = @truncate(rid);
-        body[at + 1] = @truncate(rid >> 32);
-        body[at + 2] = t1;
-        body[at + 3] = w;
-        at += 4;
+        encodeDraftBatchEntry(body[at..], @intFromPtr(r), t1, w, r.ablation);
+        at += draft_batch_entry_words;
     }
     try tp.lead(.draft_batch, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
 }
@@ -1694,18 +1891,16 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (active != null and m.onEngine()) mlx.engine.trim();
             },
             .draft => {
-                if (payload.len < 1) return error.Dsv41InvalidTpPayload;
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                const limit: ?u32 = if (hdr.flags != 0) hdr.rows else null;
-                const t1 = payload[0];
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
+                const dw = try decodeDraftWire(m, hdr, payload);
+                const req = try resolveFollowerReq(gpa, m, &req_map, dw.rid);
+                if (req) |r| r.ablation = dw.active;
                 var fake_cache = self.cache;
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
                 ctx.arch_ctx.dsv41.request = req;
-                var dr = try dsv41DraftMeasured(self, &ctx, t1, limit, null);
+                var dr = try dsv41DraftMeasuredHeads(self, &ctx, dw.t1, if (dw.full_heads) .full else .conf, dw.limit, null);
                 dr.deinit();
-                if (req != null and req.?.ablation != null and m.onEngine()) mlx.engine.trim();
+                if (dw.active != null and m.onEngine()) mlx.engine.trim();
             },
             .verify => {
                 if (payload.len < hdr.rows) return error.Dsv41InvalidTpPayload;
@@ -1719,6 +1914,8 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var ctx = self.defaultCtx();
                 ctx.cache = &fake_cache;
                 ctx.arch_ctx.dsv41.request = req;
+                ctx.argmax_only = (hdr.flags & 1) != 0;
+                ctx.allow_suppress = (hdr.flags & 2) != 0;
                 {
                     const out = try dsv41VerifyImpl(self, &ctx, payload[0..hdr.rows]);
                     defer _ = mlx.mlx_array_free(out);
@@ -1810,25 +2007,26 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
                 if (count > 16) return error.Dsv41RowsWidth;
-                if (payload.len - 1 < count * 4) return error.Dsv41InvalidTpPayload;
+                if (payload.len - 1 != count * draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
                 var reqs_buf: [16]*dsv41_model.Request = undefined;
                 var t1s_buf: [16]u32 = undefined;
                 var widths_buf: [16]u32 = undefined;
                 var drafts_buf: [16]dsv41_forward.Draft = undefined;
+                var has_ablation = false;
                 var at: usize = 1;
                 for (0..count) |i| {
-                    const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
-                    reqs_buf[i] = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                    t1s_buf[i] = payload[at + 2];
-                    widths_buf[i] = payload[at + 3];
-                    at += 4;
+                    const entry = try decodeDraftBatchEntry(m, payload[at..]);
+                    const req = (try resolveFollowerReq(gpa, m, &req_map, entry.rid)) orelse return error.Dsv41NoRequest;
+                    req.ablation = entry.active;
+                    if (entry.active != null) has_ablation = true;
+                    reqs_buf[i] = req;
+                    t1s_buf[i] = entry.t1;
+                    widths_buf[i] = entry.width;
+                    at += draft_batch_entry_words;
                 }
                 try dsv41DraftBatch(self, reqs_buf[0..count], t1s_buf[0..count], widths_buf[0..count], drafts_buf[0..count], hdr.flags != 0);
                 for (drafts_buf[0..count]) |*d| d.deinit();
-                if (m.onEngine()) for (reqs_buf[0..count]) |r| if (r.ablation != null) {
-                    mlx.engine.trim();
-                    break;
-                };
+                if (has_ablation and m.onEngine()) mlx.engine.trim();
             },
             .drop_req => {
                 const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
@@ -1839,20 +2037,15 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             },
             .reserve_req => {},
             .restore_state => {
-                if (payload.len < 4) return error.Dsv41InvalidTpPayload;
-                const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
-                const total_u64: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
-                const total_bytes: usize = @intCast(total_u64);
-                const hist_len: usize = hdr.rows;
-                if (payload.len - 4 < hist_len) return error.Dsv41InvalidTpPayload;
-                const hist = payload[4..][0..hist_len];
-                const buf = try gpa.alloc(u8, total_bytes);
+                const rw = try decodeRestoreStateWire(m, hdr, payload);
+                const buf = try gpa.alloc(u8, rw.total_bytes);
                 defer gpa.free(buf);
                 try tp.bcastBytes(buf);
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
+                const req = try resolveFollowerReq(gpa, m, &req_map, rw.rid);
+                if (req) |r| r.ablation = rw.active;
                 const scope = try dsv41_model.enterForward(m, req);
                 defer scope.endForward();
-                try dsv41_snapshot.unpackRestoredState(m, hdr.pos, hdr.arg, hist, buf);
+                try dsv41_snapshot.unpackRestoredState(m, hdr.pos, hdr.arg, rw.hist, buf);
             },
         }
     }
@@ -2221,8 +2414,8 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
 test "dsv41_bill: Cooler static-bill defaults to 8192 chunk, steps down 8192->4096->2048->1024->512, and honors explicit max" {
     const t = std.testing;
     const dsv41_bill = @import("dsv41_bill.zig");
-    const bills_ledger = @import("../bills_ledger.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const bills_server_state = @import("../server_state.zig");
     const cooler_side = @import("../cooler_side.zig");
     const settings_resolve = @import("../settings_resolve.zig");
@@ -2861,4 +3054,533 @@ test "dsv41 serving: warmJoinedEngramEarly gates on pool/cache and warms RowCach
 
     // 3. All rows already cached -> returns null immediately (zero redundant I/O).
     try t.expect(warmJoinedEngramEarly(&m, &reqs, &slices) == null);
+}
+
+test "dsv41VerifyImpl: multi-row sharded greedy verify respects suppress_mask, warms 0 late PSOs, and enforces leader/follower lockstep" {
+    const t = std.testing;
+    const core = @import("../tensor/core.zig");
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+
+    const saved_size = tp.size;
+    const saved_rank = tp.rank;
+    const saved_sup = tp.suppress_lead;
+    defer {
+        tp.size = saved_size;
+        tp.rank = saved_rank;
+        tp.suppress_lead = saved_sup;
+    }
+    tp.size = 2;
+    tp.rank = 0;
+    tp.suppress_lead = true;
+
+    const es = mlx.engine.stream();
+    const V: usize = 256;
+    const loc_v: usize = 128;
+    const D: usize = 16;
+
+    var emb_arr: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(emb_arr);
+    var head_arr: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head_arr);
+    var norm_arr: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_arr);
+    {
+        const h = mlx.engine.enter(es);
+        defer h.end();
+        // Distinct row embeddings for tokens 0, 1, 2 so each verify row picks a distinct, deterministic argmax.
+        var emb_data = try t.allocator.alloc(f32, V * D);
+        defer t.allocator.free(emb_data);
+        @memset(emb_data, 0);
+        emb_data[0 * D + 0] = 1.0; // token 0 -> dim 0
+        emb_data[1 * D + 1] = 1.0; // token 1 -> dim 1
+        emb_data[2 * D + 2] = 1.0; // token 2 -> dim 2
+        emb_arr = try mlx.newData(emb_data.ptr, &[_]c_int{ @intCast(V), @intCast(D) }, .float32);
+
+        // Local head shard [loc_v=128, D=16]:
+        // - dim 0: token 17 highest (5.0), token 23 second (3.0)
+        // - dim 1: token 41 highest (6.0), token 42 second (4.0)
+        // - dim 2: token 99 highest (7.0), token 100 second (4.5)
+        var head_data = try t.allocator.alloc(f32, loc_v * D);
+        defer t.allocator.free(head_data);
+        @memset(head_data, 0);
+        head_data[17 * D + 0] = 5.0;
+        head_data[23 * D + 0] = 3.0;
+        head_data[41 * D + 1] = 6.0;
+        head_data[42 * D + 1] = 4.0;
+        head_data[99 * D + 2] = 7.0;
+        head_data[100 * D + 2] = 4.5;
+        head_arr = try mlx.newData(head_data.ptr, &[_]c_int{ @intCast(loc_v), @intCast(D) }, .float32);
+
+        const norm_data: [D]f32 = @splat(1.0);
+        norm_arr = try mlx.newData(&norm_data, &[_]c_int{@intCast(D)}, .float32);
+    }
+
+    const model = try t.allocator.create(dsv41_model.Model);
+    model.* = .{
+        .gpa = t.allocator,
+        .s = es,
+        .cfg = .{
+            .layers = 0,
+            .window = 8,
+            .n_mtp = 0,
+            .dim = D,
+            .hc_mult = 4,
+            .vocab = V,
+            .max_pos = 64,
+            .eps = 1e-6,
+        },
+        .on_engine = true,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_arr },
+        .head = .{ .w = head_arr },
+        .norm = norm_arr,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+        .head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, V),
+        .vocab_lo = 0,
+        .vocab_hi = loc_v,
+        .logits_rows = 8,
+    };
+    defer model.deinit();
+
+    // 1. warmOwnGreedyHead (also invoked by warmKernelsFor) precompiles all three greedy-head PSOs
+    //    (dsv41_local_argmax_fast, dsv41_local_argmax_masked, dsv41_global_pick_u32) before seal.
+    //    First warm the 0-layer trunk/head PSOs with a non-greedy verify, then verify warmOwnGreedyHead
+    //    eliminates all late PSO compiles on both unmasked and masked sharded greedy verify.
+    try dsv41_warm.warmOwnGreedyHead(model);
+
+    var xfm = @import("../test_support.zig").testTrunk("");
+    xfm.s = es;
+    xfm.expert_stream = null;
+    xfm.suppress_mask = null;
+    xfm.arch_state.dsv41.model = model;
+
+    var kv_cache = try trunk_mod.KVCache.init(t.allocator, 0);
+    defer kv_cache.deinit();
+    var moe_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &kv_cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+        .argmax_only = true,
+        .allow_suppress = true,
+    };
+
+    const verify_ids = [_]u32{ 0, 1, 2 };
+
+    // 2. Unmasked multi-row sharded greedy verify returns [3] uint32 = {17, 41, 99}.
+    {
+        xfm.suppress_mask = null;
+        const picks = try dsv41VerifyImpl(&xfm, &ctx, &verify_ids);
+        defer _ = mlx.mlx_array_free(picks);
+        try mlx.check(mlx.mlx_array_eval(picks));
+        try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
+        try t.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(picks));
+        try t.expectEqual(@as(usize, 3), mlx.mlx_array_size(picks));
+        const got = mlx.mlx_array_data_uint32(picks) orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(u32, &.{ 17, 41, 99 }, got[0..3]);
+        try dsv41FinishImpl(&xfm, &ctx, 0);
+        kv_cache.step = model.dec_state.?.n;
+    }
+
+    // Seal after trunk/embed/head warmed: masked greedy verify (which has NOT run yet) must compile 0
+    // new PSOs because warmOwnGreedyHead already warmed dsv41_local_argmax_masked!
+    const pso_before_masked = core.pipelines;
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+
+    // 3. Masked multi-row sharded greedy verify suppressing {17, 99} returns {23, 41, 100} with 0 late PSOs.
+    {
+        var mask_buf: [V]bool = @splat(false);
+        mask_buf[17] = true;
+        mask_buf[99] = true;
+        const mask_sh = [_]c_int{@intCast(V)};
+        const full_mask = mlx.mlx_array_new_data(&mask_buf, &mask_sh, 1, .bool_);
+        defer _ = mlx.mlx_array_free(full_mask);
+        xfm.suppress_mask = full_mask;
+
+        const picks = try dsv41VerifyImpl(&xfm, &ctx, &verify_ids);
+        defer _ = mlx.mlx_array_free(picks);
+        try mlx.check(mlx.mlx_array_eval(picks));
+        try t.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
+        try t.expectEqual(@as(usize, 3), mlx.mlx_array_size(picks));
+        try t.expectEqual(pso_before_masked, core.pipelines);
+        const got = mlx.mlx_array_data_uint32(picks) orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(u32, &.{ 23, 41, 100 }, got[0..3]);
+        try dsv41FinishImpl(&xfm, &ctx, 0);
+        kv_cache.step = model.dec_state.?.n;
+    }
+
+    // 4. Undersized suppress_mask on leader: resolveGreedyHead falls back to greedy_head=false
+    //    (preventing silent unmasked bypass and keeping leader/follower lockstep on allGatherVocab).
+    const tiny_data = [_]bool{true};
+    const tiny_sh = [_]c_int{1};
+    const tiny_mask = mlx.mlx_array_new_data(&tiny_data, &tiny_sh, 1, .bool_);
+    defer _ = mlx.mlx_array_free(tiny_mask);
+    {
+        xfm.suppress_mask = tiny_mask;
+        const gh = try resolveGreedyHead(&xfm, model, &ctx);
+        try t.expect(!gh.greedy_head);
+        try t.expect(!gh.use_suppress);
+    }
+
+    // 5. TP follower (rank=1, size=2) with argmax_only=true & allow_suppress=true fails loudly with
+    //    Dsv41InvalidTpPayload when suppress_mask is missing or undersized instead of running unmasked.
+    {
+        tp.rank = 1;
+        defer tp.rank = 0;
+        xfm.suppress_mask = null;
+        try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
+        xfm.suppress_mask = tiny_mask;
+        try t.expectError(error.Dsv41InvalidTpPayload, dsv41VerifyImpl(&xfm, &ctx, &verify_ids));
+    }
+}
+
+test "dsv41 model: warmDraftEngram uses draft_engram_warm, enforces guards, skips draftBatch n_reqs == 1, and cleans up on error" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const head_dim: u32 = 64;
+    const sdim: u32 = head_dim / 32;
+    const geom: dsv41_config.Engram = .{
+        .n = 1,
+        .layers = .{ 1, 0, 0, 0 },
+        .hash_ids = .{ 1, 0, 0, 0 },
+        .rows = .{ 17, 0, 0, 0 },
+        .max_ngram = 2,
+        .vocab_size = 16,
+        .heads = 1,
+        .head_dim = head_dim,
+        .pad_id = 0,
+        .compressed_vocab = 16,
+    };
+    const hash = try dsv41_engram.Hash.init(geom, 0);
+
+    const w_bytes: usize = @intCast(geom.rows[0] * head_dim);
+    const s_bytes: usize = @intCast(geom.rows[0] * sdim);
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{
+        geom.rows[0], head_dim, w_bytes, geom.rows[0], sdim, w_bytes, w_bytes + s_bytes,
+    });
+    const raw_file = try t.allocator.alloc(u8, 8 + hdr.len + w_bytes + s_bytes);
+    defer t.allocator.free(raw_file);
+    std.mem.writeInt(u64, raw_file[0..8], hdr.len, .little);
+    @memcpy(raw_file[8 .. 8 + hdr.len], hdr);
+    @memset(raw_file[8 + hdr.len ..][0..w_bytes], 0x38);
+    @memset(raw_file[8 + hdr.len + w_bytes ..][0..s_bytes], 127);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw_file });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var table = try dsv41_engram.openTable(t.allocator, dir, 1, geom.rows[0], head_dim);
+    defer table.close();
+    var row_cache = try dsv41_engram.RowCache.init(t.allocator, 64, head_dim, sdim);
+    defer row_cache.deinit();
+    table.cache = &row_cache;
+
+    var pool = try dsv41_engram.ReadPool.create(t.allocator);
+    defer pool.destroy();
+
+    var token_map: [16]u32 = undefined;
+    for (&token_map, 0..) |*v, i| v.* = @intCast(i);
+    const dummy_stq: dsv41_weights.Stq = undefined;
+    var engram_layers = [_]dsv41_weights.EngramLayer{.{
+        .layer = 1,
+        .wkv = .{ .w = .{ .ctx = null }, .stq = dummy_stq },
+        .qk = .{ .ctx = null },
+        .table = table,
+    }};
+
+    const none: mlx.mlx_array = .{ .ctx = null };
+    const emb_vals: [16 * 64]f32 = @splat(0);
+    const emb_w = try mlx.newData(&emb_vals, &.{ 16, 64 }, .float32);
+    defer _ = mlx.mlx_array_free(emb_w);
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = mlx.mlx_default_cpu_stream_new(),
+        .cfg = .{
+            .layers = 2,
+            .dim = 64,
+            .vocab = 16,
+            .hc_mult = 4,
+            .engram = geom,
+            .dspark = .{ .block = 2, .noise_id = 0 },
+        },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = none },
+        .layers = &.{},
+        .norm = none,
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .engrams = &engram_layers,
+        .hash = hash,
+        .token_map = &token_map,
+        .engram_pool = null,
+        .decode_engram_ahead = true,
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = none,
+            .markov_embed = none,
+            .markov_head = none,
+            .conf = none,
+            .banks = &.{},
+            .stq = &.{},
+        },
+    };
+    defer {
+        m.dropAhead();
+        _ = mlx.mlx_stream_free(m.s);
+    }
+
+    var st0: dsv41_store.State = .{ .gpa = t.allocator, .layers = &.{}, .n = 1 };
+    defer st0.deinit();
+    try st0.hist.append(t.allocator, 1);
+
+    // 1. Guards: engram_pool == null, decode_engram_ahead == false, wkv.stq == null, hs.n_layers == 0 / mismatch, tap/profile != null.
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null and m.engram_ahead == null);
+
+    m.engram_pool = pool;
+    m.decode_engram_ahead = false;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.decode_engram_ahead = true;
+
+    engram_layers[0].wkv.stq = null;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    engram_layers[0].wkv.stq = dummy_stq;
+
+    m.hash.?.n_layers = 0;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.hash.?.n_layers = 2;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.hash.?.n_layers = 1;
+
+    var dummy_profile: dsv41_weights.Profile = undefined;
+    m.profile = &dummy_profile;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.profile = null;
+
+    const dummy_tap: dsv41_model.Tap = undefined;
+    m.tap = dummy_tap;
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+    m.tap = null;
+
+    // 2. Cache miss: stores prefetch in `m.draft_engram_warm` (NOT `m.engram_ahead`), and `prefetchEngram`
+    //    for a multi-token verify pass does NOT cancel or clear `m.draft_engram_warm` before Layer 0.
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm != null);
+    try t.expect(m.engram_ahead == null);
+    {
+        var pass_rows: [2]u32 = undefined;
+        hash.rows(st0.hist.items, &.{ 3, 4 }, &pass_rows);
+        var pass: dsv41_model.Pass = .{
+            .st = &st0,
+            .ids = &.{ 3, 4 },
+            .p0 = st0.n,
+            .span = dsv41_weights.SPAN,
+            .rows = &pass_rows,
+            .x = none,
+            .cpre = none,
+            .sh = try dsv41_weights.Shared.init(t.allocator, 1),
+        };
+        defer pass.sh.deinit(t.allocator);
+        try dsv41_model.prefetchEngram(&m, &pass);
+        defer if (pass.engram_pf) |pf| pf.finish();
+        try t.expect(m.draft_engram_warm != null);
+        if (pass.engram_pf) |pf| {
+            const raw = try pf.take(st0.n, 0, 0);
+            raw.deinit(t.allocator);
+        }
+    }
+    m.dropDraftEngramWarm();
+    try t.expect(m.draft_engram_warm == null);
+
+    var tok3_row: [1]u32 = undefined;
+    hash.rows(st0.hist.items, &.{3}, &tok3_row);
+    try t.expect(row_cache.hasAll(&tok3_row));
+
+    // 3. Cache hit: already cached in RowCache -> zero redundant prefetch.
+    dsv41_model.warmDraftEngram(&m, &st0, 3);
+    try t.expect(m.draft_engram_warm == null);
+
+    // 4. `draftPass` error unwind: bad ablation direction fails in `draftStart` AFTER `warmDraftEngram`,
+    //    and `errdefer m.dropDraftEngramWarm()` cleans up `m.draft_engram_warm`.
+    var req0: dsv41_model.Request = .{ .ablation = .{ .direction = &.{1}, .strength = 0.5, .profile_idx = 0, .hash = 1 } };
+    defer req0.deinit();
+    req0.state = .{ .gpa = t.allocator, .layers = &.{}, .n = 1 };
+    try req0.state.?.hist.append(t.allocator, 1);
+    {
+        const scope = try dsv41_model.enterForward(&m, &req0);
+        defer scope.endForward();
+        try t.expectError(error.Dsv41ProjectionShape, dsv41_forward.draftMeasured(&m, 9, .none, 1, null));
+    }
+    try t.expect(m.draft_engram_warm == null);
+    try t.expect(m.engram_ahead == null);
+
+    // 5. `draftBatch` (`n_reqs == 1`): skips `warmDraftEngram` (leaves uncached token un-warmed and clears any prior warm).
+    var fresh_cache = try dsv41_engram.RowCache.init(t.allocator, 64, head_dim, sdim);
+    defer fresh_cache.deinit();
+    engram_layers[0].table.cache = &fresh_cache;
+    dsv41_model.warmDraftEngram(&m, &req0.state.?, 5);
+    try t.expect(m.draft_engram_warm != null);
+    var drafts: [1]dsv41_forward.Draft = undefined;
+    try t.expectError(error.Dsv41ProjectionShape, dsv41_forward.draftBatch(&m, &.{&req0}, &.{11}, &.{1}, .none, &drafts));
+    try t.expect(m.draft_engram_warm == null);
+    try t.expect(m.engram_ahead == null);
+    var tok11_row: [1]u32 = undefined;
+    hash.rows(req0.state.?.hist.items, &.{11}, &tok11_row);
+    try t.expect(!fresh_cache.hasAll(&tok11_row));
+}
+
+test "dsv41 serving: syncReqStateIfNeeded handles unbound dec_state and draft/draft_batch/restore_state propagate ablation" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const host = mlx.engine.enter(mlx.engine.stream());
+    defer host.end();
+
+    const dir = [_]f32{ 0.6, 0.8, 0, 0 };
+    var profiles = [_]ablation.Profile{.{
+        .name = "p0",
+        .direction = &dir,
+        .hash = 0x1234_5678,
+    }};
+    var reg: ablation.Registry = .{
+        .arena = .init(t.allocator),
+        .profiles = &profiles,
+        .key_digest = @splat(0),
+    };
+    defer reg.deinit();
+
+    const none: mlx.mlx_array = .{ .ctx = null };
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = mlx.engine.stream(),
+        .cfg = .{ .layers = 0, .dim = 4, .vocab = 16 },
+        .on_engine = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .layers = &.{},
+        .norm = none,
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .profile_registry = &reg,
+    };
+
+    // 1. Unbound `m.dec_state` (`req == null`): `n == 0` stays untouched; `n > 0` syncs and clears `tp_sync_needed`.
+    m.dec_state = .{ .gpa = t.allocator, .layers = &.{}, .n = 0, .tp_sync_needed = true };
+    defer if (m.dec_state) |*st| st.deinit();
+    try syncReqStateIfNeeded(&m, null, 0);
+    try t.expect(m.dec_state.?.tp_sync_needed);
+
+    m.dec_state.?.n = 3;
+    try m.dec_state.?.hist.appendSlice(t.allocator, &.{ 1, 2, 3 });
+    try syncReqStateIfNeeded(&m, null, 0);
+    try t.expect(!m.dec_state.?.tp_sync_needed);
+
+    // Bound `req` also syncs and marks `tp_led = true`.
+    const active: ablation.Active = .{ .direction = &dir, .strength = 0.75, .profile_idx = 0, .hash = 0x1234_5678 };
+    var req_a: dsv41_model.Request = .{ .ablation = active };
+    defer req_a.deinit();
+    req_a.state = .{ .gpa = t.allocator, .layers = &.{}, .n = 2, .tp_sync_needed = true };
+    try syncReqStateIfNeeded(&m, &req_a, 0);
+    try t.expect(!req_a.state.?.tp_sync_needed);
+    try t.expect(req_a.tp_led);
+
+    // 2. `.draft` wire encode/decode preserves `limit`, `full_heads`, and `flag_ablate` independently.
+    var req_plain: dsv41_model.Request = .{};
+    const w_plain = encodeDraftWire(&req_plain, 42, null, false);
+    try t.expectEqual(@as(usize, 1), w_plain.len);
+    const d_plain = try decodeDraftWire(&m, w_plain.hdr, w_plain.body[0..w_plain.len]);
+    try t.expectEqual(@intFromPtr(&req_plain), d_plain.rid);
+    try t.expectEqual(@as(?u32, null), d_plain.limit);
+    try t.expect(!d_plain.full_heads);
+    try t.expectEqual(@as(u32, 42), d_plain.t1);
+    try t.expect(d_plain.active == null);
+
+    const w_full_plain = encodeDraftWire(&req_plain, 43, 4, true);
+    try t.expectEqual(@as(usize, 1), w_full_plain.len);
+    try t.expect(!w_full_plain.hdr.hasAblate());
+    const d_full_plain = try decodeDraftWire(&m, w_full_plain.hdr, w_full_plain.body[0..w_full_plain.len]);
+    try t.expectEqual(@as(?u32, 4), d_full_plain.limit);
+    try t.expect(d_full_plain.full_heads);
+    try t.expectEqual(@as(u32, 43), d_full_plain.t1);
+    try t.expect(d_full_plain.active == null);
+
+    const w_abl_nolim = encodeDraftWire(&req_a, 77, null, false);
+    try t.expectEqual(@as(usize, 2), w_abl_nolim.len);
+    try t.expect(w_abl_nolim.hdr.hasAblate());
+    try t.expectEqual(@as(u32, 0), w_abl_nolim.hdr.flags & 1);
+    const d_abl_nolim = try decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..w_abl_nolim.len]);
+    try t.expectEqual(@as(?u32, null), d_abl_nolim.limit);
+    try t.expect(!d_abl_nolim.full_heads);
+    try t.expectEqual(@as(u32, 77), d_abl_nolim.t1);
+    try t.expectApproxEqAbs(@as(f32, 0.75), d_abl_nolim.active.?.strength, 1e-6);
+    try t.expectEqual(@as(u32, 0), d_abl_nolim.active.?.profile_idx);
+
+    const w_abl_lim = encodeDraftWire(&req_a, 88, 5, true);
+    const d_abl_lim = try decodeDraftWire(&m, w_abl_lim.hdr, w_abl_lim.body[0..w_abl_lim.len]);
+    try t.expectEqual(@as(?u32, 5), d_abl_lim.limit);
+    try t.expect(d_abl_lim.full_heads);
+    try t.expectEqual(@as(u32, 88), d_abl_lim.t1);
+    try t.expectEqual(@as(u32, 0), d_abl_lim.active.?.profile_idx);
+
+    // Truncated ablated `.draft` and unbound ablated `.draft` are rejected.
+    try t.expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, w_abl_nolim.hdr, w_abl_nolim.body[0..1]));
+    var unbound_abl_hdr = w_abl_nolim.hdr;
+    unbound_abl_hdr.pos = 0;
+    unbound_abl_hdr.arg = 0;
+    try t.expectError(error.Dsv41InvalidTpPayload, decodeDraftWire(&m, unbound_abl_hdr, w_abl_nolim.body[0..2]));
+
+    // 3. `.draft_batch` entries preserve mixed plain/ablated requests and reject unknown profile indices.
+    var batch_buf: [draft_batch_entry_words * 2]u32 = undefined;
+    encodeDraftBatchEntry(batch_buf[0..draft_batch_entry_words], @intFromPtr(&req_plain), 10, 3, null);
+    encodeDraftBatchEntry(batch_buf[draft_batch_entry_words..], @intFromPtr(&req_a), 20, 5, active);
+    const e0 = try decodeDraftBatchEntry(&m, batch_buf[0..draft_batch_entry_words]);
+    const e1 = try decodeDraftBatchEntry(&m, batch_buf[draft_batch_entry_words..]);
+    try t.expectEqual(@as(u32, 10), e0.t1);
+    try t.expectEqual(@as(u32, 3), e0.width);
+    try t.expect(e0.active == null);
+    try t.expectEqual(@as(u32, 20), e1.t1);
+    try t.expectEqual(@as(u32, 5), e1.width);
+    try t.expectApproxEqAbs(@as(f32, 0.75), e1.active.?.strength, 1e-6);
+    var bad_entry = batch_buf[draft_batch_entry_words..].*;
+    bad_entry[6] = 9;
+    try t.expectError(error.AblationProfileUnknown, decodeDraftBatchEntry(&m, &bad_entry));
+
+    // 4. `.restore_state` wire decode handles both plain (`meta=4`) and ablated (`meta=5`) payloads.
+    const step = ablation.tpStepPayload(active);
+    const rid_a: u64 = @intFromPtr(&req_a);
+    const r_body = [_]u32{ @truncate(rid_a), @truncate(rid_a >> 32), 16, 0, step.profile_idx, 7, 8 };
+    const r_hdr: tp.Header = .{ .pos = 2, .rows = 2, .arg = 64, .flags = step.flags, .strength_bits = step.strength_bits };
+    const rw = try decodeRestoreStateWire(&m, r_hdr, &r_body);
+    try t.expectEqual(rid_a, rw.rid);
+    try t.expectEqual(@as(usize, 16), rw.total_bytes);
+    try t.expectEqualSlices(u32, &.{ 7, 8 }, rw.hist);
+    try t.expectApproxEqAbs(@as(f32, 0.75), rw.active.?.strength, 1e-6);
 }

@@ -7,12 +7,11 @@ const flags = @import("../arch/flags.zig");
 const hy4_config = @import("hy4_config.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
-const arch_serve = @import("../arch/serve.zig");
+const arch_serve = @import("../arch/handle.zig");
 const log = @import("../log.zig");
 
 pub const think_rank = 1;
 pub const think_help = "Hy4 off|high|max;\n";
-pub const think_refusal = "Hy4 off|high|max";
 
 /// Whether the latent cache stores `kv`: the engine's affine kv8 (the default) or BF16.
 pub fn storesKv(kv: kv_quant.KVQuantConfig) bool {

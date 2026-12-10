@@ -17,7 +17,7 @@ const model_settings = @import("../model_settings.zig");
 const kv_quant = @import("../kv_quant.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
-const admission = @import("admission.zig");
+const admission = @import("config.zig");
 const flag_value = @import("../flag_value.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const arch_sched = @import("sched.zig");
@@ -39,6 +39,12 @@ pub const LaunchFlagUse = struct {
     /// Looped-decoder launch options (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-*`).
     loop: loop_spec.LoopSpec = .{},
 };
+
+/// Purely stamps arch launch-flag knobs (such as `--qwen-gdn 16|32`) onto `config` without mutating
+/// process-wide globals. Used by `arch/memory_bill.BillEnv.applyToConfig`.
+pub fn applyLaunchFlagsToConfig(config: *model.ModelConfig, use: LaunchFlagUse) void {
+    config.gdn_state_f32 = !use.qwen_gdn_16;
+}
 
 /// `--help` text for one arch-only flag, written as the lines it prints, inserted before the line of shared flag `before`.
 pub const HelpChunk = struct { before: []const u8, text: []const u8 };
@@ -802,21 +808,25 @@ test "--qwen-mlx-engine takes no value and keeps Flash-Next loads on MLX; a mode
     }
 }
 
-test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 4096 or 8192 rows on every model and refuse any other" {
+test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 4096, 8192 or 16384 rows on every model and refuse any other" {
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
     settings_resolve.launch = .{};
     var i: usize = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-max", "16384" }, &i).?);
+    try testing.expectEqual(@as(usize, 1), i);
+    try testing.expectEqual(@as(?u32, 16384), settings_resolve.launch.prefill_chunk_max);
+    i = 0;
     try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-max", "4096" }, &i).?);
     try testing.expectEqual(@as(usize, 1), i);
     try testing.expectEqual(@as(?u32, 4096), settings_resolve.launch.prefill_chunk_max);
     i = 0;
     try testing.expectEqual(Parsed.applied, parseOption(&.{ "--prefill-chunk-min", "512" }, &i).?);
     try testing.expectEqual(@as(?u32, 512), settings_resolve.launch.prefill_chunk_min);
-    for ([_][]const u8{ "0", "31", "256", "3000", "4095", "8193", "16384", "-1", "4k" }) |bad| for ([_][]const u8{ "--prefill-chunk-max", "--prefill-chunk-min" }) |flag| {
+    for ([_][]const u8{ "0", "31", "256", "3000", "4095", "8193", "16385", "32768", "-1", "4k" }) |bad| for ([_][]const u8{ "--prefill-chunk-max", "--prefill-chunk-min" }) |flag| {
         i = 0;
         const refused = parseOption(&.{ flag, bad }, &i).?.refused;
-        try testing.expectEqualStrings("expected 512, 1024, 2048, 4096 or 8192 rows", refused.expected);
+        try testing.expectEqualStrings("expected 512, 1024, 2048, 4096, 8192 or 16384 rows", refused.expected);
     };
     i = 0;
     try testing.expect(parseOption(&.{"--prefill-chunk-min"}, &i) == null);
@@ -827,7 +837,9 @@ test "flags: --prefill-chunk-max and --prefill-chunk-min parse 512, 1024, 2048, 
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
         try testing.expect(model_settings.applies("prefill_chunk_max", settingsFit(&cfg)));
         try testing.expect(model_settings.applies("prefill_chunk_min", settingsFit(&cfg)));
-        try testing.expectEqual(@as([]const []const u8, &model_settings.chunk_choices), model_settings.findKey(&model_settings.model_keys, "prefill_chunk_max").?.choices);
+        const got_choices = model_settings.findKey(&model_settings.model_keys, "prefill_chunk_max").?.choices;
+        try testing.expectEqual(model_settings.chunk_choices.len, got_choices.len);
+        for (model_settings.chunk_choices, got_choices) |want, got| try testing.expectEqualStrings(want, got);
     }
 }
 

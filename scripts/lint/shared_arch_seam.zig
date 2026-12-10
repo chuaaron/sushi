@@ -27,6 +27,8 @@ pub const reason = "shared production code outside src/<arch>/ and src/arch/regi
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
 /// concrete architecture folder.
 const shared_subdirs = [_][]const u8{
+    "billing",
+    "prefix",
     "arch",
     "assets",
     "encoder",
@@ -38,6 +40,7 @@ const shared_subdirs = [_][]const u8{
     "mcp",
     "model_load",
     "scheduler",
+    "spec",
     "sushibar",
     "template",
     "tensor",

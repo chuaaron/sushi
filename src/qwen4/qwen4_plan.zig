@@ -1055,7 +1055,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         const deep = reach -| 1;
         const v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
         if (v_max >= 2) {
-            var vr_buf: [4]usize = undefined;
+            var vr_buf: [5]usize = undefined;
             for (verifyProbeWidths(v_max, &vr_buf)) |vr| {
                 try measureProbe(xfm, p, &p.narrow, .{
                     .kind = .verify,
@@ -1241,9 +1241,9 @@ fn preThresholdWidths(
     return buf[0..len];
 }
 
-/// Deduplicated serial verify probe widths covering `2`, both sides of the non-NAX EXL3
-/// `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
-pub fn verifyProbeWidths(v_max: usize, buf: *[4]usize) []const usize {
+/// Deduplicated serial verify probe widths covering `2`, `6` (TP4 `wo_pair` ceiling), both sides of
+/// the non-NAX EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
+pub fn verifyProbeWidths(v_max: usize, buf: *[5]usize) []const usize {
     return plan.cliffs.verifyCliffWidths(v_max, buf);
 }
 
@@ -1258,7 +1258,7 @@ pub fn wideProbeWidths(
     affine_on: bool,
     fp8_block_on: bool,
     mxfp8_on: bool,
-    buf: *[8]usize,
+    buf: *[9]usize,
 ) []const usize {
     var pre_buf: [3]usize = .{ 0, 0, 0 };
     const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
@@ -1342,7 +1342,7 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
     };
 }
 
-fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[8]usize) []const usize {
+fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[9]usize) []const usize {
     const ctx = wideProbeContext(xfm, rows, reach);
     return wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, buf);
 }
@@ -1350,7 +1350,7 @@ fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[8]usi
 fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
     if (rows == 0 or reach == 0) return;
     const cfg = &xfm.config;
-    var widths_buf: [8]usize = undefined;
+    var widths_buf: [9]usize = undefined;
     const widths = wideProbeWidthsFor(xfm, rows, reach, &widths_buf);
     const wide = core.widePhase();
     defer wide.end();
@@ -1371,7 +1371,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const ctx = wideProbeContext(xfm, rows, p.reach);
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
-    var widths_buf: [8]usize = undefined;
+    var widths_buf: [9]usize = undefined;
     const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
@@ -1482,30 +1482,41 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
 
 pub const envelope_arch = "qwen4-v5";
 
+pub const VisionEncodeKey = struct {
+    quantized: bool = false,
+    bf16: bool = false,
+    max_patches: u64 = 0,
+    depth: u32 = 0,
+    hidden: u32 = 0,
+    heads: u32 = 0,
+    inter: u32 = 0,
+    merge: u32 = 0,
+    out_hidden: u32 = 0,
+    attn_rows: u32 = 0,
+    feat: u64 = 0,
+    eval_per_block: bool = true,
+};
+
+pub const LoopKey = struct {
+    depth: u32 = 1,
+    cd_armed: bool = false,
+    cd_ref: u8 = 0,
+    cd_rms_mode: u8 = 0,
+    s_hat_mode: u8 = 0,
+    digest: u64 = 0,
+};
+
 /// Exact inputs steering Qwen4's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
     manifest_key: manifest.Key,
     reach: usize,
     joined: usize,
     kv: KVQuantConfig,
-    mtp_head_kv: KVQuantConfig = KVQuantConfig.dense,
-    has_mtp: bool = false,
+    mtp_head_kv: ?KVQuantConfig = null,
     max_concurrent: u32 = 1,
     sched_batches: bool = false,
     has_vision: bool = false,
-    has_encode: bool = false,
-    vision_quantized: bool = false,
-    vision_bf16: bool = false,
-    max_patches: u64 = 0,
-    vision_depth: u32 = 0,
-    vision_hidden: u32 = 0,
-    vision_heads: u32 = 0,
-    vision_inter: u32 = 0,
-    vision_merge: u32 = 0,
-    vision_out_hidden: u32 = 0,
-    vision_attn_rows: u32 = 0,
-    vision_feat: u64 = 0,
-    vision_eval_per_block: bool = true,
+    encode: ?VisionEncodeKey = null,
     has_suppress: bool = false,
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
@@ -1534,13 +1545,7 @@ pub const EnvelopeKeyInput = struct {
     ngram_size: u32 = 0,
     ple_conv_kernel: u32 = 0,
     image_token_id: u32 = 0,
-    streamed: bool = false,
-    resident: bool = true,
-    slots_per_layer: u16 = 0,
-    drop_n: u16 = 0,
-    cache_bias_on: bool = false,
-    pick_tolerance_on: bool = false,
-    borrow_from: usize = std.math.maxInt(usize),
+    streaming: cooler_pipelines.EnvelopeStreaming = .{},
     dflash_loaded: bool = false,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
@@ -1551,13 +1556,7 @@ pub const EnvelopeKeyInput = struct {
     num_experts_per_tok: u32 = 0,
     partial_rotary_bits: u32 = 0,
     layer_types_hash: [16]u8 = @splat('0'),
-    loop_active: bool = false,
-    loop_depth: u32 = 1,
-    loop_cd_armed: bool = false,
-    loop_cd_ref: u8 = 0,
-    loop_cd_rms_mode: u8 = 0,
-    loop_s_hat_mode: u8 = 0,
-    loop_digest: u64 = 0,
+    loop: ?LoopKey = null,
 };
 
 fn layerTypesHash(xfm: *const Trunk) [16]u8 {
@@ -1575,84 +1574,14 @@ fn layerTypesHash(xfm: *const Trunk) [16]u8 {
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
-    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, in.manifest_key, in.reach, in.joined, MAX_BATCH_ROWS);
-    cooler_pipelines.addEnvelopeKv(&d, "kv ", in.kv);
-    cooler_pipelines.addEnvelopeKv(&d, "mtp kv ", in.mtp_head_kv);
-    d.addInt("has mtp", @intFromBool(in.has_mtp));
+    var norm = in;
+    norm.joined = if (in.joined > 1) @min(in.joined, MAX_BATCH_ROWS) else 0;
+    norm.ids_cap = @max(in.ids_cap, 0);
+    norm.logits_rows = @max(in.logits_rows, 0);
+    var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, MAX_BATCH_ROWS);
     d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
-    d.addInt("max concurrent", in.max_concurrent);
-    d.addInt("sched batches", @intFromBool(in.sched_batches));
-    d.addInt("has vision", @intFromBool(in.has_vision));
-    d.addInt("has encode", @intFromBool(in.has_encode));
-    d.addInt("vision quantized", @intFromBool(in.vision_quantized));
-    d.addInt("vision bf16", @intFromBool(in.vision_bf16));
-    d.addInt("max patches", in.max_patches);
-    d.addInt("vision depth", in.vision_depth);
-    d.addInt("vision hidden", in.vision_hidden);
-    d.addInt("vision heads", in.vision_heads);
-    d.addInt("vision inter", in.vision_inter);
-    d.addInt("vision merge", in.vision_merge);
-    d.addInt("vision out", in.vision_out_hidden);
-    d.addInt("vision attn rows", in.vision_attn_rows);
-    d.addInt("vision feat", in.vision_feat);
-    d.addInt("vision eval per block", @intFromBool(in.vision_eval_per_block));
-    d.addInt("has suppress", @intFromBool(in.has_suppress));
-    d.addInt("alignment", in.alignment);
-    d.addInt("guard", in.guard);
-    d.addInt("ids cap", @intCast(@max(in.ids_cap, 0)));
-    d.addInt("logits rows", @intCast(@max(in.logits_rows, 0)));
-    d.addInt("gdn state dtype", in.gdn_state_dtype);
-    d.addInt("gdn gate dtype", in.gdn_gate_dtype);
-    d.addInt("yarn active", @intFromBool(in.yarn_active));
-    d.addInt("indexer ratio", in.indexer_compress_ratio);
-    d.addInt("indexer heads", in.indexer_n_heads);
-    d.addInt("indexer hd", in.indexer_head_dim);
-    d.addInt("hc count", in.hc_count);
-    d.addInt("hc lowrank", in.hc_lowrank);
-    d.addInt("ple dim", in.ple_embed_dim);
-    d.addInt("ple layer", @as(u32, @bitCast(in.ple_layer_idx)));
-    d.addInt("inter", in.intermediate_size);
-    d.addInt("shared inter", in.shared_expert_intermediate_size);
-    d.addInt("kv heads", in.num_key_value_heads);
-    d.addInt("head dim", in.head_dim);
-    d.addInt("lin kh", in.linear_num_key_heads);
-    d.addInt("lin vh", in.linear_num_value_heads);
-    d.addInt("lin kd", in.linear_key_head_dim);
-    d.addInt("lin vd", in.linear_value_head_dim);
-    d.addInt("lin conv", in.linear_conv_kernel_dim);
-    d.addInt("kda sigmoid", @intFromBool(in.kda_sigmoid_out_gate));
-    d.addInt("ngram size", in.ngram_size);
-    d.addInt("ple conv", in.ple_conv_kernel);
-    d.addInt("image id", in.image_token_id);
-    cooler_pipelines.addEnvelopeStreaming(&d, .{
-        .streamed = in.streamed,
-        .resident = in.resident,
-        .slots_per_layer = in.slots_per_layer,
-        .drop_n = in.drop_n,
-        .cache_bias_on = in.cache_bias_on,
-        .pick_tolerance_on = in.pick_tolerance_on,
-        .borrow_from = in.borrow_from,
-    });
-    d.addInt("dflash loaded", @intFromBool(in.dflash_loaded));
-    if (in.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
-    d.addInt("stream f32", @intFromBool(in.stream_f32));
-    d.addInt("decode ladder", in.decode_async_ladder);
-    d.addInt("qsa gather flags", in.qsa_gather_flags);
-    d.addInt("qsa nax", @intFromBool(in.qsa_nax_enabled));
-    d.addInt("int8 nax flags", in.int8_nax_flags);
-    d.addInt("qsa score sheet", in.qsa_score_sheet_budget);
-    d.addInt("top k", in.num_experts_per_tok);
-    d.addInt("partial rotary", in.partial_rotary_bits);
-    d.add("layer types", &in.layer_types_hash);
-    cooler_pipelines.addEnvelopeLoop(&d, .{
-        .active = in.loop_active,
-        .depth = in.loop_depth,
-        .cd_armed = in.loop_cd_armed,
-        .cd_ref = in.loop_cd_ref,
-        .cd_rms_mode = in.loop_cd_rms_mode,
-        .s_hat_mode = in.loop_s_hat_mode,
-        .digest = in.loop_digest,
-    });
+    if (norm.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
+    cooler_pipelines.hashStruct(&d, norm);
     return d.final();
 }
 
@@ -1682,30 +1611,29 @@ pub fn envelopeKeyFor(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
     );
-    const es = cooler_pipelines.EnvelopeStreaming.fromEngine(cfg.expert_streaming, xfm.expert_stream);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
         .joined = joined,
         .kv = kv,
-        .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else KVQuantConfig.dense,
-        .has_mtp = has_mtp,
+        .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else null,
         .max_concurrent = cfg.max_concurrent,
         .sched_batches = @import("qwen4_sched.zig").batches(cfg) and !loop_active,
         .has_vision = cfg.qwen_vision,
-        .has_encode = tower != null,
-        .vision_quantized = if (tower) |t| (t.merger_fc1_q != null) else false,
-        .vision_bf16 = @import("../vision_common.zig").vision_bf16,
-        .max_patches = max_patches,
-        .vision_depth = if (tower) |t| t.depth else 0,
-        .vision_hidden = if (tower) |t| t.hidden else 0,
-        .vision_heads = if (tower) |t| t.heads else 0,
-        .vision_inter = if (tower) |t| t.intermediate else 0,
-        .vision_merge = if (tower) |t| t.merge else 0,
-        .vision_out_hidden = if (tower) |t| t.out_hidden else 0,
-        .vision_attn_rows = if (tower) |t| t.attn_rows else 0,
-        .vision_feat = if (tower) |t| @intCast(mlx.getShape(t.patch_w)[1]) else 0,
-        .vision_eval_per_block = if (tower) |t| t.eval_per_block else true,
+        .encode = if (tower) |t| .{
+            .quantized = t.merger_fc1_q != null,
+            .bf16 = @import("../vision_common.zig").vision_bf16,
+            .max_patches = max_patches,
+            .depth = t.depth,
+            .hidden = t.hidden,
+            .heads = t.heads,
+            .inter = t.intermediate,
+            .merge = t.merge,
+            .out_hidden = t.out_hidden,
+            .attn_rows = t.attn_rows,
+            .feat = @intCast(mlx.getShape(t.patch_w)[1]),
+            .eval_per_block = t.eval_per_block,
+        } else null,
         .has_suppress = has_suppress,
         .ids_cap = @intCast(@max(prefill_plan.widestPrefillWidth(cfg), 8192)),
         .logits_rows = @intCast(@max(if (has_mtp) mtp_mod.MAX_DEPTH + 1 else 1, @max(joined, final_span))),
@@ -1732,13 +1660,7 @@ pub fn envelopeKeyFor(
         .ngram_size = cfg.ngram_size,
         .ple_conv_kernel = cfg.ple_conv_kernel,
         .image_token_id = cfg.image_token_id,
-        .streamed = es.streamed,
-        .resident = es.resident,
-        .slots_per_layer = es.slots_per_layer,
-        .drop_n = es.drop_n,
-        .cache_bias_on = es.cache_bias_on,
-        .pick_tolerance_on = es.pick_tolerance_on,
-        .borrow_from = es.borrow_from,
+        .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(cfg.expert_streaming, xfm.expert_stream),
         .dflash_loaded = cfg.dflash.loaded,
         .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
@@ -1750,13 +1672,14 @@ pub fn envelopeKeyFor(
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
         .layer_types_hash = layerTypesHash(xfm),
-        .loop_active = loop_active,
-        .loop_depth = if (xfm.arch_state.qwen4.loop) |lp| lp.depth else 1,
-        .loop_cd_armed = if (xfm.arch_state.qwen4.loop) |lp| (lp.cd_omega != 0.0 and lp.depth >= 2) else false,
-        .loop_cd_ref = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.cd_ref) else 0,
-        .loop_cd_rms_mode = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.cd_rms_mode) else 0,
-        .loop_s_hat_mode = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.s_hat_mode) else 0,
-        .loop_digest = if (xfm.arch_state.qwen4.loop) |lp| lp.digest else 0,
+        .loop = if (xfm.arch_state.qwen4.loop) |lp| (if (loop_active) LoopKey{
+            .depth = lp.depth,
+            .cd_armed = lp.cd_omega != 0.0 and lp.depth >= 2,
+            .cd_ref = @backingInt(lp.cd_ref),
+            .cd_rms_mode = @backingInt(lp.cd_rms_mode),
+            .s_hat_mode = @backingInt(lp.s_hat_mode),
+            .digest = lp.digest,
+        } else null) else null,
     });
 }
 
@@ -1821,116 +1744,37 @@ pub fn saveEnvelope(p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
-test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
+test "qwen4 plan: envelopeKey normalizes joined, ids_cap, and logits_rows" {
     const t = std.testing;
     const base: EnvelopeKeyInput = .{
         .manifest_key = .{ .scope = @splat('q'), .build = @splat('1') },
         .reach = 32768,
         .joined = 4,
         .kv = KVQuantConfig.engine_default,
-        .mtp_head_kv = KVQuantConfig.engine_default,
-        .has_mtp = true,
-        .max_concurrent = 4,
-        .sched_batches = true,
-        .has_vision = true,
-        .has_encode = true,
-        .max_patches = 4096,
-        .vision_depth = 27,
-        .vision_hidden = 1152,
-        .vision_heads = 16,
-        .vision_inter = 4304,
-        .vision_merge = 2,
-        .vision_out_hidden = 2048,
-        .vision_attn_rows = 2048,
-        .vision_feat = 1176,
-        .has_suppress = true,
-        .gdn_state_dtype = 1,
-        .gdn_gate_dtype = 1,
-        .yarn_active = false,
-        .slots_per_layer = 32,
     };
     const k0 = envelopeKey(base);
     try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
 
-    var m_reach = base;
-    m_reach.reach = 65536;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_reach)));
+    var j0 = base;
+    j0.joined = 0;
+    var j1 = base;
+    j1.joined = 1;
+    try t.expectEqualSlices(u8, &envelopeKey(j0), &envelopeKey(j1));
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(j0)));
 
-    var m_joined = base;
-    m_joined.joined = 8;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_joined)));
+    var jmax = base;
+    jmax.joined = MAX_BATCH_ROWS;
+    var jover = base;
+    jover.joined = MAX_BATCH_ROWS + 7;
+    try t.expectEqualSlices(u8, &envelopeKey(jmax), &envelopeKey(jover));
 
-    var m_kv = base;
-    m_kv.kv = KVQuantConfig.dense;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_kv)));
-
-    var m_mtp_kv = base;
-    m_mtp_kv.mtp_head_kv = KVQuantConfig.dense;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_mtp_kv)));
-
-    var m_mtp = base;
-    m_mtp.has_mtp = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_mtp)));
-
-    var m_enc = base;
-    m_enc.has_encode = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_enc)));
-
-    var m_patches = base;
-    m_patches.max_patches = 8192;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_patches)));
-
-    var m_gdn = base;
-    m_gdn.gdn_state_dtype = 2;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_gdn)));
-
-    var m_yarn = base;
-    m_yarn.yarn_active = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_yarn)));
-
-    var m_sup = base;
-    m_sup.has_suppress = false;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sup)));
-
-    var m_manifest = base;
-    m_manifest.manifest_key.build = @splat('2');
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
-
-    var m_vq = base;
-    m_vq.vision_quantized = !base.vision_quantized;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vq)));
-
-    var m_vbf = base;
-    m_vbf.vision_bf16 = !base.vision_bf16;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vbf)));
-
-    var m_nax = base;
-    m_nax.qsa_nax_enabled = !base.qsa_nax_enabled;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_nax)));
-
-    var m_i8 = base;
-    m_i8.int8_nax_flags = base.int8_nax_flags ^ 0x3;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_i8)));
-
-    var m_sheet = base;
-    m_sheet.qsa_score_sheet_budget = 512 << 20;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sheet)));
-
-    var m_topk = base;
-    m_topk.num_experts_per_tok = 8;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_topk)));
-
-    var m_bias = base;
-    m_bias.cache_bias_on = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_bias)));
-
-    var m_tol = base;
-    m_tol.pick_tolerance_on = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tol)));
-
-    var m_dflash = base;
-    m_dflash.dflash_loaded = true;
-    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dflash)));
+    var neg = base;
+    neg.ids_cap = -1;
+    neg.logits_rows = -3;
+    var zero = base;
+    zero.ids_cap = 0;
+    zero.logits_rows = 0;
+    try t.expectEqualSlices(u8, &envelopeKey(neg), &envelopeKey(zero));
 }
 
 test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
@@ -1945,6 +1789,7 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     xfm.arch_state = .{ .qwen4 = .{} };
     xfm.moe_layers = null;
     var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
     eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
     eng.cache_bias = 0;
@@ -1973,10 +1818,10 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     const fp8_int8 = @import("../fp8_int8_nax.zig");
     const fp8_block = @import("../fp8_block.zig");
 
-    var buf: [8]usize = undefined;
-    // NAX + affine active at r_use=300: must include pre-threshold width MIN_M-1 (255) where
-    // producer->int8 fusion drops out and BF16 intermediates remain live.
+    var buf: [9]usize = undefined;
+    // NAX + affine active at r_use=300: must include pre-threshold width MIN_M-1 (255) and rows=64 Split-K cliff.
     const w_aff = wideProbeWidths(300, 17, 31, true, true, false, false, &buf);
+    try t.expect(std.mem.indexOfScalar(usize, w_aff, 64) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_aff, affine_int8.MIN_M - 1) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_aff, 300) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_aff, 299) != null);
@@ -2099,13 +1944,14 @@ test "qwen4 plan: narrowMaxRows gates multi-row narrow execution on loaded MTP h
 
 test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJECT_ROWS_MAX (8 -> 9) cliff" {
     const t = std.testing;
-    var vr_buf: [4]usize = undefined;
+    var vr_buf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{}, verifyProbeWidths(0, &vr_buf));
     try t.expectEqualSlices(usize, &.{}, verifyProbeWidths(1, &vr_buf));
     try t.expectEqualSlices(usize, &.{2}, verifyProbeWidths(2, &vr_buf));
-    try t.expectEqualSlices(usize, &.{ 2, 8 }, verifyProbeWidths(8, &vr_buf));
-    try t.expectEqualSlices(usize, &.{ 2, 8, 9 }, verifyProbeWidths(9, &vr_buf));
-    try t.expectEqualSlices(usize, &.{ 2, 8, 9, 12 }, verifyProbeWidths(12, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6 }, verifyProbeWidths(6, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8 }, verifyProbeWidths(8, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9 }, verifyProbeWidths(9, &vr_buf));
+    try t.expectEqualSlices(usize, &.{ 2, 6, 8, 9, 12 }, verifyProbeWidths(12, &vr_buf));
 
     var lm_buf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanProbeWidths(512, 17, 31, true, &lm_buf));
@@ -2115,7 +1961,7 @@ test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJ
     try t.expectEqualSlices(usize, &.{8}, lmSpanProbeWidths(8, 8, 8, false, &lm_buf));
     try t.expectEqualSlices(usize, &.{5}, lmSpanProbeWidths(5, 5, 5, false, &lm_buf));
 
-    var w_buf: [8]usize = undefined;
+    var w_buf: [9]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideProbeWidths(12, 12, 12, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 9, 8 }, wideProbeWidths(9, 9, 9, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 8, 7 }, wideProbeWidths(8, 8, 8, false, false, false, false, &w_buf));

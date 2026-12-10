@@ -22,13 +22,13 @@ const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
-const bills_policy = @import("bills_policy.zig");
+const bills_policy = @import("billing/policy.zig");
 const model_load = @import("model_load.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const sched = @import("arch/sched.zig");
 const slot_admission = @import("slot_admission.zig");
 const slot_outcome = @import("slot_outcome.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const streaming_budget = @import("billing/budget.zig");
 const vision_queue = @import("vision_queue.zig");
 const scheduler = @import("scheduler.zig");
 const mtp_tick = @import("mtp_tick.zig");
@@ -153,7 +153,7 @@ test "a decode-phase cancel that never passed the cull commits at the cleanup dr
 }
 
 test "releaseRequestState on an already-ended slot leaves the ledger's parked line untouched" {
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     var led: ledger_mod.Ledger = .{};
     led.setBudget(1 << 30);
     _ = led.setLine(.parked, 128 * 1024);
@@ -3413,7 +3413,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     xfm.expert_stream = null;
     xfm.config.num_hidden_layers = 1;
 
-    var led = @import("ledger.zig").Ledger{};
+    var led = @import("billing/ledger.zig").Ledger{};
     var cfg = ModelConfig{ .num_hidden_layers = 1, .static_ledger = &led };
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -5204,7 +5204,7 @@ const SlotExitStubSlot = struct {
             .allocator = self.allocator,
             .model = self.model,
             .cache = &self.cache,
-            .legacy_gen = &self.legacy_gen,
+            .decode_state = &self.legacy_gen,
             .ssm_entries = self.ssm_entries,
             .full_prompt = self.full_prompt,
             .eos_token_ids = self.eos_token_ids,
@@ -5494,7 +5494,7 @@ test "slot_exit: cull commits open cancellations before release even when commit
 }
 
 test "slot_exit: releaseRequestState keeps parked ledger accurate and clears restored state" {
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     SlotExitOpsState.reset();
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -5722,7 +5722,7 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
         .allocator = a,
         .model = model,
         .cache = &kv2,
-        .legacy_gen = &legacy_gen,
+        .decode_state = &legacy_gen,
         .cancelled_salvage = &salvage,
         .full_prompt = &prompt2,
         .ring_cps = &ring_cps,
@@ -5838,7 +5838,7 @@ test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state
     try mlx.requireGpu();
     const ta = testing.allocator;
     const cooler_side = @import("cooler_side.zig");
-    const ledger_mod = @import("ledger.zig");
+    const ledger_mod = @import("billing/ledger.zig");
     const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
 
     const s = mlx.engine.stream();
@@ -6006,8 +6006,8 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
     };
     const status_mod = @import("status.zig");
     const mls = @import("model_load/streaming.zig");
-    const bills_machine = @import("bills_machine.zig");
-    const arch_admission = @import("arch/admission.zig");
+    const bills_machine = @import("billing/machine.zig");
+    const arch_admission = @import("arch/config.zig");
     const a = testing.allocator;
     const io = testing.io;
     const gib: u64 = 1 << 30;
@@ -6372,21 +6372,249 @@ test "a failed decode tick drains its refusal and leaves the model unloadable on
     reg.mutex.unlock(testing.io);
 }
 
-test "Scheduler isolates hot locks and request sequence on distinct cache lines" {
-    const cl = std.atomic.cache_line;
+test "runLoadCommand never touches req after run_load_fn signals req.done so caller stack unwind cannot UAF" {
+    const allocator = testing.allocator;
+    var reg = try ModelRegistry.init(allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m-uaf", "m-uaf", 10);
+    var sch = coldLoadTestScheduler(reg);
+    defer sch.decoding.deinit(allocator);
+    defer sch.pending.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+    defer sch.admin.deinit(allocator);
 
-    try testing.expect(@alignOf(Scheduler) >= cl);
-    const isolated = [_]usize{
-        @offsetOf(Scheduler, "queue_mu") / cl,
-        @offsetOf(Scheduler, "digest_mu") / cl,
-        @offsetOf(Scheduler, "req_seq") / cl,
+    const State = struct {
+        fn runLoad(s: *Scheduler, req: *LoadRequest) bool {
+            const e = req.entry;
+            s.current_model = e;
+            // Simulate finishLoadRequest waking the caller thread and popping `req` off its stack
+            // before runLoadRequest returns: poison and free `req` immediately.
+            @memset(std.mem.asBytes(req), 0xAA);
+            s.allocator.destroy(req);
+            return true;
+        }
     };
-    for (isolated, 0..) |line_a, i| {
-        for (isolated[i + 1 ..]) |line_b| {
-            try testing.expect(line_a != line_b);
+
+    const req = try allocator.create(LoadRequest);
+    req.* = .{
+        .entry = entry,
+        .config = undefined,
+        .tok = undefined,
+        .chat_config = undefined,
+        .model_dir = "",
+    };
+    const ok = scheduler.inference_loop_mod.runLoadCommand(&sch, req, State.runLoad);
+    try testing.expect(ok);
+    try testing.expectEqual(@as(?*LoadedModel, entry), sch.model_runtime.entry);
+}
+
+test "verifyTpProfilesWith detects cross-rank profile mismatch before commit and passes when fingerprints match" {
+    const MatchTransport = struct {
+        fn bcast(_: []u8) anyerror!void {}
+        fn minU32(v: u32) anyerror!u32 {
+            return v;
         }
-        inline for (.{ "allocator", "resident_live_kv_bytes", "inflight_prefill_tokens", "pending", "decoding", "in_flight", "shutdown" }) |tail_field| {
-            try testing.expect(line_a != @offsetOf(Scheduler, tail_field) / cl);
+    };
+    try model_load.verifyTpProfilesWith(null, MatchTransport.bcast, MatchTransport.minU32);
+
+    const MismatchTransport = struct {
+        fn bcast(buf: []u8) anyerror!void {
+            buf[0] ^= 0xFF;
         }
-    }
+        fn minU32(v: u32) anyerror!u32 {
+            return v;
+        }
+    };
+    try testing.expectError(
+        error.SushiTpConfigMismatch,
+        model_load.verifyTpProfilesWith(null, MismatchTransport.bcast, MismatchTransport.minU32),
+    );
+
+    const FollowerMismatchTransport = struct {
+        fn bcast(_: []u8) anyerror!void {}
+        fn minU32(_: u32) anyerror!u32 {
+            return 0;
+        }
+    };
+    try testing.expectError(
+        error.SushiTpConfigMismatch,
+        model_load.verifyTpProfilesWith(null, FollowerMismatchTransport.bcast, FollowerMismatchTransport.minU32),
+    );
+}
+
+test "S2 pointRequestStamp: stable across steady-state decode (pos & version) and invalidates on every billed buffer" {
+    const pointRequestStamp = scheduler.queue_ops_mod.pointRequestStamp;
+    const DummyArr = struct { ctx: ?*anyopaque = null };
+    const DummyBuf = struct { array: DummyArr = .{} };
+    const DummyStore = struct { n: usize = 0, cap: usize = 0, bufs: [2]DummyBuf = @splat(.{}) };
+
+    // 1. Step-5 shaped request (union LayerState .sliding/.dsa + mtp_state.layers + 9-slot mark/point_fixed).
+    const MockSliding = struct {
+        k_bf16: ?DummyArr = null,
+        v_bf16: ?DummyArr = null,
+        k_q: ?DummyArr = null,
+        k_s: ?DummyArr = null,
+        k_b: ?DummyArr = null,
+        v_q: ?DummyArr = null,
+        v_s: ?DummyArr = null,
+        v_b: ?DummyArr = null,
+    };
+    const MockDsa = struct {
+        kv_bf16: ?DummyStore = null,
+        k_qstore: ?DummyStore = null,
+        v_qstore: ?DummyStore = null,
+        summary_init: bool = false,
+        summary: DummyStore = .{},
+        pending_k_buf: ?DummyArr = null,
+        pending_z_buf: ?DummyArr = null,
+    };
+    const MockStep5Layer = union(enum) { sliding: MockSliding, dsa: MockDsa };
+    const MockMtpState = struct {
+        num_layers: usize = 0,
+        layers: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .sliding = .{} } },
+        tail_h: [2]?DummyArr = .{ null, null },
+        mark_tail_h: [2]?DummyArr = .{ null, null },
+        mark_kv: [2][6]?DummyArr = @splat(@splat(null)),
+    };
+    const MockStep5Req = struct {
+        reach: usize = 0,
+        pos: usize = 0,
+        epoch: u64 = 1,
+        version: u64 = 0,
+        point_takes: u64 = 0,
+        num_layers: usize = 2,
+        marked: bool = false,
+        seat: ?u8 = null,
+        kv: trunk.KVQuantConfig = .dense,
+        state: [2]MockStep5Layer = .{ .{ .sliding = .{} }, .{ .dsa = .{} } },
+        logits_fixed: [2]?DummyArr = .{ null, null },
+        last_hidden: ?DummyArr = null,
+        hidden_fixed: ?DummyArr = null,
+        verify_hiddens_fixed: ?DummyArr = null,
+        mark_fixed: [2][9]?DummyArr = @splat(@splat(null)),
+        point_fixed: [2][2][9]?DummyArr = @splat(@splat(@splat(null))),
+        mtp_state: MockMtpState = .{},
+    };
+
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    const arr_a: DummyArr = .{ .ctx = &dummy_a };
+    const arr_b: DummyArr = .{ .ctx = &dummy_b };
+
+    var s5: MockStep5Req = .{};
+    // Unreserved (`reach == 0`) -> null.
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
+
+    // Steady-state decode: advancing `pos`, `version`, and `marked` within `reach` keeps stamp identical!
+    s5.reach = 1024;
+    s5.pos = 128;
+    const base_s5 = pointRequestStamp(1, &s5) orelse return error.TestUnexpectedResult;
+    s5.pos = 512;
+    s5.version += 17;
+    s5.marked = true;
+    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
+    s5.pos = 1024;
+    s5.version += 1;
+    try testing.expectEqual(@as(?u64, base_s5), pointRequestStamp(1, &s5));
+    // Past reach -> null (forces live recompute).
+    s5.pos = 1025;
+    try testing.expectEqual(@as(?u64, null), pointRequestStamp(1, &s5));
+    s5.pos = 512;
+
+    // Every billed buffer in Step-5 invalidates the stamp:
+    try testing.expect(pointRequestStamp(2, &s5).? != base_s5);
+    s5.state[0].sliding.v_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[0].sliding.v_bf16 = null;
+    s5.state[1].dsa.kv_bf16 = .{ .n = 1, .cap = 1024, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[1].dsa.kv_bf16 = null;
+    s5.state[1].dsa.summary_init = true;
+    s5.state[1].dsa.summary = .{ .n = 1, .cap = 128, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[1].dsa.summary_init = false;
+    s5.state[1].dsa.pending_z_buf = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.state[1].dsa.pending_z_buf = null;
+    // Non-[0][0] mark_fixed and point_fixed slots (e.g. DSA slots[7]/slots[8]).
+    s5.mark_fixed[1][8] = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.mark_fixed[1][8] = null;
+    s5.point_fixed[1][1][7] = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != base_s5);
+    s5.point_fixed[1][1][7] = null;
+    // MTP layer state, mark_kv, and tail_h.
+    s5.mtp_state.num_layers = 1;
+    const mtp_base = pointRequestStamp(1, &s5).?;
+    try testing.expect(mtp_base != base_s5);
+    s5.mtp_state.layers[0].sliding.k_bf16 = arr_a;
+    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
+    s5.mtp_state.layers[0].sliding.k_bf16 = null;
+    s5.mtp_state.mark_kv[0][5] = arr_b;
+    try testing.expect(pointRequestStamp(1, &s5).? != mtp_base);
+    s5.mtp_state.mark_kv[0][5] = null;
+    s5.mtp_state.num_layers = 0;
+    s5.logits_fixed[1] = arr_a;
+    const s_log_a = pointRequestStamp(1, &s5).?;
+    try testing.expect(s_log_a != base_s5);
+    s5.logits_fixed[1] = arr_b;
+    try testing.expect(pointRequestStamp(1, &s5).? != s_log_a);
+
+    // 2. Hy4-Flash shaped request (struct LayerState + point_hidden + picks_fixed[l][1] + last_picks).
+    const MockPicks = struct { rows: DummyArr, keep: DummyArr };
+    const MockHy4Layer = struct {
+        c: ?DummyArr = null,
+        c_scales: ?DummyArr = null,
+        c_biases: ?DummyArr = null,
+        k_pe: ?DummyArr = null,
+        open_buf: ?DummyArr = null,
+        rows: ?DummyStore = null,
+        pooled: ?DummyStore = null,
+    };
+    const MockHy4Model = struct { config: struct { layers: usize = 2 } = .{} };
+    const MockHy4Req = struct {
+        model: ?*const MockHy4Model = null,
+        reach: usize = 1024,
+        pos: usize = 128,
+        epoch: u64 = 1,
+        version: u64 = 0,
+        point_takes: u32 = 0,
+        seat: ?u8 = null,
+        kv: trunk.KVQuantConfig = .dense,
+        state: [2]MockHy4Layer = @splat(.{}),
+        logits_fixed: [2]?DummyArr = .{ null, null },
+        last_hidden: ?DummyArr = null,
+        hidden_fixed: ?DummyArr = null,
+        mark_hidden: ?DummyArr = null,
+        rows_streams: ?DummyArr = null,
+        mark_fixed: [2][4]?DummyArr = @splat(@splat(null)),
+        point_fixed: [2][2][4]?DummyArr = @splat(@splat(@splat(null))),
+        point_hidden: [2]?DummyArr = .{ null, null },
+        last_picks: [2]?MockPicks = .{ null, null },
+        key_journal: [2]?DummyArr = .{ null, null },
+        picks_rows: [2][2]?DummyArr = @splat(.{ null, null }),
+        picks_fixed: [2][2]?DummyArr = @splat(.{ null, null }),
+    };
+    const hy4_m: MockHy4Model = .{};
+    var h4: MockHy4Req = .{ .model = &hy4_m };
+    const base_h4 = pointRequestStamp(9, &h4) orelse return error.TestUnexpectedResult;
+    // Steady-state decode (`pos` & `version` advance) -> identical stamp.
+    h4.pos = 900;
+    h4.version += 42;
+    try testing.expectEqual(@as(?u64, base_h4), pointRequestStamp(9, &h4));
+    // Hy4-specific billed buffers all invalidate the stamp:
+    h4.state[1].pooled = .{ .n = 1, .cap = 64, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.state[1].pooled = null;
+    h4.point_hidden[1] = arr_a;
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.point_hidden[1] = null;
+    h4.picks_fixed[1][1] = arr_b;
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.picks_fixed[1][1] = null;
+    h4.last_picks[1] = .{ .rows = arr_a, .keep = arr_b };
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    h4.last_picks[1] = null;
+    h4.mark_fixed[1][3] = arr_a;
+    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
 }

@@ -25,7 +25,7 @@ pub fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     while (done < bytes.len) {
         const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (got < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.CalibCaptureWriteFailed;
         }
         if (got == 0) return error.CalibCaptureWriteFailed;
@@ -33,11 +33,55 @@ pub fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     }
 }
 
+fn isFullFsyncUnsupported(err: c_int) bool {
+    const is_notsup = if (comptime @hasField(std.c.E, "NOTSUP")) err == @backingInt(std.c.E.NOTSUP) else false;
+    return is_notsup or
+        err == @backingInt(std.c.E.OPNOTSUPP) or
+        err == @backingInt(std.c.E.INVAL) or
+        err == @backingInt(std.c.E.NOTTY);
+}
+
+fn syncFd(fd: std.c.fd_t) bool {
+    if (comptime !builtin.is_test and @hasDecl(std.c.F, "FULLFSYNC")) {
+        while (true) {
+            if (std.c.fcntl(fd, std.c.F.FULLFSYNC) == 0) return true;
+            const err = std.c._errno().*;
+            if (err == @backingInt(std.c.E.INTR)) continue;
+            // Fall back to fsync only when the volume/descriptor does not support F_FULLFSYNC;
+            // surface genuine I/O or bad-fd errors directly instead of letting fsync mask them.
+            if (!isFullFsyncUnsupported(err)) return false;
+            break;
+        }
+    }
+    while (true) {
+        if (std.c.fsync(fd) == 0) return true;
+        if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+        return false;
+    }
+}
+
+pub fn fullSync(fd: std.c.fd_t) !void {
+    if (!syncFd(fd)) return error.CalibCaptureWriteFailed;
+}
+
+pub fn fullSyncLog(fd: std.c.fd_t) !void {
+    if (!syncFd(fd)) return error.LayerMajorSyncFailed;
+}
+
+pub fn fullSyncPath(path: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return error.LayerMajorSyncFailed;
+    const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.LayerMajorSyncFailed;
+    defer _ = std.c.close(fd);
+    try fullSyncLog(fd);
+}
+
 /// A file shorter than `bytes` lost committed rows; longer is an interrupted batch's tail.
 pub fn truncateFd(fd: std.c.fd_t, bytes: u64) !void {
     var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) != 0 or @as(u64, @intCast(st.size)) < bytes) return error.CalibCaptureRowsMissing;
-    if (std.c.ftruncate(fd, @intCast(bytes)) != 0) return error.CalibCaptureOpenFailed;
+    if (std.c.fstat(fd, &st) != 0 or st.size < 0 or @as(u64, @intCast(st.size)) < bytes) return error.CalibCaptureRowsMissing;
+    if (bytes > std.math.maxInt(std.c.off_t) or std.c.ftruncate(fd, @intCast(bytes)) != 0) return error.CalibCaptureOpenFailed;
 }
 
 /// The array's bytes on the host, contiguous (the caller frees).
@@ -109,7 +153,7 @@ pub fn sumsPath(a: std.mem.Allocator, dir: []const u8, layer: ?usize, windows: u
 
 /// Add a little-endian f32 blob into `data`, 8 lanes at a time. The same f32 add per element in the
 /// same order, so the sum is bit-exact with the scalar `readInt` loop.
-fn addLeF32(data: []f32, raw: []const u8) void {
+pub fn addLeF32(data: []f32, raw: []const u8) void {
     std.debug.assert(raw.len >= data.len * 4);
     var i: usize = 0;
     if (builtin.cpu.arch.endian() == .little) {
@@ -135,7 +179,7 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         defer a.free(raw);
         if (raw.len < 8) return error.CalibSumsCorrupt;
         const hlen = std.mem.readInt(u64, raw[0..8], .little);
-        if (8 + hlen > raw.len) return error.CalibSumsCorrupt;
+        if (hlen > raw.len - 8) return error.CalibSumsCorrupt;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[8 .. 8 + hlen], .{});
         defer parsed.deinit();
         const body = raw[8 + hlen ..];
@@ -175,6 +219,8 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
     defer a.free(tmp_z);
     const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     if (fd < 0) return error.CalibCaptureOpenFailed;
+    const cwd = std.Io.Dir.cwd();
+    errdefer cwd.deleteFile(io, tmp) catch {};
     {
         defer _ = std.c.close(fd);
         var len: [8]u8 = undefined;
@@ -183,14 +229,13 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         try writeAll(fd, header.written());
         for (job.entries) |e| try writeAll(fd, std.mem.sliceAsBytes(e.data));
         for (job.entries) |e| try writeAll(fd, std.mem.asBytes(&e.rows));
-        if (std.c.fsync(fd) != 0) return error.CalibCaptureWriteFailed;
+        try fullSync(fd);
     }
-    const cwd = std.Io.Dir.cwd();
     try cwd.rename(tmp, cwd, final, io);
 }
 
 /// Where tensor `name` sits in a safetensors body of `body_len` bytes, by its header `header`.
-fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
+pub fn tensorSpan(header: std.json.Value, name: []const u8, body_len: usize) ![2]usize {
     if (header != .object) return error.CalibSumsCorrupt;
     const t = header.object.get(name) orelse return error.CalibSumsCorrupt;
     if (t != .object) return error.CalibSumsCorrupt;
@@ -210,7 +255,9 @@ pub const Folder = struct {
     mu: std.Io.Mutex = .init,
     work: std.Io.Condition = .init,
     idle: std.Io.Condition = .init,
-    queue: [2]?Job = .{ null, null },
+    queue: [2]Job = undefined,
+    head: usize = 0,
+    count: usize = 0,
     busy: bool = false,
     stopping: bool = false,
     failure: ?anyerror = null,
@@ -224,28 +271,39 @@ pub const Folder = struct {
         self.mu.lockUncancelable(self.io);
         self.stopping = true;
         self.work.broadcast(self.io);
+        self.idle.broadcast(self.io);
         self.mu.unlock(self.io);
         if (self.thread) |t| t.join();
         self.thread = null;
-        for (&self.queue) |*slot| if (slot.*) |job| {
+        while (self.count > 0) {
+            const job = self.queue[self.head];
+            self.head = (self.head + 1) % self.queue.len;
+            self.count -= 1;
             for (job.entries) |*e| e.deinit(self.a);
             self.a.free(job.entries);
-            slot.* = null;
-        };
+        }
     }
 
-    /// Takes the job's entries; waits while both slots are taken.
+    /// Takes the job's entries; waits while at most two jobs (in-flight + queued) are held.
     pub fn submit(self: *Folder, job: Job) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and self.queue[0] != null and self.queue[1] != null) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and !self.stopping and self.count + @intFromBool(self.busy) >= self.queue.len) {
+            self.idle.waitUncancelable(self.io, &self.mu);
+        }
         if (self.failure) |e| {
             for (job.entries) |*x| @constCast(x).deinit(self.a);
             self.a.free(job.entries);
             return e;
         }
-        const slot: usize = if (self.queue[0] == null) 0 else 1;
-        self.queue[slot] = job;
+        if (self.stopping) {
+            for (job.entries) |*x| @constCast(x).deinit(self.a);
+            self.a.free(job.entries);
+            return error.FolderStopped;
+        }
+        const tail = (self.head + self.count) % self.queue.len;
+        self.queue[tail] = job;
+        self.count += 1;
         self.work.signal(self.io);
     }
 
@@ -253,29 +311,31 @@ pub const Folder = struct {
     pub fn drain(self: *Folder) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        while (self.failure == null and (self.busy or self.queue[0] != null or self.queue[1] != null)) self.idle.waitUncancelable(self.io, &self.mu);
+        while (self.failure == null and (self.busy or self.count > 0)) self.idle.waitUncancelable(self.io, &self.mu);
         if (self.failure) |e| return e;
     }
 
     fn loop(self: *Folder) void {
         while (true) {
             self.mu.lockUncancelable(self.io);
-            while (!self.stopping and self.queue[0] == null and self.queue[1] == null) self.work.waitUncancelable(self.io, &self.mu);
+            while (!self.stopping and (self.count == 0 or self.failure != null)) self.work.waitUncancelable(self.io, &self.mu);
             if (self.stopping) {
                 self.mu.unlock(self.io);
                 return;
             }
-            const slot: usize = if (self.queue[0] != null) 0 else 1;
-            const job = self.queue[slot].?;
+            const job = self.queue[self.head];
+            self.head = (self.head + 1) % self.queue.len;
+            self.count -= 1;
             self.busy = true;
             self.mu.unlock(self.io);
             const result = foldJob(self.a, self.dir, job);
             for (job.entries) |*e| e.deinit(self.a);
             self.a.free(job.entries);
             self.mu.lockUncancelable(self.io);
-            self.queue[slot] = null;
             self.busy = false;
-            if (result) |_| {} else |err| self.failure = err;
+            if (result) |_| {} else |err| if (self.failure == null) {
+                self.failure = err;
+            }
             self.idle.broadcast(self.io);
             self.mu.unlock(self.io);
         }
@@ -306,6 +366,7 @@ pub const WindowRecord = struct {
     token_offset: u64,
     chosen: u32,
     nll_bits: u64,
+    entropy_bits: ?u64 = null,
     logits_dtype: []const u8,
     ids_sha256: []const u8,
     logits_sha256: []const u8,
@@ -343,7 +404,8 @@ pub const Ledger = struct {
             const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{manifest});
             defer a.free(tmp);
             try cwd.writeFile(io, .{ .sub_path = tmp, .data = expected });
-            try util.fsyncPath(tmp);
+            errdefer cwd.deleteFile(io, tmp) catch {};
+            try fullSyncPath(tmp);
             try cwd.rename(tmp, cwd, manifest, io);
         }
         try io_util.makeDirPath(io, calib);
@@ -383,7 +445,8 @@ pub const Ledger = struct {
             const ids_sha = util.shaHex(std.mem.sliceAsBytes(inputs[i]));
             const path = try std.fmt.allocPrint(self.a, "{s}/{s}/logits.f32", .{ self.staging, r.dir });
             defer self.a.free(path);
-            const logits = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 << 20)) catch return error.CalibWindowChanged;
+            const logits = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 << 20)) catch |err|
+                return if (err == error.OutOfMemory) err else error.CalibWindowChanged;
             defer self.a.free(logits);
             const logits_sha = util.shaHex(logits);
             if (!std.mem.eql(u8, r.ids_sha256, &ids_sha) or !std.mem.eql(u8, r.logits_sha256, &logits_sha)) return error.CalibWindowChanged;
@@ -413,14 +476,14 @@ pub const Ledger = struct {
     /// Commits windows whose every file is synced: their ids into `tokens.bin`, then one line each.
     pub fn commit(self: *Ledger, inputs: []const []u32, lines: []const WindowRecord) !void {
         for (inputs) |ids| try writeAll(self.tokens_fd, std.mem.sliceAsBytes(ids));
-        if (std.c.fsync(self.tokens_fd) != 0) return error.CalibCaptureWriteFailed;
+        try fullSync(self.tokens_fd);
         for (lines) |r| {
-            const line = try std.json.Stringify.valueAlloc(self.a, r, .{});
+            const line = try std.json.Stringify.valueAlloc(self.a, r, .{ .emit_null_optional_fields = false });
             defer self.a.free(line);
             try util.appendLine(self.log_fd, line);
             self.committed_tokens += r.tokens;
         }
-        if (std.c.fsync(self.log_fd) != 0) return error.LayerMajorSyncFailed;
+        try fullSyncLog(self.log_fd);
     }
 
     /// Removes the run's recoverable leftovers except those of the first `keep` windows: imatrix states in the staging
@@ -494,4 +557,146 @@ test "addLeF32: the 8-lane LE fold is bit-exact against the scalar readInt add o
     for (&want, 0..) |*w, i| w.* += @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
     addLeF32(&got, &raw);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), std.mem.sliceAsBytes(&got));
+}
+
+test "Folder: preserves strict FIFO order across dependent same-layer jobs and rejects corrupt hlen overflow" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    // 1. Corrupt safetensors header length near maxInt(u64) must return CalibSumsCorrupt, never overflow 8 + hlen.
+    {
+        const bad_path = try sumsPath(a, dir, 0, 1, false);
+        defer a.free(bad_path);
+        var bad_bytes: [24]u8 = @splat(0);
+        std.mem.writeInt(u64, bad_bytes[0..8], std.math.maxInt(u64) - 4, .little);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_path, .data = &bad_bytes });
+
+        var d = [_]f32{1.0};
+        var sh = [_]usize{1};
+        var entries = [_]Entry{.{
+            .name = @constCast("layers.0.in"),
+            .shape = &sh,
+            .data = &d,
+            .rows = 1,
+        }};
+        try t.expectError(error.CalibSumsCorrupt, foldJob(a, dir, .{
+            .layer = 0,
+            .from = 1,
+            .to = 2,
+            .entries = &entries,
+        }));
+        std.Io.Dir.cwd().deleteFile(io, bad_path) catch {};
+    }
+
+    // 2. Dependent same-layer chain (0->1, 1->2, ..., 23->24) saturates both Folder slots repeatedly:
+    // any out-of-order execution tries to read a not-yet-written trunk-00.<from>.safetensors and fails.
+    var folder = Folder{ .a = a, .io = io, .dir = dir };
+    try folder.start();
+    defer folder.stop();
+
+    const steps: usize = 24;
+    for (0..steps) |step| {
+        const entries = try a.alloc(Entry, 1);
+        var submitted = false;
+        errdefer if (!submitted) a.free(entries);
+        const name = try a.dupe(u8, "layers.0.in");
+        errdefer if (!submitted) a.free(name);
+        const shape = try a.dupe(usize, &.{ 1, 1 });
+        errdefer if (!submitted) a.free(shape);
+        const data = try a.dupe(f32, &.{1.0});
+        entries[0] = .{ .name = name, .shape = shape, .data = data, .rows = 1 };
+        submitted = true;
+        try folder.submit(.{ .layer = 0, .from = step, .to = step + 1, .entries = entries });
+    }
+    try folder.drain();
+
+    // Verify final accumulated sum == steps and rows == steps.
+    const final_path = try sumsPath(a, dir, 0, steps, false);
+    defer a.free(final_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, final_path, a, .limited(1 << 20));
+    defer a.free(raw);
+    const hlen = std.mem.readInt(u64, raw[0..8], .little);
+    const body = raw[8 + hlen ..];
+    const sum_bits = std.mem.readInt(u32, body[0..4], .little);
+    const sum_f32: f32 = @bitCast(sum_bits);
+    const rows = std.mem.readInt(u64, body[4..12], .little);
+    try t.expectEqual(@as(f32, @floatFromInt(steps)), sum_f32);
+    try t.expectEqual(@as(u64, steps), rows);
+}
+
+test "kld_layer_major: restoredEntropy preserves exact entropy_mean, propagates OOM, and rejects non-finite/negative values" {
+    const lm = @import("kld_layer_major.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const logits = [_]f32{ -0.5, 2.0, 0.25, 1.5, -1.25, 0.75, 0.0, 1.0 };
+    const chosen: u32 = 1;
+    var writer = try fixture.PromptWriter.begin(a, io, root, 0, "w0");
+    defer writer.deinit();
+    try writer.appendRow(&logits, chosen);
+    const written = try writer.finish("t", "t", &.{ 1, 2, 3 }, &.{chosen});
+    defer written.deinit(a);
+    try t.expect(written.entropy_mean > 0);
+
+    var scratch: [logits.len]f32 = undefined;
+    // Direct entropy_bits round-trip via WindowRecord JSON.
+    const rec_with = WindowRecord{
+        .window = 0,
+        .id = written.id,
+        .dir = written.dir,
+        .tokens = 3,
+        .token_offset = 0,
+        .chosen = chosen,
+        .nll_bits = @bitCast(written.strict_nll_mean),
+        .entropy_bits = @bitCast(written.entropy_mean),
+        .logits_dtype = "float32",
+        .ids_sha256 = "",
+        .logits_sha256 = "",
+    };
+    const json_with = try std.json.Stringify.valueAlloc(a, rec_with, .{ .emit_null_optional_fields = false });
+    defer a.free(json_with);
+    const parsed_with = try std.json.parseFromSlice(WindowRecord, a, json_with, .{});
+    defer parsed_with.deinit();
+    const restored = try lm.restoredPromptRecord(a, io, root, parsed_with.value, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged);
+    defer restored.deinit(a);
+    try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(restored.entropy_mean)));
+
+    // Legacy fallback (entropy_bits == null) recovers exact entropy from logits.f32 and propagates OutOfMemory
+    // both on path allocation (fail_index = 0) and on readFileAlloc (fail_index = 1).
+    const ent_legacy = try lm.restoredEntropy(a, io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged);
+    try t.expectEqual(@as(u64, @bitCast(written.entropy_mean)), @as(u64, @bitCast(ent_legacy)));
+    for ([_]usize{ 0, 1 }) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        try t.expectError(error.OutOfMemory, lm.restoredEntropy(failing.allocator(), io, root, written.dir, chosen, null, &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    }
+
+    // Rejects negative/non-finite entropy_bits.
+    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(@as(f64, -0.5)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.nan(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+    try t.expectError(error.CalibLogCorrupt, lm.restoredEntropy(a, io, root, written.dir, chosen, @bitCast(std.math.inf(f64)), &scratch, error.CalibLogCorrupt, error.CalibWindowChanged));
+
+    // fullSync, fullSyncPath, and syncWindowFixtureFiles succeed on valid files and reject invalid fds/paths.
+    try lm.syncWindowFixtureFiles(a, root, written.dir);
+    const missing_path = try std.fmt.allocPrint(a, "{s}/does-not-exist", .{root});
+    defer a.free(missing_path);
+    try t.expectError(error.LayerMajorSyncFailed, fullSyncPath(missing_path));
+    try t.expectError(error.CalibCaptureWriteFailed, fullSync(-1));
+    try t.expectError(error.LayerMajorSyncFailed, fullSyncLog(-1));
+    try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.OPNOTSUPP)));
+    try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.INVAL)));
+    try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.NOTTY)));
+    try t.expect(!isFullFsyncUnsupported(@backingInt(std.c.E.IO)));
+    try t.expect(!isFullFsyncUnsupported(@backingInt(std.c.E.BADF)));
 }

@@ -42,6 +42,8 @@ pub const Match = struct {
     /// The agreement runs past the start of a line: the output copies lines, not the tail of
     /// one line whose next line it will not follow (a diff's `-`/`+`/` ` prefix, a quote).
     crosses_line: bool = true,
+    /// Committed history distance from the matched continuation (`p`) to the current committed end (`toks.len - p`).
+    age: usize = 0,
 };
 
 pub const Index = struct {
@@ -69,9 +71,12 @@ pub const Index = struct {
 
     /// `lines.hasNewline(id)` says which tokens carry a line break.
     pub fn extend(self: *Index, ids: []const u32, lines: anytype) !void {
+        const new_total = std.math.add(usize, self.toks.items.len, ids.len) catch return error.OutOfMemory;
+        const max_new_ngrams = std.math.cast(u32, new_total -| @max(self.toks.items.len, NGRAM)) orelse return error.OutOfMemory;
         try self.toks.ensureUnusedCapacity(self.allocator, ids.len);
         try self.breaks.ensureUnusedCapacity(self.allocator, ids.len);
-        try self.prev.ensureTotalCapacity(self.allocator, self.toks.items.len + ids.len);
+        try self.prev.ensureTotalCapacity(self.allocator, new_total);
+        if (max_new_ngrams > 0) try self.next.ensureUnusedCapacity(self.allocator, max_new_ngrams);
         for (ids) |id| {
             self.toks.appendAssumeCapacity(id);
             self.breaks.appendAssumeCapacity(lines.hasNewline(id));
@@ -80,7 +85,7 @@ pub const Index = struct {
             self.prev.items[n - 1] = none;
             if (n <= NGRAM) continue;
             const g = self.toks.items[n - 1 - NGRAM .. n - 1];
-            const slot = try self.next.getOrPut(self.allocator, key(g[0], g[1], g[2], g[3]));
+            const slot = self.next.getOrPutAssumeCapacity(key(g[0], g[1], g[2], g[3]));
             if (slot.found_existing) self.prev.items[n - 1] = slot.value_ptr.*;
             slot.value_ptr.* = @intCast(n - 1);
         }
@@ -162,7 +167,12 @@ pub const Index = struct {
             // ends in e.g. `):\n`) agrees whatever the next line starts with.
             crosses = crosses or (suffix > 0 and self.breaks.items[a]);
         }
-        return .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix, .crosses_line = crosses };
+        return .{
+            .draft = toks[p..@min(p + max_draft, toks.len)],
+            .suffix = suffix,
+            .crosses_line = crosses,
+            .age = toks.len - p,
+        };
     }
 
     fn key(a: u32, b: u32, c: u32, d: u32) u128 {
@@ -476,4 +486,81 @@ test "lookup copy: equally long contexts stop a copy at their first disagreement
     const last = prefix[prefix.len - 1];
     const candidate = idx.matchBest(last, 12) orelse return error.NoMatch;
     try testing.expectEqual(@as(usize, 6), idx.copyAvailable(last, candidate, 5));
+}
+
+test "lookup age: reports history distance from match continuation to end of committed history" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+
+    // Place a 5-token prefix + continuation at index 0..9 (continuation starts at p = 5).
+    try idx.extend(&.{ 10, 11, 12, 13, 14, 70, 71, 72, 73 }, TestLines{});
+    // Pad with unique tokens so committed history reaches 4096 + 5 - 3 = 4098, then trailing 3 tokens -> len = 4101.
+    var filler: [4088]u32 = undefined;
+    for (&filler, 0..) |*t, i| t.* = @intCast(1000 + i);
+    try idx.extend(&filler, TestLines{});
+    // History len is now 9 + 4088 = 4097; append 4 tokens ending in {11, 12, 13} so len = 4101 (age = 4101 - 5 = 4096).
+    try idx.extend(&.{ 9999, 11, 12, 13 }, TestLines{});
+    try testing.expectEqual(@as(usize, 4101), idx.toks.items.len);
+
+    // Boundary check: age == 4096 is still in-window for window == 4096.
+    const at_boundary = idx.matchBest(14, 4) orelse return error.NoMatch;
+    try testing.expectEqual(@as(usize, 4096), at_boundary.age);
+    try testing.expectEqual(@as(u32, 4), at_boundary.suffix);
+    try testing.expectEqualSlices(u32, &.{ 70, 71, 72, 73 }, at_boundary.draft);
+
+    // One more token pushes the earlier continuation strictly into the blind zone (age > 4096).
+    var blind = Index.init(testing.allocator);
+    defer blind.deinit();
+    try blind.extend(&.{ 10, 11, 12, 13, 14, 70, 71, 72, 73 }, TestLines{});
+    try blind.extend(&filler, TestLines{});
+    // Also place a shorter in-window occurrence of {11, 12, 13, 14} with different prefix (9998) near the tail.
+    try blind.extend(&.{ 9998, 11, 12, 13, 14, 80, 81, 82, 83, 10, 11, 12, 13 }, TestLines{});
+    const blind_len = blind.toks.items.len;
+    try testing.expect(blind_len - 5 > 4096);
+
+    // Prefix {10, 11, 12, 13, 14} has suffix 5 at p = 5 (blind zone) vs suffix 4 at the recent site -> picks blind-zone match.
+    const picked = blind.matchBest(14, 4) orelse return error.NoMatch;
+    try testing.expectEqual(@as(u32, 5), picked.suffix);
+    try testing.expectEqual(blind_len - 5, picked.age);
+    try testing.expect(picked.age > 4096);
+    try testing.expectEqualSlices(u32, &.{ 70, 71, 72, 73 }, picked.draft);
+
+    // `matchTail` with an equal-length recent match picks the recent in-window occurrence.
+    const recent = blind.matchTail(&.{ 9998, 11, 12, 13, 14 }, 4) orelse return error.NoMatch;
+    try testing.expect(recent.age <= 4096);
+    try testing.expectEqualSlices(u32, &.{ 80, 81, 82, 83 }, recent.draft);
+}
+
+test "lookup extend: mid-call OOM leaves toks, breaks, prev, and next atomic and unmodified" {
+    const seed = [_]u32{ 1, 2, 3, 4, 10, 50 };
+    var extra: [64]u32 = undefined;
+    for (&extra, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+
+    // Exhaustively fail every allocation index triggered during the second `extend` call.
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{});
+        var idx = Index.init(fa.allocator());
+        defer idx.deinit();
+
+        try idx.extend(&seed, TestLines{});
+        const baseline_len = idx.toks.items.len;
+        const baseline_next_count = idx.next.count();
+
+        fa.fail_index = fa.alloc_index + fail_idx;
+        if (idx.extend(&extra, TestLines{})) |_| {
+            try testing.expectEqual(baseline_len + extra.len, idx.toks.items.len);
+            try testing.expectEqual(idx.toks.items.len, idx.breaks.items.len);
+            try testing.expectEqual(idx.toks.items.len, idx.prev.items.len);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(baseline_len, idx.toks.items.len);
+            try testing.expectEqual(baseline_len, idx.breaks.items.len);
+            try testing.expectEqual(baseline_len, idx.prev.items.len);
+            try testing.expectEqual(baseline_next_count, idx.next.count());
+            try testing.expectEqualSlices(u32, &seed, idx.toks.items);
+        }
+    }
+    try testing.expect(fail_idx > 0);
 }

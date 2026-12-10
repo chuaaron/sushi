@@ -6,15 +6,25 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
+const settings_schema = @import("settings_schema.zig");
+const json_text = @import("text/json_text.zig");
+const JsonWriter = json_text.JsonWriter;
 const sched_policy = @import("sched_policy.zig");
 const scheduler = @import("scheduler.zig");
 const default_port = @import("default_port.zig");
 const model_registry_mod = @import("model_registry.zig");
 const disk_placement = @import("disk_placement.zig");
 const http_conn = @import("http_conn.zig");
-const bills_policy = @import("bills_policy.zig");
+const bills_policy = @import("billing/policy.zig");
 const server_state = @import("server_state.zig");
 const arch_flags = @import("arch/flags.zig");
+const arch_handle = @import("arch/handle.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const static_bill = @import("billing/static_bill.zig");
+const prefix_attach = @import("model_load/prefix_attach.zig");
+const prefix_cache_mod = @import("prefix_cache.zig");
+const kv_disk_cache = @import("kv_disk_cache.zig");
+const trunk_mod = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
 const model_mod = @import("model.zig");
@@ -27,7 +37,7 @@ const kv_quant_mod = @import("kv_quant.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const effort_mod = @import("effort.zig");
-const bills_machine = @import("bills_machine.zig");
+const bills_machine = @import("billing/machine.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
@@ -79,39 +89,45 @@ pub const ServerView = struct {
     total_ram: u64 = 0,
     wired_in_use: u64 = 0,
     wire_now: bills_machine.WireLimits = .{},
+    /// Workspace root passed via `--mcp-root` (null when unset).
+    mcp_root: ?[]const u8 = null,
+    /// True when the loopback HTTP MCP listener / Board is actively running in this server process.
+    board_active: bool = false,
 };
 
 /// The file value of one key as a JSON value, or null when the file had none.
 fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
-    const eql = std.mem.eql;
-    if (eql(u8, name, "ctx_size")) return if (o.ctx_size) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "kv_quant")) return if (o.kv_quant) |v| .{ .string = v.wireName() } else null;
-    if (eql(u8, name, "mtp")) return if (o.mtp) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "memory_budget_gb")) return if (o.memory_budget_gb) |v| model_settings.tenthsJsonValue(v) else null;
-    if (eql(u8, name, "ssd_budget_gb")) return if (o.ssd_budget_gb) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "ssd_prefetch")) return if (o.ssd_prefetch) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "preserve_thinking")) return if (o.preserve_thinking) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "vision")) return if (o.vision) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "ds41_cooler")) return if (o.ds41_cooler) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "qwen_cooler")) return if (o.qwen_cooler) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "max_tokens")) return if (o.max_tokens) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "yarn_factor")) return if (o.yarn_factor) |v| .{ .string = switch (v) {
-        1 => "1",
-        2 => "2",
-        else => "4",
-    } } else null;
-    if (eql(u8, name, "expert_cache_bias")) return if (o.expert_cache_bias) |v| v.toJsonValue() else null;
-    if (eql(u8, name, "prefill_chunk_max")) return if (o.prefill_chunk_max) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "prefill_chunk_min")) return if (o.prefill_chunk_min) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "max_concurrent")) return if (o.max_concurrent) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "max_kv_tokens")) return if (o.max_kv_tokens) |v| .{ .integer = @intCast(v) } else null;
-    if (eql(u8, name, "prefix_cache_disk_gb")) return if (o.prefix_cache_disk_gb) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "prefix_cache_mem_gb")) return if (o.prefix_cache_mem_tenths) |v| model_settings.tenthsJsonValue(v) else null;
-    if (eql(u8, name, "loop")) return if (o.loop) |v| .{ .bool = v } else null;
-    if (eql(u8, name, "loop_depth")) return if (o.loop_depth) |v| .{ .integer = v } else null;
-    if (eql(u8, name, "loop_cd_omega")) return if (o.loop_cd_omega) |v| (if (@floor(v) == v and v >= 0 and v <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
-    if (eql(u8, name, "loop_cd_ref")) return if (o.loop_cd_ref) |v| .{ .string = @tagName(v) } else null;
-    if (eql(u8, name, "loop_exit_cos")) return if (o.loop_exit_cos) |v| (if (@floor(v) == v and v >= loop_spec.min_exit_cos and v <= loop_spec.max_exit_cos) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
+    inline for (@typeInfo(model_settings.Override).@"struct".field_names) |fname| {
+        if (comptime settings_schema.findByStructField(&model_settings.model_keys, fname)) |spec| {
+            if (std.mem.eql(u8, name, spec.name)) {
+                const val = @field(o, fname) orelse return null;
+                const V = @TypeOf(val);
+                if (comptime std.mem.eql(u8, spec.name, "memory_budget_gb") or std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
+                    return model_settings.tenthsJsonValue(val);
+                } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
+                    return .{ .string = switch (val) {
+                        1 => "1",
+                        2 => "2",
+                        else => "4",
+                    } };
+                } else if (comptime std.mem.eql(u8, spec.name, "loop_cd_omega")) {
+                    return if (@floor(val) == val and val >= 0 and val <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(val) } else .{ .float = val };
+                } else if (comptime std.mem.eql(u8, spec.name, "loop_exit_cos")) {
+                    return if (@floor(val) == val and val >= loop_spec.min_exit_cos and val <= loop_spec.max_exit_cos) .{ .integer = @intFromFloat(val) } else .{ .float = val };
+                } else if (comptime V == bool) {
+                    return .{ .bool = val };
+                } else if (comptime V == model_settings.ExpertCacheBias) {
+                    return val.toJsonValue();
+                } else if (comptime V == kv_quant_mod.KVQuantConfig) {
+                    return .{ .string = val.wireName() };
+                } else if (comptime V == loop_spec.CdRef) {
+                    return .{ .string = @tagName(val) };
+                } else {
+                    return .{ .integer = @intCast(val) };
+                }
+            }
+        }
+    }
     return null;
 }
 
@@ -191,177 +207,197 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     return o;
 }
 
-fn writeJson(w: *std.Io.Writer, v: anytype) !void {
-    try std.json.Stringify.value(v, .{}, w);
-}
-
-fn writeSpec(w: *std.Io.Writer, spec: model_settings.KeySpec) !void {
-    try w.print("{{\"name\":\"{s}\",\"type\":\"{s}\"", .{ spec.name, @tagName(spec.kind) });
+fn writeSpec(jw: *JsonWriter, spec: model_settings.KeySpec) !void {
+    try jw.beginObject();
+    try jw.fieldStr("name", spec.name);
+    try jw.fieldStr("type", @tagName(spec.kind));
+    if (!spec.reaches_load) try jw.fieldBool("reaches_load", false);
     switch (spec.kind) {
         .int, .number => {
-            try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max });
-            if (spec.max_decimals) |d| try w.print(",\"max_decimals\":{d}", .{d});
+            try jw.fieldFloat("min", spec.min);
+            try jw.fieldFloat("max", spec.max);
+            if (spec.max_decimals) |d| try jw.fieldInt("max_decimals", d);
         },
         .choice => if (spec.choices.len > 0) {
-            try w.writeAll(",\"choices\":");
-            try writeJson(w, spec.choices);
-            if (spec.allow_number) try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max });
-        } else try w.writeAll(",\"path\":true"),
-        .bool => {},
+            try jw.fieldValue("choices", spec.choices);
+            if (spec.allow_number) {
+                try jw.fieldFloat("min", spec.min);
+                try jw.fieldFloat("max", spec.max);
+            }
+        } else try jw.fieldBool("path", true),
+        .bool, .string => {},
     }
-    try w.writeAll("}");
+    try jw.endObject();
 }
 
 /// One key's state: the file's value (if the loader would read it), the flag pinning it, and which wins.
-fn writeKey(w: *std.Io.Writer, spec: model_settings.KeySpec, file_value: ?std.json.Value, lock: ?*const model_settings.Lock) !void {
+fn writeKey(jw: *JsonWriter, spec: model_settings.KeySpec, file_value: ?std.json.Value, lock: ?*const model_settings.Lock) !void {
     const valid = if (file_value) |v| (if (model_settings.validate(spec, v)) true else |_| false) else false;
-    try w.writeAll("{\"file\":");
-    if (valid) try writeJson(w, model_settings.canonicalValue(spec, file_value.?)) else try w.writeAll("null");
     const pinned = if (lock) |l| l.set else false;
-    try w.writeAll(",\"flag\":");
-    if (pinned) try writeJson(w, lock.?.text()) else try w.writeAll("null");
-    try w.print(",\"source\":\"{s}\",\"locked\":{}", .{ if (pinned) "flag" else if (valid) "file" else "default", pinned });
+    try jw.beginObject();
+    if (valid) try jw.fieldValue("file", model_settings.canonicalValue(spec, file_value.?)) else try jw.fieldNull("file");
+    if (pinned) try jw.fieldStr("flag", lock.?.text()) else try jw.fieldNull("flag");
+    try jw.fieldStr("source", if (pinned) "flag" else if (valid) "file" else "default");
+    try jw.fieldBool("locked", pinned);
     // A saved value the loader ignores is named where the person sets it: the key, the value and what the key takes.
     if (file_value) |v| if (!valid and v != .null) {
         var expected_buf: [160]u8 = undefined;
-        try w.print(",\"invalid\":{{\"key\":\"{s}\",\"value\":", .{spec.name});
-        try writeJson(w, v);
-        try w.writeAll(",\"expected\":");
-        try writeJson(w, model_settings.expectedText(&expected_buf, spec));
-        try w.writeAll("}");
+        try jw.beginObjectField("invalid");
+        try jw.fieldStr("key", spec.name);
+        try jw.fieldValue("value", v);
+        try jw.fieldStr("expected", model_settings.expectedText(&expected_buf, spec));
+        try jw.endObject();
     };
-    try w.writeAll("}");
+    try jw.endObject();
 }
 
 /// What a model's keys may be set to, for every key with a constraint: `disabled` (the key does nothing), `choices` (the
 /// subset it stores), `max` and `unset` (keys that must stay unset), each with a `why`.
-fn writeLimits(w: *std.Io.Writer, fit: model_settings.Fit) !void {
-    try w.writeAll("{");
-    var first = true;
+fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
+    try jw.beginObject();
     for (model_settings.model_keys) |k| {
         const l = model_settings.limit(k.name, fit);
         var kept: [8][]const u8 = undefined;
         var n_kept: usize = 0;
-        for (k.choices) |c| if (model_settings.choiceAllowed(k.name, c, fit) and n_kept < kept.len) {
-            kept[n_kept] = c;
-            n_kept += 1;
-        };
+        for (k.choices) |c| {
+            const allowed = model_settings.choiceAllowed(k.name, c, fit) and
+                !(std.mem.eql(u8, k.name, "prefill_chunk_min") and l.max > 0 and (std.fmt.parseInt(u32, c, 10) catch 0) > l.max);
+            if (allowed and n_kept < kept.len) {
+                kept[n_kept] = c;
+                n_kept += 1;
+            }
+        }
         const narrowed = k.choices.len > 0 and n_kept < k.choices.len;
         if (l.isEmpty() and !narrowed) continue;
-        if (!first) try w.writeAll(",");
-        first = false;
-        try w.print("\"{s}\":{{", .{k.name});
-        if (l.disabled) try w.writeAll("\"disabled\":true,");
-        if (narrowed) {
-            try w.writeAll("\"choices\":");
-            try writeJson(w, kept[0..n_kept]);
-            try w.writeAll(",");
-        }
-        if (l.max > 0) try w.print("\"max\":{d},", .{l.max});
-        if (l.unset.len > 0) {
-            try w.writeAll("\"unset\":");
-            try writeJson(w, l.unset);
-            try w.writeAll(",");
-        }
+        try jw.beginObjectField(k.name);
+        if (l.disabled) try jw.fieldBool("disabled", true);
+        if (narrowed) try jw.fieldValue("choices", kept[0..n_kept]);
+        if (l.max > 0) try jw.fieldInt("max", l.max);
+        if (l.unset.len > 0) try jw.fieldValue("unset", l.unset);
         var buf: [96]u8 = undefined;
-        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhy(&buf, l.max) else "This model's cache stores only these widths.";
-        try w.writeAll("\"why\":");
-        try writeJson(w, why);
-        try w.writeAll("}");
+        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else "This model's cache stores only these widths.";
+        try jw.fieldStr("why", why);
+        try jw.endObject();
     }
-    try w.writeAll("}");
+    try jw.endObject();
 }
 
 const port_applies = "the next start; a running server keeps its port";
 
+fn writeLockMeta(jw: *JsonWriter, lock: *const model_settings.Lock, has_file: bool) !void {
+    if (lock.set) try jw.fieldStr("flag", lock.text()) else try jw.fieldNull("flag");
+    try jw.fieldStr("source", if (lock.set) "flag" else if (has_file) "file" else "default");
+    try jw.fieldBool("locked", lock.set);
+}
+
 /// A server-wide on/off key: the file's value, the pinning flag, and the default it falls back to.
-fn writeToggle(w: *std.Io.Writer, name: []const u8, file: ?bool, lock: *const model_settings.Lock, default: bool) !void {
-    try w.print(",\"{s}\":{{\"file\":", .{name});
-    try writeJson(w, file);
-    try w.writeAll(",\"flag\":");
-    if (lock.set) try writeJson(w, lock.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{},\"source\":\"{s}\",\"locked\":{},\"applies\":\"applies at once\"}}", .{
-        default, if (lock.set) "flag" else if (file != null) "file" else "default", lock.set,
-    });
+fn writeToggle(jw: *JsonWriter, name: []const u8, file: ?bool, lock: *const model_settings.Lock, default: bool) !void {
+    try jw.beginObjectField(name);
+    try jw.fieldValue("file", file);
+    if (lock.set) try jw.fieldStr("flag", lock.text()) else try jw.fieldNull("flag");
+    try jw.fieldBool("default", default);
+    try jw.fieldStr("source", if (lock.set) "flag" else if (file != null) "file" else "default");
+    try jw.fieldBool("locked", lock.set);
+    try jw.fieldStr("applies", "applies at once");
+    try jw.endObject();
 }
 
-fn writeSends(w: *std.Io.Writer, s: effort_mod.Sends) !void {
-    switch (s) {
-        .none => try w.writeAll("null"),
-        .word => |x| try w.print("\"{s}\"", .{@tagName(x)}),
-        .scale => |n| try w.print("{d}", .{n}),
+fn writeRow(jw: *JsonWriter, r: effort_mod.Row) !void {
+    try jw.beginObject();
+    try jw.fieldBool("offered", r.offered);
+    switch (r.sends) {
+        .none => try jw.fieldNull("sends"),
+        .word => |x| try jw.fieldStr("sends", @tagName(x)),
+        .scale => |n| try jw.fieldInt("sends", n),
     }
-}
-
-fn writeRow(w: *std.Io.Writer, r: effort_mod.Row) !void {
-    try w.print("{{\"offered\":{},\"sends\":", .{r.offered});
-    try writeSends(w, r.sends);
-    try w.writeAll(",\"cap\":");
-    try writeJson(w, r.cap);
-    try w.writeAll(",\"fold_to\":");
-    try writeJson(w, if (r.fold_to) |f| @tagName(f) else null);
-    try w.writeAll("}");
+    try jw.fieldValue("cap", r.cap);
+    try jw.fieldOptStr("fold_to", if (r.fold_to) |f| @tagName(f) else null);
+    try jw.endObject();
 }
 
 /// The three wire limits now, the GPU limit this process uses, and the one command that sets the standard one
 /// (all three limits, `bills_machine.wireLimitsCommand`).
-fn writeGpuLimit(w: *std.Io.Writer, view: ServerView) !void {
+fn writeGpuLimit(jw: *JsonWriter, view: ServerView) !void {
     const standard = bills_machine.standardWiredLimitMb(view.total_ram);
-    if (standard == 0) return w.writeAll(",\"gpu_limit\":null");
+    if (standard == 0) return jw.fieldNull("gpu_limit");
     var cmd: [192]u8 = undefined;
     const now = view.wire_now;
-    try w.print(",\"gpu_limit\":{{\"total_ram_bytes\":{d},\"iogpu_mb\":{d},\"global_user_wire_bytes\":{d},\"user_wire_bytes\":{d},\"in_use_mb\":{d},\"standard_mb\":{d},\"command\":", .{
-        view.total_ram, now.iogpu_mb, now.global_user_bytes, now.user_bytes, view.wired_in_use >> 20, standard,
-    });
-    try writeJson(w, bills_machine.wireLimitsCommand(&cmd, standard));
-    try w.writeAll(",\"applies\":\"run it in Terminal, then restart sushi: the limit is read at start, and macOS resets it at reboot\"}");
+    try jw.beginObjectField("gpu_limit");
+    try jw.fieldInt("total_ram_bytes", view.total_ram);
+    try jw.fieldInt("iogpu_mb", now.iogpu_mb);
+    try jw.fieldInt("global_user_wire_bytes", now.global_user_bytes);
+    try jw.fieldInt("user_wire_bytes", now.user_bytes);
+    try jw.fieldInt("in_use_mb", view.wired_in_use >> 20);
+    try jw.fieldInt("standard_mb", standard);
+    try jw.fieldStr("command", bills_machine.wireLimitsCommand(&cmd, standard));
+    try jw.fieldStr("applies", "run it in Terminal, then restart sushi: the limit is read at start, and macOS resets it at reboot");
+    try jw.endObject();
 }
 
 /// The effort tables as the page edits them: per family the built-in row, the stored fields and the served row, the
 /// default word and the `--think` that pins it. Read from the served tables, so a save shows at once.
-fn writeEffort(w: *std.Io.Writer, view: ServerView) !void {
-    try w.writeAll(",\"effort\":{\"applies\":\"applies at once\",\"families\":[");
+fn writeEffort(jw: *JsonWriter, view: ServerView) !void {
+    try jw.beginObjectField("effort");
+    try jw.fieldStr("applies", "applies at once");
+    try jw.beginArrayField("families");
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
-    for (effort_mod.families, 0..) |f, fi| {
-        if (fi > 0) try w.writeAll(",");
+    for (effort_mod.families) |f| {
         const edits = effort_mod.publishedEdits(f);
         const b = effort_mod.builtin(f);
         const t = effort_mod.merge(f, edits);
-        try w.print("{{\"family\":\"{s}\",\"sends\":", .{@tagName(f)});
+        try jw.beginObject();
+        try jw.fieldStr("family", @tagName(f));
+        try jw.beginObjectField("sends");
         if (f.takesScale()) {
-            try w.writeAll("{\"kind\":\"scale\",\"min\":1,\"max\":100,\"presets\":{");
-            for (f.spec().presets, 0..) |p, i| try w.print("{s}\"{s}\":{d}", .{ if (i > 0) "," else "", @tagName(p.word), p.value });
-            try w.writeAll("}}");
+            try jw.fieldStr("kind", "scale");
+            try jw.fieldInt("min", @as(u32, 1));
+            try jw.fieldInt("max", @as(u32, 100));
+            try jw.beginObjectField("presets");
+            for (f.spec().presets) |p| try jw.fieldInt(@tagName(p.word), p.value);
+            try jw.endObject();
         } else {
-            try w.writeAll("{\"kind\":\"word\",\"choices\":[");
-            for (f.sendsWords(), 0..) |x, i| try w.print("{s}\"{s}\"", .{ if (i > 0) "," else "", @tagName(x) });
-            try w.writeAll("]}");
+            try jw.fieldStr("kind", "word");
+            try jw.beginArrayField("choices");
+            for (f.sendsWords()) |x| try jw.elemStr(@tagName(x));
+            try jw.endArray();
         }
+        try jw.endObject();
         const flag_arm: ?effort_mod.EffortArm = if (view.think) |e| blk: {
             const arms = t.offeredArms();
             break :blk effort_mod.armForWord(arms.slice(), @tagName(e));
         } else null;
-        try w.print(",\"off_offerable\":{},\"default\":{{\"builtin\":\"{s}\",\"file\":", .{ f.offOfferable(), @tagName(b.default) });
-        try writeJson(w, if (edits.default) |d| @tagName(d) else null);
-        try w.print(",\"value\":\"{s}\",\"flag\":", .{@tagName(if (flag_arm) |a| a.effort else t.default)});
+        try jw.fieldBool("off_offerable", f.offOfferable());
+        try jw.beginObjectField("default");
+        try jw.fieldStr("builtin", @tagName(b.default));
+        try jw.fieldOptStr("file", if (edits.default) |d| @tagName(d) else null);
+        try jw.fieldStr("value", @tagName(if (flag_arm) |a| a.effort else t.default));
         if (flag_arm != null) {
-            try w.print("\"--think {s}\"", .{@tagName(view.think.?)});
-        } else try w.writeAll("null");
-        try w.print(",\"locked\":{},\"source\":\"{s}\"}},\"rows\":[", .{ flag_arm != null, if (flag_arm != null) "flag" else if (edits.default != null) "file" else "default" });
+            try jw.fieldPrintStr("flag", "--think {s}", .{@tagName(view.think.?)});
+        } else try jw.fieldNull("flag");
+        try jw.fieldBool("locked", flag_arm != null);
+        try jw.fieldStr("source", if (flag_arm != null) "flag" else if (edits.default != null) "file" else "default");
+        try jw.endObject();
+        try jw.beginArrayField("rows");
         for (effort_mod.table_words, 0..) |word, i| {
-            if (i > 0) try w.writeAll(",");
-            try w.print("{{\"word\":\"{s}\",\"builtin\":", .{@tagName(word)});
-            try writeRow(w, b.rows[i]);
-            try w.writeAll(",\"file\":");
-            if (edits.rows[i].isEmpty()) try w.writeAll("null") else try writeJson(w, try effort_mod.rowJson(arena_state.allocator(), f, edits.rows[i]));
-            try w.writeAll(",\"value\":");
-            try writeRow(w, t.rows[i]);
-            try w.writeAll("}");
+            try jw.beginObject();
+            try jw.fieldStr("word", @tagName(word));
+            try jw.key("builtin");
+            try writeRow(jw, b.rows[i]);
+            if (edits.rows[i].isEmpty()) {
+                try jw.fieldNull("file");
+            } else {
+                try jw.fieldValue("file", try effort_mod.rowJson(arena_state.allocator(), f, edits.rows[i]));
+            }
+            try jw.key("value");
+            try writeRow(jw, t.rows[i]);
+            try jw.endObject();
         }
-        try w.writeAll("]}");
+        try jw.endArray();
+        try jw.endObject();
     }
-    try w.writeAll("]}");
+    try jw.endArray();
+    try jw.endObject();
 }
 
 pub fn render(
@@ -374,177 +410,244 @@ pub fn render(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"file\":");
-    try writeJson(w, file_path);
-    try w.writeAll(",\"model_keys\":[");
-    for (model_settings.model_keys, 0..) |k, i| {
-        if (i > 0) try w.writeAll(",");
-        try writeSpec(w, k);
-    }
-    try w.writeAll("],\"applies\":\"next load of the model\",\"server\":{");
+    _ = try json_text.writeAllocating(&out, .{ file_path, file, rows, locks, view }, struct {
+        fn build(
+            jw: *JsonWriter,
+            path_arg: []const u8,
+            file_arg: *const model_settings.Settings,
+            rows_arg: []const ModelRow,
+            locks_arg: *const model_settings.LaunchLocks,
+            view_arg: ServerView,
+        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try jw.beginObject();
+            try jw.fieldStr("file", path_arg);
+            try jw.beginArrayField("model_keys");
+            for (model_settings.model_keys) |k| try writeSpec(jw, k);
+            try jw.endArray();
+            try jw.fieldStr("applies", "next load of the model");
 
-    const srv = model_settings.server(file);
-    try w.writeAll("\"models_dir\":{\"default\":");
-    try writeJson(w, view.default_models_dir);
-    try w.writeAll(",\"boot_roots\":");
-    try writeJson(w, view.boot_roots);
-    try w.writeAll(",");
-    const dir_pinned = locks.models_dir.set;
-    try w.writeAll("\"file\":");
-    try writeJson(w, srv.models_dir);
-    try w.writeAll(",\"flag\":");
-    if (dir_pinned) try writeJson(w, locks.models_dir.text()) else try w.writeAll("null");
-    try w.print(",\"source\":\"{s}\",\"locked\":{},\"applies\":\"models are rescanned at once; the next start discovers from it\"}}", .{
-        if (dir_pinned) "flag" else if (srv.models_dir != null) "file" else "default", dir_pinned,
-    });
+            const srv = model_settings.server(file_arg);
+            try jw.beginObjectField("server");
 
-    const cache_pinned = locks.prefix_cache_disk_gb.set;
-    try w.writeAll(",\"prefix_cache_disk_gb\":{\"file\":");
-    try writeJson(w, srv.prefix_cache_disk_gb);
-    try w.writeAll(",\"flag\":");
-    if (cache_pinned) try writeJson(w, locks.prefix_cache_disk_gb.text()) else try w.writeAll("null");
-    var effective = view.ask_bytes;
-    var running = false;
-    for (rows) |row| if (row.tier) |t| {
-        effective = if (running) @max(effective, t.cap_bytes) else t.cap_bytes;
-        running = true;
-    };
-    try w.print(",\"source\":\"{s}\",\"locked\":{},\"effective_bytes\":{d},\"ask_bytes\":{d},\"default_bytes\":{d},\"running_tiers\":[", .{
-        if (cache_pinned) "flag" else if (srv.prefix_cache_disk_gb != null) "file" else "default", cache_pinned, effective, view.ask_bytes, disk_placement.DEFAULT_DISK_CAP,
-    });
-    var first_tier = true;
-    for (rows) |row| if (row.tier) |t| {
-        if (!first_tier) try w.writeAll(",");
-        first_tier = false;
-        try w.writeAll("{\"model\":");
-        try writeJson(w, row.id);
-        try w.print(",\"cap_bytes\":{d},\"used_bytes\":{d}}}", .{ t.cap_bytes, t.used_bytes });
-    };
-    try w.writeAll("],\"applies\":\"a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load\"}");
-    const mem_pinned = locks.prefix_cache_mem_gb.set;
-    try w.writeAll(",\"prefix_cache_mem_gb\":{\"file\":");
-    try writeJson(w, if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
-    try w.writeAll(",\"flag\":");
-    if (mem_pinned) try writeJson(w, locks.prefix_cache_mem_gb.text()) else try w.writeAll("null");
-    try w.print(",\"source\":\"{s}\",\"locked\":{},\"ask_bytes\":{d},\"default_bytes\":0,\"min\":0,\"max\":512,\"max_decimals\":1,\"applies\":\"applies at each model's next load; a model's own value outranks it\"}}", .{
-        if (mem_pinned) "flag" else if (srv.prefix_cache_mem_tenths != null) "file" else "default", mem_pinned, view.ram_ask_bytes,
-    });
-    try writeToggle(w, "update_check", srv.update_check, &locks.update_check, true);
-    try writeToggle(w, "pack_update_check", srv.pack_update_check, &locks.pack_update_check, true);
-    try writeToggle(w, "skip_mem_preflight", srv.skip_mem_preflight, &locks.skip_mem_preflight, false);
-    try writeToggle(w, "continue_after_thought", srv.continue_after_thought, &locks.continue_after_thought, true);
-    try w.writeAll(",\"hf_cache\":{\"file\":");
-    try writeJson(w, srv.hf_cache);
-    try w.writeAll(",\"flag\":");
-    if (locks.hf_cache.set) try writeJson(w, locks.hf_cache.text()) else try w.writeAll("null");
-    try w.writeAll(",\"path\":");
-    try writeJson(w, view.hf_cache_dir);
-    try w.print(",\"default\":false,\"source\":\"{s}\",\"locked\":{},\"applies\":\"models are rescanned at once\"}}", .{
-        if (locks.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default", locks.hf_cache.set,
-    });
-    try w.writeAll(",\"max_request_mb\":{\"file\":");
-    try writeJson(w, srv.max_request_mb);
-    try w.print(",\"default\":{d},\"min\":1,\"max\":{d},\"source\":\"{s}\",\"locked\":false,\"applies\":\"applies at once to new requests; uploads already in progress keep their limit\"}}", .{
-        model_settings.default_max_request_mb, model_settings.max_request_mb_limit, if (srv.max_request_mb != null) "file" else "default",
-    });
-    const margin_pinned = locks.wired_margin_gib.set;
-    try w.writeAll(",\"wired_margin_gib\":{\"file\":");
-    try writeJson(w, srv.wired_margin_gib);
-    try w.writeAll(",\"flag\":");
-    if (margin_pinned) try writeJson(w, locks.wired_margin_gib.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{d},\"min\":{d},\"max\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        model_settings.default_wired_margin_gib,                                                model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max,
-        if (margin_pinned) "flag" else if (srv.wired_margin_gib != null) "file" else "default", margin_pinned,                       if (margin_pinned) wired_margin_flag_applies else wired_margin_applies,
-    });
-    const concurrent_pinned = locks.max_concurrent.set;
-    try w.writeAll(",\"max_concurrent\":{\"file\":");
-    try writeJson(w, srv.max_concurrent);
-    try w.writeAll(",\"flag\":");
-    if (concurrent_pinned) try writeJson(w, locks.max_concurrent.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{d},\"min\":1,\"max\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        default_max_concurrent,                                                                   sched_policy.MAX_BATCH_GROUP,
-        if (concurrent_pinned) "flag" else if (srv.max_concurrent != null) "file" else "default", concurrent_pinned,
-        if (concurrent_pinned) max_concurrent_flag_applies else max_concurrent_applies,
-    });
-    const port_pinned = locks.port.set;
-    try w.writeAll(",\"port\":{\"file\":");
-    try writeJson(w, srv.port);
-    try w.writeAll(",\"flag\":");
-    if (port_pinned) try writeJson(w, locks.port.text()) else try w.writeAll("null");
-    try w.print(",\"default\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        default_port.port, if (port_pinned) "flag" else if (srv.port != null) "file" else "default", port_pinned, port_applies,
-    });
-    const mcp_port_pinned = locks.mcp_port.set;
-    try w.writeAll(",\"mcp_port\":{\"file\":");
-    try writeJson(w, srv.mcp_port);
-    try w.writeAll(",\"flag\":");
-    if (mcp_port_pinned) try writeJson(w, locks.mcp_port.text()) else try w.writeAll("null");
-    try w.print(",\"default\":0,\"suggested\":12346,\"min\":0,\"max\":65535,\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
-        if (mcp_port_pinned) "flag" else if (srv.mcp_port != null) "file" else "default", mcp_port_pinned, port_applies,
-    });
-    try w.writeAll("}");
-    try writeEffort(w, view);
-    try writeGpuLimit(w, view);
+            try jw.beginObjectField("models_dir");
+            try jw.fieldStr("default", view_arg.default_models_dir);
+            try jw.fieldValue("boot_roots", view_arg.boot_roots);
+            try jw.fieldOptStr("file", srv.models_dir);
+            try writeLockMeta(jw, &locks_arg.models_dir, srv.models_dir != null);
+            try jw.fieldStr("applies", "models are rescanned at once; the next start discovers from it");
+            try jw.endObject();
 
-    try w.writeAll(",\"models\":[");
-    for (rows, 0..) |row, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"id\":");
-        try writeJson(w, row.id);
-        try w.writeAll(",\"path\":");
-        try writeJson(w, row.path);
-        try w.print(",\"state\":\"{s}\",\"bytes_on_disk\":", .{row.state});
-        try writeJson(w, row.bytes);
-        try w.writeAll(",\"keys\":[");
-        var first_key = true;
-        for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) {
-            if (!first_key) try w.writeAll(",");
-            first_key = false;
-            try writeJson(w, k.name);
-        };
-        try w.writeAll("],\"limits\":");
-        try writeLimits(w, row.fit);
-        try w.writeAll(",\"rope\":");
-        if (row.rope.native == 0) {
-            try w.writeAll("null");
-        } else try w.print("{{\"method\":\"{s}\",\"factor\":{d},\"native\":{d},\"window\":{d}}}", .{
-            if (row.rope.yarn) "yarn" else "native", row.rope.factor, row.rope.native, row.rope.window,
-        });
-        try w.writeAll(",\"loop\":");
-        try models_api.writeLoopPropsJson(w, row.loop);
-        try w.writeAll(",\"loaded_with\":");
-        if (row.loaded) |o| {
-            try w.writeAll("{");
-            for (model_settings.model_keys, 0..) |k, ki| {
-                if (ki > 0) try w.writeAll(",");
-                try w.print("\"{s}\":", .{k.name});
-                try writeJson(w, overrideValue(o, k.name));
-            }
-            try w.writeAll("}");
-        } else try w.writeAll("null");
-        try w.writeAll(",\"defaults\":");
-        if (row.defaults) |o| {
-            try w.writeAll("{");
-            var first_default = true;
-            for (model_settings.model_keys) |k| if (overrideValue(o, k.name)) |v| {
-                if (!first_default) try w.writeAll(",");
-                first_default = false;
-                try w.print("\"{s}\":", .{k.name});
-                try writeJson(w, v);
+            try jw.beginObjectField("prefix_cache_disk_gb");
+            try jw.fieldOptInt("file", srv.prefix_cache_disk_gb);
+            try writeLockMeta(jw, &locks_arg.prefix_cache_disk_gb, srv.prefix_cache_disk_gb != null);
+            var effective = view_arg.ask_bytes;
+            var running = false;
+            for (rows_arg) |row| if (row.tier) |t| {
+                effective = if (running) @max(effective, t.cap_bytes) else t.cap_bytes;
+                running = true;
             };
-            try w.writeAll("}");
-        } else try w.writeAll("null");
-        try w.writeAll(",\"settings\":{");
-        const obj = model_settings.modelObject(file, row.path);
-        for (model_settings.model_keys, 0..) |k, ki| {
-            if (ki > 0) try w.writeAll(",");
-            try w.print("\"{s}\":", .{k.name});
-            try writeKey(w, k, if (obj) |o| o.get(k.name) else null, &locks.models[ki]);
+            try jw.fieldInt("effective_bytes", effective);
+            try jw.fieldInt("ask_bytes", view_arg.ask_bytes);
+            try jw.fieldInt("default_bytes", disk_placement.DEFAULT_DISK_CAP);
+            try jw.beginArrayField("running_tiers");
+            for (rows_arg) |row| if (row.tier) |t| {
+                try jw.beginObject();
+                try jw.fieldStr("model", row.id);
+                try jw.fieldInt("cap_bytes", t.cap_bytes);
+                try jw.fieldInt("used_bytes", t.used_bytes);
+                try jw.endObject();
+            };
+            try jw.endArray();
+            try jw.fieldStr("applies", "a running tier takes a new size at once and evicts down to it; 0 (off) and removing the key apply at the next load");
+            try jw.endObject();
+
+            try jw.beginObjectField("prefix_cache_mem_gb");
+            try jw.fieldValue("file", if (srv.prefix_cache_mem_tenths) |t| model_settings.tenthsJsonValue(t) else @as(?std.json.Value, null));
+            try writeLockMeta(jw, &locks_arg.prefix_cache_mem_gb, srv.prefix_cache_mem_tenths != null);
+            try jw.fieldInt("ask_bytes", view_arg.ram_ask_bytes);
+            try jw.fieldInt("default_bytes", @as(u32, 0));
+            try jw.fieldInt("min", @as(u32, 0));
+            try jw.fieldInt("max", @as(u32, 512));
+            try jw.fieldInt("max_decimals", @as(u32, 1));
+            try jw.fieldStr("applies", "applies at each model's next load; a model's own value outranks it");
+            try jw.endObject();
+
+            try writeToggle(jw, "update_check", srv.update_check, &locks_arg.update_check, true);
+            try writeToggle(jw, "pack_update_check", srv.pack_update_check, &locks_arg.pack_update_check, true);
+            try writeToggle(jw, "skip_mem_preflight", srv.skip_mem_preflight, &locks_arg.skip_mem_preflight, false);
+            try writeToggle(jw, "continue_after_thought", srv.continue_after_thought, &locks_arg.continue_after_thought, true);
+
+            try jw.beginObjectField("hf_cache");
+            try jw.fieldValue("file", srv.hf_cache);
+            if (locks_arg.hf_cache.set) try jw.fieldStr("flag", locks_arg.hf_cache.text()) else try jw.fieldNull("flag");
+            try jw.fieldOptStr("path", view_arg.hf_cache_dir);
+            try jw.fieldBool("default", false);
+            try jw.fieldStr("source", if (locks_arg.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.hf_cache.set);
+            try jw.fieldStr("applies", "models are rescanned at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("max_request_mb");
+            try jw.fieldOptInt("file", srv.max_request_mb);
+            try jw.fieldInt("default", model_settings.default_max_request_mb);
+            try jw.fieldInt("min", @as(u32, 1));
+            try jw.fieldInt("max", model_settings.max_request_mb_limit);
+            try jw.fieldStr("source", if (srv.max_request_mb != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies at once to new requests; uploads already in progress keep their limit");
+            try jw.endObject();
+
+            try jw.beginObjectField("wired_margin_gib");
+            try jw.fieldOptInt("file", srv.wired_margin_gib);
+            if (locks_arg.wired_margin_gib.set) try jw.fieldStr("flag", locks_arg.wired_margin_gib.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", model_settings.default_wired_margin_gib);
+            try jw.fieldInt("min", model_settings.wired_margin_gib_min);
+            try jw.fieldInt("max", model_settings.wired_margin_gib_max);
+            try jw.fieldStr("source", if (locks_arg.wired_margin_gib.set) "flag" else if (srv.wired_margin_gib != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.wired_margin_gib.set);
+            try jw.fieldStr("applies", if (locks_arg.wired_margin_gib.set) wired_margin_flag_applies else wired_margin_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("max_concurrent");
+            try jw.fieldOptInt("file", srv.max_concurrent);
+            if (locks_arg.max_concurrent.set) try jw.fieldStr("flag", locks_arg.max_concurrent.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", default_max_concurrent);
+            try jw.fieldInt("min", @as(u32, 1));
+            try jw.fieldInt("max", sched_policy.MAX_BATCH_GROUP);
+            try jw.fieldStr("source", if (locks_arg.max_concurrent.set) "flag" else if (srv.max_concurrent != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.max_concurrent.set);
+            try jw.fieldStr("applies", if (locks_arg.max_concurrent.set) max_concurrent_flag_applies else max_concurrent_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("port");
+            try jw.fieldOptInt("file", srv.port);
+            if (locks_arg.port.set) try jw.fieldStr("flag", locks_arg.port.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", default_port.port);
+            try jw.fieldStr("source", if (locks_arg.port.set) "flag" else if (srv.port != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.port.set);
+            try jw.fieldStr("applies", port_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("mcp_port");
+            try jw.fieldOptInt("file", srv.mcp_port);
+            if (locks_arg.mcp_port.set) try jw.fieldStr("flag", locks_arg.mcp_port.text()) else try jw.fieldNull("flag");
+            try jw.fieldInt("default", @as(u32, 0));
+            try jw.fieldInt("suggested", @as(u32, 12346));
+            try jw.fieldInt("min", @as(u32, 0));
+            try jw.fieldInt("max", @as(u32, 65535));
+            try jw.fieldStr("source", if (locks_arg.mcp_port.set) "flag" else if (srv.mcp_port != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.mcp_port.set);
+            try jw.fieldStr("applies", port_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("board");
+            try jw.fieldOptStr("mcp_root", view_arg.mcp_root);
+            try jw.fieldBool("active", view_arg.board_active);
+
+            const board_enabled_default = (srv.mcp_port orelse 0) > 0;
+            try jw.beginObjectField("enabled");
+            try jw.fieldValue("file", srv.board.enabled);
+            if (locks_arg.mcp_port.set) try jw.fieldStr("flag", locks_arg.mcp_port.text()) else try jw.fieldNull("flag");
+            try jw.fieldBool("default", board_enabled_default);
+            try jw.fieldBool("active", view_arg.board_active);
+            try jw.fieldStr("source", if (locks_arg.mcp_port.set) "flag" else if (srv.board.enabled != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.mcp_port.set);
+            try jw.fieldStr("applies", if (locks_arg.mcp_port.set) board_enabled_flag_applies else board_enabled_applies);
+            try jw.endObject();
+
+            try jw.beginObjectField("fast_model");
+            try jw.fieldOptStr("file", srv.board.fast_model);
+            if (locks_arg.fast_model.set) try jw.fieldStr("flag", locks_arg.fast_model.text()) else try jw.fieldNull("flag");
+            try jw.fieldNull("default");
+            try jw.fieldStr("source", if (locks_arg.fast_model.set) "flag" else if (srv.board.fast_model != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.fast_model.set);
+            try jw.fieldStr("applies", if (locks_arg.fast_model.set) fast_model_flag_applies else "applies at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("default_compact_pct");
+            try jw.fieldOptInt("file", srv.board.default_compact_pct);
+            try jw.fieldInt("default", model_settings.default_board_compact_pct);
+            try jw.fieldInt("min", model_settings.board_compact_pct_min);
+            try jw.fieldInt("max", model_settings.board_compact_pct_max);
+            try jw.fieldInt("off", @as(u8, 0));
+            try jw.fieldStr("source", if (srv.board.default_compact_pct != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new workers at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("default_max_turns");
+            try jw.fieldOptInt("file", srv.board.default_max_turns);
+            try jw.fieldInt("default", model_settings.default_board_max_turns);
+            try jw.fieldInt("min", model_settings.board_max_turns_min);
+            try jw.fieldInt("max", model_settings.board_max_turns_max);
+            try jw.fieldStr("source", if (srv.board.default_max_turns != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new workers at once");
+            try jw.endObject();
+
+            try jw.beginObjectField("default_access");
+            try jw.fieldOptStr("file", if (srv.board.default_access) |a| a.wireName() else null);
+            try jw.fieldStr("default", model_settings.default_board_access);
+            try jw.fieldValue("choices", model_settings.board_access_choices);
+            try jw.fieldStr("source", if (srv.board.default_access != null) "file" else "default");
+            try jw.fieldBool("locked", false);
+            try jw.fieldStr("applies", "applies to new workers at once");
+            try jw.endObject();
+
+            try jw.endObject();
+
+            try jw.endObject();
+            try writeEffort(jw, view_arg);
+            try writeGpuLimit(jw, view_arg);
+
+            try jw.beginArrayField("models");
+            for (rows_arg) |row| {
+                try jw.beginObject();
+                try jw.fieldStr("id", row.id);
+                try jw.fieldStr("path", row.path);
+                try jw.fieldStr("state", row.state);
+                try jw.fieldOptInt("bytes_on_disk", row.bytes);
+                try jw.beginArrayField("keys");
+                for (model_settings.model_keys) |k| if (model_settings.applies(k.name, row.fit)) try jw.elemStr(k.name);
+                try jw.endArray();
+                try jw.key("limits");
+                try writeLimits(jw, row.fit);
+                if (row.rope.native == 0) {
+                    try jw.fieldNull("rope");
+                } else {
+                    try jw.beginObjectField("rope");
+                    try jw.fieldStr("method", if (row.rope.yarn) "yarn" else "native");
+                    try jw.fieldInt("factor", row.rope.factor);
+                    try jw.fieldInt("native", row.rope.native);
+                    try jw.fieldInt("window", row.rope.window);
+                    try jw.endObject();
+                }
+                try jw.key("loop");
+                try models_api.writeLoopPropsJson(jw.w, row.loop);
+                jw.markValueWritten();
+                if (row.loaded) |o| {
+                    try jw.beginObjectField("loaded_with");
+                    for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
+                    try jw.endObject();
+                } else try jw.fieldNull("loaded_with");
+                if (row.defaults) |o| {
+                    try jw.beginObjectField("defaults");
+                    for (model_settings.model_keys) |k| if (overrideValue(o, k.name)) |v| try jw.fieldValue(k.name, v);
+                    try jw.endObject();
+                } else try jw.fieldNull("defaults");
+                try jw.beginObjectField("settings");
+                const obj = model_settings.modelObject(file_arg, row.path);
+                for (model_settings.model_keys, 0..) |k, ki| {
+                    try jw.key(k.name);
+                    try writeKey(jw, k, if (obj) |o| o.get(k.name) else null, &locks_arg.models[ki]);
+                }
+                try jw.endObject();
+                try jw.endObject();
+            }
+            try jw.endArray();
+            try jw.endObject();
         }
-        try w.writeAll("}}");
-    }
-    try w.writeAll("]}");
+    }.build);
     return out.toOwnedSlice();
 }
 
@@ -562,6 +665,8 @@ pub const EffortPlan = struct {
 
 pub const Plan = struct {
     server_edits: []const Edit = &.{},
+    board_edits: []const Edit = &.{},
+    board_reset: bool = false,
     model_id: ?[]const u8 = null,
     model_edits: []const Edit = &.{},
     effort: [effort_mod.family_count]EffortPlan = @splat(.{}),
@@ -569,6 +674,10 @@ pub const Plan = struct {
     fn namesEffort(self: Plan) bool {
         for (self.effort) |e| if (e.named) return true;
         return false;
+    }
+
+    fn hasBoard(self: Plan) bool {
+        return self.board_reset or self.board_edits.len > 0;
     }
 };
 
@@ -631,6 +740,60 @@ fn collectEffort(arena: std.mem.Allocator, obj: std.json.ObjectMap, plan: *Plan)
     return null;
 }
 
+fn collectBoard(arena: std.mem.Allocator, obj: std.json.ObjectMap, edits: *std.ArrayList(Edit)) ?Parsed {
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const spec = model_settings.findKey(&model_settings.board_keys, kv.key_ptr.*) orelse
+            return reject(arena, 400, "unknown_setting", "\"board.{s}\" is not a setting this server has", .{kv.key_ptr.*});
+        if (kv.value_ptr.* == .null) {
+            edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+            continue;
+        }
+        // Empty string for fast_model clears it back to Auto (default primary).
+        if (std.mem.eql(u8, spec.name, "fast_model") and kv.value_ptr.* == .string and kv.value_ptr.string.len == 0) {
+            edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+            continue;
+        }
+        model_settings.validate(spec, kv.value_ptr.*) catch
+            return reject(arena, 400, "invalid_setting", "\"board.{s}\" does not take that value", .{spec.name});
+        edits.append(arena, .{ .key = spec.name, .value = model_settings.canonicalValue(spec, kv.value_ptr.*) }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+    }
+    return null;
+}
+
+fn collectServer(arena: std.mem.Allocator, obj: std.json.ObjectMap, plan: *Plan) ?Parsed {
+    var edits = std.ArrayList(Edit).empty;
+    var board_edits = std.ArrayList(Edit).empty;
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, model_settings.board_subsection)) {
+            if (kv.value_ptr.* == .null) {
+                plan.board_reset = true;
+                continue;
+            }
+            if (kv.value_ptr.* != .object) {
+                return reject(arena, 400, "invalid_request_error", "\"server.board\" must be an object or null", .{});
+            }
+            if (collectBoard(arena, kv.value_ptr.object, &board_edits)) |r| return r;
+            continue;
+        }
+        const spec = model_settings.findKey(&model_settings.server_keys, kv.key_ptr.*) orelse {
+            if (model_settings.removedWhy(kv.key_ptr.*)) |why| return reject(arena, 400, "unknown_setting", "\"{s}\" is removed: {s}", .{ kv.key_ptr.*, why });
+            return reject(arena, 400, "unknown_setting", "\"{s}\" is not a setting this server has", .{kv.key_ptr.*});
+        };
+        if (kv.value_ptr.* == .null) {
+            edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+            continue;
+        }
+        model_settings.validate(spec, kv.value_ptr.*) catch
+            return reject(arena, 400, "invalid_setting", "\"{s}\" does not take that value", .{spec.name});
+        edits.append(arena, .{ .key = spec.name, .value = model_settings.canonicalValue(spec, kv.value_ptr.*) }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
+    }
+    plan.server_edits = edits.items;
+    plan.board_edits = board_edits.items;
+    return null;
+}
+
 /// `{"server": {key: value|null}, "model": "<id>", "set": {key: value|null}, "effort": {...}}`; every key is checked before anything is written.
 pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) Parsed {
     const tree = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
@@ -644,9 +807,7 @@ pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) Parsed {
         const v = kv.value_ptr.*;
         if (std.mem.eql(u8, k, "server")) {
             if (v != .object) return reject(arena, 400, "invalid_request_error", "\"server\" must be an object", .{});
-            var edits = std.ArrayList(Edit).empty;
-            if (collect(arena, &model_settings.server_keys, v.object, &edits)) |r| return r;
-            plan.server_edits = edits.items;
+            if (collectServer(arena, v.object, &plan)) |r| return r;
         } else if (std.mem.eql(u8, k, "model")) {
             if (v != .string or v.string.len == 0) return reject(arena, 400, "invalid_request_error", "\"model\" must be a model id", .{});
             plan.model_id = v.string;
@@ -666,7 +827,7 @@ pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) Parsed {
         if (collect(arena, &model_settings.model_keys, obj, &edits)) |r| return r;
         plan.model_edits = edits.items;
     }
-    if (plan.server_edits.len == 0 and plan.model_edits.len == 0 and !plan.namesEffort()) return reject(arena, 400, "invalid_request_error", "Nothing to change", .{});
+    if (plan.server_edits.len == 0 and !plan.hasBoard() and plan.model_edits.len == 0 and !plan.namesEffort()) return reject(arena, 400, "invalid_request_error", "Nothing to change", .{});
     return .{ .ok = plan };
 }
 
@@ -872,6 +1033,8 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .total_ram = status_mod.getTotalMemBytes(),
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
         .wire_now = bills_machine.wireLimitsNow(),
+        .mcp_root = server_state.mcp_root,
+        .board_active = server_state.global_mcp_server != null,
     });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
@@ -1010,35 +1173,39 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"ok\":true,\"applied\":{");
-    var first = true;
-    for (plan.server_edits, messages) |e, message| {
-        if (!first) try w.writeAll(",");
-        first = false;
-        try w.print("\"{s}\":", .{e.key});
-        try writeJson(w, message);
-    }
-    if (plan.namesEffort()) {
-        if (!first) try w.writeAll(",");
-        first = false;
-        try w.writeAll("\"effort\":");
-        try writeJson(w, effortMessage(effort_mod.think_effort_flag, plan.effort));
-    }
-    if (plan.model_edits.len > 0) {
-        if (!first) try w.writeAll(",");
-        try w.writeAll("\"model\":");
-        const model_msg = if (live.model_disk_resized)
-            (if (plan.model_edits.len == 1) "applied to the running tier" else "saved; the SSD cache resized now, other settings apply after a reload")
-        else if (model_loaded)
-            "saved; the loaded model uses it after a reload"
-        else
-            "saved; applies at the model's next load";
-        try writeJson(w, model_msg);
-    }
-    try w.print("}},\"model_loaded\":{}}}", .{model_loaded});
-    try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
+    const response = try json_text.writeAllocating(&out, .{ plan, messages, live.model_apply, model_loaded }, struct {
+        fn build(jw: *JsonWriter, p: Plan, msgs: []const []const u8, model_apply: LiveModelApply, loaded: bool) std.Io.Writer.Error!void {
+            try jw.beginObject();
+            try jw.fieldBool("ok", true);
+            try jw.beginObjectField("applied");
+            for (p.server_edits, msgs) |e, message| try jw.fieldStr(e.key, message);
+            if (p.hasBoard()) try jw.fieldStr("board", boardMessage(&model_settings.launch_locks, p));
+            if (p.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.think_effort_flag, p.effort));
+            if (p.model_edits.len > 0) {
+                const model_msg = if (!loaded)
+                    "saved; applies at the model's next load"
+                else if (model_apply.applied_count >= p.model_edits.len)
+                    (if (model_apply.disk_resized and p.model_edits.len == 1) "applied to the running tier" else "applied to the running model")
+                else if (model_apply.disk_resized and model_apply.applied_count == 1)
+                    "saved; the SSD cache resized now, other settings apply after a reload"
+                else if (model_apply.applied_count > 0)
+                    "saved; live settings applied now, other settings apply after a reload"
+                else
+                    "saved; the loaded model uses it after a reload";
+                try jw.fieldStr("model", model_msg);
+            }
+            try jw.endObject();
+            try jw.fieldBool("model_loaded", loaded);
+            try jw.endObject();
+        }
+    }.build);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", response);
 }
+
+pub const LiveModelApply = struct {
+    applied_count: usize = 0,
+    disk_resized: bool = false,
+};
 
 /// What a save reaches beyond its own file: the scheduler's SSD tiers and model rescan, and the registry's stored load
 /// failures. `Live` is the running server's; a test stands in its own.
@@ -1048,7 +1215,7 @@ const Live = struct {
     path: []const u8,
     /// The entry the request resolved: a save reaches it with no second lookup by path.
     model: ?*model_registry_mod.LoadedModel,
-    model_disk_resized: bool = false,
+    model_apply: LiveModelApply = .{},
 
     fn write(self: *Live, arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
         return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
@@ -1067,7 +1234,18 @@ const Live = struct {
     }
 
     fn modelCacheBudget(self: *Live, value: ?std.json.Value) void {
-        if (self.model) |entry| self.model_disk_resized = applyModelCacheBudget(self.sch, entry, value);
+        if (self.model) |entry| {
+            const resized = applyModelCacheBudget(self.sch, entry, value);
+            if (resized) {
+                self.model_apply.disk_resized = true;
+                self.model_apply.applied_count += 1;
+            }
+        }
+    }
+
+    fn applyModelEdits(self: *Live, edits: []const Edit) void {
+        const entry = self.model orelse return;
+        self.model_apply = applyModelEditsLive(self.sch, entry, edits);
     }
 
     fn modelsDir(self: *Live, arena: std.mem.Allocator) []const u8 {
@@ -1174,6 +1352,11 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         if (try effortSections(arena, &file, plan.effort, &next, &sections)) |refused| return .{ .refused = refused };
     }
     if (plan.server_edits.len > 0) try sections.append(arena, .{ .section = model_settings.server_section, .edits = plan.server_edits });
+    if (plan.board_reset) {
+        try sections.append(arena, .{ .section = model_settings.server_section, .edits = &.{.{ .key = model_settings.board_subsection, .value = null }} });
+    } else if (plan.board_edits.len > 0) {
+        try sections.append(arena, .{ .section = model_settings.server_section, .subsection = model_settings.board_subsection, .edits = plan.board_edits });
+    }
     if (plan.model_edits.len > 0) try sections.append(arena, .{ .section = model_path, .edits = plan.model_edits });
 
     const messages = try arena.alloc([]const u8, plan.server_edits.len);
@@ -1186,10 +1369,19 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         message.* = applyServerEdit(host, arena, locks, e, moved);
         if (moved and reachesLoad(e.key)) forget_all = true;
     }
-    for (plan.model_edits) |e| {
-        if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
-            host.modelCacheBudget(e.value);
-            break;
+    if (plan.board_reset) {
+        server_state.applyBoardSettings(io, .{});
+    } else {
+        for (plan.board_edits) |e| applyBoardEdit(io, e);
+    }
+    if (plan.model_edits.len > 0) {
+        if (comptime @hasDecl(@TypeOf(host.*), "applyModelEdits")) {
+            host.applyModelEdits(plan.model_edits);
+        } else for (plan.model_edits) |e| {
+            if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
+                host.modelCacheBudget(e.value);
+                break;
+            }
         }
     }
     for (effort_mod.families) |f| {
@@ -1211,9 +1403,7 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
 }
 
 /// A saved key that sizes an SSD tier: the SSD prefix cache's size, or the expert-streaming memory/SSD budget.
-pub fn reachesSsdTier(key: []const u8) bool {
-    return std.mem.eql(u8, key, "prefix_cache_disk_gb") or std.mem.eql(u8, key, "memory_budget_gb") or std.mem.eql(u8, key, "ssd_budget_gb");
-}
+pub const reachesSsdTier = settings_schema.reachesSsdTier;
 
 /// Runs after the save is applied, so the re-arm reads the new ask.
 fn savesSsdTier(plan: Plan) bool {
@@ -1223,11 +1413,7 @@ fn savesSsdTier(plan: Plan) bool {
 }
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
-pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
-    for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
-    return false;
-}
+pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
     for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
@@ -1348,6 +1534,484 @@ fn applyModelCacheBudget(sch: *@import("scheduler.zig").Scheduler, entry: *model
     return true;
 }
 
+/// Applies one or more saved per-model settings directly to a live `LoadedModel` on the inference thread
+/// (caller must hold `registry.mutex` or ensure exclusive access to `entry`). Returns how many edits
+/// applied live without requiring a model reload, plus any detached `DiskTier` to deinit outside locks.
+pub const EntryReconfigResult = struct {
+    applied: usize = 0,
+    detached_disk: ?kv_disk_cache.DiskTier = null,
+};
+
+fn isLocked(locks: *const model_settings.LaunchLocks, key: []const u8) bool {
+    return if (locks.model(key)) |l| l.set else false;
+}
+
+/// Pure, inference-thread-safe hot-reconfig engine over a ready `LoadedModel`.
+/// Never corrupts live inference state: structural knobs require `entry.refcount == 0`,
+/// Cooler-planned envelopes never exceed recorded reach/host-ring bounds, and unsupported
+/// transitions return unapplied so `loaded_with` honestly reports `needsReload = true`.
+pub fn applyModelEditsOnEntry(
+    allocator: std.mem.Allocator,
+    entry: *model_registry_mod.LoadedModel,
+    edits: []const Edit,
+    locks: *const model_settings.LaunchLocks,
+) EntryReconfigResult {
+    var out: EntryReconfigResult = .{};
+    if (entry.state != .ready) return out;
+    const c = entry.config orelse return out;
+    const xfm: ?*trunk_mod.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
+    const idle = entry.refcount.load(.acquire) == 0;
+    // Non-atomic `entry.config` / `xfm.config` fields are read locklessly by in-flight HTTP handlers
+    // holding a refcount (`refcount > 0`); refuse live config mutations until the model is idle.
+    if (!idle) return out;
+    const eql = std.mem.eql;
+
+    // Group loop runtime edits (`loop_depth`, `loop_cd_omega`, `loop_cd_ref`, `loop_exit_cos`) so a combined
+    // save validates and applies atomically in one `reconfigLoopParams` call.
+    var loop_edit_count: usize = 0;
+    var next_loop_depth: ?u32 = c.overrides.loop_depth;
+    var next_loop_omega: ?f64 = c.overrides.loop_cd_omega;
+    var next_loop_ref: ?loop_spec.CdRef = c.overrides.loop_cd_ref;
+    var next_loop_exit: ?f64 = c.overrides.loop_exit_cos;
+    var loop_blocked_by_lock = false;
+
+    for (edits) |e| {
+        if (eql(u8, e.key, "preserve_thinking")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?bool = if (e.value) |v| v.bool else null;
+            c.overrides.preserve_thinking = val;
+            if (xfm) |x| x.config.overrides.preserve_thinking = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "max_tokens")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            c.overrides.max_tokens = val;
+            if (xfm) |x| x.config.overrides.max_tokens = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "max_kv_tokens")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?u64 = if (e.value) |v| std.math.cast(u64, v.integer) else null;
+            const cap = val orelse 0;
+            if (c.overrides.ctx > 0 and cap > 0 and c.overrides.ctx > cap) continue;
+            c.overrides.max_kv_tokens = val;
+            c.max_kv_tokens = cap;
+            if (c.pinned_context > 0 and cap > 0 and c.pinned_context > cap) {
+                c.pinned_context = @intCast(@min(cap, std.math.maxInt(u32)));
+            }
+            if (xfm) |x| {
+                x.config.overrides.max_kv_tokens = val;
+                x.config.max_kv_tokens = cap;
+                x.config.pinned_context = c.pinned_context;
+            }
+            if (c.static_ledger) |l| if (l.terms) |terms| {
+                const model_bill = l.model_bill_bytes.load(.acquire);
+                const budget = l.budget();
+                const sc = static_bill.sealContext(c, budget -| model_bill, terms);
+                if (sc.ctx.tokens > 0 and sc.ctx.tokens <= sc.fits) {
+                    l.context.store(sc.fits, .release);
+                    const floor = static_bill.sealFloorBytes(c, budget, model_bill, terms, sc.ctx.tokens);
+                    l.sealFloor(model_bill, sc.ctx.tokens, sc.window, floor);
+                }
+            };
+            out.applied += 1;
+        } else if (eql(u8, e.key, "ctx_size")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const new_ctx: u32 = if (e.value) |v| (std.math.cast(u32, v.integer) orelse continue) else 0;
+            if (c.max_kv_tokens > 0 and new_ctx > c.max_kv_tokens) continue;
+            if (c.static_ledger) |l| {
+                const terms = l.terms orelse continue;
+                const old_reach = bills_ledger.recordReach(c);
+                var probe = c.snapshot();
+                probe.overrides.ctx = new_ctx;
+                const model_bill = l.model_bill_bytes.load(.acquire);
+                const budget = l.budget();
+                const sc = static_bill.sealContext(&probe, budget -| model_bill, terms);
+                if (sc.ctx.tokens == 0 or sc.ctx.tokens > sc.fits or sc.ctx.tokens > old_reach) continue;
+                c.overrides.ctx = new_ctx;
+                if (sc.ctx.source == .auto) c.pinned_context = sc.ctx.tokens;
+                if (xfm) |x| {
+                    x.config.overrides.ctx = new_ctx;
+                    x.config.pinned_context = c.pinned_context;
+                }
+                l.context.store(sc.fits, .release);
+                const floor = static_bill.sealFloorBytes(c, budget, model_bill, terms, sc.ctx.tokens);
+                l.sealFloor(model_bill, sc.ctx.tokens, sc.window, floor);
+                out.applied += 1;
+            } else {
+                const cap = c.contextCap();
+                if (new_ctx > 0 and cap > 0 and new_ctx > cap) continue;
+                c.overrides.ctx = new_ctx;
+                if (xfm) |x| x.config.overrides.ctx = new_ctx;
+                out.applied += 1;
+            }
+        } else if (eql(u8, e.key, "prefill_chunk_max") or eql(u8, e.key, "prefill_chunk_min")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?u32 = if (e.value) |v| blk: {
+                const text = settings_schema.chunkChoice(v) orelse break :blk null;
+                break :blk std.fmt.parseInt(u32, text, 10) catch null;
+            } else null;
+            if (e.value != null and val == null) continue;
+            var probe = c.snapshot();
+            if (eql(u8, e.key, "prefill_chunk_max")) probe.overrides.prefill_chunk_max = val else probe.overrides.prefill_chunk_min = val;
+            if (c.static_prefill_chunk != 0) {
+                const bounds = switch (settings_resolve.chunkBounds(&probe)) {
+                    .bounds => |b| b,
+                    .refused => continue,
+                };
+                const eff_max = bills_ledger.effectiveLedgerChunkMax(&probe, bounds);
+                if (c.static_prefill_chunk < bounds.min or c.static_prefill_chunk > eff_max) continue;
+            }
+            if (eql(u8, e.key, "prefill_chunk_max")) {
+                c.overrides.prefill_chunk_max = val;
+                if (xfm) |x| x.config.overrides.prefill_chunk_max = val;
+            } else {
+                c.overrides.prefill_chunk_min = val;
+                if (xfm) |x| x.config.overrides.prefill_chunk_min = val;
+            }
+            out.applied += 1;
+        } else if (eql(u8, e.key, "expert_cache_bias")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?model_settings.ExpertCacheBias = if (e.value) |v| (model_settings.ExpertCacheBias.fromJsonValue(v) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.expert_cache_bias = val;
+            const new_bias = probe.effectiveExpertCacheBias();
+            const new_label = probe.expertCacheBiasSetting().presetName();
+            const eng_opt = if (xfm) |x| x.expert_stream else null;
+            if (eng_opt) |eng| {
+                if (!eng.plan.resident) {
+                    const old_bias = eng.cache_bias;
+                    const old_label = eng.cache_bias_label;
+                    const old_bias_logged = eng.bias_logged;
+                    const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
+                    // Preserve exact vs lossy (`-cbias`) SSD prefix cache isolation.
+                    if (has_disk and (old_bias > 0) != (new_bias > 0)) continue;
+                    // On sealed Cooler plans (`spec_fixed` / `static_ledger`), toggling `0 -> >0` requires host-ring
+                    // penalty budgeting and `spec_pen` allocation from load time; active -> active updates in ~28 us.
+                    if (old_bias == 0 and new_bias > 0) {
+                        if (c.static_ledger != null) continue;
+                        var missing_pen = false;
+                        for (eng.layers) |*layer| {
+                            if (layer.active and !layer.borrowed and layer.resident_map.ctx == null and layer.spec_fixed and layer.spec_pen.ctx == null) {
+                                missing_pen = true;
+                                break;
+                            }
+                        }
+                        if (missing_pen) continue;
+                    }
+                    eng.prefetchQuiesce();
+                    eng.cache_bias = new_bias;
+                    eng.cache_bias_label = new_label;
+                    eng.bias_logged = false;
+                    var refresh_ok = true;
+                    for (eng.layers) |*layer| {
+                        if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
+                        if (layer.spec_slots.ctx != null) {
+                            layer.spec_dirty = true;
+                            layer.refreshSpec(eng.allocator, eng.s, new_bias) catch {
+                                refresh_ok = false;
+                                break;
+                            };
+                        }
+                    }
+                    if (!refresh_ok) {
+                        eng.cache_bias = old_bias;
+                        eng.cache_bias_label = old_label;
+                        eng.bias_logged = old_bias_logged;
+                        for (eng.layers) |*layer| {
+                            if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
+                            if (layer.spec_slots.ctx != null) {
+                                layer.spec_dirty = true;
+                                layer.refreshSpec(eng.allocator, eng.s, old_bias) catch {};
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            c.overrides.expert_cache_bias = val;
+            if (xfm) |x| x.config.overrides.expert_cache_bias = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "ssd_prefetch")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?u8 = if (e.value) |v| (std.math.cast(u8, v.integer) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.ssd_prefetch = val;
+            const new_pct = probe.ssdPrefetchPct();
+            const eng_opt = if (xfm) |x| x.expert_stream else null;
+            if (eng_opt) |eng| {
+                if (!eng.plan.resident) {
+                    if (new_pct == 0) {
+                        if (eng.prefetcher) |pf| {
+                            pf.stop();
+                            eng.prefetcher = null;
+                        }
+                    } else if (eng.prefetcher) |pf| {
+                        const lead: u8 = if (entry.handle) |h| arch_handle.prefetchLeadRows(h) else 0;
+                        if (lead == 0) continue;
+                        eng.prefetchQuiesce();
+                        const probe_rate = eng.probeReadRate() catch continue;
+                        if (probe_rate.max_bps <= 0) continue;
+                        const new_credit = @import("expert_stream.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
+                        const io = std.Io.Threaded.global_single_threaded.io();
+                        pf.mu.lockUncancelable(io);
+                        pf.credit = new_credit;
+                        pf.mu.unlock(io);
+                    } else {
+                        // Turning `0 -> >0` requires arch-side router bias init and Cooler plan lead-row matching.
+                        continue;
+                    }
+                }
+            }
+            c.overrides.ssd_prefetch = val;
+            if (xfm) |x| x.config.overrides.ssd_prefetch = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "prefix_cache_mem_gb")) {
+            if (isLocked(locks, e.key)) continue;
+            const tenths: ?u32 = if (e.value) |v| (model_settings.parsePrefixCacheMemJsonTenths(v) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.prefix_cache_mem_tenths = tenths;
+            const ram_ask = settings_resolve.ramCacheAsk(&probe);
+            if (entry.prefix_cache) |*hc| {
+                if (hc.seats_ram_enabled) {
+                    // `seat_ram_cap == 0` means uncapped, not disabled; turning parked-seat RAM off needs reload.
+                    if (!ram_ask.enabled) continue;
+                    hc.seat_ram_cap = ram_ask.bytes;
+                    c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                    c.prefix_cache.setRamActive(true);
+                } else if (hc.ssd_first) {
+                    hc.ssd_idle_mem = if (ram_ask.enabled) ram_ask.bytes else 0;
+                    if (ram_ask.enabled) {
+                        c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                        c.prefix_cache.setRamActive(true);
+                    } else {
+                        c.prefix_cache.setRamActive(false);
+                        c.prefix_cache.clearResolvedRamBytes();
+                    }
+                } else if (ram_ask.enabled) {
+                    if (!hc.ram_enabled and !idle) continue;
+                    hc.ram_enabled = true;
+                    hc.setBudget(ram_ask.bytes);
+                    hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes));
+                    hc.lazy_disk_persist = prefix_cache_mod.lazyDiskPersistActive(hc.disk != null, hc.ram_enabled, hc.ssd_first);
+                    c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                    c.prefix_cache.setRamActive(true);
+                } else {
+                    if (!idle or hc.hasDirtyEntries()) continue;
+                    hc.invalidateAll("prefix_cache_mem_gb disabled");
+                    hc.ram_enabled = false;
+                    hc.max_kv_bytes = 0;
+                    hc.max_entries = 0;
+                    hc.lazy_disk_persist = false;
+                    c.prefix_cache.setRamActive(false);
+                    c.prefix_cache.clearResolvedRamBytes();
+                }
+                c.prefix_cache.plan.ram = ram_ask;
+                static_bill.syncParked(entry);
+            } else if (ram_ask.enabled) {
+                if (!idle or c.full_attention_interval > 0 or !prefix_cache_mod.HotPrefixCache.shouldUse(c, false)) continue;
+                entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
+                    allocator,
+                    prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes),
+                    ram_ask.bytes,
+                );
+                entry.prefix_cache.?.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
+                c.prefix_cache.plan.ram = ram_ask;
+                c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                c.prefix_cache.setRamActive(true);
+            } else {
+                c.prefix_cache.plan.ram = ram_ask;
+                c.prefix_cache.setRamActive(false);
+                c.prefix_cache.clearResolvedRamBytes();
+            }
+            c.overrides.prefix_cache_mem_tenths = tenths;
+            if (xfm) |x| {
+                x.config.overrides.prefix_cache_mem_tenths = tenths;
+                x.config.prefix_cache.plan.ram = c.prefix_cache.plan.ram;
+            }
+            out.applied += 1;
+        } else if (eql(u8, e.key, "prefix_cache_disk_gb")) {
+            // Positive live resize is handled before `applyModelEditsOnEntry` via `applyModelCacheBudget`;
+            // here we additionally support live `>0 -> 0` detach on idle non-SSD-first models.
+            if (isLocked(locks, e.key) or !idle) continue;
+            const model_gb: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            if (model_gb != @as(?u32, 0)) continue;
+            if (entry.prefix_cache) |*hc| {
+                if (hc.ssd_first) continue;
+                if (hc.disk) |d| {
+                    out.detached_disk = d;
+                    hc.disk = null;
+                    hc.lazy_disk_persist = false;
+                }
+            }
+            entry.disk_stats.publish(.{});
+            c.prefix_cache.setModelDiskGb(0);
+            c.prefix_cache.setDiskDeclined(false);
+            c.overrides.prefix_cache_disk_gb = 0;
+            if (xfm) |x| x.config.overrides.prefix_cache_disk_gb = 0;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "max_concurrent")) {
+            if (isLocked(locks, e.key) or !idle) continue;
+            const val: ?u32 = if (e.value) |v| (std.math.cast(u32, v.integer) orelse continue) else null;
+            var probe = c.snapshot();
+            probe.overrides.max_concurrent = val;
+            settings_resolve.resolveConcurrency(&probe);
+            const new_conc = probe.max_concurrent;
+            if (new_conc == c.max_concurrent) {
+                c.overrides.max_concurrent = val;
+                if (xfm) |x| x.config.overrides.max_concurrent = val;
+                out.applied += 1;
+                continue;
+            }
+            // Under Cooler, crossing `1 <-> >=2` changes joined-row warm & `serves_rows` mode, requiring reload.
+            if (c.static_ledger != null and (c.max_concurrent <= 1) != (new_conc <= 1)) continue;
+            if (entry.handle) |h| {
+                if (!arch_handle.reconfigSeats(h, new_conc)) continue;
+            }
+            c.overrides.max_concurrent = val;
+            c.max_concurrent = new_conc;
+            if (xfm) |x| {
+                x.config.overrides.max_concurrent = val;
+                x.config.max_concurrent = new_conc;
+            }
+            if (entry.prefix_cache) |*hc| {
+                if (!hc.seats_ram_enabled and hc.ram_enabled) {
+                    hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, hc.max_kv_bytes));
+                }
+                hc.session_floor = if (c.static_ledger != null) new_conc else 1;
+            }
+            if (c.static_ledger) |l| if (l.terms) |terms| {
+                const model_bill = l.model_bill_bytes.load(.acquire);
+                const served = l.served_context.load(.acquire);
+                const floor = static_bill.sealFloorBytes(c, l.budget(), model_bill, terms, served);
+                l.sealFloor(model_bill, served, l.window.load(.acquire), floor);
+            };
+            out.applied += 1;
+        } else if (eql(u8, e.key, "loop_depth")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_depth = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            }
+        } else if (eql(u8, e.key, "loop_cd_omega")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_omega = if (e.value) |v| switch (v) {
+                    .integer => |i| @as(f64, @floatFromInt(i)),
+                    .float => |f| f,
+                    else => null,
+                } else null;
+            }
+        } else if (eql(u8, e.key, "loop_cd_ref")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_ref = if (e.value) |v| (if (v == .string) std.meta.stringToEnum(loop_spec.CdRef, v.string) else null) else null;
+            }
+        } else if (eql(u8, e.key, "loop_exit_cos")) {
+            loop_edit_count += 1;
+            if (isLocked(locks, e.key)) {
+                loop_blocked_by_lock = true;
+            } else {
+                next_loop_exit = if (e.value) |v| model_settings.parseExitCosJson(v) else null;
+            }
+        }
+    }
+
+    if (loop_edit_count > 0 and !loop_blocked_by_lock and idle) {
+        const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
+        if (!has_disk) if (entry.handle) |h| {
+            if (arch_handle.reconfigLoopParams(h, allocator, c, next_loop_depth, next_loop_omega, next_loop_ref, next_loop_exit)) {
+                if (entry.prefix_cache) |*hc| {
+                    hc.invalidateAll("loop params reconfigured");
+                    static_bill.syncParked(entry);
+                }
+                c.overrides.loop_depth = next_loop_depth;
+                c.overrides.loop_cd_omega = next_loop_omega;
+                c.overrides.loop_cd_ref = next_loop_ref;
+                c.overrides.loop_exit_cos = next_loop_exit;
+                if (xfm) |x| {
+                    x.config.overrides.loop_depth = next_loop_depth;
+                    x.config.overrides.loop_cd_omega = next_loop_omega;
+                    x.config.overrides.loop_cd_ref = next_loop_ref;
+                    x.config.overrides.loop_exit_cos = next_loop_exit;
+                }
+                out.applied += loop_edit_count;
+            }
+        };
+    }
+    return out;
+}
+
+const ReconfigWork = struct {
+    sch: *scheduler.Scheduler,
+    entry: *model_registry_mod.LoadedModel,
+    edits: []const Edit,
+    applied: usize = 0,
+    done: std.Io.Event = .unset,
+
+    fn run(ctx: *anyopaque) void {
+        const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
+        var detached: ?kv_disk_cache.DiskTier = null;
+        {
+            w.sch.registry.mutex.lockUncancelable(w.sch.io);
+            defer w.sch.registry.mutex.unlock(w.sch.io);
+            if (w.entry.state == .ready and w.entry.config != null) {
+                const turn = arch_handle.turnFor(w.entry.handle, w.entry.config);
+                defer turn.end();
+                const res = applyModelEditsOnEntry(w.sch.allocator, w.entry, w.edits, &model_settings.launch_locks);
+                w.applied = res.applied;
+                detached = res.detached_disk;
+            }
+        }
+        if (detached) |*d| d.deinit();
+        w.done.set(w.sch.io);
+    }
+
+    fn cancel(ctx: *anyopaque) void {
+        const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
+        w.done.set(w.sch.io);
+    }
+};
+
+fn applyModelEditsLive(sch: *scheduler.Scheduler, entry: *model_registry_mod.LoadedModel, edits: []const Edit) LiveModelApply {
+    var result: LiveModelApply = .{};
+    const is_ready = blk: {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        defer sch.registry.mutex.unlock(sch.io);
+        break :blk entry.state == .ready and entry.config != null;
+    };
+    if (!is_ready) return result;
+
+    // 1. Live positive SSD tier cap resize rides the existing `prefixAdmin(.set_cap)` command path.
+    var remaining_buf: [model_settings.model_keys.len]Edit = undefined;
+    var remaining_len: usize = 0;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, "prefix_cache_disk_gb")) {
+            if (applyModelCacheBudget(sch, entry, e.value)) {
+                result.disk_resized = true;
+                result.applied_count += 1;
+                continue;
+            }
+        }
+        if (remaining_len < remaining_buf.len) {
+            remaining_buf[remaining_len] = e;
+            remaining_len += 1;
+        }
+    }
+    if (remaining_len == 0) return result;
+
+    // 2. Dispatch remaining zero-reload / safe in-place edits onto the settled inference thread.
+    var work: ReconfigWork = .{ .sch = sch, .entry = entry, .edits = remaining_buf[0..remaining_len] };
+    sch.postAdmin(.{ .inference_work = .{ .ctx = &work, .run = ReconfigWork.run, .cancel = ReconfigWork.cancel } }) catch return result;
+    work.done.waitUncancelable(sch.io);
+    result.applied_count += work.applied;
+    return result;
+}
+
 /// The loops read the published value before each look, so a toggle needs no restart; null (key removed) is the default, on.
 fn applyUpdateCheck(locks: *const model_settings.LaunchLocks, key: []const u8, value: ?std.json.Value) []const u8 {
     const is_sushi = std.mem.eql(u8, key, "update_check");
@@ -1393,6 +2057,49 @@ fn applyMaxConcurrent(locks: *const model_settings.LaunchLocks, value: ?std.json
 
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
     return if (locks.port.set) "saved; the --port flag still sets the port until a start without it" else "saved; applies at the next start";
+}
+
+const fast_model_flag_applies = "set by --fast-model until a start without it";
+const board_enabled_applies = "saved; applies at the next start";
+const board_enabled_flag_applies = "set by --mcp-port until a start without it";
+
+fn applyBoardEdit(io: std.Io, e: Edit) void {
+    const eql = std.mem.eql;
+    if (eql(u8, e.key, "enabled")) {
+        server_state.setBoardEnabled(if (e.value) |v| v.bool else null);
+    } else if (eql(u8, e.key, "fast_model")) {
+        server_state.setBoardFastModelFile(io, if (e.value) |v| v.string else null);
+    } else if (eql(u8, e.key, "default_compact_pct")) {
+        server_state.setBoardDefaultCompactPct(if (e.value) |v| std.math.cast(u8, v.integer) else null);
+    } else if (eql(u8, e.key, "default_max_turns")) {
+        server_state.setBoardDefaultMaxTurns(if (e.value) |v| std.math.cast(u16, v.integer) else null);
+    } else if (eql(u8, e.key, "default_access")) {
+        server_state.setBoardDefaultAccess(if (e.value) |v| model_settings.BoardAccess.parse(v.string) else null);
+    }
+}
+
+fn boardMessage(locks: *const model_settings.LaunchLocks, plan: Plan) []const u8 {
+    var touched_enabled = plan.board_reset;
+    var touched_fast = plan.board_reset;
+    var touched_other = plan.board_reset;
+    for (plan.board_edits) |e| {
+        if (std.mem.eql(u8, e.key, "enabled")) {
+            touched_enabled = true;
+        } else if (std.mem.eql(u8, e.key, "fast_model")) {
+            touched_fast = true;
+        } else {
+            touched_other = true;
+        }
+    }
+    if (touched_fast and locks.fast_model.set) {
+        return "saved; --fast-model still sets the fast model until a start without it";
+    }
+    if (touched_enabled) {
+        if (locks.mcp_port.set) return "saved; --mcp-port still controls the MCP listener until a start without it";
+        if (touched_fast or touched_other) return "saved; board enabled applies at the next start, other board settings apply at once";
+        return board_enabled_applies;
+    }
+    return "applies at once";
 }
 
 fn mcpPortMessage(locks: *const model_settings.LaunchLocks) []const u8 {
@@ -2142,13 +2849,13 @@ test "settings api: a ready model reports the default each key resolves to; an u
     try testing.expect(d.get("ctx_size") == null);
     try testing.expect(d.get("ssd_budget_gb") == null);
     try testing.expect(models[1].object.get("defaults").? == .null);
-    // Every model's prefill chunk keys are a choice of five widths, defaulting to the model's own.
+    // Every model's prefill chunk keys are a choice of six widths, defaulting to the model's own.
     const keys = parsed.value.object.get("model_keys").?.array.items;
     for (keys) |k| {
         const key = k.object;
         if (!std.mem.startsWith(u8, key.get("name").?.string, "prefill_chunk_")) continue;
         try testing.expectEqualStrings("choice", key.get("type").?.string);
-        try testing.expectEqual(@as(usize, 5), key.get("choices").?.array.items.len);
+        try testing.expectEqual(@as(usize, 6), key.get("choices").?.array.items.len);
     }
     try testing.expectEqual(@as(i64, @intCast(settings_resolve.defaultChunkMax(&dsv41))), d.get("prefill_chunk_max").?.integer);
     try testing.expectEqual(@as(i64, 512), d.get("prefill_chunk_min").?.integer);
@@ -2928,16 +3635,16 @@ test "settings api: a save forgets the stored load failures only for a key whose
 test "settings api: a save that moves the margin logs one new ceiling line, and one that moves nothing logs none" {
     const globals = SavedGlobals.take();
     defer globals.restore();
-    const limit_was = bills_machine.wired_limit_mb_override;
+    const limit_was = bills_machine.wired_limit_mb_override.*;
     const floor_was = bills_machine.gpu_floor_bytes.load(.monotonic);
     const logged_was = bills_machine.wired_floor_logged.load(.monotonic);
     defer {
-        bills_machine.wired_limit_mb_override = limit_was;
+        bills_machine.wired_limit_mb_override.* = limit_was;
         bills_machine.gpu_floor_bytes.store(floor_was, .monotonic);
         bills_machine.wired_floor_logged.store(logged_was, .monotonic);
         log.closeFile();
     }
-    bills_machine.wired_limit_mb_override = 120_000;
+    bills_machine.wired_limit_mb_override.* = 120_000;
     bills_machine.gpu_floor_bytes.store(0, .monotonic);
     server_state.wired_margin_flag_bytes = null;
     model_settings.launch_locks = .{};
@@ -2953,13 +3660,13 @@ test "settings api: a save that moves the margin logs one new ceiling line, and 
     const a = arena_state.allocator();
     const status = @import("status.zig");
     const total_was = status.total_mem_override;
-    const static_was = bills_machine.static_ceiling_override;
+    const static_was = bills_machine.static_ceiling_override.*;
     defer {
         status.total_mem_override = total_was;
-        bills_machine.static_ceiling_override = static_was;
+        bills_machine.static_ceiling_override.* = static_was;
     }
     status.total_mem_override = 128 << 30;
-    bills_machine.static_ceiling_override = 100 << 30;
+    bills_machine.static_ceiling_override.* = 100 << 30;
     var host: TestHost = .{ .io = testing.io, .path = path };
     const bodies = [_][]const u8{
         "{\"server\":{\"wired_margin_gib\":2}}", // unchanged
@@ -3854,4 +4561,384 @@ test "settings api: loop download metadata and version fields serialize only whe
     try testing.expect(unsup_loop.get("download_repo") == null);
     try testing.expect(unsup_loop.get("download_state") == null);
     try testing.expect(unsup_loop.get("update_available") == null);
+}
+
+test "settings api: writeLimits reports accurate why for max_concurrent and prefill_chunk_min and narrows chunk choices" {
+    const a = testing.allocator;
+    var file = try model_settings.parse(a, "{}");
+    defer file.deinit();
+    const locks: model_settings.LaunchLocks = .{};
+    const fit: model_settings.Fit = .{
+        .arch = "qwen4_exp",
+        .streams_experts = false,
+        .has_vision = false,
+        .context_cap = 131072,
+        .prefill_chunk_ceiling = 4096,
+        .max_concurrent_cap = 8,
+    };
+    const rows = [_]ModelRow{
+        .{ .id = "m1", .path = "/m/a", .state = "ready", .bytes = 10, .fit = fit },
+    };
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const lims = parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object;
+
+    // ctx_size still explains the context window.
+    try testing.expectEqualStrings("This model's context window is 131072 tokens.", lims.get("ctx_size").?.object.get("why").?.string);
+
+    // max_concurrent must explain decode concurrency, never "context window".
+    const mc = lims.get("max_concurrent").?.object;
+    try testing.expectEqual(@as(i64, 8), mc.get("max").?.integer);
+    try testing.expect(std.mem.indexOf(u8, mc.get("why").?.string, "context window") == null);
+    try testing.expect(std.mem.indexOf(u8, mc.get("why").?.string, "requests at once") != null);
+
+    // prefill_chunk_min must explain prefill width (never "context window") and narrow choices to <= ceiling.
+    const pcm = lims.get("prefill_chunk_min").?.object;
+    try testing.expectEqual(@as(i64, 4096), pcm.get("max").?.integer);
+    try testing.expect(std.mem.indexOf(u8, pcm.get("why").?.string, "context window") == null);
+    try testing.expectEqualStrings("This model's prefill width reaches at most 4096 rows.", pcm.get("why").?.string);
+    const choices = pcm.get("choices").?.array.items;
+    try testing.expectEqual(@as(usize, 4), choices.len);
+    try testing.expectEqualStrings("512", choices[0].string);
+    try testing.expectEqualStrings("4096", choices[3].string);
+
+    // refuseEdits still reports the detailed chunkMinAboveCeiling refusal for string or integer values above ceiling.
+    var buf: [192]u8 = undefined;
+    const ref_str = model_settings.refuseEdits(fit, null, &.{.{ .key = "prefill_chunk_min", .value = .{ .string = "8192" } }}, &buf).?;
+    try testing.expectEqualStrings("prefill_chunk_min", ref_str.key);
+    try testing.expect(std.mem.indexOf(u8, ref_str.why, "4096 rows") != null);
+
+    // Ceiling == 16384 keeps all chunk choices (not narrowed), while ceiling < 512 narrows to empty choices, and exclusive_decode fixes max_concurrent at 1.
+    const edge_rows = [_]ModelRow{
+        .{ .id = "m_full", .path = "/m/b", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "qwen4_exp",
+            .streams_experts = false,
+            .has_vision = false,
+            .prefill_chunk_ceiling = 16384,
+            .exclusive_decode = true,
+            .max_concurrent_cap = 1,
+        } },
+        .{ .id = "m_tiny", .path = "/m/c", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "qwen4_exp",
+            .streams_experts = false,
+            .has_vision = false,
+            .prefill_chunk_ceiling = 256,
+        } },
+    };
+    const edge_body = try render(a, "/h/s.json", &file, &edge_rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(edge_body);
+    var edge_parsed = try std.json.parseFromSlice(std.json.Value, a, edge_body, .{});
+    defer edge_parsed.deinit();
+    const m_full_lims = edge_parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object;
+    const full_pcm = m_full_lims.get("prefill_chunk_min").?.object;
+    try testing.expectEqual(@as(i64, 16384), full_pcm.get("max").?.integer);
+    try testing.expect(full_pcm.get("choices") == null);
+    try testing.expectEqualStrings("This model's prefill width reaches at most 16384 rows.", full_pcm.get("why").?.string);
+    const excl_mc = m_full_lims.get("max_concurrent").?.object;
+    try testing.expectEqual(@as(i64, 1), excl_mc.get("max").?.integer);
+    try testing.expectEqualStrings("This model serves one request at a time.", excl_mc.get("why").?.string);
+
+    const m_tiny_lims = edge_parsed.value.object.get("models").?.array.items[1].object.get("limits").?.object;
+    const tiny_pcm = m_tiny_lims.get("prefill_chunk_min").?.object;
+    try testing.expectEqual(@as(i64, 256), tiny_pcm.get("max").?.integer);
+    try testing.expectEqual(@as(usize, 0), tiny_pcm.get("choices").?.array.items.len);
+    try testing.expectEqualStrings("This model's prefill width reaches at most 256 rows.", tiny_pcm.get("why").?.string);
+}
+
+test "settings api: server.board renders defaults, file values, and --fast-model lock, and validates POST edits" {
+    const a = testing.allocator;
+    for (model_settings.board_keys) |k| try testing.expect(!reachesLoad(k.name));
+
+    // Render with defaults + mcp_root.
+    {
+        var empty = try model_settings.parse(a, "{}");
+        defer empty.deinit();
+        var locks: model_settings.LaunchLocks = .{};
+        const body = try render(a, "/h/s.json", &empty, &.{}, &locks, .{
+            .default_models_dir = "/h",
+            .boot_roots = &.{},
+            .ask_bytes = 20 << 30,
+            .mcp_root = "/workspace/project",
+        });
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const b = parsed.value.object.get("server").?.object.get("board").?.object;
+        try testing.expectEqualStrings("/workspace/project", b.get("mcp_root").?.string);
+        try testing.expectEqual(false, b.get("active").?.bool);
+        try testing.expectEqual(false, b.get("enabled").?.object.get("default").?.bool);
+        try testing.expectEqualStrings("saved; applies at the next start", b.get("enabled").?.object.get("applies").?.string);
+        try testing.expect(b.get("fast_model").?.object.get("file").? == .null);
+        try testing.expect(b.get("fast_model").?.object.get("flag").? == .null);
+        try testing.expectEqualStrings("default", b.get("fast_model").?.object.get("source").?.string);
+        try testing.expectEqual(@as(i64, 90), b.get("default_compact_pct").?.object.get("default").?.integer);
+        try testing.expectEqual(@as(i64, 50), b.get("default_compact_pct").?.object.get("min").?.integer);
+        try testing.expectEqual(@as(i64, 98), b.get("default_compact_pct").?.object.get("max").?.integer);
+        try testing.expectEqual(@as(i64, 0), b.get("default_compact_pct").?.object.get("off").?.integer);
+        try testing.expectEqual(@as(i64, 96), b.get("default_max_turns").?.object.get("default").?.integer);
+        try testing.expectEqualStrings("read_only", b.get("default_access").?.object.get("default").?.string);
+    }
+
+    // Render with persisted file values + --fast-model and --mcp-port launch locks.
+    {
+        var file = try model_settings.parse(a,
+            \\{"server":{"mcp_port":12346,"board":{"enabled":true,"fast_model":"file-fast","default_compact_pct":85,"default_max_turns":128,"default_access":"full_access"}}}
+        );
+        defer file.deinit();
+        var locks: model_settings.LaunchLocks = .{};
+        locks.fast_model.pin("cli-fast", .{});
+        locks.mcp_port.pin("12347", .{});
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30, .board_active = true });
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const b = parsed.value.object.get("server").?.object.get("board").?.object;
+        try testing.expectEqual(true, b.get("active").?.bool);
+        try testing.expectEqual(true, b.get("enabled").?.object.get("file").?.bool);
+        try testing.expectEqual(true, b.get("enabled").?.object.get("default").?.bool);
+        try testing.expectEqualStrings("12347", b.get("enabled").?.object.get("flag").?.string);
+        try testing.expectEqualStrings("flag", b.get("enabled").?.object.get("source").?.string);
+        try testing.expect(b.get("enabled").?.object.get("locked").?.bool);
+        try testing.expectEqualStrings("set by --mcp-port until a start without it", b.get("enabled").?.object.get("applies").?.string);
+        try testing.expectEqualStrings("file-fast", b.get("fast_model").?.object.get("file").?.string);
+        try testing.expectEqualStrings("cli-fast", b.get("fast_model").?.object.get("flag").?.string);
+        try testing.expectEqualStrings("flag", b.get("fast_model").?.object.get("source").?.string);
+        try testing.expect(b.get("fast_model").?.object.get("locked").?.bool);
+        try testing.expectEqual(@as(i64, 85), b.get("default_compact_pct").?.object.get("file").?.integer);
+        try testing.expectEqual(@as(i64, 128), b.get("default_max_turns").?.object.get("file").?.integer);
+        try testing.expectEqualStrings("full_access", b.get("default_access").?.object.get("file").?.string);
+    }
+
+    // parseRequest accepts partial updates, empty fast_model clear, and full board reset; rejects invalid bounds/keys.
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ok = parseRequest(arena_state.allocator(),
+        \\{"server":{"board":{"enabled":true,"fast_model":"","default_compact_pct":0,"default_max_turns":64,"default_access":"read_only"}}}
+    );
+    try testing.expectEqual(@as(usize, 5), ok.ok.board_edits.len);
+    var saw_cleared_fast = false;
+    for (ok.ok.board_edits) |e| {
+        if (std.mem.eql(u8, e.key, "fast_model")) {
+            try testing.expect(e.value == null);
+            saw_cleared_fast = true;
+        }
+    }
+    try testing.expect(saw_cleared_fast);
+
+    const reset = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":null}}");
+    try testing.expect(reset.ok.board_reset);
+
+    try expectRejected("{\"server\":{\"board\":{\"unknown_key\":1}}}", 400, "unknown_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_compact_pct\":49}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_compact_pct\":99}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":0}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":257}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"default_access\":\"admin\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"fast_model\":42}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":123}}", 400, "invalid_request_error");
+    try expectRejected("{\"server\":{\"board\":{}}}", 400, "invalid_request_error");
+}
+
+test "settings api: saving server.board persists to file and updates live server_state" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+    const saved_flag = server_state.fast_model_flag;
+    defer {
+        server_state.fast_model_flag = saved_flag;
+        server_state.applyBoardSettings(io, .{});
+    }
+    server_state.fast_model_flag = null;
+    server_state.applyBoardSettings(io, .{});
+
+    const StubHost = struct {
+        io: std.Io,
+        path: []const u8,
+        fn write(self: *@This(), arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+            return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
+        }
+        fn forgetAll(_: *@This()) void {}
+        fn forgetModel(_: *@This()) void {}
+        fn cacheBudget(_: *@This(), _: ?std.json.Value) []const u8 {
+            return "";
+        }
+        fn modelCacheBudget(_: *@This(), _: ?std.json.Value) void {}
+        fn modelsDir(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn hfCache(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn rearmDisk(_: *@This()) void {}
+    };
+    var host = StubHost{ .io = io, .path = path };
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const plan = parseRequest(arena_state.allocator(),
+        \\{"server":{"board":{"enabled":true,"fast_model":"compact-4bpw","default_compact_pct":80,"default_max_turns":48,"default_access":"full_access"}}}
+    ).ok;
+    const out = try save(&host, arena_state.allocator(), io, path, plan, "", null);
+    try testing.expect(out == .saved);
+
+    // Live server_state reflects all saved board settings immediately.
+    try testing.expect(server_state.boardEnabled());
+    var fast_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined;
+    try testing.expectEqualStrings("compact-4bpw", server_state.configuredFastModel(io, &fast_buf).?);
+    try testing.expectEqual(@as(u8, 80), server_state.boardDefaultCompactPct());
+    try testing.expectEqual(@as(u16, 48), server_state.boardDefaultMaxTurns());
+    try testing.expectEqual(model_settings.BoardAccess.full_access, server_state.boardDefaultAccess());
+
+    // Round-trip from disk matches live state.
+    var disk = model_settings.load(a, io, path);
+    defer disk.deinit();
+    const b = model_settings.server(&disk).board;
+    try testing.expectEqual(@as(?bool, true), b.enabled);
+    try testing.expectEqualStrings("compact-4bpw", b.fast_model.?);
+    try testing.expectEqual(@as(?u8, 80), b.default_compact_pct);
+    try testing.expectEqual(@as(?u16, 48), b.default_max_turns);
+    try testing.expectEqual(@as(?model_settings.BoardAccess, .full_access), b.default_access);
+
+    // Board reset clears both file and live server_state back to defaults.
+    const reset_plan = parseRequest(arena_state.allocator(), "{\"server\":{\"board\":null}}").ok;
+    const out2 = try save(&host, arena_state.allocator(), io, path, reset_plan, "", null);
+    try testing.expect(out2 == .saved);
+    try testing.expect(!server_state.boardEnabled());
+    try testing.expect(server_state.configuredFastModel(io, &fast_buf) == null);
+    try testing.expectEqual(@as(u8, 90), server_state.boardDefaultCompactPct());
+    try testing.expectEqual(@as(u16, 96), server_state.boardDefaultMaxTurns());
+    try testing.expectEqual(model_settings.BoardAccess.read_only, server_state.boardDefaultAccess());
+}
+
+test "settings api: writeSpec emits reaches_load=false for non-load keys and applyModelEditsOnEntry hot-swaps safely" {
+    const a = testing.allocator;
+    const io = testing.io;
+    // 1. `writeSpec` marks `.reaches_load = false` keys explicitly so WebUI `needsReload` skips them.
+    var spec_out: std.Io.Writer.Allocating = .init(a);
+    defer spec_out.deinit();
+    const spec_json = try json_text.writeAllocating(&spec_out, .{}, struct {
+        fn build(jw: *JsonWriter) std.Io.Writer.Error!void {
+            try jw.beginArray();
+            for (model_settings.model_keys) |k| try writeSpec(jw, k);
+            try jw.endArray();
+        }
+    }.build);
+    var parsed_specs = try std.json.parseFromSlice(std.json.Value, a, spec_json, .{});
+    defer parsed_specs.deinit();
+    var seen_pt = false;
+    var seen_mt = false;
+    for (parsed_specs.value.array.items) |item| {
+        const nm = item.object.get("name").?.string;
+        if (std.mem.eql(u8, nm, "preserve_thinking")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            seen_pt = true;
+        } else if (std.mem.eql(u8, nm, "max_tokens")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            seen_mt = true;
+        } else {
+            try testing.expect(item.object.get("reaches_load") == null);
+        }
+    }
+    try testing.expect(seen_pt and seen_mt);
+
+    // 2. Live hot-reconfig on a ready entry with static ledger + RAM prefix cache.
+    var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/tmp/m", 1);
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 65_536,
+        .max_concurrent = 2,
+        .static_prefill_chunk = 2048,
+    };
+    var ledger: @import("billing/ledger.zig").Ledger = .{};
+    ledger.setBudget(32 << 30);
+    const terms: @import("billing/ledger.zig").RequestTerms = .{ .per_token = 1024, .fixed = 64 << 20, .points = 0 };
+    ledger.terms = terms;
+    const model_bill: u64 = 16 << 30;
+    const init_sc = static_bill.sealContext(&cfg, ledger.budget() - model_bill, terms);
+    ledger.context.store(init_sc.fits, .release);
+    ledger.sealFloor(model_bill, init_sc.ctx.tokens, init_sc.window, static_bill.sealFloorBytes(&cfg, ledger.budget(), model_bill, terms, init_sc.ctx.tokens));
+    cfg.static_ledger = &ledger;
+    defer cfg.static_ledger = null;
+
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 2 << 30);
+    entry.prefix_cache.?.session_floor = 2;
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.config = null;
+    }
+
+    const empty_locks: model_settings.LaunchLocks = .{};
+    // Zero-reload & in-place knobs all apply immediately (`applied == 7`) and update `loadedWith`.
+    const live_edits = [_]Edit{
+        .{ .key = "preserve_thinking", .value = .{ .bool = false } },
+        .{ .key = "max_tokens", .value = .{ .integer = 4096 } },
+        .{ .key = "max_kv_tokens", .value = .{ .integer = 32768 } },
+        .{ .key = "ctx_size", .value = .{ .integer = 16384 } },
+        .{ .key = "prefill_chunk_max", .value = .{ .string = "4096" } },
+        .{ .key = "prefix_cache_mem_gb", .value = .{ .float = 1.5 } },
+        .{ .key = "max_concurrent", .value = .{ .integer = 4 } },
+    };
+    const r1 = applyModelEditsOnEntry(a, entry, &live_edits, &empty_locks);
+    try testing.expectEqual(@as(usize, live_edits.len), r1.applied);
+    try testing.expectEqual(@as(?bool, false), cfg.overrides.preserve_thinking);
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.max_tokens);
+    try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
+    try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
+    try testing.expectEqual(@as(u32, 16384), ledger.served_context.load(.acquire));
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.prefill_chunk_max);
+    try testing.expectEqual(@as(?u32, 15), cfg.overrides.prefix_cache_mem_tenths);
+    try testing.expectEqual(@as(u64, 15 * (1 << 30) / 10), entry.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+    try testing.expectEqual(@as(u32, 4), entry.prefix_cache.?.session_floor);
+
+    // Unsafe / cold-reload-only knobs MUST NOT claim live apply (`applied == 0`):
+    // - Cooler `max_concurrent` crossing `4 -> 1` (changes joined-row mode)
+    // - `prefill_chunk_max = 1024` excluding fixed `static_prefill_chunk = 2048`
+    // - `ctx_size = 65536` exceeding `max_kv_tokens = 32768`
+    // - Cold-reload keys `kv_quant`, `vision`, `mtp`, `yarn_factor`
+    const reload_edits = [_]Edit{
+        .{ .key = "max_concurrent", .value = .{ .integer = 1 } },
+        .{ .key = "prefill_chunk_max", .value = .{ .string = "1024" } },
+        .{ .key = "ctx_size", .value = .{ .integer = 65536 } },
+        .{ .key = "kv_quant", .value = .{ .string = "4" } },
+        .{ .key = "vision", .value = .{ .bool = false } },
+        .{ .key = "mtp", .value = .{ .bool = false } },
+        .{ .key = "yarn_factor", .value = .{ .string = "2" } },
+    };
+    const r2 = applyModelEditsOnEntry(a, entry, &reload_edits, &empty_locks);
+    try testing.expectEqual(@as(usize, 0), r2.applied);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+    try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
+
+    // Busy entry (`refcount > 0`) refuses ALL non-atomic config mutations so lockless HTTP readers never race.
+    entry.refcount.store(1, .release);
+    defer entry.refcount.store(0, .release);
+    const busy_edits = [_]Edit{
+        .{ .key = "preserve_thinking", .value = .{ .bool = true } },
+        .{ .key = "max_tokens", .value = .{ .integer = 8192 } },
+        .{ .key = "max_kv_tokens", .value = .{ .integer = 16384 } },
+        .{ .key = "prefix_cache_mem_gb", .value = .{ .float = 2.0 } },
+        .{ .key = "ctx_size", .value = .{ .integer = 8192 } },
+        .{ .key = "max_concurrent", .value = .{ .integer = 2 } },
+    };
+    const r3 = applyModelEditsOnEntry(a, entry, &busy_edits, &empty_locks);
+    try testing.expectEqual(@as(usize, 0), r3.applied);
+    try testing.expectEqual(@as(?bool, false), cfg.overrides.preserve_thinking);
+    try testing.expectEqual(@as(?u32, 4096), cfg.overrides.max_tokens);
+    try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
+    try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
+    try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
 }

@@ -19,15 +19,35 @@ const Tiny = struct {
     oracle: model_weights.Weights,
     config: hy4_config.Config,
     cpu: mlx.mlx_stream,
+    was_enabled: bool,
+    scope: mlx.engine.Scope,
+    exact: @TypeOf(mlx.engine.exactF32()),
 
     fn open() !Tiny {
+        try mlx.requireGpu();
         @import("hy4_held.zig").releaseHeld();
         const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
-        var t: Tiny = .{ .pack = undefined, .oracle = undefined, .config = undefined, .cpu = mlx.mlx_default_cpu_stream_new() };
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        errdefer @import("../test_support.zig").restoreEngine(was_enabled);
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        errdefer scope.end();
+        const exact = mlx.engine.exactF32();
+        errdefer exact.end();
+        var t: Tiny = .{
+            .pack = undefined,
+            .oracle = undefined,
+            .config = undefined,
+            .cpu = es,
+            .was_enabled = was_enabled,
+            .scope = scope,
+            .exact = exact,
+        };
         // The oracle is transformers' f32 forward: the products are held to it at f32 (`fwd.products`).
         fwd.products = .f32;
-        errdefer _ = mlx.mlx_stream_free(t.cpu);
+        errdefer fwd.products = .bf16;
         t.pack = try load(dir, "model.safetensors", t.cpu);
         errdefer t.pack.deinit();
         t.oracle = try load(dir, "oracle.safetensors", t.cpu);
@@ -45,7 +65,9 @@ const Tiny = struct {
         fwd.products = .bf16;
         t.pack.deinit();
         t.oracle.deinit();
-        _ = mlx.mlx_stream_free(t.cpu);
+        t.exact.end();
+        t.scope.end();
+        @import("../test_support.zig").restoreEngine(t.was_enabled);
     }
 
     fn w(t: *const Tiny, comptime fmt: []const u8, args: anytype) !Arr {
@@ -80,6 +102,9 @@ fn load(dir: []const u8, name: []const u8, s: mlx.mlx_stream) !model_weights.Wei
     defer testing.allocator.free(path);
     var w = model_weights.Weights.init(testing.allocator);
     errdefer w.deinit();
+    const own_was = mlx.engine.own_weights;
+    if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = own_was;
     try model_weights.loadSafetensorsFile(testing.allocator, &w, path.ptr, s, true);
     return w;
 }
@@ -268,7 +293,9 @@ test "hy4 oracle: each layer's attention, and on sparse layers the pooled keys a
             mask = try fwd.selectedMask(&o, rows, rows, 0, try t.ref("l{d}.recall", .{l}), @intCast(c.indexer.group));
         }
         const out = try fwd.attention(&o, x, w, g, 0, mask);
-        try expectNear(try std.fmt.bufPrint(&label, "l{d}.attn.out", .{l}), &o, out.y, try t.ref("l{d}.attn.out", .{l}), trace_bar);
+        // `attention` casts `p.c`/`p.k_pe` to BF16 on Cooler Metal GPU, where a single FP32 rounding difference at a
+        // BF16 halfway boundary can shift `l0.attn.out` by ~1.18e-4 vs CPU `transformers` FP32.
+        try expectNear(try std.fmt.bufPrint(&label, "l{d}.attn.out", .{l}), &o, out.y, try t.ref("l{d}.attn.out", .{l}), 2e-4);
     }
 }
 
@@ -645,7 +672,10 @@ test "hy4 model: refused on MLX's GPU stream, where its f32 products could take 
     try mlx.requireGpu();
     var t = try Tiny.open();
     defer t.close();
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = false;
     const gs = mlx.gpuStream();
+    mlx.engine.enabled = was_en;
     defer _ = mlx.mlx_stream_free(gs);
     try testing.expectError(error.Hy4StreamNotCooler, hy4_model.Model.init(testing.allocator, t.config, &t.pack, gs));
 }
@@ -843,10 +873,12 @@ test "hy4 prefix: a restore point taken mid-prompt, stored or live, after the re
 /// An evaluated, contiguous f32 array's values, read with no op.
 fn rawF32(a: Arr) ![]const f32 {
     if (mlx.mlx_array_dtype(a) != .float32) {
-        const cpu = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cpu);
+        const s = if (mlx.engine.isOurs(a)) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
+        defer if (!mlx.engine.isOurs(a)) {
+            _ = mlx.mlx_stream_free(s);
+        };
         var c = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_astype(&c, a, .float32, cpu));
+        try mlx.check(mlx.mlx_astype(&c, a, .float32, s));
         try mlx.check(mlx.mlx_array_eval(c));
         const n = mlx.mlx_array_size(c);
         if (n == 0) return &.{};
@@ -1905,7 +1937,7 @@ fn heldOf(rig: *HeldRig, entry_counted: bool) !u64 {
 }
 
 test "hy4 prefix: admission credits no Hy4 entry, whose newest points share buffers with the live record" {
-    const bills = @import("../bills.zig");
+    const bills = @import("../billing/root.zig");
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
@@ -2286,14 +2318,14 @@ const ChunkFlags = struct {
     }
 };
 
-fn boundsOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) !@import("../bills_ledger.zig").ChunkBounds {
+fn boundsOf(pick: @import("../billing/ledger_plan.zig").ChunkBoundsPick) !@import("../billing/ledger_plan.zig").ChunkBounds {
     return switch (pick) {
         .bounds => |b| b,
         else => error.TestExpectedBounds,
     };
 }
 
-fn refusedOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) ![]const u8 {
+fn refusedOf(pick: @import("../billing/ledger_plan.zig").ChunkBoundsPick) ![]const u8 {
     return switch (pick) {
         .refused => |line| line,
         else => error.TestExpectedRefusal,
@@ -2301,7 +2333,7 @@ fn refusedOf(pick: @import("../bills_ledger.zig").ChunkBoundsPick) ![]const u8 {
 }
 
 test "hy4 bill: with no bound named, the max is 4096, and a given min wider than it raises it" {
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
     defer saved.restore();
@@ -2325,10 +2357,12 @@ test "hy4 bill: with no bound named, the max is 4096, and a given min wider than
     try testing.expectEqual(@as(u32, 2048), @import("../model_load/settings.zig").ssdHoldStride(&config, 256));
     sr.launch = .{ .prefill_chunk_max = 8192 };
     try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 8192, .max_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    sr.launch = .{ .prefill_chunk_max = 16384 };
+    try testing.expectEqual(bills_ledger.ChunkBounds{ .min = 512, .max = 16384, .max_given = true }, try boundsOf(bills_ledger.prefillChunkBounds(&buf, &config)));
 }
 
-test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks the file; a bound other than 512, 1024, 2048, 4096 or 8192 rows, from any source, or a min above the max is refused by name" {
-    const bills_ledger = @import("../bills_ledger.zig");
+test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks the file; a bound other than 512, 1024, 2048, 4096, 8192 or 16384 rows, from any source, or a min above the max is refused by name" {
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
     defer saved.restore();
@@ -2348,15 +2382,15 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
     config.overrides.prefill_chunk_min = null;
     config.overrides.prefill_chunk_max = null;
     sr.launch = .{ .prefill_chunk_max = 3000 };
-    try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch = .{ .prefill_chunk_min = 256 };
-    try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     sr.launch = .{};
     config.overrides.prefill_chunk_max = 9000;
-    try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_max = 4096;
     config.overrides.prefill_chunk_min = 1000;
-    try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
+    try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096, 8192 or 16384 rows", try refusedOf(bills_ledger.prefillChunkBounds(&buf, &config)));
     config.overrides.prefill_chunk_min = null;
     config.overrides.prefill_chunk_max = 1024;
     sr.launch.prefill_chunk_min = 2048;
@@ -2364,8 +2398,8 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
 }
 
 test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: no per-request chooser, no adaptive width, no merged tail" {
-    const bills_ledger = @import("../bills_ledger.zig");
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const prefill_plan = @import("../prefill_plan.zig");
     const sr = @import("../settings_resolve.zig");
     const saved = ChunkFlags.save();
@@ -2395,7 +2429,7 @@ test "hy4 bill: a load whose chunk is fixed runs and prices exactly that chunk: 
 }
 
 test "hy4 bill: a load's fixed chunk is the width its admission bills at every prompt length, the forward's own (HY4 release config)" {
-    const bills = @import("../bills.zig");
+    const bills = @import("../billing/root.zig");
     const prefill_plan = @import("../prefill_plan.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

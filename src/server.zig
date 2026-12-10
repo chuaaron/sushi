@@ -21,7 +21,7 @@ const web_tools = @import("web_tools.zig");
 const webui = @import("webui.zig");
 const chat_completions = @import("chat_completions.zig");
 const arch_flags = @import("arch/flags.zig");
-const arch_serve = @import("arch/serve.zig");
+const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
 const scheduler_mod = @import("scheduler.zig");
 const sched_policy = @import("sched_policy.zig");
@@ -34,7 +34,6 @@ const metrics = @import("status.zig");
 const instr = @import("metrics.zig");
 const update_mod = @import("update.zig");
 const io_util = @import("io_util.zig");
-const ws_mod = @import("ws.zig");
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -60,13 +59,17 @@ const loop_download = @import("loop_download.zig");
 const metrics_history = @import("metrics_history.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
 const settings_api = @import("settings_api.zig");
-const bills = @import("bills.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_refusal = @import("bills_refusal.zig");
-const streaming_budget = @import("streaming_budget.zig");
+const bills = @import("billing/root.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const fast_model = @import("fast_model.zig");
+const flag_value = @import("flag_value.zig");
+const mcp_http_server = @import("mcp/http_server.zig");
+const mcp_worker_types = @import("mcp/worker_types.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_refusal = @import("billing/refusal.zig");
+const streaming_budget = @import("billing/budget.zig");
 const gpu_mem = @import("gpu_mem.zig");
 
 /// Number of live per-connection threads. Incremented before each spawn,
@@ -104,7 +107,7 @@ pub fn requestShutdown() void {
     if (server_state.global_registry) |r| r.beginShutdown();
 }
 
-/// The browser chat page: assembled at comptime from `src/webui/` into one self-contained HTML document.
+/// The browser chat page: assembled and validated at build time from `src/webui/` into one self-contained HTML document.
 const chat_page_html = webui.index_html;
 /// Clickjacking defenses emitted on every served Web UI HTML response.
 const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
@@ -263,6 +266,16 @@ pub fn serve(
     defer server_state.global_scheduler = null;
     server_state.global_registry = scheduler.registry;
     defer server_state.global_registry = null;
+    if (server_state.global_mcp_server) |ms| {
+        ms.setServerHooks(.{
+            .ctx = scheduler.registry,
+            .resolve_fast_model = mcpResolveFastModelHook,
+            .fast_model_status = mcpFastModelStatusHook,
+            .resolve_loaded_model = mcpResolveLoadedModelHook,
+            .board_defaults = mcpBoardDefaultsHook,
+        });
+    }
+    defer if (server_state.global_mcp_server) |ms| ms.clearServerHooks();
     adaptive_rt.initServices(scheduler);
     adaptive.current = adaptive_rt;
     adaptive_started = true;
@@ -739,6 +752,108 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     return true;
 }
 
+fn findReadyModelLocked(reg: *ModelRegistry, requested: ?[]const u8) struct { entry: ?*LoadedModel, any_ready: bool } {
+    var any_ready = false;
+    if (requested) |req_id| {
+        if (reg.entries.get(req_id)) |e| {
+            if (e.state == .ready) return .{ .entry = e, .any_ready = true };
+        }
+        var it = reg.entries.valueIterator();
+        while (it.next()) |ep| {
+            if (ep.*.state == .ready) {
+                any_ready = true;
+                break;
+            }
+        }
+        return .{ .entry = null, .any_ready = any_ready };
+    }
+    if (reg.default_id.len > 0) {
+        if (reg.entries.get(reg.default_id)) |e| {
+            if (e.state == .ready) return .{ .entry = e, .any_ready = true };
+        }
+    }
+    var best: ?*LoadedModel = null;
+    var it = reg.entries.valueIterator();
+    while (it.next()) |ep| {
+        const e = ep.*;
+        if (e.state != .ready) continue;
+        any_ready = true;
+        if (best == null or e.last_used_ns > best.?.last_used_ns) best = e;
+    }
+    return .{ .entry = best, .any_ready = any_ready };
+}
+
+fn mcpResolveFastModelHook(raw_ctx: ?*anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 {
+    const reg: *ModelRegistry = @ptrCast(@alignCast(raw_ctx orelse return null));
+    var cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+    const configured = server_state.configuredFastModel(reg.io, &cfg_buf);
+    const res = reg.resolveFastModel(configured, primary_model);
+    const active = res.active orelse return null;
+    if (active.len == 0 or active.len > out_buf.len) return null;
+    @memcpy(out_buf[0..active.len], active);
+    return out_buf[0..active.len];
+}
+
+fn mcpFastModelStatusHook(raw_ctx: ?*anyopaque, cfg_buf: []u8, active_buf: []u8) fast_model.FastModelResolution {
+    const reg: *ModelRegistry = @ptrCast(@alignCast(raw_ctx orelse return .{
+        .configured = null,
+        .active = null,
+        .mode = .default_primary,
+    }));
+    var raw_cfg_buf: [flag_value.MAX_FAST_MODEL_BYTES]u8 = undefined;
+    const configured = server_state.configuredFastModel(reg.io, &raw_cfg_buf);
+    var primary_buf: [256]u8 = undefined;
+    const primary_id: ?[]const u8 = blk: {
+        reg.mutex.lockUncancelable(reg.io);
+        defer reg.mutex.unlock(reg.io);
+        const found = findReadyModelLocked(reg, null);
+        const e = found.entry orelse break :blk null;
+        if (e.id.len > primary_buf.len) break :blk null;
+        @memcpy(primary_buf[0..e.id.len], e.id);
+        break :blk primary_buf[0..e.id.len];
+    };
+    const res = reg.resolveFastModelWithProbe(configured, primary_id, .{ .log_fallback = false });
+    const cfg_copy: ?[]const u8 = if (res.configured) |c| blk: {
+        if (c.len > cfg_buf.len) break :blk null;
+        @memcpy(cfg_buf[0..c.len], c);
+        break :blk cfg_buf[0..c.len];
+    } else null;
+    const active_copy: ?[]const u8 = if (res.active) |a| blk: {
+        if (a.len > active_buf.len) break :blk null;
+        @memcpy(active_buf[0..a.len], a);
+        break :blk active_buf[0..a.len];
+    } else null;
+    return .{ .configured = cfg_copy, .active = active_copy, .mode = res.mode };
+}
+
+fn mcpResolveLoadedModelHook(raw_ctx: ?*anyopaque, requested: ?[]const u8, out_id_buf: []u8) mcp_http_server.LoadedModelQuery {
+    const reg: *ModelRegistry = @ptrCast(@alignCast(raw_ctx orelse return .no_model_loaded));
+    reg.mutex.lockUncancelable(reg.io);
+    defer reg.mutex.unlock(reg.io);
+    const found = findReadyModelLocked(reg, requested);
+    const e = found.entry orelse return if (requested != null) .model_not_loaded else .no_model_loaded;
+    if (e.id.len == 0 or e.id.len > out_id_buf.len) return .model_not_loaded;
+    @memcpy(out_id_buf[0..e.id.len], e.id);
+    const max_ctx: ?u64 = if (e.config) |cfg| blk: {
+        const raw_len: u64 = @intCast(bills_mlx.getEffectiveContextLength(cfg));
+        const capped = if (cfg.max_kv_tokens > 0)
+            (if (raw_len > 0) @min(raw_len, cfg.max_kv_tokens) else cfg.max_kv_tokens)
+        else
+            raw_len;
+        break :blk if (capped > 0) capped else null;
+    } else null;
+    return .{ .ok = .{ .id = out_id_buf[0..e.id.len], .max_context_tokens = max_ctx } };
+}
+
+fn mcpBoardDefaultsHook(_: ?*anyopaque) mcp_http_server.BoardSpawnDefaults {
+    const raw_access = server_state.boardDefaultAccess();
+    return .{
+        .compact_threshold_pct = server_state.boardDefaultCompactPct(),
+        .max_turns = server_state.boardDefaultMaxTurns(),
+        .access_mode = if (raw_access == .full_access) mcp_worker_types.AccessMode.full_access else mcp_worker_types.AccessMode.read_only,
+    };
+}
+
 fn handleConnectionThread(args: *http_conn.ConnThreadArgs) void {
     const conn_io = args.io;
     // Decrement LAST (declared first → runs after every other defer), so the
@@ -793,9 +908,14 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
     const rt = adaptive.current orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
     const svc = adaptive.service(rt);
     if (svc.key == null) return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
-    var auth_fields = http_head.fields(head.head(), "Authorization");
-    const auth = auth_fields.next();
-    if (auth_fields.next() != null or !svc.authorizedHeader(auth))
+    const auth_ok = if (head.parsed) |p|
+        !p.authorization_multi and svc.authorizedHeader(p.authorization)
+    else blk: {
+        var auth_fields = http_head.fields(head.head(), "Authorization");
+        const auth = auth_fields.next();
+        break :blk auth_fields.next() == null and svc.authorizedHeader(auth);
+    };
+    if (!auth_ok)
         return sendTransfer(a, stream, try transfer.failure(a, error.Unauthorized));
     var req = transfer.Request.fromHead(head.head(), "") catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
     const importing = std.mem.eql(u8, path, "/v1/cache/import");
@@ -813,7 +933,7 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
         if (!std.mem.eql(u8, req.method, "POST")) return sendTransfer(a, stream, try transfer.failure(a, error.MethodNotAllowed));
         const session = req.session_key orelse return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
         if (session.len == 0 or req.deadline_ms == 0) return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-        const frame = http_head.framing(head.head()) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        const frame = (if (head.parsed) |p| p.framing() else http_head.framing(head.head())) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
         limit = switch (frame) {
             .length => |n| n,
             .chunked => return http_conn.sendResponse(stream, "411 Length Required", "application/json", "{}"),
@@ -835,9 +955,15 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
 fn handleInternal(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, method: []const u8, path: []const u8) !void {
     const rt = adaptive.current orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
     const key = rt.controller.key orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
-    var fields = http_head.fields(head.head(), "Authorization");
-    const auth = fields.next();
-    if (fields.next() != null or !internal.authorized(key, auth)) return http_conn.sendUnauthorized(a, stream);
+    const auth: ?[]const u8 = if (head.parsed) |p| blk: {
+        if (p.authorization_multi or !internal.authorized(key, p.authorization)) return http_conn.sendUnauthorized(a, stream);
+        break :blk p.authorization;
+    } else blk: {
+        var fields = http_head.fields(head.head(), "Authorization");
+        const v = fields.next();
+        if (fields.next() != null or !internal.authorized(key, v)) return http_conn.sendUnauthorized(a, stream);
+        break :blk v;
+    };
     const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end + internal.max_body)) {
         .request => |r| r,
         else => return,
@@ -861,9 +987,9 @@ pub fn handleConnection(
         // Answered already, or dropped: nothing to route.
         else => return,
     };
-    const head = req_head.head();
-    // The reader checked the request line (`http_head.check`): it has a method and a target.
-    const line = http_head.requestLine(head);
+    // The reader validated and parsed the request line + known headers in one pass (`http_head.parse`).
+    const parsed_head = req_head.parsed.?;
+    const line = parsed_head.request_line;
     const wire_method = line.method;
     // HEAD is the GET without its body.
     const is_head = std.mem.eql(u8, wire_method, "HEAD");
@@ -904,19 +1030,19 @@ pub fn handleConnection(
         try handleInternal(allocator, stream, req_head, wire_method, path);
         return;
     }
-    const exempt_get_no_body = is_get and route != null and route.?.auth_exempt_get and switch (http_head.framing(head) catch .chunked) {
+    const exempt_get_no_body = is_get and route != null and route.?.auth_exempt_get and switch (parsed_head.framing() catch .chunked) {
         .length => |n| n == 0,
         .chunked => false,
     };
     const is_admin = if (route) |r| r.isAdmin(method) else false;
-    if (!http_conn.requestAuthorized(
+    if (!http_conn.requestAuthorizedParsed(
         server_state.g_api_key,
         server_state.g_admin_key,
         server_state.g_api_key_strict,
         http_conn.peerIsLoopback(stream),
         exempt_get_no_body,
         is_admin,
-        head,
+        parsed_head,
         raw_path,
     )) {
         log.debug("{s} {s} -> 401 (missing/invalid {s})\n", .{ method, path, if (is_admin and server_state.g_admin_key != null) "admin key" else "API key" });
@@ -941,15 +1067,12 @@ pub fn handleConnection(
     if (model_admin and adaptive.current != null and adaptive.current.?.distributed.load(.acquire))
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Release the tensor parallel group before changing models", 503);
 
-    var keys = http_head.fields(head, "X-Ablation-Key");
-    stream.ablation_key = keys.next();
+    stream.ablation_key = if (parsed_head.x_ablation_key_multi) null else parsed_head.x_ablation_key;
     if (adaptive.current) |rt| if (rt.config.profiles) |*p| {
         stream.ablation_profiles = p;
     };
-    if (keys.next() != null) stream.ablation_key = null;
-    var session_fields = http_head.fields(head, "X-Session-Key");
-    if (session_fields.next()) |session| {
-        if (session.len == 0 or session_fields.next() != null) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
+    if (parsed_head.x_session_key) |session| {
+        if (session.len == 0 or parsed_head.x_session_key_multi) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
         std.crypto.hash.sha2.Sha256.hash(session, &stream.session_tag, .{});
     }
 
@@ -983,7 +1106,7 @@ pub fn handleConnection(
         return;
     }
 
-    if (http_conn.crossOriginRefusedForPeer(method, path, headers, server_state.listen_host, server_state.listen_port, http_conn.peerIsLoopback(stream), server_state.ownLocalHost())) {
+    if (http_conn.crossOriginRefusedForPeerParsed(method, path, parsed_head, server_state.listen_host, server_state.listen_port, http_conn.peerIsLoopback(stream), server_state.ownLocalHost())) {
         log.debug("{s} {s} -> 403 (foreign Origin)\n", .{ method, path });
         try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "This route accepts browser requests from this server's own page only", 403);
         return;
@@ -1153,7 +1276,22 @@ pub fn handleConnection(
             try handleSlotCancel(allocator, stream, request_body);
             return;
         },
-        .board_messages, .board_wait, .board_post, .board_clear, .board_workers, .board_workers_abort, .board_workers_max_turns, .board_worker_log => {
+        .board_messages,
+        .board_wait,
+        .board_post,
+        .board_clear,
+        .board_namer_suggest,
+        .board_workers,
+        .board_workers_spawn,
+        .board_workers_compact,
+        .board_workers_pause,
+        .board_workers_resume,
+        .board_workers_abort,
+        .board_workers_abort_all,
+        .board_workers_delete,
+        .board_workers_max_turns,
+        .board_worker_log,
+        => {
             if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
                 try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key or --admin-key", 403);
                 return;
@@ -1165,11 +1303,18 @@ pub fn handleConnection(
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
             const res = switch (r.id) {
                 .board_messages => ms.handleBoardMessages(allocator, query),
-                .board_wait => ms.handleBoardWaitWithPeer(allocator, query, stream.stream.socket.handle, @import("mcp/http_server.zig").WEBUI_MAX_WAIT_MS),
+                .board_wait => ms.handleBoardWaitWithPeer(allocator, query, stream.stream.socket.handle, mcp_http_server.WEBUI_MAX_WAIT_MS),
                 .board_post => ms.handleBoardPost(allocator, request_body),
                 .board_clear => ms.handleBoardClear(allocator),
+                .board_namer_suggest => ms.handleBoardNamerSuggest(allocator),
                 .board_workers => ms.handleBoardWorkers(allocator),
+                .board_workers_spawn => ms.handleBoardWorkerSpawn(allocator, request_body),
+                .board_workers_compact => ms.handleBoardWorkerCompact(allocator, request_body),
+                .board_workers_pause => ms.handleBoardWorkerPause(allocator, request_body),
+                .board_workers_resume => ms.handleBoardWorkerResume(allocator, request_body),
                 .board_workers_abort => ms.handleBoardWorkerAbort(allocator, request_body),
+                .board_workers_abort_all => ms.handleBoardWorkerAbortAll(allocator),
+                .board_workers_delete => ms.handleBoardWorkerDelete(allocator, request_body),
                 .board_workers_max_turns => ms.handleBoardWorkerMaxTurns(allocator, request_body),
                 .board_worker_log => ms.handleBoardWorkerLog(allocator, http_routes.boardWorkerLogId(path) orelse "", query),
                 else => unreachable,
@@ -1194,7 +1339,7 @@ pub fn handleConnection(
             // `GET /v1/responses` serves WebSocket upgrades only; validate Upgrade before model
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
             if (is_get) {
-                if (ws_mod.isUpgrade(headers)) {
+                if (parsed_head.isWsUpgrade()) {
                     try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.current) |rt| if (rt.controller.key != null) &rt.controller else null else null });
                     return;
                 }

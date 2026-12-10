@@ -10,7 +10,7 @@ const trunk_mod = @import("../trunk.zig");
 const trunk_ops = @import("../trunk_ops.zig");
 const linear_mod = @import("../linear.zig");
 const forward_diag = @import("../forward_diag.zig");
-const arch_state_mod = @import("../arch/arch_state.zig");
+const arch_state_mod = @import("../arch/handle.zig");
 const mtp_mod = @import("../mtp.zig");
 const verify_moe = @import("../verify_moe.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -1383,10 +1383,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         // indexer's queries (its pooled block keys take a strided build).
         try beginMropeChunk(self, ctx, @intCast(offset), @intCast(seq_len), mlx.mlx_array_dtype(h));
         defer endMropeChunk(ctx);
-        var dt = mlx.DtypeTrace.begin("qwen4", h, switch (ml[0].attn) {
+        var dt = mlx.DtypeTrace.begin("qwen4", h, if (ml.len > 0) switch (ml[0].attn) {
             .full => |f| f.q_w,
             .linear => |la| la.qkv_w,
-        });
+        } else null);
 
         const eval_cadence = Trunk.prefillEvalCadence(
             Trunk.PREFILL_EVAL_CADENCE_DEFAULT,

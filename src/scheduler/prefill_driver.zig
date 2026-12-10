@@ -43,6 +43,10 @@ const LoadedModel = model_registry_mod.LoadedModel;
 pub const PrefillStep = enum { more, done };
 pub const Phase = enum { restore, encode, plan, chunks };
 
+/// TEST-ONLY: when true, `phases` records `mlx.engine.fault.sites` only inside `.restore`,
+/// excluding post-restore `sp.plan` (`KVCache.growToReservation`) and `sp.chunk` allocations.
+pub var record_restore_only_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
 /// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
 pub const RestoreTarget = struct {
     rec: prefix_cache_mod.Recurrent,
@@ -81,7 +85,7 @@ pub const PrefillSlot = struct {
     moe_seq_offset: *usize,
     ssm_entries: ?[]trunk.SSMCacheEntry = null,
     ctx: *model_handle.ForwardCtx,
-    legacy_gen: *?Generator,
+    decode_state: *?Generator,
     facts: slot_mod.Facts = .{},
     full_prompt: []const u32 = &.{},
     sampling: sampler.SamplingParams = .{},
@@ -749,9 +753,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             sp.restored = .{};
             hooks.prefix.sync_parked(slot.model);
             if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
-            if (slot.legacy_gen.*) |*g| {
+            if (slot.decode_state.*) |*g| {
                 g.deinit(slot.allocator);
-                slot.legacy_gen.* = null;
+                slot.decode_state.* = null;
             }
             if (slot.model.handle) |h| {
                 const xf = arch_handle.trunk(h);
@@ -770,14 +774,20 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         /// Drives one unit of `slot`'s prefill state machine (`restore -> encode -> plan -> chunks`).
         pub fn phases(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
-            const policy = @import("../bills_policy.zig");
+            const policy = @import("../billing/policy.zig");
             const previous_ablation = policy.priceAblation(slot.ablated);
-            defer policy.pricing_ablation = previous_ablation;
+            defer policy.setPricingAblation(previous_ablation);
             sp.looked_up = false;
             // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
             if (shouldAbortEarlyOnCancel(sp.phase, slot.cancelled.load(.acquire))) return error.Cancelled;
             if (sp.phase == .restore) {
+                if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                    mlx.engine.fault.sites.paused = false;
+                };
+                defer if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                    mlx.engine.fault.sites.paused = true;
+                };
                 if (try sp.restore(host, slot) == .more) return .more;
                 const has_media = if (slot.deferred_media) |d| blk: {
                     if (host.hooks.skipped_media_all(d, sp.vision_consumed)) |skipped_rows| {
@@ -1257,7 +1267,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             );
         }
 
-        /// One chunk of the prefix; the last finishes the job and installs `slot.legacy_gen`.
+        /// One chunk of the prefix; the last finishes the job and installs `slot.decode_state`.
         pub fn chunk(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
             const job = &sp.job.?;
             const pricing_opt = sp.pricing();
@@ -1297,16 +1307,17 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             gen.timeout_ns = slot.spec_cfg.timeout_ns;
             gen.work_epoch = host.work_epoch;
 
-            slot.legacy_gen.* = gen;
-            host.hooks.arm_arch_thought_point(slot.raw, &slot.legacy_gen.*.?, sp.write_through_on and cp_stride > 0);
-            armThoughtPoint(slot, &slot.legacy_gen.*.?, cp_stride > 0, host.hooks);
-            armDecodeEndPoint(slot, &slot.legacy_gen.*.?, cp_stride > 0);
+            slot.decode_state.* = gen;
+            const installed = &slot.decode_state.*.?;
+            host.hooks.arm_arch_thought_point(slot.raw, installed, sp.write_through_on and cp_stride > 0);
+            armThoughtPoint(slot, installed, cp_stride > 0, host.hooks);
+            armDecodeEndPoint(slot, installed, cp_stride > 0);
             // Stream MTP handover t1 directly without transitioning `exec_phase` while `sp` is still live.
             if (token_sink.handoverToken(
-                slot.legacy_gen.*.?.specParadigm() == .autoregressive_mtp,
-                slot.legacy_gen.*.?.completion_tokens,
-                slot.legacy_gen.*.?.done,
-                slot.legacy_gen.*.?.next_token_id,
+                installed.specParadigm() == .autoregressive_mtp,
+                installed.completion_tokens,
+                installed.done,
+                installed.next_token_id,
                 slot.eos_token_ids,
             )) |t1| {
                 slot.pushToken(t1);
@@ -1318,7 +1329,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     break :blk null;
                 };
             }
-            if (slot.legacy_gen.*) |*g| g.clearPoolBeforeDecode();
+            if (slot.decode_state.*) |*g| g.clearPoolBeforeDecode();
             slot.cached_tokens.* = hot_matched;
             const pv = slot.prefixSlot();
             prefix_ops.recordKeptRestore(&pv);
@@ -1474,7 +1485,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
         cache: KVCache,
         moe_seq_offset: usize = 0,
         ctx: model_handle.ForwardCtx = undefined,
-        legacy_gen: ?Generator = null,
+        decode_state: ?Generator = null,
         full_prompt: []const u32 = &.{},
         mrope: slot_mod.MropeSpec = .{},
         deferred_media: ?*u8 = null,
@@ -1516,7 +1527,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
                 .allocator = s.allocator,
                 .model = s.model,
                 .cache = &s.cache,
-                .legacy_gen = &s.legacy_gen,
+                .decode_state = &s.decode_state,
                 .ring_cps = &s.ring_cps,
                 .prefill_progress = &s.prefill_progress,
                 .restored_disk = &s.restored_disk,
@@ -1540,7 +1551,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
                 .cache = &self.cache,
                 .moe_seq_offset = &self.moe_seq_offset,
                 .ctx = &self.ctx,
-                .legacy_gen = &self.legacy_gen,
+                .decode_state = &self.decode_state,
                 .full_prompt = self.full_prompt,
                 .mrope = &self.mrope,
                 .admission = &self.admission,

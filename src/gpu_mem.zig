@@ -1,10 +1,10 @@
 //! The live GPU readings behind the bill: MLX's own counters and Metal's working-set limit.
 const std = @import("std");
-const arch_serve = @import("arch/serve.zig");
+const arch_serve = @import("arch/handle.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("mlx.zig");
-const bills_machine = @import("bills_machine.zig");
+const bills_machine = @import("billing/machine.zig");
 const device = @import("sushi_device");
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.

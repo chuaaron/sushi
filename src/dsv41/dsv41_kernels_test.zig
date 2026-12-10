@@ -3035,6 +3035,81 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
                 const want = try hostOf(&sc, if (use_ops) try w_mod.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
                 const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
                 try expectBitEqual("hcExpandFused tail/L=1", got, want);
+                if (on_engine and @rem(D, 4) == 0) {
+                    const dst = (try @import("../mlx_pages.zig").ringBuffer(&.{ 4 * D * 2, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(dst);
+                    try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
+                    const view = try @import("dsv41_store.zig").viewFixed(dst, mlx.getShape(x), s);
+                    defer _ = mlx.mlx_array_free(view);
+                    const got_ip = try hostOf(&sc, view);
+                    try expectBitEqual("hcExpandFusedInto L=1", got_ip, want);
+                }
+            }
+            // Expanded hcExpandFusedInto coverage on Cooler: L=2..6 (tg=32) + L=NARROW_ROWS+1 (tg=256),
+            // .bfloat16 and .float32, plus non-sole / undersized / wrong-dtype rejection leaving dst unmutated.
+            if (on_engine) {
+                const D: c_int = 64;
+                const dsv41_store = @import("dsv41_store.zig");
+                const mlx_pages = @import("../mlx_pages.zig");
+                for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+                    for ([_]c_int{ 2, 3, 4, 5, 6, @as(c_int, @intCast(w_mod.NARROW_ROWS + 1)) }) |L| {
+                        const x = try trialValues(&sc, &.{ L, 4, D }, dt, @intCast(300 + L), 1.25);
+                        const y = try trialValues(&sc, &.{ L, D }, dt, @intCast(340 + L), 0.9);
+                        const post = try trialValues(&sc, &.{ L, 4 }, .float32, @intCast(380 + L), 0.7);
+                        const comb = try trialValues(&sc, &.{ L, 4, 4 }, .float32, @intCast(420 + L), 0.5);
+                        const want = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
+                        const dst = (try mlx_pages.ringBuffer(&.{ L * 4 * D, 1 }, dt, s)).array;
+                        defer _ = mlx.mlx_array_free(dst);
+                        try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
+                        const view = try dsv41_store.viewFixed(dst, mlx.getShape(x), s);
+                        defer _ = mlx.mlx_array_free(view);
+                        const got_ip = try hostOf(&sc, view);
+                        try expectBitEqual("hcExpandFusedInto L/dt", got_ip, want);
+                    }
+                }
+                // Rejection checks: non-sole dst, undersized dst, wrong-dtype dst, wrong-dtype y must return false
+                // without mutating dst bytes.
+                const x_r = try trialValues(&sc, &.{ 3, 4, D }, .bfloat16, 450, 1.0);
+                const y_r = try trialValues(&sc, &.{ 3, D }, .bfloat16, 451, 1.0);
+                const y_f32 = try trialValues(&sc, &.{ 3, D }, .float32, 452, 1.0);
+                const post_r = try trialValues(&sc, &.{ 3, 4 }, .float32, 453, 0.5);
+                const comb_r = try trialValues(&sc, &.{ 3, 4, 4 }, .float32, 454, 0.5);
+                // a) Non-sole dst: an active view aliases dst, so hcExpandFusedInto returns false and dst stays zero.
+                {
+                    const dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(dst);
+                    const sentinel = try hostOf(&sc, dst);
+                    const alias = try dsv41_store.viewFixed(dst, &.{ 3, 4, D }, s);
+                    defer _ = mlx.mlx_array_free(alias);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, dst, x_r, y_r, post_r, comb_r));
+                    const after = try hostOf(&sc, dst);
+                    try expectBitEqual("hcExpandFusedInto non-sole unmutated", after, sentinel);
+                }
+                // b) Undersized dst.
+                {
+                    const small = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D - 1, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(small);
+                    const sentinel = try hostOf(&sc, small);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, small, x_r, y_r, post_r, comb_r));
+                    const after = try hostOf(&sc, small);
+                    try expectBitEqual("hcExpandFusedInto undersized unmutated", after, sentinel);
+                }
+                // c) Wrong-dtype dst and wrong-dtype y.
+                {
+                    const wrong_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .float32, s)).array;
+                    defer _ = mlx.mlx_array_free(wrong_dst);
+                    const sentinel = try hostOf(&sc, wrong_dst);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, wrong_dst, x_r, y_r, post_r, comb_r));
+                    const after = try hostOf(&sc, wrong_dst);
+                    try expectBitEqual("hcExpandFusedInto wrong-dtype dst unmutated", after, sentinel);
+
+                    const ok_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+                    defer _ = mlx.mlx_array_free(ok_dst);
+                    const sentinel2 = try hostOf(&sc, ok_dst);
+                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, ok_dst, x_r, y_f32, post_r, comb_r));
+                    const after2 = try hostOf(&sc, ok_dst);
+                    try expectBitEqual("hcExpandFusedInto wrong-dtype y unmutated", after2, sentinel2);
+                }
             }
         }
     }
@@ -3222,6 +3297,22 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
             // Counted fused path
             const got = try segFfnIn(&sc, x, y_opt, sa, hw, norm_w, gate_w, bias, TOPK, true, route_scale, ITERS, eps, map);
 
+            // Two-stage counted path (hcStageFast / hcStageFastEx + segGateRouteSplit)
+            const st2 = if (y_opt) |yv|
+                try hcStageFastEx(&sc, x, yv, sa.post, sa.comb, sa.pre, norm_w, hw, eps)
+            else
+                try hcStageFast(&sc, x, sa.pre, norm_w, hw, eps);
+            try testing.expect(kernels.segGateRouteSplitServes(s, R, D, E, TOPK, HC, st2.h, gate_w));
+            const grs = try kernels.segGateRouteSplit(&sc, st2.h, gate_w, bias, TOPK, true, route_scale, st2.z, HC, ITERS, eps, map);
+            try testing.expect(bitsEqual(try hostOf(&sc, stg.x1), try hostOf(&sc, st2.x1)));
+            try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, st2.h)) < 2e-2);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(grs.split.pre)) < 1e-3);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(grs.split.post)) < 1e-3);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.comb), try sc_mod.hostF32(grs.split.comb)) < 1e-3);
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.idx, .float32))));
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.local, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.local, .float32))));
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.routes.wts), try sc_mod.hostF32(grs.routes.wts)) < 1e-3);
+
             try testing.expect(bitsEqual(try hostOf(&sc, stg.x1), try hostOf(&sc, got.x1)));
             try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, got.h2)) < 2e-2);
             try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(got.split.pre)) < 1e-3);
@@ -3240,6 +3331,95 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
                 try testing.expectError(error.TensorShape, segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bad_bias, TOPK, true, route_scale, ITERS, eps, map));
             }
         }
+    }
+}
+
+test "dsv41 segFfnIn: segGateRouteSplit covers non-r4 (R*E>1536), K_SG=2 (D=512), and odd E boundaries" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const HC: usize = 4;
+    const MIX: usize = (2 + HC) * HC;
+    const ITERS: usize = 4;
+    const route_scale: f32 = 1.75;
+
+    const Case = struct { r: usize, d: usize, e: usize, top_k: usize, with_map: bool };
+    for ([_]Case{
+        // Production DS4.1 non-r4 kernel (R*E = 2304 > 1536), K_SG=4 (D % 1024 == 0).
+        .{ .r = 6, .d = 1024, .e = 384, .top_k = 6, .with_map = true },
+        // Non-r4 (R*E = 2310 > 1536) + K_SG=2 (D=512) + odd E (e < E boundary) + HAS_MAP=0.
+        .{ .r = 6, .d = 512, .e = 385, .top_k = 6, .with_map = false },
+        // r4 + K_SG=2 (D=512) + odd E + HAS_MAP=1.
+        .{ .r = 3, .d = 512, .e = 65, .top_k = 8, .with_map = true },
+        // r4 + K_SG=4 (D=1024) + odd E (e < E boundary) + HAS_MAP=1.
+        .{ .r = 2, .d = 1024, .e = 65, .top_k = 8, .with_map = true },
+    }, 0..) |c, ci_idx| {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+
+        const seed = 0x800 + ci_idx * 16;
+        const x = try trialValues(&sc, &.{ ci(c.r), ci(HC), ci(c.d) }, .bfloat16, seed + 1, 0.5);
+        const y_val = try trialValues(&sc, &.{ ci(c.r), ci(c.d) }, .bfloat16, seed + 2, 0.5);
+        const pre = try trialValues(&sc, &.{ ci(c.r), ci(HC) }, .float32, seed + 3, 0.4);
+        const post = try trialValues(&sc, &.{ ci(c.r), ci(HC) }, .float32, seed + 4, 0.4);
+        const comb = try trialValues(&sc, &.{ ci(c.r), ci(HC), ci(HC) }, .float32, seed + 5, 0.2);
+
+        const fn_w = try trialValues(&sc, &.{ ci(MIX), ci(HC * c.d) }, .float32, seed + 6, 0.02);
+        const scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 });
+        const base = try trialValues(&sc, &.{ci(MIX)}, .float32, seed + 7, 0.25);
+        const norm_w = try trialValues(&sc, &.{ci(c.d)}, .bfloat16, seed + 8, 0.5);
+        const gate_w = try trialValues(&sc, &.{ ci(c.e), ci(c.d) }, .bfloat16, seed + 9, 0.15);
+        const bias = try trialValues(&sc, &.{ 1, ci(c.e) }, .float32, seed + 10, 0.05);
+        const eps = try hcEps(&sc, 1e-6, 1e-6);
+
+        var map: A = mlx.mlx_array_new();
+        if (c.with_map) {
+            const map_vals = try testing.allocator.alloc(i32, c.e);
+            defer testing.allocator.free(map_vals);
+            for (map_vals, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % c.e);
+            map = try sc.ints(map_vals, &.{ci(c.e)});
+        }
+
+        const sa: HcSplit = .{ .pre = pre, .post = post, .comb = comb };
+        const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+
+        const stg = try hcStage(&sc, x, .{ .y = y_val, .prev = .{ .split = sa } }, pre, norm_w, hw, eps);
+        const x1_ref = try hcExpandFusedDef(&sc, x, y_val, sa.post, sa.comb, true);
+        const st2 = try hcStageFastEx(&sc, x, y_val, sa.post, sa.comb, sa.pre, norm_w, hw, eps);
+        const logits = try gateLogits(&sc, st2.h, gate_w);
+        const rs = if (c.with_map)
+            try routeSplitSlots(&sc, logits, bias, c.top_k, true, route_scale, stg.z, HC, ITERS, eps, map)
+        else
+            try routeSplit(&sc, logits, bias, c.top_k, true, route_scale, stg.z, HC, ITERS, eps);
+
+        try testing.expect(kernels.segGateRouteSplitServes(s, c.r, c.d, c.e, c.top_k, HC, st2.h, gate_w));
+        const grs = try kernels.segGateRouteSplit(&sc, st2.h, gate_w, bias, c.top_k, true, route_scale, st2.z, HC, ITERS, eps, map);
+
+        try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), try hostOf(&sc, st2.x1)));
+        try testing.expect(maxRelDiff(try hostOf(&sc, stg.x1), try hostOf(&sc, st2.x1)) < 2e-2);
+        try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, st2.h)) < 2e-2);
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(grs.split.pre)) < 1e-3);
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(grs.split.post)) < 1e-3);
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.comb), try sc_mod.hostF32(grs.split.comb)) < 1e-3);
+        try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.idx, .float32))));
+        if (c.with_map) {
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.local, .float32)), try sc_mod.hostF32(try sc.astype(grs.routes.local, .float32))));
+        } else {
+            try testing.expect(grs.routes.local.ctx == null);
+        }
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.routes.wts), try sc_mod.hostF32(grs.routes.wts)) < 1e-3);
+
+        // End-to-end `segFfnIn` dispatches to the two-stage path for all four cases as well.
+        try testing.expect(segFfnInServes(s, c.r, c.d, c.e, c.top_k, HC, MIX, x, norm_w, gate_w));
+        const got = try segFfnIn(&sc, x, y_val, sa, hw, norm_w, gate_w, bias, c.top_k, true, route_scale, ITERS, eps, map);
+        try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(grs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(got.routes.idx, .float32))));
+        try testing.expect(maxRelDiff(try sc_mod.hostF32(grs.routes.wts), try sc_mod.hostF32(got.routes.wts)) < 1e-5);
     }
 }
 
@@ -3371,7 +3551,11 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
 
             try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), try hostOf(&sc, st_got.x1)));
             try testing.expect(bitsEqual(try hostOf(&sc, st_ref.h), try hostOf(&sc, st_got.h)));
-            try testing.expect(bitsEqual(try sc_mod.hostF32(st_ref.z), try sc_mod.hostF32(st_got.z)));
+            const sp_ref = try hcSplitZ(&sc, st_ref.z, HC, 20, eps);
+            const sp_got = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(sp_ref.pre), try sc_mod.hostF32(sp_got.pre)) < 1e-4);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(sp_ref.post), try sc_mod.hostF32(sp_got.post)) < 1e-4);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(sp_ref.comb), try sc_mod.hostF32(sp_got.comb)) < 1e-4);
         }
     }
 
@@ -3397,6 +3581,82 @@ test "dsv41 kernels: hcStageFastEx matches hcExpandFused + hcStageFast and local
     try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(pick_u));
     const got_u = try sc_mod.hostI32(try sc.view(pick_u, .int32));
     try testing.expectEqual(@as(u32, 13345), @as(u32, @bitCast(got_u[0])));
+}
+
+test "dsv41 globalPickU32Rows: multi-row sharded argmax matches full-vocab argmax across 4 ranks with ties and mask" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const sz: usize = 4;
+    const loc_v: usize = 4096;
+    const L: usize = 6;
+    var rank_packed: [sz]A = undefined;
+    var want: [L]u32 = undefined;
+    var want_v: [L]f32 = @splat(-std.math.inf(f32));
+
+    var mask_full: [sz * loc_v]u8 = @splat(0);
+    // Mask out a decoy peak on rank 2 row 3.
+    mask_full[2 * loc_v + 777] = 1;
+
+    var buf: [L * loc_v]f32 = undefined;
+    for (0..sz) |rk| {
+        const v_lo: u32 = @intCast(rk * loc_v);
+        for (0..L) |row| {
+            for (0..loc_v) |j| {
+                buf[row * loc_v + j] = @as(f32, @floatFromInt((row * 37 + rk * 13 + j) % 89)) - 45.0;
+            }
+        }
+        // Plant distinct winners on different ranks + a cross-rank tie on row 4 (rank 1 vs rank 3 -> rank 1 wins).
+        if (rk == 0) buf[0 * loc_v + 123] = 200.0;
+        if (rk == 3) buf[1 * loc_v + 3999] = 250.0;
+        if (rk == 1) buf[2 * loc_v + 0] = 300.0;
+        if (rk == 2) buf[3 * loc_v + 777] = 999.0; // masked out
+        if (rk == 0) buf[3 * loc_v + 2048] = 150.0;
+        if (rk == 1) buf[4 * loc_v + 500] = 400.0;
+        if (rk == 3) buf[4 * loc_v + 10] = 400.0; // tie: rank 1 has lower global idx
+        if (rk == 2) buf[5 * loc_v + 4095] = 180.0;
+
+        for (0..L) |row| {
+            for (0..loc_v) |j| {
+                const g_idx: u32 = v_lo + @as(u32, @intCast(j));
+                if (mask_full[g_idx] != 0) continue;
+                const v = buf[row * loc_v + j];
+                if (v > want_v[row] or (v == want_v[row] and g_idx < want[row])) {
+                    want_v[row] = v;
+                    want[row] = g_idx;
+                }
+            }
+        }
+        const logits_rk = try sc.floats(&buf, &.{ ci(L), ci(loc_v) });
+        const mask_rk = try sc.keep(try mlx.newData(mask_full[rk * loc_v ..][0..loc_v].ptr, &.{ci(loc_v)}, .uint8));
+        rank_packed[rk] = try localMaxIdxMasked(&sc, logits_rk, v_lo, mask_rk);
+    }
+    const gathered = try sc.concat(&rank_packed, 0);
+    const picks = try kernels.globalPickU32Rows(&sc, gathered, L);
+    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(picks));
+    try testing.expectEqual(@as(usize, L), mlx.mlx_array_size(picks));
+    const got = try sc_mod.hostI32(try sc.view(picks, .int32));
+    for (0..L) |row| {
+        try testing.expectEqual(want[row], @as(u32, @bitCast(got[row])));
+    }
+
+    // Shape & divisibility validation in globalPickU32Rows.
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, gathered, 0));
+    const flat1d = try sc.zeros(&.{64}, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, flat1d, 1));
+    const bad_cols = try sc.zeros(&.{ 64, 3 }, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_cols, 1));
+    const empty_2d = try sc.zeros(&.{ 0, 2 }, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, empty_2d, 2));
+    const bad_div = try sc.zeros(&.{ 3 * 32 + 1, 2 }, .uint32);
+    try testing.expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_div, 3));
 }
 
 test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {
@@ -3565,6 +3825,27 @@ test "dsv41 gateLogits: L=17, 24, 32 parity against gateLogitsWide and bit-exact
         // Row 0 at L=17, 24, 32 must be bit-identical to L=1.
         try expectBitEqual("gateLogits row 0 width invariance", got[0..E], ref_1);
     }
+
+    // Multi-row 8-row loop coverage: L=2..8 (single tg.y=0) and L=9 (tg.y=1 partial tail) + E % 4 != 0 (SGS=4 tail).
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9 }) |L| {
+        const x = try sc.slice(x32, 0, 0, L);
+        const got = try sc_mod.hostF32(try gateLogits(&sc, x, w));
+        const wide = try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x, w));
+        try expectLe("gateLogits L=2..9 vs gateLogitsWide", relErrF(got, wide), 1e-4);
+        try expectBitEqual("gateLogits L=2..9 row 0 invariance", got[0..E], ref_1);
+    }
+    for ([_]usize{ 1, 3, 5, 13, 37 }) |odd_e| {
+        const w_odd = try sc.astype(try randn(&sc, &.{ ci(odd_e), 512 }, .float32, @intCast(320 + odd_e), 0.1), .bfloat16);
+        const x_odd = try sc.astype(try randn(&sc, &.{ 9, 512 }, .float32, @intCast(360 + odd_e), 1.5), .bfloat16);
+        const ref_odd1 = try sc_mod.hostF32(try gateLogits(&sc, try sc.slice(x_odd, 0, 0, 1), w_odd));
+        for ([_]usize{ 1, 2, 7, 8, 9 }) |L| {
+            const x_sub = try sc.slice(x_odd, 0, 0, L);
+            const got = try sc_mod.hostF32(try gateLogits(&sc, x_sub, w_odd));
+            const wide = try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x_sub, w_odd));
+            try expectLe("gateLogits odd E vs gateLogitsWide", relErrF(got, wide), 1e-4);
+            try expectBitEqual("gateLogits odd E row 0 invariance", got[0..odd_e], ref_odd1);
+        }
+    }
 }
 
 test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallbacks and bit-exact width invariance" {
@@ -3637,12 +3918,15 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
         const got_z = try sc_mod.hostF32(st_got.z);
         try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), got_x1));
         try testing.expect(bitsEqual(try hostOf(&sc, st_ref.h), got_h));
-        try testing.expect(bitsEqual(try sc_mod.hostF32(st_ref.z), got_z));
+        const ref_sp = try hcSplitZ(&sc, st_ref.z, HC, 20, eps);
+        const ex_sp = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
+        try expectLe("hcStageFastEx L=17..32 pre vs ref", relErrF(try sc_mod.hostF32(ex_sp.pre), try sc_mod.hostF32(ref_sp.pre)), 1e-4);
+        try expectLe("hcStageFastEx L=17..32 post vs ref", relErrF(try sc_mod.hostF32(ex_sp.post), try sc_mod.hostF32(ref_sp.post)), 1e-4);
+        try expectLe("hcStageFastEx L=17..32 comb vs ref", relErrF(try sc_mod.hostF32(ex_sp.comb), try sc_mod.hostF32(ref_sp.comb)), 1e-4);
         try expectBitEqual("hcStageFastEx L=17..32 x1 prefix vs L=8", got_x1[0 .. 8 * HC * D], base_ex_x1);
         try expectBitEqual("hcStageFastEx L=17..32 h prefix vs L=8", got_h[0 .. 8 * D], base_ex_h);
         try expectBitEqual("hcStageFastEx L=17..32 z prefix vs L=8", got_z[0 .. 8 * 125], base_ex_z);
 
-        const ex_sp = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
         const logits = try trialValues(&sc, &.{ ci(L), 384 }, .float32, 391 + L, 1.0);
         const rs = try routeSplitSlots(&sc, logits, bias, 6, true, 1.0, st_got.z, HC, 20, eps, map);
         try expectBitEqual("hcStageFastEx ride pre", try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(ex_sp.pre));

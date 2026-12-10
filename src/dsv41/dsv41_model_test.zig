@@ -2207,8 +2207,10 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
             try testing.expectEqualSlices(u32, solo.ids, batched_nax[i].ids);
             try testing.expectEqual(solo.conf.len, batched_nax[i].conf.len);
             try testing.expectEqual(solo.logits.len, batched_nax[i].logits.len);
+            // On M5 NAX (`matmul.zig` #765), solo widths `<= 3` take SIMD `gemvWide` while batched width `7` routes
+            // to NAX `fused_nax`, crossing the same SIMD-vs-NAX boundary as `batched_ref` vs `batched_nax` below.
             for (solo.conf, batched_nax[i].conf) |w, g| {
-                try testing.expectApproxEqAbs(w, g, 2e-2 * @max(@as(f32, 1.0), @abs(w)));
+                try testing.expectApproxEqAbs(w, g, 5e-2 * @max(@as(f32, 1.0), @abs(w)));
             }
             // Step 0 shares identical prev = t1s[i] across NAX and non-NAX arms.
             try testing.expectApproxEqAbs(batched_ref[i].conf[0], batched_nax[i].conf[0], 5e-2 * @max(@as(f32, 1.0), @abs(batched_ref[i].conf[0])));
@@ -3137,6 +3139,9 @@ test "dsv41 fused prefill attention spans issue no standalone causal band" {
     defer sh.deinit(testing.allocator);
     const h = try sc.zeros(&.{ 32, ci(m.cfg.dim) }, m.act);
 
+    const saved_full_span = mla.attn_full_span_override;
+    mla.attn_full_span_override = false;
+    defer mla.attn_full_span_override = saved_full_span;
     try core.sync();
     const old_prof = core.kernel_prof_hook;
     core.kernel_prof_hook = true;
@@ -3172,6 +3177,9 @@ test "dsv41 grouped prefill heads reach the projection without a span join" {
     var rng = std.Random.DefaultPrng.init(317);
     for (vals) |*v| v.* = rng.random().float(f32) - 0.5;
     const h = try sc.astype(try sc.floats(vals, &.{ 43, ci(m.cfg.dim) }), m.act);
+    const saved_full_span = mla.attn_full_span_override;
+    mla.attn_full_span_override = false;
+    defer mla.attn_full_span_override = saved_full_span;
     var outputs: [2]A = undefined;
     for ([_]usize{ 43, 16 }, &outputs) |span, *out| {
         var st = try newState(m);
@@ -3383,7 +3391,214 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
             try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[2]).?[0..mlx.mlx_array_size(views[2])], mlx.mlx_array_data_uint8(views[3]).?[0..mlx.mlx_array_size(views[3])]);
             try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[4]).?[0..mlx.mlx_array_size(views[4])], mlx.mlx_array_data_uint8(views[5]).?[0..mlx.mlx_array_size(views[5])]);
         }
+
+        // Column-sliced `p.columns != null` (Adaptive TP4 wq_b view): `linearRope` must match `linearWith + ropeTail` bit-for-bit.
+        const col_heads: c_int = @divExact(n_heads, 4);
+        const col_out: c_int = col_heads * kv_dim;
+        const col_ot: c_int = @divExact(col_out, 16);
+        const col_svh = try sc.slice(qb_p.svh, 1, @intCast(col_out), @intCast(2 * col_out));
+        const qb_col: exl3.Proj = .{
+            .trellis = qb_p.trellis,
+            .suh = qb_p.suh,
+            .svh = col_svh,
+            .columns = .{ .it = @divExact(q_dim, 16), .ot = col_ot, .ot_lo = col_ot },
+        };
+        const qr_in = try mkU16.gauss(&sc, &.{ L, q_dim }, 0x9500 + @as(u64, @intCast(L)), .bfloat16);
+        const col_got = try sc.reshape(try sc.keep((try exl3.linear.linearRope(s, qr_in, qb_col, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })).?), &.{ L, col_heads, kv_dim });
+        const col_ref_p = try sc.reshape(try sc.keep(try exl3.linear.linearWith(s, qr_in, qb_col, dec, .{ .rows = .{ .exact = false } })), &.{ L, col_heads, kv_dim });
+        const col_ref = try kernels.ropeTail(&sc, col_ref_p, freqs, pos, rd, false, .none, null);
+        const col_views = [_]A{
+            try sc.contiguous(try sc.view(col_ref, .uint8)),
+            try sc.contiguous(try sc.view(col_got, .uint8)),
+        };
+        try evalBatch(&col_views);
+        try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(col_views[0]).?[0..mlx.mlx_array_size(col_views[0])], mlx.mlx_array_data_uint8(col_views[1]).?[0..mlx.mlx_array_size(col_views[1])]);
     }
+
+    // Folded (`nsplit == 1`) column-sliced `linearRope` (Adaptive TP4 `wq_b`: 1280 -> 8192 sliced from 32768).
+    const tp4_in: c_int = 1280;
+    const tp4_out: c_int = 8192;
+    const tp4_full_out: c_int = tp4_out * 4;
+    const tp4_it: c_int = @divExact(tp4_in, 16);
+    const tp4_ot_full: c_int = @divExact(tp4_full_out, 16);
+    const tp4_ot: c_int = @divExact(tp4_out, 16);
+    const tp4_tr = try sc.keep(try mkU16.make(alloc, &.{ 1, tp4_it, tp4_ot_full, 80 }, 0xA100));
+    const tp4_suh = try sc.keep(try mkU16.signs(alloc, &.{ 1, tp4_in }, 0xA200));
+    const tp4_svh = try sc.keep(try mkU16.signs(alloc, &.{ 1, tp4_out }, 0xA300));
+    const tp4_p: exl3.Proj = .{
+        .trellis = tp4_tr,
+        .suh = tp4_suh,
+        .svh = tp4_svh,
+        .columns = .{ .it = tp4_it, .ot = tp4_ot, .ot_lo = tp4_ot },
+    };
+    const tp4_freqs = try mkU16.gauss(&sc, &.{@as(c_int, @intCast(rd / 2))}, 0xA400, .float32);
+    for ([_]c_int{ 1, 3, 6 }) |L| {
+        var pos_vals: [6]i32 = undefined;
+        for (0..@intCast(L)) |i| pos_vals[i] = @intCast(120 + i);
+        const pos = try sc.ints(pos_vals[0..@intCast(L)], &.{L});
+        const qr_in = try mkU16.gauss(&sc, &.{ L, tp4_in }, 0xA500 + @as(u64, @intCast(L)), .bfloat16);
+        const got_flat = (try exl3.linear.linearRope(s, qr_in, tp4_p, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })) orelse return error.TestUnexpectedResult;
+        const got = try sc.reshape(try sc.keep(got_flat), &.{ L, @divExact(tp4_out, kv_dim), kv_dim });
+        const ref_p = try sc.reshape(try sc.keep(try exl3.linear.linearWith(s, qr_in, tp4_p, dec, .{ .rows = .{ .exact = false } })), &.{ L, @divExact(tp4_out, kv_dim), kv_dim });
+        const ref = try kernels.ropeTail(&sc, ref_p, tp4_freqs, pos, rd, false, .none, null);
+        const views = [_]A{
+            try sc.contiguous(try sc.view(ref, .uint8)),
+            try sc.contiguous(try sc.view(got, .uint8)),
+        };
+        try evalBatch(&views);
+        try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[0]).?[0..mlx.mlx_array_size(views[0])], mlx.mlx_array_data_uint8(views[1]).?[0..mlx.mlx_array_size(views[1])]);
+    }
+    // Column-sliced linearRope must reject short svh and non-uint16 trellis (parity with projectColumns).
+    const pos1 = try sc.ints(&.{120}, &.{1});
+    const qr1 = try mkU16.gauss(&sc, &.{ 1, tp4_in }, 0xA600, .bfloat16);
+    var bad_svh = tp4_p;
+    bad_svh.svh = try sc.slice(tp4_svh, 1, 0, tp4_out - 16);
+    try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_svh, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+    var bad_tr = tp4_p;
+    bad_tr.trellis = try sc.astype(tp4_tr, .float16);
+    try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+}
+
+test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on Cooler (folded and split-K)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const alloc = testing.allocator;
+    const dec = exl3.kernels.SPEC1_W15;
+    try dec.requireTable();
+    defer exl3.kernels.setDecodeParams(.mul1);
+    defer {
+        exl3.project_rows.nax_force = null;
+        exl3.project_rows.nax_geom_force = null;
+    }
+
+    var sc = Scope.plain(alloc, s);
+    defer sc.deinit();
+
+    const tp4_in: c_int = 1280;
+    const tp4_out: c_int = 8192;
+    const tp4_full_out: c_int = tp4_out * 4;
+    const kv_dim: c_int = 512;
+    const rd: usize = 64;
+    const tp4_it: c_int = @divExact(tp4_in, 16);
+    const tp4_ot_full: c_int = @divExact(tp4_full_out, 16);
+    const tp4_ot: c_int = @divExact(tp4_out, 16);
+    const tp4_heads: c_int = @divExact(tp4_out, kv_dim);
+
+    const mk = struct {
+        fn u16s(a: std.mem.Allocator, shape: []const c_int, seed: u64) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(u16, n);
+            defer a.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            prng.random().bytes(std.mem.sliceAsBytes(buf));
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .uint16);
+        }
+        fn signs(a: std.mem.Allocator, shape: []const c_int, seed: u64) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(u16, n);
+            defer a.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rnd = prng.random();
+            for (buf) |*v| v.* = if (rnd.boolean()) 0x3C00 else 0xBC00;
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float16);
+        }
+        fn gauss(scope: *Scope, shape: []const c_int, seed: u64, dt: mlx.mlx_dtype) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try scope.a.alloc(f32, n);
+            defer scope.a.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rnd = prng.random();
+            for (buf) |*v| v.* = @floatCast(rnd.floatNorm(f64) * 0.5);
+            const f = try scope.floats(buf, shape);
+            return if (dt == .float32) f else scope.astype(f, dt);
+        }
+    };
+
+    const tp4_tr = try sc.keep(try mk.u16s(alloc, &.{ 1, tp4_it, tp4_ot_full, 80 }, 0xB100));
+    const tp4_suh = try sc.keep(try mk.signs(alloc, &.{ 1, tp4_in }, 0xB200));
+    const tp4_svh_full = try sc.keep(try mk.signs(alloc, &.{ 1, tp4_full_out }, 0xB300));
+    const tp4_freqs = try mk.gauss(&sc, &.{@as(c_int, @intCast(rd / 2))}, 0xB400, .float32);
+
+    const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true };
+    const Arm = struct {
+        nax_only: bool,
+        nax_force: ?bool,
+        geom_force: ?exl3.policy.NaxSplit,
+        expect_nax: bool,
+        expect_fold: bool,
+        rows_list: []const c_int,
+    };
+    const arms = [_]Arm{
+        .{ .nax_only = true, .nax_force = null, .geom_force = .{ .kph = 4, .nsplit = 1 }, .expect_nax = true, .expect_fold = true, .rows_list = &.{ 1, 6, 9 } },
+        .{ .nax_only = true, .nax_force = null, .geom_force = .{ .kph = 1, .nsplit = 5 }, .expect_nax = true, .expect_fold = false, .rows_list = &.{ 1, 6, 9 } },
+        .{ .nax_only = false, .nax_force = false, .geom_force = null, .expect_nax = false, .expect_fold = false, .rows_list = &.{ 1, 6 } },
+    };
+
+    for (arms, 0..) |arm, arm_idx| {
+        if (arm.nax_only and !mlx.engine.matrixUnits()) continue;
+        exl3.project_rows.nax_force = arm.nax_force;
+        exl3.project_rows.nax_geom_force = arm.geom_force;
+        for (arm.rows_list) |L| {
+            const g = exl3.project_rows.columnRowsGeometry(tp4_in, tp4_out, L, 80, rows_mode);
+            try testing.expectEqual(arm.expect_nax, g.nax);
+            try testing.expectEqual(arm.expect_fold, exl3.policy.rowsFolds(g));
+
+            var pos_vals: [9]i32 = undefined;
+            for (0..@intCast(L)) |i| pos_vals[i] = @intCast(200 + i);
+            const pos = try sc.ints(pos_vals[0..@intCast(L)], &.{L});
+            const qr_in = try mk.gauss(&sc, &.{ L, tp4_in }, 0xB500 + @as(u64, @intCast(arm_idx * 32)) + @as(u64, @intCast(L)), .bfloat16);
+
+            for ([_]c_int{ 0, tp4_ot }) |ot_lo| {
+                const col_lo: usize = @intCast(ot_lo * 16);
+                const col_svh = try sc.slice(tp4_svh_full, 1, col_lo, col_lo + @as(usize, @intCast(tp4_out)));
+                const tp4_p: exl3.Proj = .{
+                    .trellis = tp4_tr,
+                    .suh = tp4_suh,
+                    .svh = col_svh,
+                    .columns = .{ .it = tp4_it, .ot = tp4_ot, .ot_lo = ot_lo },
+                };
+                const lends_before = mlx.engine.stats().lends;
+                const got_flat = (try exl3.linear.linearRope(s, qr_in, tp4_p, dec, .{ .rows = rows_mode }, .{ .freqs = tp4_freqs, .pos = pos, .hd = kv_dim, .rd = @intCast(rd) })) orelse return error.TestUnexpectedResult;
+                const got_kept = try sc.keep(got_flat);
+                try mlx.check(mlx.mlx_array_eval(got_kept));
+                try testing.expectEqual(lends_before, mlx.engine.stats().lends);
+
+                const got = try sc.reshape(got_kept, &.{ L, tp4_heads, kv_dim });
+                const ref_p = try sc.reshape(try sc.keep(try exl3.linear.linearWith(s, qr_in, tp4_p, dec, .{ .rows = rows_mode })), &.{ L, tp4_heads, kv_dim });
+                const ref = try kernels.ropeTail(&sc, ref_p, tp4_freqs, pos, rd, false, .none, null);
+                const views = [_]A{
+                    try sc.contiguous(try sc.view(ref, .uint8)),
+                    try sc.contiguous(try sc.view(got, .uint8)),
+                };
+                try evalBatch(&views);
+                try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(views[0]).?[0..mlx.mlx_array_size(views[0])], mlx.mlx_array_data_uint8(views[1]).?[0..mlx.mlx_array_size(views[1])]);
+            }
+        }
+    }
+
+    // L=17 exceeds ROWS_NAX_BF16_MAX (16); column-sliced linearRope must return null (falls back cleanly to linearWith + ropeTail).
+    exl3.project_rows.nax_force = null;
+    exl3.project_rows.nax_geom_force = null;
+    var pos17_vals: [17]i32 = undefined;
+    for (0..17) |i| pos17_vals[i] = @intCast(300 + i);
+    const pos17 = try sc.ints(&pos17_vals, &.{17});
+    const qr17 = try mk.gauss(&sc, &.{ 17, tp4_in }, 0xB900, .bfloat16);
+    const col0_svh = try sc.slice(tp4_svh_full, 1, 0, @intCast(tp4_out));
+    const tp4_p0: exl3.Proj = .{
+        .trellis = tp4_tr,
+        .suh = tp4_suh,
+        .svh = col0_svh,
+        .columns = .{ .it = tp4_it, .ot = tp4_ot, .ot_lo = 0 },
+    };
+    try testing.expect((try exl3.linear.linearRope(s, qr17, tp4_p0, dec, .{ .rows = rows_mode }, .{ .freqs = tp4_freqs, .pos = pos17, .hd = kv_dim, .rd = @intCast(rd) })) == null);
 }
 
 test "dsv41 fused normedRing in-place matches out-of-place bit-for-bit and CoWs shared rings on Cooler" {
@@ -3977,6 +4192,131 @@ test "dsv41 draftBatch with skip_head initializes all out_drafts safely for dein
         .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
     };
     try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .none, &drafts);
+    for (&drafts) |*d| {
+        try testing.expectEqual(@as(usize, 0), d.ids.len);
+        try testing.expectEqual(@as(usize, 0), d.logits.len);
+        try testing.expectEqual(@as(usize, 0), d.conf.len);
+        d.deinit();
+    }
+}
+
+test "dsv41 draftMeasured and draftBatch early-return on TP follower after sharded allGatherVocab even with skip_head=false" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const tp = @import("../tp.zig");
+    try mlx.requireGpu();
+
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enabled = true;
+
+    const saved_rank = tp.rank;
+    const saved_size = tp.size;
+    const saved_planned = tp.planned_size;
+    defer {
+        tp.rank = saved_rank;
+        tp.size = saved_size;
+        tp.setPlannedSize(saved_planned);
+    }
+
+    const s = mlx.engine.stream();
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+    const vocab: usize = 256;
+    const local_vocab: usize = 128;
+    const dim_sz: usize = 4;
+    const head_plan = try tp.SlicePlan.initWithVocab(1, 2, 2, 256, @intCast(vocab));
+
+    const emb_vals: [vocab * dim_sz]f32 = @splat(0);
+    const emb_w = try mlx.newData(&emb_vals, &[_]c_int{ @intCast(vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(emb_w);
+    const head_vals: [local_vocab * dim_sz]f32 = @splat(0);
+    const head_w = try mlx.newData(&head_vals, &[_]c_int{ @intCast(local_vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(head_w);
+    const norm_vals: [dim_sz]f32 = @splat(1);
+    const norm_w = try mlx.newData(&norm_vals, &[_]c_int{@intCast(dim_sz)}, .float32);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const mhead_vals: [local_vocab * dim_sz]f32 = @splat(0);
+    const mhead_w = try mlx.newData(&mhead_vals, &[_]c_int{ @intCast(local_vocab), @intCast(dim_sz) }, .float32);
+    defer _ = mlx.mlx_array_free(mhead_w);
+
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{
+            .layers = 0,
+            .window = 4,
+            .n_mtp = 0,
+            .dim = @intCast(dim_sz),
+            .hc_mult = 2,
+            .vocab = @intCast(vocab),
+            .eps = 1e-6,
+            .dspark = .{ .block = 4, .noise_id = 1 },
+        },
+        .on_engine = true,
+        .serves_rows = true,
+        .skip_head = false,
+        .head_plan = head_plan,
+        .vocab_lo = 128,
+        .vocab_hi = 256,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = emb_w },
+        .head = .{ .w = head_w },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .dspark = .{
+            .main_proj = .{ .w = none },
+            .main_norm = none,
+            .norm = norm_w,
+            // Deliberately unset: entering the Markov loop on the follower would fail.
+            .markov_embed = none,
+            .markov_head = mhead_w,
+            .conf = none,
+            .banks = &.{},
+        },
+    };
+    defer m.deinit();
+
+    var req0: Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    var req1: Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = testing.allocator, .n = 3, .layers = try testing.allocator.alloc(LState, 0) };
+
+    tp.size = 2;
+    tp.rank = 1;
+    tp.setPlannedSize(2);
+    try testing.expect(tp.isFollower());
+    try testing.expect(m.vocabSharded());
+
+    var driver: plan.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+    defer core.endRecording() catch {};
+
+    {
+        const scope = try dsv41_model.enterForward(m, &req0);
+        defer scope.endForward();
+        var d = try dsv41_forward.draftMeasured(m, 0, .full, 2, null);
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, 0), d.ids.len);
+        try testing.expectEqual(@as(usize, 0), d.logits.len);
+        try testing.expectEqual(@as(usize, 0), d.conf.len);
+    }
+
+    var sentinel = [_]u32{ 42, 43 };
+    var drafts = [2]dsv41_forward.Draft{
+        .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
+        .{ .gpa = testing.allocator, .ids = &sentinel, .logits = &.{}, .conf = &.{} },
+    };
+    try dsv41_forward.draftBatch(m, &.{ &req0, &req1 }, &.{ 0, 2 }, &.{ 2, 2 }, .full, &drafts);
     for (&drafts) |*d| {
         try testing.expectEqual(@as(usize, 0), d.ids.len);
         try testing.expectEqual(@as(usize, 0), d.logits.len);

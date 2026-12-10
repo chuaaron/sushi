@@ -15,10 +15,10 @@
 //!     - `prompt_tok_cache.zig` (host tier)
 //!   Rank 2:
 //!     - `json_grammar.zig` (pure `src/text/`-only leaf)
-//!     - `tokenizer.zig` (host tier; sole `src/text/` file allowed to import `src/arch/chat.zig`)
+//!     - `tokenizer.zig` (host tier; allowed to import `src/arch/chat.zig`)
 //!   Rank 3:
 //!     - `token_mask.zig` (pure `src/text/`-only leaf)
-//!     - `json_text.zig`, `tokenize_cache.zig`, `prompt_tok_cache_test.zig` (host tier)
+//!     - `json_text.zig`, `tokenize_cache.zig`, `prompt_tok_cache_test.zig`, `tokenizer_test.zig` (host tier)
 //!   Rank 4:
 //!     - `decode_constraints.zig`, `row_grammar.zig` (host tier)
 //!
@@ -60,6 +60,7 @@ const layers = [_]Layer{
     .{ .path = "src/text/prompt_tok_cache.zig", .rank = 1, .kind = .host_general },
     .{ .path = "src/text/json_grammar.zig", .rank = 2, .kind = .text_only },
     .{ .path = "src/text/tokenizer.zig", .rank = 2, .kind = .host_tokenizer },
+    .{ .path = "src/text/tokenizer_test.zig", .rank = 3, .kind = .host_tokenizer },
     .{ .path = "src/text/token_mask.zig", .rank = 3, .kind = .text_only },
     .{ .path = "src/text/json_text.zig", .rank = 3, .kind = .host_general },
     .{ .path = "src/text/tokenize_cache.zig", .rank = 3, .kind = .host_general },
@@ -69,6 +70,8 @@ const layers = [_]Layer{
 };
 
 const shared_subdirs = [_][]const u8{
+    "billing",
+    "prefix",
     "arch",
     "assets",
     "encoder",
@@ -78,6 +81,7 @@ const shared_subdirs = [_][]const u8{
     "fixtures",
     "kernels",
     "model_load",
+    "spec",
     "scheduler",
     "sushibar",
     "template",

@@ -6,22 +6,28 @@
 //! never experience use-after-free) before rejecting with `error.TooManyWorkers`.
 //!
 //! Lock hierarchy (strictly acyclic DAG):
-//!   `WorkerPool.mu` -> `NativeWorker.mailbox_mu` -> `Telemetry.mu` (leaf)
-//! Thread joins, HTTP I/O, and worker destruction (`release()` -> `deinit()`) NEVER run while
-//! holding `WorkerPool.mu`.
+//!   `SessionNamer.mutex` -> `WorkerPool.mu` -> `NativeWorker.mailbox_mu` -> `Telemetry.mu` (leaf)
+//! Thread joins, HTTP I/O, git worktree commands, and worker destruction (`release()` -> `deinit()`)
+//! NEVER run while holding `WorkerPool.mu`.
 const std = @import("std");
 const json_text = @import("../text/json_text.zig");
-const repl_tools = @import("../repl_tools.zig");
+const workspace_fs = @import("../workspace_fs.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
+const mcp_namer = @import("namer.zig");
 const native_worker = @import("native_worker.zig");
 const worker_log = @import("worker_log.zig");
+const worker_types = @import("worker_types.zig");
 
 pub const MAX_WORKERS: usize = 64;
 pub const MAX_WAIT_MS: u64 = 30_000;
 pub const MAX_RECENT_EVENTS: usize = native_worker.MAX_RECENT_EVENTS;
 pub const MAX_TURNS_TOPUP_LIMIT: u64 = native_worker.MAX_TURNS_TOPUP_LIMIT;
+pub const WORKTREES_DIR_NAME = ".sushi-worktrees";
 
+pub const AccessMode = worker_types.AccessMode;
+pub const FastModelResolver = worker_types.FastModelResolver;
+pub const NamerName = mcp_namer.Name;
 pub const WorkerState = native_worker.WorkerState;
 pub const DeliveryMode = native_worker.DeliveryMode;
 pub const BoardHooks = native_worker.BoardHooks;
@@ -29,11 +35,45 @@ pub const UnreadInfo = native_worker.UnreadInfo;
 pub const SamplingParams = native_worker.SamplingParams;
 pub const TurnBudgetUpdate = native_worker.TurnBudgetUpdate;
 
+/// Project-agnostic worker role presets selectable from the Board UI or MCP `fleet` tool.
+pub const RolePreset = enum {
+    coder,
+    reviewer,
+    researcher,
+
+    pub fn parse(raw: []const u8) ?RolePreset {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "coder")) return .coder;
+        if (std.mem.eql(u8, trimmed, "reviewer")) return .reviewer;
+        if (std.mem.eql(u8, trimmed, "researcher")) return .researcher;
+        return null;
+    }
+
+    pub fn name(self: RolePreset) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn defaultAccessMode(self: RolePreset) AccessMode {
+        return switch (self) {
+            .coder => .full_access,
+            .reviewer, .researcher => .read_only,
+        };
+    }
+
+    pub fn systemPromptAddendum(self: RolePreset) []const u8 {
+        return switch (self) {
+            .coder => "Role preset: Coder. Implement the assigned changes cleanly, run the project's relevant lint, build, and test checks to verify your work, and post a concise summary with verification results to @coordinator.",
+            .reviewer => "Role preset: Reviewer. Audit the target changes carefully for bugs, regressions, security issues, and edge cases; post concrete file:line findings with APPROVE or REQUEST_CHANGES to @coordinator.",
+            .researcher => "Role preset: Researcher. Explore the target area thoroughly, map key files and data flow, and report concrete file:line findings to @coordinator.",
+        };
+    }
+};
+
 /// Validates a human-friendly worker name: `1..=32` lowercase ASCII bytes (`[a-z0-9][a-z0-9_-]*`)
-/// and never a reserved broadcast name (`"all"`, `"only-actives"`, `"only-idlers"`).
-/// Reuses `board.isValidSender` directly.
+/// and never a reserved broadcast or system name (`all`, `coordinator`, `user`, `only`,
+/// `actives`, `idlers`, `only-actives`, `only-idlers`).
 pub fn isValidWorkerName(name: []const u8) bool {
-    return mcp_board.isValidSender(name);
+    return mcp_board.isValidSender(name) and !mcp_namer.isReservedName(name);
 }
 
 pub const SpawnRequest = struct {
@@ -41,15 +81,34 @@ pub const SpawnRequest = struct {
     cwd: ?[]const u8 = null,
     model: ?[]const u8 = null,
     tools: ?[]const u8 = null,
+    /// Server-enforced privilege tier (`read_only` strictly blocks `edit_file` & `bash`).
+    /// When `null`, defaults to `preset.defaultAccessMode()` if `preset` is set, else `.full_access`.
+    access_mode: ?AccessMode = null,
+    /// Optional project-agnostic role preset (`coder`, `reviewer`, `researcher`).
+    preset: ?RolePreset = null,
+    /// Optional isolated git worktree under `<root>/.sushi-worktrees/<name>` (strictly `full_access` only).
+    worktree: bool = false,
     thinking: ?[]const u8 = null,
     system_prompt: ?[]const u8 = null,
     append_system_prompt: ?[]const u8 = null,
-    /// Optional human-friendly worker name (`isValidWorkerName`); defaults to the worker id.
+    /// Optional human-friendly worker name (`isValidWorkerName`); auto-generated via `SessionNamer` when omitted.
     name: ?[]const u8 = null,
     /// Optional per-worker sampling overrides (all-null = server/model defaults).
     sampling: SamplingParams = .{},
     /// Optional per-burst turn budget (1..`native_worker.MAX_TURNS_LIMIT`); defaults to 96.
     max_turns: ?u64 = null,
+    /// Optional explicit model context window (`null` -> default 131072, or `/v1/models` when discovered).
+    max_context_tokens: ?u64 = null,
+    /// When true and `max_context_tokens` is null, query `/v1/models` `max_model_len` at startup.
+    query_model_max_context: bool = false,
+    /// Auto-compaction threshold (`0` = off, or `50..=98`, default `90`).
+    compact_threshold_pct: u8 = worker_types.DEFAULT_COMPACT_THRESHOLD_PCT,
+    /// When true and `board_hooks` are attached, posts the initial `@<name> <prompt>` brief
+    /// silently (`DeliveryMode.none`) right before `launch()` so the worker's initial board
+    /// cursor includes it and Turn 1 never emits a spurious unread notice.
+    post_initial_brief: bool = false,
+    /// Sender identity used when `post_initial_brief` is true.
+    brief_sender: []const u8 = "user",
 };
 
 pub const DeliverySummary = struct {
@@ -66,6 +125,9 @@ const Worker = struct {
     name: []u8,
     cwd: []u8,
     model: []u8,
+    access_mode: AccessMode = .full_access,
+    worktree_path: ?[]u8 = null,
+    worktree_rel: ?[]u8 = null,
     /// Intrusive refcount (`1` held by `WorkerPool.workers`, incremented under `WorkerPool.mu`
     /// for every active caller handle so auto-pruning an `.exited` worker is 100% UAF-free).
     refs: std.atomic.Value(usize) = .init(1),
@@ -76,7 +138,7 @@ const Worker = struct {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *Worker) void {
+    pub fn release(self: *Worker) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             self.deinit();
         }
@@ -96,6 +158,8 @@ const Worker = struct {
         a.free(self.name);
         a.free(self.cwd);
         a.free(self.model);
+        if (self.worktree_path) |p| a.free(p);
+        if (self.worktree_rel) |p| a.free(p);
         self.tel.deinit();
         a.destroy(self);
     }
@@ -110,6 +174,7 @@ pub const WorkerPool = struct {
     /// Bounded worker capacity (defaults to `MAX_WORKERS`; overridable in unit tests).
     max_workers: usize = MAX_WORKERS,
 
+    namer: mcp_namer.SessionNamer,
     mu: std.Io.Mutex = .init,
     next_id: u64 = 0,
     /// Atomic so `status(wid, wait_ms)` observes shutdown without taking `WorkerPool.mu` under `w.tel.mu`.
@@ -117,6 +182,8 @@ pub const WorkerPool = struct {
     workers: std.ArrayList(*Worker) = .empty,
     /// Optional in-process board hooks attached to spawned native workers (guarded by `mu`).
     board_hooks: ?BoardHooks = null,
+    /// Optional fast-model resolver attached to spawned native workers for compaction (guarded by `mu`).
+    fast_model_resolver: ?FastModelResolver = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -131,13 +198,40 @@ pub const WorkerPool = struct {
             .sushi_url = sushi_url,
             .root = root,
             .api_key = api_key,
+            .namer = mcp_namer.SessionNamer.init(allocator, io),
         };
+    }
+
+    /// Non-consuming preview of the next auto-generated `<adj>-<noun>-<seq>` worker name.
+    /// Avoids collisions with any worker currently registered in the pool without advancing `next_seq`.
+    pub fn suggestName(self: *WorkerPool) NamerName {
+        return self.namer.suggestWithCheck(self, isNameOrIdInPool);
+    }
+
+    fn isNameOrIdInPool(self: *WorkerPool, cand: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.workers.items) |w| {
+            if (std.mem.eql(u8, w.id, cand) or std.mem.eql(u8, w.name, cand)) return true;
+        }
+        return false;
+    }
+
+    fn neverTaken(_: void, _: []const u8) bool {
+        return false;
     }
 
     /// Attaches (or clears) in-process message-board hooks for future native workers.
     pub fn setBoardHooks(self: *WorkerPool, hooks: ?BoardHooks) void {
         self.mu.lockUncancelable(self.io);
         self.board_hooks = hooks;
+        self.mu.unlock(self.io);
+    }
+
+    /// Attaches (or clears) the fast-model resolver callback for future native workers' compaction passes.
+    pub fn setFastModelResolver(self: *WorkerPool, resolver: ?FastModelResolver) void {
+        self.mu.lockUncancelable(self.io);
+        self.fast_model_resolver = resolver;
         self.mu.unlock(self.io);
     }
 
@@ -178,6 +272,7 @@ pub const WorkerPool = struct {
 
         for (list.items) |w| w.release();
         list.deinit(self.allocator);
+        self.namer.deinit();
     }
 
     /// Caller holds `self.mu`. Returns true if `wid` or `worker_name` collides with any
@@ -223,7 +318,7 @@ pub const WorkerPool = struct {
     /// Resolves a worker by `id` OR human-friendly `name`: exact `w.id` always wins, then live
     /// `w.name`, then the most recently spawned exited worker matching `w.name`.
     /// Returns a retained `*Worker` handle; caller MUST `defer w.release()`.
-    fn findWorker(self: *WorkerPool, id_or_name: []const u8) ?*Worker {
+    pub fn findWorker(self: *WorkerPool, id_or_name: []const u8) ?*Worker {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var live_name_match: ?*Worker = null;
@@ -248,26 +343,32 @@ pub const WorkerPool = struct {
         return picked;
     }
 
-    /// Spawns a native Sushi worker confined to `cwd`, auto-discovering the default model from
-    /// `/v1/models` when `req.model` is omitted, and auto-pruning the oldest `.exited` worker
-    /// when the pool is at capacity. Returns an owned JSON summary object.
+    /// Spawns a native Sushi worker confined to `cwd`, enforcing server-side `AccessMode`,
+    /// reserving a monotonic `<adj>-<noun>-<seq>` name via `SessionNamer` when omitted,
+    /// optionally creating an isolated git worktree under `<root>/.sushi-worktrees/<name>`,
+    /// auto-discovering the default model from `/v1/models` when `req.model` is omitted, and
+    /// auto-pruning the oldest `.exited` worker when the pool is at capacity.
+    /// Returns an owned JSON summary object.
     pub fn spawn(self: *WorkerPool, req: SpawnRequest, cancel_slot: ?*mcp_http.CancelSlot) ![]u8 {
         const a = self.allocator;
         if (req.prompt.len == 0) return error.EmptyPrompt;
         if (req.max_turns) |mt| {
             if (mt < native_worker.MIN_TURNS_PER_BURST or mt > native_worker.MAX_TURNS_LIMIT) return error.InvalidMaxTurns;
         }
+        if (!worker_types.isValidCompactThresholdPct(req.compact_threshold_pct)) return error.InvalidCompactThreshold;
+
+        const effective_access: AccessMode = req.access_mode orelse
+            if (req.preset) |p| p.defaultAccessMode() else .full_access;
+        if (req.worktree and !effective_access.allowsWriteTools()) return error.WorktreeRequiresFullAccess;
 
         const req_name: ?[]const u8 = if (req.name) |n| (if (n.len > 0) n else null) else null;
         if (req_name) |n| if (!isValidWorkerName(n)) return error.InvalidWorkerName;
 
+        // 1. Pre-check shutdown, live explicit-name collision, and capacity; snapshot hooks.
         var wid_owned: ?[]u8 = null;
         errdefer if (wid_owned) |p| a.free(p);
-        var worker_name_owned: ?[]u8 = null;
-        errdefer if (worker_name_owned) |p| a.free(p);
         var board_hooks_snapshot: ?BoardHooks = null;
-
-        // 1. Pre-check capacity, shutdown, and name collisions; reserve monotonic worker id.
+        var fast_model_resolver_snapshot: ?FastModelResolver = null;
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
@@ -300,13 +401,13 @@ pub const WorkerPool = struct {
                 if (!clash) break cand;
             };
             wid_owned = try a.dupe(u8, wid_slice);
-            worker_name_owned = try a.dupe(u8, req_name orelse wid_owned.?);
             board_hooks_snapshot = self.board_hooks;
+            fast_model_resolver_snapshot = self.fast_model_resolver;
         }
 
-        // 2. Confine `cwd` under workspace `self.root` and verify it is an existing directory.
+        // 2. Confine `cwd` under workspace `self.root` via `workspace_fs.confinePath` and verify directory.
         var confined_cwd_owned: ?[]u8 = if (req.cwd) |raw_cwd| blk: {
-            switch (try repl_tools.confinePath(a, self.io, self.root, raw_cwd)) {
+            switch (try workspace_fs.confinePath(a, self.io, self.root, raw_cwd, workspace_fs.repl_policy)) {
                 .ok => |p| break :blk p,
                 .refused => return error.CwdOutsideWorkspace,
             }
@@ -316,17 +417,82 @@ pub const WorkerPool = struct {
             var dir = std.Io.Dir.openDirAbsolute(self.io, confined_cwd_owned.?, .{}) catch return error.CwdNotDirectory;
             dir.close(self.io);
         }
+        const cwd_rel_slice = workspace_fs.withinRoot(self.root, confined_cwd_owned.?) orelse "";
+        const cwd_rel_owned = try a.dupe(u8, cwd_rel_slice);
+        defer a.free(cwd_rel_owned);
 
         // 3. Resolve model (skip `/v1/models` round-trip when caller supplied an explicit model).
         if (cancel_slot) |cs| if (cs.isCancelled(self.io)) return error.Cancelled;
+        var discovered_max_ctx: ?u64 = req.max_context_tokens;
         var chosen_model_owned: ?[]u8 = if (req.model) |m| (if (m.len > 0)
             try a.dupe(u8, m)
-        else
-            discoverDefaultModel(a, self.io, self.sushi_url, self.api_key, cancel_slot) orelse try a.dupe(u8, "default")) else discoverDefaultModel(a, self.io, self.sushi_url, self.api_key, cancel_slot) orelse try a.dupe(u8, "default");
+        else blk: {
+            if (discoverDefaultModelInfo(a, self.io, self.sushi_url, self.api_key, cancel_slot)) |info| {
+                if (discovered_max_ctx == null) discovered_max_ctx = info.max_context_tokens;
+                break :blk info.id;
+            }
+            break :blk try a.dupe(u8, "default");
+        }) else blk: {
+            if (discoverDefaultModelInfo(a, self.io, self.sushi_url, self.api_key, cancel_slot)) |info| {
+                if (discovered_max_ctx == null) discovered_max_ctx = info.max_context_tokens;
+                break :blk info.id;
+            }
+            break :blk try a.dupe(u8, "default");
+        };
         errdefer if (chosen_model_owned) |p| a.free(p);
         if (cancel_slot) |cs| if (cs.isCancelled(self.io)) return error.Cancelled;
 
-        // 4. Construct worker and launch its native execution thread.
+        // 3b. Validate git repo preconditions BEFORE reserving a `SessionNamer` sequence number so
+        //     `worktree: true` on a non-git or empty-HEAD workspace never burns a counter.
+        if (req.worktree) {
+            try verifyGitRepoWithHead(a, self.io, self.root);
+        }
+
+        // 3c. Resolve worker name via `SessionNamer` when omitted (preserves monotonic counter on invalid requests).
+        var worker_name_owned: ?[]u8 = if (req_name) |n|
+            try a.dupe(u8, n)
+        else blk: {
+            const auto_name = self.namer.reserve(null, self, isNameOrIdInPool) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.NameExhausted,
+            };
+            break :blk try a.dupe(u8, auto_name.slice());
+        };
+        errdefer if (worker_name_owned) |p| a.free(p);
+
+        // 3d. Optional isolated git worktree (`full_access` only, project-agnostic git check, errdefer cleanup).
+        var worktree_path_owned: ?[]u8 = null;
+        errdefer if (worktree_path_owned) |wt_path| {
+            removeGitWorktree(a, self.io, self.root, wt_path);
+            a.free(wt_path);
+        };
+        var worktree_rel_owned: ?[]u8 = null;
+        errdefer if (worktree_rel_owned) |p| a.free(p);
+
+        if (req.worktree) {
+            var wt = try createGitWorktree(a, self.io, self.root, worker_name_owned.?, cwd_rel_owned);
+            // Hand over ownership into errdefer-guarded locals immediately.
+            worktree_path_owned = wt.worktree_path;
+            worktree_rel_owned = wt.worktree_rel;
+            a.free(confined_cwd_owned.?);
+            confined_cwd_owned = wt.effective_cwd;
+            wt = undefined;
+        }
+
+        // Compose optional role preset addendum with caller's `append_system_prompt`.
+        var combined_append_owned: ?[]u8 = null;
+        defer if (combined_append_owned) |p| a.free(p);
+        const effective_append: ?[]const u8 = blk: {
+            const preset_add = if (req.preset) |p| p.systemPromptAddendum() else null;
+            const user_add = if (req.append_system_prompt) |s| (if (s.len > 0) s else null) else null;
+            if (preset_add != null and user_add != null) {
+                combined_append_owned = try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ preset_add.?, user_add.? });
+                break :blk combined_append_owned.?;
+            }
+            break :blk preset_add orelse user_add;
+        };
+
+        // 4. Construct worker and its `NativeWorker` state WITHOUT touching `.jsonl` log or launching thread yet.
         const worker = try a.create(Worker);
         worker.* = .{
             .allocator = a,
@@ -335,6 +501,9 @@ pub const WorkerPool = struct {
             .name = worker_name_owned.?,
             .cwd = confined_cwd_owned.?,
             .model = chosen_model_owned.?,
+            .access_mode = effective_access,
+            .worktree_path = worktree_path_owned,
+            .worktree_rel = worktree_rel_owned,
             .tel = .{
                 .allocator = a,
                 .io = self.io,
@@ -345,11 +514,15 @@ pub const WorkerPool = struct {
         worker_name_owned = null;
         confined_cwd_owned = null;
         chosen_model_owned = null;
+        worktree_path_owned = null;
+        worktree_rel_owned = null;
         var worker_owned: ?*Worker = worker;
-        errdefer if (worker_owned) |w| w.deinit();
+        errdefer if (worker_owned) |w| {
+            if (w.worktree_path) |wt_path| removeGitWorktree(a, self.io, self.root, wt_path);
+            w.deinit();
+        };
 
-        worker.tel.initLog(worker.id, worker.name) catch {};
-        worker.native = try native_worker.NativeWorker.start(a, self.io, &worker.tel, .{
+        worker.native = try native_worker.NativeWorker.create(a, self.io, &worker.tel, .{
             .worker_id = worker.id,
             .worker_name = worker.name,
             .cwd = worker.cwd,
@@ -357,19 +530,30 @@ pub const WorkerPool = struct {
             .sushi_url = self.sushi_url,
             .api_key = self.api_key,
             .tools = req.tools,
+            .access_mode = effective_access,
             .thinking = req.thinking,
             .system_prompt = req.system_prompt,
-            .append_system_prompt = req.append_system_prompt,
+            .append_system_prompt = effective_append,
             .initial_prompt = req.prompt,
             .board_hooks = board_hooks_snapshot,
             .sampling = req.sampling,
             .max_turns = req.max_turns orelse native_worker.MAX_TURNS_PER_BURST,
+            .max_context_tokens = discovered_max_ctx,
+            .query_model_max_context = req.query_model_max_context,
+            .compact_threshold_pct = req.compact_threshold_pct,
+            .cwd_rel = cwd_rel_owned,
+            .fast_model_resolver = fast_model_resolver_snapshot,
         });
 
         // 5. Register atomically under `self.mu`, auto-pruning the oldest `.exited` worker if full.
-        //    `pruned` is released AFTER `self.mu` unlocks so thread joins/frees never run under `self.mu`.
+        //    `pruned` is joined, its worktree removed, and released AFTER `self.mu` unlocks so
+        //    thread joins / git commands / frees never run under `self.mu`.
         var pruned: ?*Worker = null;
-        defer if (pruned) |p| p.release();
+        defer if (pruned) |p| {
+            p.terminateAndJoin();
+            if (p.worktree_path) |wt_path| removeGitWorktree(a, self.io, self.root, wt_path);
+            p.release();
+        };
         var retained: ?*Worker = null;
         defer if (retained) |w| w.release();
 
@@ -395,16 +579,97 @@ pub const WorkerPool = struct {
         }
 
         const w = retained.?;
-        return std.fmt.allocPrint(
+
+        // Record explicit/suggested names in `SessionNamer` AFTER atomic registration succeeds (never
+        // holding `self.mu`) so winning spawns consume any matching preview and advance `next_seq`,
+        // while losing concurrent duplicate races never advance the counter.
+        if (req_name != null) {
+            _ = self.namer.reserve(w.name, {}, neverTaken) catch {};
+        }
+
+        // Optional silent `@<name> <prompt>` board brief posted BEFORE `launch()` so `workerMain`'s
+        // initial board unread cursor already includes it (preventing a spurious Turn-1 unread notice).
+        if (req.post_initial_brief) {
+            if (board_hooks_snapshot) |hooks| {
+                var prefix_buf: [mcp_board.MAX_AGENT_NAME_BYTES + 2]u8 = undefined;
+                if (std.fmt.bufPrint(&prefix_buf, "@{s}", .{w.name})) |mp| {
+                    const already_tagged = std.mem.startsWith(u8, req.prompt, mp) and
+                        (req.prompt.len == mp.len or req.prompt[mp.len] == ' ' or req.prompt[mp.len] == '\n' or req.prompt[mp.len] == ':');
+                    const brief_owned: ?[]u8 = if (already_tagged)
+                        a.dupe(u8, workspace_fs.truncateUtf8(req.prompt, mcp_board.MAX_TEXT_BYTES)) catch null
+                    else blk: {
+                        const max_body = mcp_board.MAX_TEXT_BYTES -| (mp.len + 1);
+                        const clipped = workspace_fs.truncateUtf8(req.prompt, max_body);
+                        break :blk std.fmt.allocPrint(a, "{s} {s}", .{ mp, clipped }) catch null;
+                    };
+                    if (brief_owned) |brief| {
+                        defer a.free(brief);
+                        if (hooks.postFn(hooks.ctx, a, req.brief_sender, brief, .none)) |post_j| {
+                            a.free(post_j);
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
+        }
+
+        // 6. Launch the OS thread and initialize the `.jsonl` log ONLY AFTER atomic registration succeeded.
+        //    On failure (`Thread.spawn` failure or concurrent shutdown/abort), unlink from `self.workers`,
+        //    clean up any worktree created for this spawn, and wake waiters so no ghost remains.
+        w.native.?.launch(req.prompt) catch |err| {
+            var unlinked: ?*Worker = null;
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                for (self.workers.items, 0..) |item, idx| {
+                    if (item == w) {
+                        unlinked = self.workers.orderedRemove(idx);
+                        break;
+                    }
+                }
+            }
+            w.terminateAndJoin();
+            if (w.worktree_path) |wt_path| removeGitWorktree(a, self.io, self.root, wt_path);
+            if (unlinked) |u| u.release();
+            return err;
+        };
+
+        var max_ctx_snap: u64 = worker_types.DEFAULT_MAX_CONTEXT_TOKENS;
+        var compact_pct_snap: u8 = req.compact_threshold_pct;
+        var cwd_rel_snap_buf: [worker_types.MAX_CWD_REL_BYTES]u8 = @splat(0);
+        var cwd_rel_snap_len: usize = 0;
+        {
+            w.tel.mu.lockUncancelable(self.io);
+            max_ctx_snap = w.tel.max_context_tokens;
+            compact_pct_snap = w.tel.compact_threshold_pct;
+            const cr = w.tel.cwdRelLocked();
+            @memcpy(cwd_rel_snap_buf[0..cr.len], cr);
+            cwd_rel_snap_len = cr.len;
+            w.tel.mu.unlock(self.io);
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.print(
             a,
-            "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"sushi\",\"cwd\":{f},\"model\":{f},\"state\":\"running\",\"command_id\":\"prompt-1\"}}",
+            "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"sushi\",\"cwd\":{f},\"cwd_rel\":{f},\"model\":{f},\"access_mode\":{f},\"max_context_tokens\":{d},\"compact_threshold_pct\":{d},\"worktree_rel\":",
             .{
                 json_text.Str{ .s = w.id },
                 json_text.Str{ .s = w.name },
                 json_text.Str{ .s = w.cwd },
+                json_text.Str{ .s = cwd_rel_snap_buf[0..cwd_rel_snap_len] },
                 json_text.Str{ .s = w.model },
+                json_text.Str{ .s = w.access_mode.name() },
+                max_ctx_snap,
+                compact_pct_snap,
             },
         );
+        if (w.worktree_rel) |wr| {
+            try out.print(a, "{f}", .{json_text.Str{ .s = wr }});
+        } else {
+            try out.appendSlice(a, "null");
+        }
+        try out.appendSlice(a, ",\"state\":\"running\",\"command_id\":\"prompt-1\"}");
+        return out.toOwnedSlice(a);
     }
 
     /// Sends a steering message to a worker. When `interrupt` is `true` and the worker is
@@ -644,6 +909,191 @@ pub const WorkerPool = struct {
         );
     }
 
+    /// Triggers an immediate non-destructive manual compaction pass on worker `target` (by `id` or `name`).
+    pub fn compactWorker(self: *WorkerPool, target: []const u8) ![]u8 {
+        if (target.len == 0) return error.WorkerNotFound;
+        const w = self.findWorker(target) orelse return error.WorkerNotFound;
+        defer w.release();
+        const nw = w.native orelse return error.WorkerNotRunning;
+
+        w.tel.mu.lockUncancelable(self.io);
+        const st = w.tel.state;
+        w.tel.mu.unlock(self.io);
+        if (st == .exited) return error.WorkerNotRunning;
+
+        nw.requestCompact();
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"worker_id\":{f},\"name\":{f},\"command\":\"compact\",\"state\":{f},\"queued\":true}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = st.name() } },
+        );
+    }
+
+    /// Pauses an active/idle worker (cancelling any in-flight generation/tool without killing it,
+    /// preserving full conversation history for `@steer`, compaction, or `resumeWorker`).
+    pub fn pauseWorker(self: *WorkerPool, target: []const u8) ![]u8 {
+        if (target.len == 0) return error.WorkerNotFound;
+        const w = self.findWorker(target) orelse return error.WorkerNotFound;
+        defer w.release();
+        const nw = w.native orelse return error.WorkerNotRunning;
+
+        if (!nw.pause()) return error.WorkerNotRunning;
+        w.tel.mu.lockUncancelable(self.io);
+        const st = w.tel.state;
+        w.tel.mu.unlock(self.io);
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"worker_id\":{f},\"name\":{f},\"command\":\"pause\",\"paused\":true,\"state\":{f}}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = st.name() } },
+        );
+    }
+
+    /// Resumes a `.paused` worker cleanly, preserving conversation history and draining queued steers.
+    pub fn resumeWorker(self: *WorkerPool, target: []const u8) ![]u8 {
+        if (target.len == 0) return error.WorkerNotFound;
+        const w = self.findWorker(target) orelse return error.WorkerNotFound;
+        defer w.release();
+        const nw = w.native orelse return error.WorkerNotRunning;
+
+        w.tel.mu.lockUncancelable(self.io);
+        const before_st = w.tel.state;
+        w.tel.mu.unlock(self.io);
+        if (before_st == .exited) return error.WorkerNotRunning;
+
+        if (!nw.resumePaused()) return error.WorkerNotPaused;
+        w.tel.mu.lockUncancelable(self.io);
+        const st = w.tel.state;
+        w.tel.mu.unlock(self.io);
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"worker_id\":{f},\"name\":{f},\"command\":\"resume\",\"resumed\":true,\"state\":{f}}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = st.name() } },
+        );
+    }
+
+    /// Emergency fleet kill switch: terminates and joins every non-exited worker in the pool.
+    /// Never holds `self.mu` while joining worker threads.
+    pub fn abortAll(self: *WorkerPool) ![]u8 {
+        var targets: [MAX_WORKERS]*Worker = undefined;
+        var count: usize = 0;
+
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.workers.items) |w| {
+                if (count >= MAX_WORKERS) break;
+                w.tel.mu.lockUncancelable(self.io);
+                const live = w.tel.state != .exited;
+                w.tel.mu.unlock(self.io);
+                if (!live) continue;
+                w.retain();
+                targets[count] = w;
+                count += 1;
+            }
+        }
+        defer for (targets[0..count]) |w| w.release();
+
+        for (targets[0..count]) |w| {
+            w.terminateAndJoin();
+        }
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"command\":\"abort_all\",\"aborted\":{d}}}",
+            .{count},
+        );
+    }
+
+    /// Deletes one ended/aborted worker (`target` = worker `id` or `name`) or bulk-deletes all
+    /// ended/aborted workers (`target == "ended"`), removing any isolated git worktree owned by
+    /// the deleted worker(s) while leaving all board messages intact.
+    /// Refuses active/running/idle/paused/error workers with `error.WorkerStillActive`.
+    pub fn deleteWorker(self: *WorkerPool, target: []const u8) ![]u8 {
+        if (target.len == 0) return error.WorkerNotFound;
+
+        if (std.mem.eql(u8, target, "ended")) {
+            var removed: [MAX_WORKERS]*Worker = undefined;
+            var removed_len: usize = 0;
+            var remaining: usize = 0;
+
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                var write_idx: usize = 0;
+                for (self.workers.items) |w| {
+                    w.tel.mu.lockUncancelable(self.io);
+                    const exited = w.tel.state == .exited;
+                    w.tel.mu.unlock(self.io);
+                    if (exited and removed_len < MAX_WORKERS) {
+                        removed[removed_len] = w;
+                        removed_len += 1;
+                    } else {
+                        self.workers.items[write_idx] = w;
+                        write_idx += 1;
+                    }
+                }
+                self.workers.shrinkRetainingCapacity(write_idx);
+                remaining = write_idx;
+            }
+
+            for (removed[0..removed_len]) |w| {
+                w.terminateAndJoin();
+                if (w.worktree_path) |wt_path| removeGitWorktree(self.allocator, self.io, self.root, wt_path);
+                w.release();
+            }
+
+            return std.fmt.allocPrint(
+                self.allocator,
+                "{{\"command\":\"delete\",\"target\":\"ended\",\"deleted\":{d},\"remaining\":{d}}}",
+                .{ removed_len, remaining },
+            );
+        }
+
+        // Single-worker delete: resolve with `findWorker` priority (exact `id` -> live `name` -> latest exited `name`).
+        var removed_worker: ?*Worker = null;
+        var remaining: usize = 0;
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            var id_idx: ?usize = null;
+            var live_name_idx: ?usize = null;
+            var exited_name_idx: ?usize = null;
+            for (self.workers.items, 0..) |w, idx| {
+                if (std.mem.eql(u8, w.id, target)) {
+                    id_idx = idx;
+                    break;
+                }
+                if (!std.mem.eql(u8, w.name, target)) continue;
+                w.tel.mu.lockUncancelable(self.io);
+                const live = w.tel.state != .exited;
+                w.tel.mu.unlock(self.io);
+                if (live) {
+                    live_name_idx = idx;
+                } else {
+                    exited_name_idx = idx;
+                }
+            }
+            const picked_idx = id_idx orelse live_name_idx orelse exited_name_idx orelse return error.WorkerNotFound;
+            const picked = self.workers.items[picked_idx];
+            picked.tel.mu.lockUncancelable(self.io);
+            const is_exited = picked.tel.state == .exited;
+            picked.tel.mu.unlock(self.io);
+            if (!is_exited) return error.WorkerStillActive;
+
+            removed_worker = self.workers.orderedRemove(picked_idx);
+            remaining = self.workers.items.len;
+        }
+
+        const w = removed_worker.?;
+        defer w.release();
+        w.terminateAndJoin();
+        if (w.worktree_path) |wt_path| removeGitWorktree(self.allocator, self.io, self.root, wt_path);
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"command\":\"delete\",\"worker_id\":{f},\"name\":{f},\"deleted\":1,\"remaining\":{d}}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, remaining },
+        );
+    }
+
     /// Formats list status (`worker_id_opt == null` or empty) or single-worker status.
     /// When `wait_ms > 0` on a single worker, sleeps at 0% CPU on `w.tel.cv` with `CancelSlot.bindWake`.
     pub fn status(
@@ -729,18 +1179,28 @@ pub const WorkerPool = struct {
 
         try out.print(
             a,
-            "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"sushi\"",
-            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name } },
-        );
-        if (include_details) {
-            try out.print(a, ",\"cwd\":{f},\"model\":{f}", .{
-                json_text.Str{ .s = w.cwd },
+            "{{\"worker_id\":{f},\"name\":{f},\"flavor\":\"sushi\",\"model\":{f},\"access_mode\":{f},\"cwd_rel\":{f},\"worktree_rel\":",
+            .{
+                json_text.Str{ .s = w.id },
+                json_text.Str{ .s = w.name },
                 json_text.Str{ .s = w.model },
-            });
+                json_text.Str{ .s = w.access_mode.name() },
+                json_text.Str{ .s = w.tel.cwdRelLocked() },
+            },
+        );
+        if (w.worktree_rel) |wr| {
+            try out.print(a, "{f}", .{json_text.Str{ .s = wr }});
+        } else {
+            try out.appendSlice(a, "null");
         }
+        if (include_details) {
+            try out.print(a, ",\"cwd\":{f}", .{json_text.Str{ .s = w.cwd }});
+        }
+        const stall_sec = w.tel.refreshStallSecLocked();
+        const last_cm = w.tel.lastCompactModelLocked();
         try out.print(
             a,
-            ",\"state\":{f},\"turns\":{d},\"burst_turns\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d},\"queued_steers\":{d},\"queued_follow_ups\":{d}",
+            ",\"state\":{f},\"turns\":{d},\"burst_turns\":{d},\"turn_budget\":{d},\"max_turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d},\"queued_steers\":{d},\"queued_follow_ups\":{d},\"max_context_tokens\":{d},\"context_tokens\":{d},\"ctx_pct\":{d},\"compact_threshold_pct\":{d},\"compactions\":{d},\"compacting\":{s},\"last_compact_model\":",
             .{
                 json_text.Str{ .s = w.tel.state.name() },
                 w.tel.turns,
@@ -753,6 +1213,27 @@ pub const WorkerPool = struct {
                 w.tel.last_event_ms,
                 queued_steers,
                 queued_follow_ups,
+                w.tel.max_context_tokens,
+                w.tel.context_tokens,
+                w.tel.ctx_pct,
+                w.tel.compact_threshold_pct,
+                w.tel.compactions,
+                if (w.tel.compacting) "true" else "false",
+            },
+        );
+        if (last_cm.len > 0) {
+            try out.print(a, "{f}", .{json_text.Str{ .s = last_cm }});
+        } else {
+            try out.appendSlice(a, "null");
+        }
+        try out.print(
+            a,
+            ",\"stall_sec\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}",
+            .{
+                stall_sec,
+                w.tel.prompt_tokens,
+                w.tel.completion_tokens,
+                w.tel.cached_tokens,
             },
         );
         if (w.tel.active_tool) |at| {
@@ -760,13 +1241,6 @@ pub const WorkerPool = struct {
         }
         if (w.tel.last_error) |le| {
             try out.print(a, ",\"last_error\":{f}", .{json_text.Str{ .s = le }});
-        }
-        if (w.tel.prompt_tokens > 0 or w.tel.completion_tokens > 0 or w.tel.cached_tokens > 0) {
-            try out.print(a, ",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}", .{
-                w.tel.prompt_tokens,
-                w.tel.completion_tokens,
-                w.tel.cached_tokens,
-            });
         }
         const think_prev = w.tel.thinkingPreviewLocked();
         if (think_prev.len > 0) {
@@ -877,7 +1351,7 @@ pub const WorkerPool = struct {
             .active_tool_args = active_tool_args_copy,
         };
 
-        if (w.tel.log) |wl| {
+        if (w.tel.getLog()) |wl| {
             return wl.queryJsonWithLive(allocator, w.id, w.name, category, since, limit, snap);
         }
         var empty_log = worker_log.WorkerLog{ .allocator = allocator, .io = self.io };
@@ -886,13 +1360,219 @@ pub const WorkerPool = struct {
     }
 };
 
-fn discoverDefaultModel(
+const GitWorktreeResult = struct {
+    worktree_path: []u8,
+    worktree_rel: []u8,
+    effective_cwd: []u8,
+};
+
+fn runGitStdout(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) ?[]u8 {
+    const r = std.process.run(allocator, io, .{
+        .argv = argv,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return null;
+    allocator.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (ok) return r.stdout;
+    allocator.free(r.stdout);
+    return null;
+}
+
+fn verifyGitRepoWithHead(allocator: std.mem.Allocator, io: std.Io, root: []const u8) !void {
+    const inside_out = runGitStdout(allocator, io, &.{ "git", "-C", root, "rev-parse", "--is-inside-work-tree" }) orelse
+        return error.NotAGitRepository;
+    defer allocator.free(inside_out);
+    if (!std.mem.eql(u8, std.mem.trim(u8, inside_out, " \t\r\n"), "true")) {
+        return error.NotAGitRepository;
+    }
+
+    const head_out = runGitStdout(allocator, io, &.{ "git", "-C", root, "rev-parse", "--verify", "HEAD" }) orelse
+        return error.GitNoCommits;
+    allocator.free(head_out);
+}
+
+/// Creates a detached isolated git worktree under `<root>/.sushi-worktrees/<worker_name>` at `HEAD`.
+/// 100% project-agnostic: checks `git rev-parse --is-inside-work-tree` and `HEAD` first, returning
+/// clean typed errors (`NotAGitRepository`, `GitNoCommits`, `WorktreeExists`, `WorktreeCreateFailed`)
+/// on non-git or empty directories. Cleans up any partially created worktree on error.
+fn createGitWorktree(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    worker_name: []const u8,
+    cwd_rel: []const u8,
+) !GitWorktreeResult {
+    // Guard worker_name safety again at the worktree boundary (no slashes, no dots, no traversal).
+    if (!isValidWorkerName(worker_name)) return error.InvalidWorkerName;
+    if (std.mem.indexOfAny(u8, worker_name, "/\\.") != null) return error.InvalidWorkerName;
+
+    // 1. Verify `root` is inside a git working tree with at least one commit (`HEAD`).
+    try verifyGitRepoWithHead(allocator, io, root);
+
+    // Optional monorepo subdir prefix when `--mcp-root` points inside a subdirectory of a git repo.
+    const prefix_out = runGitStdout(allocator, io, &.{ "git", "-C", root, "rev-parse", "--show-prefix" });
+    defer if (prefix_out) |p| allocator.free(p);
+    const git_prefix = if (prefix_out) |p|
+        std.mem.trimEnd(u8, std.mem.trim(u8, p, " \t\r\n"), "/")
+    else
+        "";
+
+    // 2. Ensure `<root>/.sushi-worktrees` exists and stays strictly inside `root` (no symlink escape).
+    {
+        var root_dir = std.Io.Dir.openDirAbsolute(io, root, .{}) catch return error.WorktreeCreateFailed;
+        defer root_dir.close(io);
+        root_dir.createDir(io, WORKTREES_DIR_NAME, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return error.WorktreeCreateFailed,
+        };
+    }
+    const wt_parent_joined = try std.fs.path.join(allocator, &.{ root, WORKTREES_DIR_NAME });
+    defer allocator.free(wt_parent_joined);
+    const wt_parent_real = std.Io.Dir.realPathFileAbsoluteAlloc(io, wt_parent_joined, allocator) catch
+        return error.WorktreeCreateFailed;
+    defer allocator.free(wt_parent_real);
+    const parent_rel = workspace_fs.withinRoot(root, wt_parent_real) orelse return error.CwdOutsideWorkspace;
+    if (!std.mem.eql(u8, parent_rel, WORKTREES_DIR_NAME)) return error.CwdOutsideWorkspace;
+
+    // 3. Refuse collisions with an already-existing worktree directory of the same name.
+    const wt_target = try std.fs.path.join(allocator, &.{ wt_parent_real, worker_name });
+    defer allocator.free(wt_target);
+    if (std.Io.Dir.accessAbsolute(io, wt_target, .{})) |_| {
+        return error.WorktreeExists;
+    } else |_| {}
+
+    // 4. Create detached worktree at `HEAD` (never pollutes user's git branch namespace).
+    const add_out = runGitStdout(allocator, io, &.{ "git", "-C", root, "worktree", "add", "--detach", wt_target, "HEAD" }) orelse
+        return error.WorktreeCreateFailed;
+    allocator.free(add_out);
+
+    const wt_real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, wt_target, allocator) catch {
+        removeGitWorktree(allocator, io, root, wt_target);
+        return error.WorktreeCreateFailed;
+    };
+    defer allocator.free(wt_real_z);
+
+    var wt_real_owned: ?[]u8 = allocator.dupe(u8, wt_real_z) catch |err| {
+        removeGitWorktree(allocator, io, root, wt_real_z);
+        return err;
+    };
+    errdefer if (wt_real_owned) |p| {
+        removeGitWorktree(allocator, io, root, p);
+        allocator.free(p);
+    };
+
+    var wt_rel_owned: ?[]u8 = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ WORKTREES_DIR_NAME, worker_name });
+    errdefer if (wt_rel_owned) |p| allocator.free(p);
+
+    // 5. Resolve effective `cwd` inside the new worktree (preserving `git_prefix` and optional `cwd_rel`).
+    const sub_rel_owned: ?[]u8 = if (git_prefix.len > 0 and cwd_rel.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ git_prefix, cwd_rel })
+    else if (git_prefix.len > 0)
+        try allocator.dupe(u8, git_prefix)
+    else if (cwd_rel.len > 0)
+        try allocator.dupe(u8, cwd_rel)
+    else
+        null;
+    defer if (sub_rel_owned) |s| allocator.free(s);
+
+    var effective_cwd_owned: ?[]u8 = if (sub_rel_owned) |sub_rel| blk: {
+        switch (try workspace_fs.confinePath(allocator, io, wt_real_owned.?, sub_rel, workspace_fs.repl_policy)) {
+            .ok => |p| break :blk p,
+            .refused => return error.CwdNotDirectory,
+        }
+    } else try allocator.dupe(u8, wt_real_owned.?);
+    errdefer if (effective_cwd_owned) |p| allocator.free(p);
+    {
+        var dir = std.Io.Dir.openDirAbsolute(io, effective_cwd_owned.?, .{}) catch return error.CwdNotDirectory;
+        dir.close(io);
+    }
+
+    const res: GitWorktreeResult = .{
+        .worktree_path = wt_real_owned.?,
+        .worktree_rel = wt_rel_owned.?,
+        .effective_cwd = effective_cwd_owned.?,
+    };
+    wt_real_owned = null;
+    wt_rel_owned = null;
+    effective_cwd_owned = null;
+    return res;
+}
+
+/// Best-effort cleanup of an isolated git worktree created under `<root>/.sushi-worktrees/<name>`.
+/// Strictly refuses traversal (`..`, `.`), invalid/flag-like names, symlinked `.sushi-worktrees`
+/// parents escaping `root`, and symlinked leaf entries (unlinking only the symlink, never `deleteTree`).
+pub fn removeGitWorktree(allocator: std.mem.Allocator, io: std.Io, root: []const u8, wt_path: []const u8) void {
+    const rel = workspace_fs.withinRoot(root, wt_path) orelse return;
+    if (!std.mem.startsWith(u8, rel, WORKTREES_DIR_NAME ++ "/")) return;
+    const leaf = rel[(WORKTREES_DIR_NAME ++ "/").len..];
+    // Reject `.`, `..`, `/`, `\`, leading `-`, and any non-worker-name leaf.
+    if (!isValidWorkerName(leaf)) return;
+    if (std.mem.indexOfAny(u8, leaf, "/\\.") != null) return;
+
+    // Verify `<root>/.sushi-worktrees` is a real directory strictly confined inside `root`
+    // (blocks a full_access worker swapping `.sushi-worktrees` for an external symlink).
+    const wt_parent_joined = std.fs.path.join(allocator, &.{ root, WORKTREES_DIR_NAME }) catch return;
+    defer allocator.free(wt_parent_joined);
+    const wt_parent_real = std.Io.Dir.realPathFileAbsoluteAlloc(io, wt_parent_joined, allocator) catch return;
+    defer allocator.free(wt_parent_real);
+    const parent_rel = workspace_fs.withinRoot(root, wt_parent_real) orelse return;
+    if (!std.mem.eql(u8, parent_rel, WORKTREES_DIR_NAME)) return;
+
+    var parent_dir = std.Io.Dir.openDirAbsolute(io, wt_parent_real, .{}) catch return;
+    defer parent_dir.close(io);
+
+    // Inspect leaf WITHOUT following symlinks: if a worker replaced the leaf directory with a symlink,
+    // unlink ONLY the symlink itself and never invoke `git worktree remove` or `deleteTree` through it.
+    const st = parent_dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (runGitStdout(allocator, io, &.{ "git", "-C", root, "worktree", "prune" })) |out| {
+                allocator.free(out);
+            }
+            return;
+        },
+        else => return,
+    };
+    if (st.kind == .sym_link) {
+        parent_dir.deleteFile(io, leaf) catch {};
+        if (runGitStdout(allocator, io, &.{ "git", "-C", root, "worktree", "prune" })) |out| {
+            allocator.free(out);
+        }
+        return;
+    }
+    if (st.kind != .directory) return;
+
+    const wt_child_abs = std.fs.path.join(allocator, &.{ wt_parent_real, leaf }) catch return;
+    defer allocator.free(wt_child_abs);
+
+    if (runGitStdout(allocator, io, &.{ "git", "-C", root, "worktree", "remove", "--force", wt_child_abs })) |out| {
+        allocator.free(out);
+    }
+    if (runGitStdout(allocator, io, &.{ "git", "-C", root, "worktree", "prune" })) |out| {
+        allocator.free(out);
+    }
+    // Fallback directory removal only if the real directory still exists under `.sushi-worktrees/`.
+    const st_after = parent_dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch return;
+    if (st_after.kind == .directory) {
+        parent_dir.deleteTree(io, leaf) catch {};
+    }
+}
+
+pub const DiscoveredModelInfo = struct {
+    id: []u8,
+    max_context_tokens: ?u64 = null,
+};
+
+fn discoverDefaultModelInfo(
     allocator: std.mem.Allocator,
     io: std.Io,
     sushi_url: []const u8,
     api_key: ?[]const u8,
     cancel_slot: ?*mcp_http.CancelSlot,
-) ?[]u8 {
+) ?DiscoveredModelInfo {
     const resp = mcp_http.requestWithOptions(
         allocator,
         io,
@@ -908,11 +1588,21 @@ fn discoverDefaultModel(
     ) catch return null;
     defer resp.deinit(allocator);
     if (resp.status != 200) return null;
-    return parseDefaultModel(allocator, resp.body);
+    return parseDefaultModelInfo(allocator, resp.body);
 }
 
-/// Picks the first `"loaded": true` model id from `/v1/models`, falling back to the first model id.
-pub fn parseDefaultModel(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
+fn extractModelMaxContext(obj: std.json.ObjectMap) ?u64 {
+    for ([_][]const u8{ "max_model_len", "context_length", "max_context_tokens" }) |k| {
+        if (obj.get(k)) |v| {
+            if (v == .integer and v.integer > 0) return std.math.cast(u64, v.integer);
+        }
+    }
+    return null;
+}
+
+/// Picks the first `"loaded": true` model id (and `max_model_len`) from `/v1/models`,
+/// falling back to the first listed model id.
+pub fn parseDefaultModelInfo(allocator: std.mem.Allocator, body: []const u8) ?DiscoveredModelInfo {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -920,864 +1610,35 @@ pub fn parseDefaultModel(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
     if (data != .array) return null;
 
     var fallback_id: ?[]const u8 = null;
+    var fallback_ctx: ?u64 = null;
     for (data.array.items) |item| {
         if (item != .object) continue;
         const id_v = item.object.get("id") orelse continue;
         if (id_v != .string or id_v.string.len == 0) continue;
         const loaded = if (item.object.get("loaded")) |v| (v == .bool and v.bool) else false;
-        if (loaded) return allocator.dupe(u8, id_v.string) catch null;
-        if (fallback_id == null) fallback_id = id_v.string;
+        const ctx = extractModelMaxContext(item.object);
+        if (loaded) {
+            return .{
+                .id = allocator.dupe(u8, id_v.string) catch return null,
+                .max_context_tokens = ctx,
+            };
+        }
+        if (fallback_id == null) {
+            fallback_id = id_v.string;
+            fallback_ctx = ctx;
+        }
     }
-    if (fallback_id) |id| return allocator.dupe(u8, id) catch null;
+    if (fallback_id) |id| {
+        return .{
+            .id = allocator.dupe(u8, id) catch return null,
+            .max_context_tokens = fallback_ctx,
+        };
+    }
     return null;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-const testing = std.testing;
-const posix = std.posix;
-
-const MockSushiServer = struct {
-    lfd: posix.socket_t,
-    port: u16,
-    stop: std.atomic.Value(bool) = .init(false),
-    pause_on_marker: ?[]const u8 = null,
-    usage_chunk: ?[]const u8 = null,
-    paused: std.atomic.Value(bool) = .init(false),
-    release_pause: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-
-    fn start(self: *MockSushiServer) !void {
-        const raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
-        if (raw < 0) return error.SocketFailed;
-        const lfd: posix.socket_t = @intCast(raw);
-        errdefer _ = std.c.close(lfd);
-        _ = std.c.fcntl(lfd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-        const one: c_int = 1;
-        _ = std.c.setsockopt(lfd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
-        var addr: posix.sockaddr.in = .{
-            .family = posix.AF.INET,
-            .port = 0,
-            .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
-        };
-        if (std.c.bind(lfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) return error.BindFailed;
-        if (std.c.listen(lfd, 16) != 0) return error.ListenFailed;
-        var bound: posix.sockaddr.in = undefined;
-        var blen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-        if (std.c.getsockname(lfd, @ptrCast(&bound), &blen) != 0) return error.BindFailed;
-        self.lfd = lfd;
-        self.port = std.mem.bigToNative(u16, bound.port);
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
-    }
-
-    fn shutdown(self: *MockSushiServer) void {
-        self.release_pause.store(true, .release);
-        self.stop.store(true, .release);
-        _ = std.c.shutdown(self.lfd, std.c.SHUT.RDWR);
-        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
-        if (wake >= 0) {
-            var wa: posix.sockaddr.in = .{
-                .family = posix.AF.INET,
-                .port = std.mem.nativeToBig(u16, self.port),
-                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
-            };
-            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
-            _ = std.c.close(wake);
-        }
-        if (self.thread) |th| {
-            th.join();
-            self.thread = null;
-        }
-        _ = std.c.close(self.lfd);
-    }
-
-    fn sendChunk(cfd: posix.socket_t, data: []const u8) bool {
-        var hbuf: [64]u8 = undefined;
-        const hdr = std.fmt.bufPrint(&hbuf, "{x}\r\n", .{data.len}) catch return false;
-        if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return false;
-        if (data.len > 0 and std.c.write(cfd, data.ptr, data.len) <= 0) return false;
-        if (std.c.write(cfd, "\r\n", 2) <= 0) return false;
-        return true;
-    }
-
-    fn handleClient(self: *MockSushiServer, cfd: posix.socket_t) void {
-        defer _ = std.c.close(cfd);
-        const one: c_int = 1;
-        _ = std.c.setsockopt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
-
-        var req_buf: [65536]u8 = undefined;
-        var total: usize = 0;
-        while (total < req_buf.len) {
-            const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
-            if (n <= 0) break;
-            total += @intCast(n);
-            if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
-                var cl: usize = 0;
-                if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
-                    const rest = req_buf[ci + "content-length:".len .. sep];
-                    const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
-                    cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
-                }
-                if (total >= sep + 4 + cl) break;
-            }
-        }
-        const req = req_buf[0..total];
-        if (std.mem.startsWith(u8, req, "GET /v1/models ")) {
-            const body = "{\"data\":[{\"id\":\"cold-model\",\"loaded\":false},{\"id\":\"sushi-loaded-model\",\"loaded\":true}]}";
-            var hbuf: [256]u8 = undefined;
-            const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
-            _ = std.c.write(cfd, h.ptr, h.len);
-            _ = std.c.write(cfd, body.ptr, body.len);
-            return;
-        }
-        if (!std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) return;
-
-        const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return;
-        const body = req[sep + 4 ..];
-
-        const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-        if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return;
-
-        // Determine reply based on last user message content.
-        if (self.pause_on_marker) |marker| {
-            if (std.mem.indexOf(u8, body, marker) != null and std.mem.indexOf(u8, body, "INTERRUPT_TARGET") == null) {
-                if (!sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think...\",\"content\":\"turn-2-live\"}}]}\n\n")) return;
-                self.paused.store(true, .release);
-                while (!self.release_pause.load(.acquire) and !self.stop.load(.acquire)) {
-                    var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
-                    const prc = std.c.poll(&pfd, 1, 10);
-                    if (prc > 0 and (pfd[0].revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.IN)) != 0) {
-                        var peek: [1]u8 = undefined;
-                        if (std.c.recv(cfd, &peek, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT) == 0) return;
-                    }
-                }
-                _ = sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"-done\"}}]}\n\n");
-                if (self.usage_chunk) |uc| _ = sendChunk(cfd, uc);
-                _ = sendChunk(cfd, "data: [DONE]\n\n");
-                _ = sendChunk(cfd, "");
-                return;
-            }
-        }
-
-        const reply = if (std.mem.indexOf(u8, body, "INTERRUPT_TARGET") != null)
-            "interrupted-ok"
-        else if (std.mem.indexOf(u8, body, "BOARD_PING") != null)
-            "board-pong"
-        else
-            "turn-1-done";
-
-        var chunk_buf: [256]u8 = undefined;
-        const delta = std.fmt.bufPrint(&chunk_buf, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\n", .{reply}) catch return;
-        _ = sendChunk(cfd, delta);
-        if (self.usage_chunk) |uc| _ = sendChunk(cfd, uc);
-        _ = sendChunk(cfd, "data: [DONE]\n\n");
-        _ = sendChunk(cfd, "");
-    }
-
-    fn run(self: *MockSushiServer) void {
-        while (!self.stop.load(.acquire)) {
-            const cfd_raw = std.c.accept(self.lfd, null, null);
-            if (cfd_raw < 0) break;
-            if (self.stop.load(.acquire)) {
-                _ = std.c.close(cfd_raw);
-                break;
-            }
-            const t = std.Thread.spawn(.{}, handleClient, .{ self, @as(posix.socket_t, @intCast(cfd_raw)) }) catch {
-                _ = std.c.close(cfd_raw);
-                continue;
-            };
-            t.detach();
-        }
-    }
-};
-
-test "worker_pool: name validation delegates to board.isValidSender and parseDefaultModel prefers loaded" {
-    const a = testing.allocator;
-
-    try testing.expect(isValidWorkerName("alpha"));
-    try testing.expect(isValidWorkerName("w1-test_9"));
-    try testing.expect(!isValidWorkerName("all"));
-    try testing.expect(!isValidWorkerName("only-actives"));
-    try testing.expect(!isValidWorkerName("only-idlers"));
-    try testing.expect(!isValidWorkerName(""));
-    try testing.expect(!isValidWorkerName("Upper"));
-    try testing.expect(!isValidWorkerName("-bad"));
-    try testing.expect(!isValidWorkerName("bad name"));
-
-    const m1 = parseDefaultModel(a, "{\"data\":[{\"id\":\"cold\",\"loaded\":false},{\"id\":\"hot\",\"loaded\":true}]}").?;
-    defer a.free(m1);
-    try testing.expectEqualStrings("hot", m1);
-
-    const m2 = parseDefaultModel(a, "{\"data\":[{\"id\":\"first\",\"loaded\":false},{\"id\":\"second\"}]}").?;
-    defer a.free(m2);
-    try testing.expectEqualStrings("first", m2);
-
-    try testing.expect(parseDefaultModel(a, "{\"data\":[]}") == null);
-    try testing.expect(parseDefaultModel(a, "not json") == null);
-}
-
-test "worker_pool: spawn, streaming_text separation, queued counters, interrupt steer, and cancel wake" {
-    const a = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_real);
-
-    var log_tmp = testing.tmpDir(.{});
-    defer log_tmp.cleanup();
-    const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(log_dir);
-    var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
-    defer env_guard.restore();
-
-    var srv: MockSushiServer = .{
-        .lfd = -1,
-        .port = 0,
-        .pause_on_marker = "PAUSE_TURN_2",
-        .usage_chunk = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
-    };
-    try srv.start();
-    defer srv.shutdown();
-
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
-    defer a.free(url);
-
-    var pool = WorkerPool.init(a, io, url, root_real, null);
-    defer pool.deinit();
-
-    // Security & input validation guards.
-    try testing.expectError(error.EmptyPrompt, pool.spawn(.{ .prompt = "" }, null));
-    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "all" }, null));
-    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "BadName" }, null));
-    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "../../etc" }, null));
-
-    // 1. Spawn without `model` -> discovers loaded model; JSON omits `pid` noise.
-    const sp = try pool.spawn(.{ .prompt = "hello", .name = "bee" }, null);
-    defer a.free(sp);
-    var sp_p = try std.json.parseFromSlice(std.json.Value, a, sp, .{});
-    defer sp_p.deinit();
-    try testing.expectEqualStrings("sushi", sp_p.value.object.get("flavor").?.string);
-    try testing.expectEqualStrings("sushi-loaded-model", sp_p.value.object.get("model").?.string);
-    try testing.expectEqualStrings("bee", sp_p.value.object.get("name").?.string);
-    try testing.expect(sp_p.value.object.get("pid") == null);
-    try testing.expect(sp_p.value.object.get("agent") == null);
-
-    // Wait for turn 1 completion.
-    const st1 = try pool.status("bee", 3000, 10, null);
-    defer a.free(st1);
-    var st1_p = try std.json.parseFromSlice(std.json.Value, a, st1, .{});
-    defer st1_p.deinit();
-    try testing.expectEqualStrings("idle", st1_p.value.object.get("state").?.string);
-    try testing.expectEqualStrings("turn-1-done", st1_p.value.object.get("latest_assistant_text").?.string);
-    try testing.expectEqualStrings("", st1_p.value.object.get("streaming_text").?.string);
-    try testing.expectEqual(@as(i64, 120), st1_p.value.object.get("prompt_tokens").?.integer);
-    try testing.expectEqual(@as(i64, 80), st1_p.value.object.get("cached_tokens").?.integer);
-
-    // 2. Turn 2 pauses mid-stream: `streaming_text` surfaces live deltas without hiding turn 1's `latest_assistant_text`.
-    const fu = try pool.followUp("bee", "PAUSE_TURN_2");
-    defer a.free(fu);
-    for (0..200) |_| {
-        if (srv.paused.load(.acquire)) break;
-        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-    }
-    try testing.expect(srv.paused.load(.acquire));
-
-    // Queue a non-interrupting steer + follow-up while running and verify queued counts in list & single status.
-    const st_q = try pool.steer("bee", "queued-steer", false);
-    defer a.free(st_q);
-    const fu_q = try pool.followUp("bee", "queued-fu");
-    defer a.free(fu_q);
-
-    // Wait briefly for stream delta to land in telemetry.
-    for (0..100) |_| {
-        const probe = try pool.status("bee", 0, 10, null);
-        defer a.free(probe);
-        if (std.mem.indexOf(u8, probe, "\"turn-2-live\"") != null) break;
-        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
-    }
-
-    const st2 = try pool.status("bee", 0, 10, null);
-    defer a.free(st2);
-    var st2_p = try std.json.parseFromSlice(std.json.Value, a, st2, .{});
-    defer st2_p.deinit();
-    try testing.expectEqualStrings("running", st2_p.value.object.get("state").?.string);
-    try testing.expectEqualStrings("turn-2-live", st2_p.value.object.get("streaming_text").?.string);
-    try testing.expectEqualStrings("turn-1-done", st2_p.value.object.get("latest_assistant_text").?.string);
-    try testing.expectEqual(@as(i64, 1), st2_p.value.object.get("queued_steers").?.integer);
-    try testing.expectEqual(@as(i64, 1), st2_p.value.object.get("queued_follow_ups").?.integer);
-
-    const list_j = try pool.status(null, 0, 10, null);
-    defer a.free(list_j);
-    var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
-    defer lp.deinit();
-    const w0 = lp.value.object.get("workers").?.array.items[0].object;
-    try testing.expectEqual(@as(i64, 1), w0.get("queued_steers").?.integer);
-    try testing.expectEqual(@as(i64, 1), w0.get("queued_follow_ups").?.integer);
-    try testing.expect(w0.get("pid") == null);
-    try testing.expect(std.mem.indexOfScalar(u8, w0.get("log_path").?.string, '/') == null);
-    try testing.expect(std.mem.indexOfScalar(u8, st2_p.value.object.get("log_path").?.string, '/') == null);
-
-    // Verify `workerLog` returns live streaming snapshot (`live.assistant_text`, `counts`, `entries`, `log_path`).
-    try testing.expectError(error.InvalidCategory, pool.workerLog(a, "bee", "bogus", 0, 50));
-    try testing.expectError(error.WorkerNotFound, pool.workerLog(a, "missing", null, 0, 50));
-    const log_j = try pool.workerLog(a, "bee", null, 0, 50);
-    defer a.free(log_j);
-    var log_p = try std.json.parseFromSlice(std.json.Value, a, log_j, .{});
-    defer log_p.deinit();
-    try testing.expectEqualStrings("running", log_p.value.object.get("state").?.string);
-    const live_obj = log_p.value.object.get("live").?.object;
-    try testing.expectEqualStrings("turn-2-live", live_obj.get("assistant_text").?.string);
-    try testing.expect(std.mem.indexOfScalar(u8, log_p.value.object.get("log_path").?.string, '/') == null);
-    try testing.expect(log_p.value.object.get("counts").?.object.get("lifecycle").?.integer >= 1);
-
-    // 3. CancelSlot.bindWake wakes a 30s `status(wait_ms)` promptly at 0% CPU.
-    {
-        var slot: mcp_http.CancelSlot = .{};
-        const Canceller = struct {
-            s: *mcp_http.CancelSlot,
-            io_: std.Io,
-            fn run(c: @This()) void {
-                std.Io.sleep(c.io_, .fromMilliseconds(25), .awake) catch {};
-                c.s.cancel(c.io_);
-            }
-        };
-        const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
-        const ct = try std.Thread.spawn(.{}, Canceller.run, .{Canceller{ .s = &slot, .io_ = io }});
-        defer ct.join();
-        const cancelled_st = try pool.status("bee", 30_000, 10, &slot);
-        defer a.free(cancelled_st);
-        const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
-        try testing.expect(elapsed < 1_000);
-    }
-
-    // 4. `steer(..., interrupt=true)` aborts the stalled turn immediately and executes the new steer!
-    const t0_int = std.Io.Timestamp.now(io, .awake).toMilliseconds();
-    const int_j = try pool.steer("bee", "INTERRUPT_TARGET", true);
-    defer a.free(int_j);
-    const int_elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0_int;
-    try testing.expect(int_elapsed < 1_000);
-    try testing.expect(std.mem.indexOf(u8, int_j, "\"interrupted\":true") != null);
-
-    const st3 = try pool.status("bee", 3000, 10, null);
-    defer a.free(st3);
-    var st3_p = try std.json.parseFromSlice(std.json.Value, a, st3, .{});
-    defer st3_p.deinit();
-    try testing.expectEqualStrings("idle", st3_p.value.object.get("state").?.string);
-    try testing.expectEqualStrings("interrupted-ok", st3_p.value.object.get("latest_assistant_text").?.string);
-}
-
-test "worker_pool: auto-pruning oldest exited worker at capacity and safe refcounted retention" {
-    const a = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_real);
-
-    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
-    try srv.start();
-    defer srv.shutdown();
-
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
-    defer a.free(url);
-
-    var pool = WorkerPool.init(a, io, url, root_real, null);
-    pool.max_workers = 2;
-    defer pool.deinit();
-
-    const s1 = try pool.spawn(.{ .prompt = "one", .model = "m", .name = "first" }, null);
-    defer a.free(s1);
-    const s2 = try pool.spawn(.{ .prompt = "two", .model = "m", .name = "second" }, null);
-    defer a.free(s2);
-
-    // Duplicate live name rejected; full live pool returns TooManyWorkers.
-    try testing.expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "first" }, null));
-    try testing.expectError(error.TooManyWorkers, pool.spawn(.{ .prompt = "three", .model = "m", .name = "third" }, null));
-
-    // Terminate `first`, hold a retained handle across auto-prune to prove zero UAF.
-    const ab1 = try pool.abort("first", true);
-    defer a.free(ab1);
-    const held_first = pool.findWorker("first") orelse return error.TestUnexpectedResult;
-    defer held_first.release();
-
-    // A duplicate-name spawn while at capacity with an exited worker MUST NOT evict `first`!
-    try testing.expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "second" }, null));
-    const still_first = try pool.status("first", 0, 10, null);
-    defer a.free(still_first);
-
-    // Spawning `third` auto-prunes exited `first` instead of failing with TooManyWorkers!
-    const s3 = try pool.spawn(.{ .prompt = "three", .model = "m", .name = "third" }, null);
-    defer a.free(s3);
-
-    // `first` was pruned from pool lookups, while `held_first` remains valid until `release()`.
-    try testing.expectError(error.WorkerNotFound, pool.status("first", 0, 10, null));
-    try testing.expectEqualStrings("first", held_first.name);
-
-    const list_j = try pool.status(null, 0, 10, null);
-    defer a.free(list_j);
-    var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
-    defer lp.deinit();
-    try testing.expectEqual(@as(usize, 2), lp.value.object.get("workers").?.array.items.len);
-}
-
-test "worker_pool: deliverBoardNotificationWithMode handles wake, none, self-skip, and mention_all" {
-    const a = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_real);
-
-    var srv: MockSushiServer = .{ .lfd = -1, .port = 0 };
-    try srv.start();
-    defer srv.shutdown();
-
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
-    defer a.free(url);
-
-    var pool = WorkerPool.init(a, io, url, root_real, null);
-    defer pool.deinit();
-
-    const s1 = try pool.spawn(.{ .prompt = "init", .model = "m", .name = "alpha" }, null);
-    defer a.free(s1);
-    const s2 = try pool.spawn(.{ .prompt = "init", .model = "m", .name = "beta" }, null);
-    defer a.free(s2);
-
-    // Wait for both workers to settle to idle.
-    const st_a = try pool.status("alpha", 3000, 10, null);
-    defer a.free(st_a);
-    const st_b = try pool.status("beta", 3000, 10, null);
-    defer a.free(st_b);
-
-    // DeliveryMode.none skips all workers.
-    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 1, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .none);
-    try testing.expectEqual(@as(usize, 0), none_res.woken);
-    try testing.expectEqual(@as(usize, 0), none_res.steered);
-
-    // Self-mention is skipped, while broadcast wakes peer only.
-    const bc_res = pool.deliverBoardNotificationWithMode("alpha", 2, 0, "BOARD_PING @all", &.{}, true, false, false, .auto);
-    try testing.expectEqual(@as(usize, 1), bc_res.woken);
-
-    const st_b2 = try pool.status("beta", 3000, 10, null);
-    defer a.free(st_b2);
-    var p_b2 = try std.json.parseFromSlice(std.json.Value, a, st_b2, .{});
-    defer p_b2.deinit();
-    try testing.expectEqualStrings("board-pong", p_b2.value.object.get("latest_assistant_text").?.string);
-
-    // `findWorker` priority: exited name can be reused; live name beats exited; id always wins.
-    const ab_a1 = try pool.abort("alpha", true);
-    defer a.free(ab_a1);
-    const s_a2 = try pool.spawn(.{ .prompt = "init", .model = "m", .name = "alpha" }, null);
-    defer a.free(s_a2);
-    var sp_a1 = try std.json.parseFromSlice(std.json.Value, a, s1, .{});
-    defer sp_a1.deinit();
-    var sp_a2 = try std.json.parseFromSlice(std.json.Value, a, s_a2, .{});
-    defer sp_a2.deinit();
-    const wid1 = sp_a1.value.object.get("worker_id").?.string;
-    const wid2 = sp_a2.value.object.get("worker_id").?.string;
-
-    const by_name_live = pool.findWorker("alpha") orelse return error.TestUnexpectedResult;
-    defer by_name_live.release();
-    try testing.expectEqualStrings(wid2, by_name_live.id);
-
-    const by_old_id = pool.findWorker(wid1) orelse return error.TestUnexpectedResult;
-    defer by_old_id.release();
-    try testing.expectEqualStrings(wid1, by_old_id.id);
-
-    // List status surfaces `active_tool` and `last_error` when present.
-    {
-        by_name_live.tel.mu.lockUncancelable(io);
-        by_name_live.tel.setActiveToolLocked("read_file");
-        by_name_live.tel.setLastErrorLocked("sample error");
-        by_name_live.tel.mu.unlock(io);
-    }
-    const list_j = try pool.status(null, 0, 10, null);
-    defer a.free(list_j);
-    try testing.expect(std.mem.indexOf(u8, list_j, "\"active_tool\":\"read_file\"") != null);
-    try testing.expect(std.mem.indexOf(u8, list_j, "\"last_error\":\"sample error\"") != null);
-
-    // After 2nd `alpha` exits too, `findWorker("alpha")` picks the latest exited worker (`wid2`).
-    const ab_a2 = try pool.abort(wid2, true);
-    defer a.free(ab_a2);
-    const by_name_exited = pool.findWorker("alpha") orelse return error.TestUnexpectedResult;
-    defer by_name_exited.release();
-    try testing.expectEqualStrings(wid2, by_name_exited.id);
-}
-
-test "worker_pool: auto delivery steers running workers without duplicates and stale board items are pruned" {
-    const a = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_real);
-
-    var srv: MockSushiServer = .{
-        .lfd = -1,
-        .port = 0,
-        .pause_on_marker = "PAUSE_TURN_2",
-    };
-    try srv.start();
-    defer srv.shutdown();
-
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
-    defer a.free(url);
-
-    var pool = WorkerPool.init(a, io, url, root_real, null);
-    defer pool.deinit();
-
-    const sp = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "alpha" }, null);
-    defer a.free(sp);
-    const st1 = try pool.status("alpha", 3000, 10, null);
-    defer a.free(st1);
-
-    // Put the worker back into `.running` and keep it there so `.auto` must steer (not wake).
-    const fu = try pool.followUp("alpha", "PAUSE_TURN_2");
-    defer a.free(fu);
-    for (0..200) |_| {
-        if (srv.paused.load(.acquire)) break;
-        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-    }
-    try testing.expect(srv.paused.load(.acquire));
-
-    const w = pool.findWorker("alpha") orelse return error.TestUnexpectedResult;
-    defer w.release();
-    const nw = w.native orelse return error.TestUnexpectedResult;
-
-    // `.auto` on a running worker steers (non-interrupting) instead of waking it.
-    const auto1 = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .auto);
-    try testing.expectEqual(@as(usize, 1), auto1.steered);
-    try testing.expectEqual(@as(usize, 0), auto1.woken);
-    try testing.expectEqual(@as(usize, 0), auto1.queued);
-    try testing.expectEqual(@as(usize, 1), nw.queuedSteers());
-    {
-        const st = try pool.status("alpha", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqualStrings("running", p.value.object.get("state").?.string);
-        try testing.expectEqual(@as(i64, 1), p.value.object.get("queued_steers").?.integer);
-    }
-
-    // Retried delivery of the SAME board seq must never leave a duplicate notification behind:
-    // it reports the existing outcome but the mailbox length stays at 1.
-    const auto1_dup = pool.deliverBoardNotificationWithMode("coordinator", 5, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .auto);
-    try testing.expectEqual(@as(usize, 1), auto1_dup.steered);
-    try testing.expectEqual(@as(usize, 0), auto1_dup.woken);
-    try testing.expectEqual(@as(usize, 0), auto1_dup.queued);
-    try testing.expectEqual(@as(usize, 1), nw.queuedSteers());
-
-    // Simulate the worker having read past seq #5 (`board_read`) -> the stale board steer is pruned.
-    nw.last_seen_board_seq = 5;
-    try testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
-    try testing.expectEqual(@as(usize, 0), nw.queuedSteers());
-    {
-        const st = try pool.status("alpha", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqual(@as(i64, 0), p.value.object.get("queued_steers").?.integer);
-    }
-
-    // A newer board follow_up (#6 > last_seen_board_seq) IS preserved.
-    const fu6 = pool.deliverBoardNotificationWithMode("coordinator", 6, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .follow_up);
-    try testing.expectEqual(@as(usize, 1), fu6.queued);
-    try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
-    try testing.expectEqual(@as(usize, 0), nw.pruneStaleBoardMailbox());
-    try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
-
-    // A direct (non-board) follow_up is NEVER pruned, even with the cursor at the head.
-    const direct = try pool.followUp("alpha", "direct-follow-up");
-    defer a.free(direct);
-    try testing.expectEqual(@as(usize, 2), nw.queuedFollowUps());
-    nw.last_seen_board_seq = 6;
-    try testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
-    try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
-    {
-        const st = try pool.status("alpha", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqual(@as(i64, 1), p.value.object.get("queued_follow_ups").?.integer);
-    }
-
-    // `.none` never delivers anything.
-    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "BOARD_PING", &.{"alpha"}, false, false, false, .none);
-    try testing.expectEqual(@as(usize, 0), none_res.steered + none_res.woken + none_res.queued);
-}
-
-test "worker_pool: @only-actives/@only-idlers deliveries filter by worker state" {
-    const a = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_real);
-
-    var srv: MockSushiServer = .{
-        .lfd = -1,
-        .port = 0,
-        .pause_on_marker = "PAUSE_TURN_2",
-    };
-    try srv.start();
-    defer srv.shutdown();
-
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
-    defer a.free(url);
-
-    var pool = WorkerPool.init(a, io, url, root_real, null);
-    defer pool.deinit();
-
-    const sp_busy = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "busy" }, null);
-    defer a.free(sp_busy);
-    const st_busy = try pool.status("busy", 3000, 10, null);
-    defer a.free(st_busy);
-    const sp_free = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "free" }, null);
-    defer a.free(sp_free);
-    const st_free = try pool.status("free", 3000, 10, null);
-    defer a.free(st_free);
-    const sp_gone = try pool.spawn(.{ .prompt = "hello", .model = "m", .name = "gone" }, null);
-    defer a.free(sp_gone);
-    const st_gone = try pool.status("gone", 3000, 10, null);
-    defer a.free(st_gone);
-    const ab_gone = try pool.abort("gone", true);
-    defer a.free(ab_gone);
-
-    // Hold `busy` in `.running` (paused mid-turn); `free` stays `.idle`; `gone` is `.exited`.
-    const fu = try pool.followUp("busy", "PAUSE_TURN_2");
-    defer a.free(fu);
-    for (0..200) |_| {
-        if (srv.paused.load(.acquire)) break;
-        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-    }
-    try testing.expect(srv.paused.load(.acquire));
-
-    const w_busy = pool.findWorker("busy") orelse return error.TestUnexpectedResult;
-    defer w_busy.release();
-    const nw_busy = w_busy.native orelse return error.TestUnexpectedResult;
-    const w_free = pool.findWorker("free") orelse return error.TestUnexpectedResult;
-    defer w_free.release();
-    const nw_free = w_free.native orelse return error.TestUnexpectedResult;
-
-    // `@only-actives` steers the running worker only; idle and exited workers are untouched.
-    const act = pool.deliverBoardNotificationWithMode("coordinator", 11, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .auto);
-    try testing.expectEqual(@as(usize, 1), act.steered);
-    try testing.expectEqual(@as(usize, 0), act.woken);
-    try testing.expectEqual(@as(usize, 0), act.queued);
-    try testing.expectEqual(@as(usize, 0), act.failed);
-    try testing.expectEqual(@as(usize, 1), nw_busy.queuedSteers());
-    try testing.expectEqual(@as(usize, 0), nw_free.queuedSteers());
-    try testing.expectEqual(@as(usize, 0), nw_free.queuedFollowUps());
-    {
-        const st = try pool.status("free", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqualStrings("idle", p.value.object.get("state").?.string);
-    }
-    {
-        const st = try pool.status("gone", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
-    }
-
-    // `@only-idlers` wakes the idle worker only; running and exited workers are untouched.
-    const idl = pool.deliverBoardNotificationWithMode("coordinator", 12, 0, "@only-idlers BOARD_PING", &.{}, false, false, true, .auto);
-    try testing.expectEqual(@as(usize, 0), idl.steered);
-    try testing.expectEqual(@as(usize, 1), idl.woken);
-    try testing.expectEqual(@as(usize, 0), idl.queued);
-    try testing.expectEqual(@as(usize, 0), idl.failed);
-    try testing.expectEqual(@as(usize, 1), nw_busy.queuedSteers());
-    const st_free2 = try pool.status("free", 3000, 10, null);
-    defer a.free(st_free2);
-    {
-        const st = try pool.status("gone", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
-    }
-
-    // Explicit `@name` overrides `@only-idlers`: `busy` is running yet steered by name,
-    // while `free` wakes via the group flag and `gone` remains exited.
-    const named = pool.deliverBoardNotificationWithMode("coordinator", 13, 0, "@only-idlers @busy BOARD_PING", &.{"busy"}, false, false, true, .auto);
-    try testing.expectEqual(@as(usize, 1), named.steered);
-    try testing.expectEqual(@as(usize, 1), named.woken);
-    try testing.expectEqual(@as(usize, 2), nw_busy.queuedSteers());
-    const st_free_named = try pool.status("free", 3000, 10, null);
-    defer a.free(st_free_named);
-
-    // Explicit `@name` overrides `@only-actives`: `free` is idle yet woken by name,
-    // while `busy` is steered via the group flag and `gone` remains exited.
-    const named_act = pool.deliverBoardNotificationWithMode("coordinator", 14, 0, "@only-actives @free BOARD_PING", &.{"free"}, false, true, false, .auto);
-    try testing.expectEqual(@as(usize, 1), named_act.steered);
-    try testing.expectEqual(@as(usize, 1), named_act.woken);
-    try testing.expectEqual(@as(usize, 0), named_act.queued);
-    try testing.expectEqual(@as(usize, 0), named_act.failed);
-    try testing.expectEqual(@as(usize, 3), nw_busy.queuedSteers());
-    const st_free_act = try pool.status("free", 3000, 10, null);
-    defer a.free(st_free_act);
-
-    // Both group flags together reach every live worker (union), still excluding `.exited`.
-    const both = pool.deliverBoardNotificationWithMode("coordinator", 15, 0, "@only-actives @only-idlers BOARD_PING", &.{}, false, true, true, .auto);
-    try testing.expectEqual(@as(usize, 1), both.steered);
-    try testing.expectEqual(@as(usize, 1), both.woken);
-    try testing.expectEqual(@as(usize, 4), nw_busy.queuedSteers());
-    const st_free3 = try pool.status("free", 3000, 10, null);
-    defer a.free(st_free3);
-
-    // The sender never receives its own group broadcast, even as the only active.
-    const self_res = pool.deliverBoardNotificationWithMode("busy", 16, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .auto);
-    try testing.expectEqual(@as(usize, 0), self_res.steered + self_res.woken + self_res.queued + self_res.failed);
-    try testing.expectEqual(@as(usize, 4), nw_busy.queuedSteers());
-
-    // `.none` suppresses group broadcasts too.
-    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 17, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .none);
-    try testing.expectEqual(@as(usize, 0), none_res.steered + none_res.woken + none_res.queued + none_res.failed);
-
-    // Let `busy` settle to `.idle`: `@only-actives` now matches nobody, while
-    // `@only-actives @free` still wakes the explicitly named idle worker `free`.
-    srv.release_pause.store(true, .release);
-    const st_busy_idle = try pool.status("busy", 3000, 10, null);
-    defer a.free(st_busy_idle);
-    try testing.expect(std.mem.indexOf(u8, st_busy_idle, "\"state\":\"idle\"") != null);
-
-    const act_none = pool.deliverBoardNotificationWithMode("coordinator", 18, 0, "@only-actives BOARD_PING", &.{}, false, true, false, .auto);
-    try testing.expectEqual(@as(usize, 0), act_none.steered + act_none.woken + act_none.queued + act_none.failed);
-
-    const act_named_idle = pool.deliverBoardNotificationWithMode("coordinator", 19, 0, "@only-actives @free BOARD_PING", &.{"free"}, false, true, false, .auto);
-    try testing.expectEqual(@as(usize, 0), act_named_idle.steered);
-    try testing.expectEqual(@as(usize, 1), act_named_idle.woken);
-    try testing.expectEqual(@as(usize, 0), act_named_idle.queued);
-    try testing.expectEqual(@as(usize, 0), act_named_idle.failed);
-    const st_free_final = try pool.status("free", 3000, 10, null);
-    defer a.free(st_free_final);
-    {
-        const st = try pool.status("busy", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqualStrings("idle", p.value.object.get("state").?.string);
-    }
-    {
-        const st = try pool.status("gone", 0, 10, null);
-        defer a.free(st);
-        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
-        defer p.deinit();
-        try testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
-    }
-}
-
-test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-interrupting updateTurnBudget" {
-    const a = testing.allocator;
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root_real);
-
-    var srv: MockSushiServer = .{
-        .lfd = -1,
-        .port = 0,
-        .pause_on_marker = "PAUSE_BUDGET",
-    };
-    try srv.start();
-    defer srv.shutdown();
-
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.port});
-    defer a.free(url);
-
-    var pool = WorkerPool.init(a, io, url, root_real, null);
-    defer pool.deinit();
-
-    const sp = try pool.spawn(.{ .prompt = "PAUSE_BUDGET", .model = "m", .name = "runner", .max_turns = 8 }, null);
-    defer a.free(sp);
-
-    for (0..200) |_| {
-        if (srv.paused.load(.acquire)) break;
-        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-    }
-    try testing.expect(srv.paused.load(.acquire));
-
-    // Bounds & unknown-worker validation.
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{}));
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 0 }));
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 513 }));
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .max_turns = 513 }));
-    try testing.expectError(error.WorkerNotFound, pool.updateTurnBudget("ghost", .{ .delta = 32 }));
-
-    // Live non-interrupting top-up while running: zero follow-up injected, budget raised 8 -> 40.
-    const up1 = try pool.updateTurnBudget("runner", .{ .delta = 32, .resume_if_idle = true });
-    defer a.free(up1);
-    {
-        var p = try std.json.parseFromSlice(std.json.Value, a, up1, .{});
-        defer p.deinit();
-        const obj = p.value.object;
-        try testing.expectEqualStrings("runner", obj.get("name").?.string);
-        try testing.expectEqualStrings("running", obj.get("state").?.string);
-        try testing.expectEqual(@as(i64, 1), obj.get("burst_turns").?.integer);
-        try testing.expectEqual(@as(i64, 40), obj.get("turn_budget").?.integer);
-        try testing.expectEqual(@as(i64, 40), obj.get("max_turns").?.integer);
-        try testing.expect(!obj.get("resumed").?.bool);
-    }
-
-    // Both single status and list status serialize `burst_turns`, `turn_budget`, `max_turns`.
-    const list_j = try pool.status(null, 0, 10, null);
-    defer a.free(list_j);
-    {
-        var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
-        defer lp.deinit();
-        const w0 = lp.value.object.get("workers").?.array.items[0].object;
-        try testing.expectEqual(@as(i64, 1), w0.get("burst_turns").?.integer);
-        try testing.expectEqual(@as(i64, 40), w0.get("turn_budget").?.integer);
-        try testing.expectEqual(@as(i64, 40), w0.get("max_turns").?.integer);
-        try testing.expectEqual(@as(i64, 0), w0.get("queued_follow_ups").?.integer);
-    }
-
-    // Let turn 1 finish cleanly to `.idle`, then top-up with `resume_if_idle = true`.
-    srv.release_pause.store(true, .release);
-    const st_idle = try pool.status("runner", 3000, 10, null);
-    defer a.free(st_idle);
-    try testing.expect(std.mem.indexOf(u8, st_idle, "\"state\":\"idle\"") != null);
-
-    const up2 = try pool.updateTurnBudget("runner", .{ .delta = 64, .resume_if_idle = true });
-    defer a.free(up2);
-    {
-        var p = try std.json.parseFromSlice(std.json.Value, a, up2, .{});
-        defer p.deinit();
-        const obj = p.value.object;
-        try testing.expectEqualStrings("running", obj.get("state").?.string);
-        try testing.expectEqual(@as(i64, 104), obj.get("turn_budget").?.integer);
-        try testing.expectEqual(@as(i64, 104), obj.get("max_turns").?.integer);
-        try testing.expect(obj.get("resumed").?.bool);
-    }
-
-    const st_after = try pool.status("runner", 3000, 10, null);
-    defer a.free(st_after);
-    {
-        var p = try std.json.parseFromSlice(std.json.Value, a, st_after, .{});
-        defer p.deinit();
-        const obj = p.value.object;
-        try testing.expectEqualStrings("idle", obj.get("state").?.string);
-        try testing.expectEqual(@as(i64, 2), obj.get("turns").?.integer);
-        try testing.expectEqual(@as(i64, 1), obj.get("burst_turns").?.integer);
-        try testing.expectEqual(@as(i64, 104), obj.get("turn_budget").?.integer);
-        try testing.expectEqual(@as(i64, 104), obj.get("max_turns").?.integer);
-    }
-
-    // Terminated worker returns `error.WorkerNotRunning`.
-    const ab = try pool.abort("runner", true);
-    defer a.free(ab);
-    try testing.expectError(error.WorkerNotRunning, pool.updateTurnBudget("runner", .{ .max_turns = 200 }));
+/// Picks the first `"loaded": true` model id from `/v1/models`, falling back to the first model id.
+pub fn parseDefaultModel(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
+    const info = parseDefaultModelInfo(allocator, body) orelse return null;
+    return info.id;
 }

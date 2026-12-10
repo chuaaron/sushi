@@ -136,12 +136,38 @@ pub fn lostReason(e: *const Entry, shared: usize, restored: usize) []const u8 {
 }
 
 pub fn highestCoveringCheckpoint(cps: []const SSMCheckpoint, limit: usize) ?*const SSMCheckpoint {
-    var cap = limit;
-    while (highestCheckpointAtOrBelow(cps, cap)) |cp| {
-        const src = qsaHistorySource(cps, cp) orelse cp;
+    var lo: usize = 0;
+    var hi: usize = cps.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (cps[mid].pos <= limit) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    var pooled_src: ?*const SSMCheckpoint = null;
+    var pooled_resolved = false;
+    var i = lo;
+    while (i > 0) {
+        i -= 1;
+        const cp = &cps[i];
+        if (cp.layers.len == 0 or cp.isReleased()) continue;
+        if (!pooled_resolved) {
+            var j = cps.len;
+            while (j > 0) {
+                j -= 1;
+                if (checkpointHasQsaPooled(&cps[j])) {
+                    pooled_src = &cps[j];
+                    break;
+                }
+            }
+            pooled_resolved = true;
+        }
+        const src = pooled_src orelse cp;
         if (prefix_arch.aux.checkpointQsaCoversPos(cp, src, cp.pos)) return cp;
         if (cp.pos == 0) break;
-        cap = cp.pos - 1;
+        while (i > 0 and cps[i - 1].pos == cp.pos) i -= 1;
     }
     return null;
 }
@@ -172,11 +198,11 @@ pub fn qsaHistorySource(cps: []const SSMCheckpoint, restored: *const SSMCheckpoi
 /// How many leading tokens of a `prompt_len`-token prompt the entry `e` may serve a request of `key`, or null when it
 /// serves none: the ONE compatibility read of the lookup and of admission's credit, so the two cannot disagree. A
 /// checked-out entry's buffers belong to another slot (its snapshot is empty), and an entry committed under another
-/// tools flag or KV layout restores nothing; under another media key it serves only the text before the first block the
-/// two prompts do not share (placeholder ids do not encode pixels).
+/// KV layout restores nothing; under another media key it serves only the text before the first block the
+/// two prompts do not share (placeholder ids do not encode pixels). `has_tools` is intentionally ignored because
+/// tools are rendered purely into prompt tokens and never enter forward math.
 pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
     if (e.checkout != null) return null;
-    if (e.has_tools != key.has_tools) return null;
     if (!std.meta.eql(e.quant_config, key.quant_config)) return null;
     const limit = mediaShareLimit(e.vision_key, e.media_start, key.vision_key, key.media_start, key.media_chain) orelse return null;
     return @min(@min(e.tokens.len, prompt_len), limit);
@@ -534,6 +560,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         .full_match = full_match,
                         .dflash_base = diskRestoreSpec(d, rm.idx, dflash_target, final_len, s, .dflash),
                         .mtp_base = disk_mtp,
+                        .disk_restore = .{ .id = d.entries.items[rm.idx].id, .rows = @intCast(final_len) },
                     };
                 }
                 const dm = d.bestMatch(prompt_ids, has_tools, target_cache.config, media_limits) orelse {
@@ -814,7 +841,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // already `final_len`, so unconditional clamping is safe and restores the
             // invariant cache.offset == matched. The stale KV tail has no matching
             // token id, so the match can never reach into it — discarding it is correct.
+            const had_trunc_err = mlx.errorPending();
             target_cache.truncate(final_len, s) catch |err| {
+                mlx.dropLatchedErrorUnless(had_trunc_err);
                 // A ringed sliding layer holds a window, not a prefix: a clamp below
                 // the rows it kept cannot be served, so this match is not restorable
                 // and the request cold-prefills.
@@ -831,6 +860,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             const full_reuse = full_match and effective_matched > 1;
             const matched = if (full_reuse) effective_matched - 1 else effective_matched;
+            e.hit_count +|= 1;
             if (full_reuse) {
                 target_moe_seq_offset.* = matched;
                 log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });
@@ -967,8 +997,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     gen: u64,
                 ) void {
                     const flags: u8 = (@as(u8, @intFromBool(eligible)) << 0) |
-                        (@as(u8, @intFromBool(has_tools)) << 1) |
                         (@as(u8, @intFromBool(media_start != null)) << 2);
+                    _ = has_tools;
                     w.update(&.{flags});
                     const q_scheme = @backingInt(quant.scheme);
                     w.update(std.mem.asBytes(&q_scheme));
@@ -987,12 +1017,34 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     }
                 }
             }.run;
-            for (self.entries.items) |*e| add(&h, e.tokens, null, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
-            if (self.pending_disk) |*p| add(&h, p.tokens, null, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
+            for (self.entries.items) |*e| add(&h, e.tokens, if (e.tokens_hash != 0) e.tokens_hash else null, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
+            if (self.pending_disk) |*p| add(&h, p.tokens, if (p.tokens_hash != 0) p.tokens_hash else null, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
             if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, e.tokensHash(), !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
             var i: usize = 0;
-            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, null, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
+            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
+                add(&h, r.tokens, liveTokensHash(&self.arch, i), r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
+            }
             return h.final();
+        }
+
+        fn liveTokensHash(cs: *const prefix_arch.CacheState, idx: usize) ?u64 {
+            var at = idx;
+            const sinfo = @typeInfo(prefix_arch.CacheState).@"struct";
+            inline for (sinfo.field_names, sinfo.field_types) |fname, FType| {
+                if (comptime FType != void and @typeInfo(FType) == .@"struct" and @hasField(FType, "recs")) {
+                    const recs = &@field(cs, fname).recs;
+                    if (at < recs.len) {
+                        const Rec = @TypeOf(recs[0]);
+                        if (comptime @typeInfo(Rec) == .@"struct" and @hasField(Rec, "tokens_hash")) {
+                            const th = recs[at].tokens_hash;
+                            return if (th != 0) th else null;
+                        }
+                        return null;
+                    }
+                    at -= recs.len;
+                }
+            }
+            return null;
         }
 
         /// Media-chain-aware prompt respelling (`prefix_policy.respellMatchSegmented`) over every token record
@@ -1050,24 +1102,25 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             }.run;
 
+            _ = has_tools;
             for (self.entries.items) |*e| {
-                if (e.checkout == null and e.has_tools == has_tools and std.meta.eql(e.quant_config, quant)) {
+                if (e.checkout == null and std.meta.eql(e.quant_config, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, e.tokens, e.vision_key, e.media_start, sp)) return null;
                 }
             }
             if (self.pending_disk) |*p| {
-                if (p.has_tools == has_tools and std.meta.eql(p.snapshot.config, quant)) {
+                if (std.meta.eql(p.snapshot.config, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null, sp)) return null;
                 }
             }
             if (self.disk) |*d| for (d.entries.items) |*e| {
-                if (!e.poisoned and e.has_tools == has_tools and std.meta.eql(e.quant, quant)) {
+                if (!e.poisoned and std.meta.eql(e.quant, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, sp)) return null;
                 }
             };
             var i: usize = 0;
             while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
-                if (r.ready and r.has_tools == has_tools and std.meta.eql(r.quant, quant)) {
+                if (r.ready and std.meta.eql(r.quant, quant)) {
                     if (try consider(&best, &scratch, a, prompt, media, r.tokens, r.vision_key, r.media_start, sp)) return null;
                 }
             }

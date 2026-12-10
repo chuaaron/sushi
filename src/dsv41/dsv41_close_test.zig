@@ -11,7 +11,7 @@ const dsv41_state = @import("dsv41_state.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
-const static_bill = @import("../static_bill.zig");
+const static_bill = @import("../billing/static_bill.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
 const prefill_job = @import("../prefill_job.zig");
@@ -106,7 +106,6 @@ fn checkCloseFixture(env_name: [:0]const u8) !void {
         try expectSame(c.what, &want, &got);
     }
 }
-
 
 /// Calls `visit` with every non-increasing split of up to `total` into `parts` parts of 1 to `most`.
 fn eachSplit(parts: usize, total: usize, most: u32, buf: *[16]u32, at: usize, ctx: anytype) !void {
@@ -617,13 +616,13 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
         dsv41_model.unbindRows(m, null);
     }
     try testing.expect(m.seats[1].req.state == null);
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
     try testing.expectEqual(a_parked, l.of(.parked));
 
     // Case 2: <512 SSD-only request (live.ready == false) parks 0 bytes and leaves seat 1 empty.
     _ = try sv.requestToCleanup(prompt_short, 8, false);
     try testing.expect(m.seats[1].req.state == null);
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
     try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[1].points.items.len);
     try testing.expectEqual(a_parked, l.of(.parked));
 
@@ -643,7 +642,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
         slot.finished = true;
     }
     try testing.expect(m.seats[1].req.state == null);
-    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@import("../arch/prefix_controller.zig").Turn{}, m.seats[1].turn);
     try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[1].points.items.len);
     try testing.expectEqual(a_parked, l.of(.parked));
 
@@ -884,7 +883,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const store = @import("dsv41_store.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const trunk = @import("../trunk.zig");
 
     const prompt_a = try a.alloc(u32, 620);

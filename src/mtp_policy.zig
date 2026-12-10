@@ -13,9 +13,9 @@ const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
 const round_cost = @import("round_cost.zig");
 const sampler = @import("sampler.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const arch_config = @import("arch/config.zig");
-const arch_kernels = @import("arch/kernels.zig");
+const arch_kernels = @import("arch/config.zig");
 const model_mod = @import("model.zig");
 const registry = @import("arch/registry.zig");
 const Generator = generate_mod.Generator;
@@ -309,6 +309,11 @@ pub fn resolveMtpDepthCapForSurface(configured: u32, surface: MtpCostSurface) u3
 }
 
 pub const resolveMtpDepthCapForProfile = resolveMtpDepthCapForSurface;
+
+comptime {
+    if (@hasDecl(@This(), "mtpDepthCapForProfile")) @compileError("dead test-only mtpDepthCapForProfile alias must stay removed");
+    if (@hasDecl(@This(), "mtpDepthCapForProfileChip")) @compileError("dead test-only mtpDepthCapForProfileChip alias must stay removed");
+}
 
 /// Expected committed tokens for an m-deep round: the always-committed t1
 /// plus the acceptance chain sum (draft k lands iff drafts 0..k all land).
@@ -2752,11 +2757,6 @@ test "MTP depth bounds: a min above the default cap lifts both caps, an explicit
     depth_bounds.active = .{ .min = 2, .max = 4 };
     try testing.expectEqual(@as(u32, 4), mtpDepthCapForSurface(4, true, .generic));
     try testing.expectEqual(@as(u32, 4), mtpDepthCapFree(4));
-}
-
-test "L-120: dead test-only mtpDepthCapForProfile aliases are removed" {
-    try testing.expect(!@hasDecl(@This(), "mtpDepthCapForProfile"));
-    try testing.expect(!@hasDecl(@This(), "mtpDepthCapForProfileChip"));
 }
 
 test "mtpDraftSamplingFor: sharpened fixed proposal for stochastic targets, greedy stays greedy" {

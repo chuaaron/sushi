@@ -15,10 +15,10 @@ const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
 const arch_config = @import("arch/config.zig");
 const arch_handle = @import("arch/handle.zig");
-const arch_load = @import("arch/load.zig");
+const arch_load = @import("arch/handle.zig");
 const arch_sched = @import("arch/sched.zig");
-const arch_serve = @import("arch/serve.zig");
-const arch_cooler = @import("arch/cooler.zig");
+const arch_serve = @import("arch/handle.zig");
+const arch_cooler = @import("arch/handle.zig");
 const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
@@ -41,16 +41,16 @@ const gpu_mem = @import("gpu_mem.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const dflash_mod = @import("dflash.zig");
-const arch_state = @import("arch/arch_state.zig");
+const arch_state = @import("arch/handle.zig");
 const tp = @import("tp.zig");
-const bills = @import("bills.zig");
-const bills_ledger = @import("bills_ledger.zig");
-const bills_policy = @import("bills_policy.zig");
-const bills_mlx = @import("bills_mlx.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_refusal = @import("bills_refusal.zig");
-const streaming_budget_mod = @import("streaming_budget.zig");
-const static_bill = @import("static_bill.zig");
+const bills = @import("billing/root.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_refusal = @import("billing/refusal.zig");
+const streaming_budget_mod = @import("billing/budget.zig");
+const static_bill = @import("billing/static_bill.zig");
 const slot_admission = @import("slot_admission.zig");
 const scheduler_mod = @import("scheduler.zig");
 const services_mod = @import("scheduler/services.zig");
@@ -196,8 +196,178 @@ pub const CpuState = struct {
     chat_config: *ChatConfig,
 };
 
+/// Merges chat-template EOS, `<|endoftext|>`, and non-zero `<pad>` stop IDs from `tok`/`cc` into `config`.
+pub fn mergeTokenizerEos(config: *ModelConfig, tok: *const Tokenizer, cc: *const ChatConfig) void {
+    if (cc.eos_token) |eos_str| {
+        if (tok.special_tokens.get(eos_str)) |eos_id| {
+            if (!config.isEosToken(eos_id)) config.addEosToken(eos_id);
+        }
+    }
+    if (tok.special_tokens.get("<|endoftext|>")) |eot_id| {
+        if (!config.isEosToken(eot_id)) config.addEosToken(eot_id);
+    }
+    if (tok.special_tokens.get("<pad>")) |pad_id| {
+        if (pad_id > 0 and !config.isEosToken(pad_id)) {
+            config.addEosToken(pad_id);
+        }
+    }
+}
+
+/// Asynchronous CPU-state preloader that parses `config.json` synchronously (~0.1 ms) and runs
+/// `loadTokenizer` + `loadChatConfig` (~90–500 ms) on a background thread overlapped with
+/// `CheckpointCatalog.open`, budget planning, eviction, and `loadTrunk` weight I/O.
+/// Joins cleanly right before `bindTokenizerRuntime` (or on any error teardown).
+pub const AsyncCpuPreload = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []u8,
+    model_type: []const u8,
+    config: *ModelConfig,
+    tok: *Tokenizer,
+    chat_config: *ChatConfig,
+    tok_ready: bool = false,
+    chat_ready: bool = false,
+    worker_done: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+    elapsed_ns: u64 = 0,
+    thread: ?std.Thread = null,
+    committed: bool = false,
+    merged: bool = false,
+
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !*AsyncCpuPreload {
+        if (model_discovery.isGgufModelPath(io, model_dir)) return error.ModelFormatUnsupported;
+
+        const p = try allocator.create(AsyncCpuPreload);
+        errdefer allocator.destroy(p);
+
+        const dir_owned = try allocator.dupe(u8, model_dir);
+        errdefer allocator.free(dir_owned);
+
+        const config = try allocator.create(ModelConfig);
+        errdefer allocator.destroy(config);
+        config.* = try model_parse.parseConfig(io, allocator, model_dir);
+        errdefer config.deinit(allocator);
+
+        const tok = try allocator.create(Tokenizer);
+        errdefer allocator.destroy(tok);
+
+        const cc = try allocator.create(ChatConfig);
+        errdefer allocator.destroy(cc);
+
+        p.* = .{
+            .allocator = allocator,
+            .io = io,
+            .model_dir = dir_owned,
+            .model_type = config.model_type,
+            .config = config,
+            .tok = tok,
+            .chat_config = cc,
+        };
+        // Use default OS stack size (zero extra RSS until touched) so recursive JSON parsing and
+        // Jinja chat-template compilation (`loadChatConfig` -> `compileSaying`) have full stack headroom.
+        p.thread = std.Thread.spawn(.{}, workerMain, .{p}) catch blk: {
+            workerMain(p);
+            break :blk null;
+        };
+        return p;
+    }
+
+    fn workerMain(p: *AsyncCpuPreload) void {
+        const t0 = load_clock.now();
+        defer {
+            p.elapsed_ns = load_clock.now() -| t0;
+            p.worker_done.store(true, .release);
+        }
+        p.tok.* = tokenizer_mod.loadTokenizer(p.io, p.allocator, p.model_dir) catch |e| {
+            p.err = e;
+            return;
+        };
+        p.tok_ready = true;
+        p.chat_config.* = chat_mod.loadChatConfig(p.io, p.allocator, p.model_dir, p.model_type) catch |e| {
+            p.err = e;
+            return;
+        };
+        p.chat_ready = true;
+    }
+
+    /// Non-blocking check for an already-completed failure (e.g. missing `tokenizer.json`), so
+    /// callers can fail fast before claiming `.loading` or evicting resident victims.
+    pub fn pollEarlyError(p: *const AsyncCpuPreload) ?anyerror {
+        if (!p.worker_done.load(.acquire)) return null;
+        return p.err;
+    }
+
+    pub fn join(p: *AsyncCpuPreload) void {
+        if (p.thread) |th| {
+            th.join();
+            p.thread = null;
+        }
+    }
+
+    /// Joins the background worker, surfaces any tokenizer/chat error, and merges stop tokens
+    /// into `config_a` (and optional trunk copy `config_b`) exactly once.
+    pub fn awaitAndMerge(p: *AsyncCpuPreload, config_a: *ModelConfig, config_b: ?*ModelConfig) !void {
+        p.join();
+        if (p.err) |e| return e;
+        if (!p.merged) {
+            mergeTokenizerEos(config_a, p.tok, p.chat_config);
+            if (config_b) |cb| mergeTokenizerEos(cb, p.tok, p.chat_config);
+            p.merged = true;
+        }
+    }
+
+    /// Synchronous handoff into a `CpuState` bundle (caller still calls `deinit` to release the wrapper).
+    pub fn finish(p: *AsyncCpuPreload) !CpuState {
+        try p.awaitAndMerge(p.config, null);
+        p.committed = true;
+        return .{ .config = p.config, .tok = p.tok, .chat_config = p.chat_config };
+    }
+
+    /// Marks `config`/`tok`/`chat_config` as transferred to `entry` so `deinit` frees only the wrapper.
+    pub fn markCommitted(p: *AsyncCpuPreload) void {
+        p.committed = true;
+    }
+
+    pub fn deinit(p: *AsyncCpuPreload) void {
+        p.join();
+        if (!p.committed) {
+            if (p.chat_ready) p.chat_config.deinit();
+            p.allocator.destroy(p.chat_config);
+            if (p.tok_ready) p.tok.deinit();
+            p.allocator.destroy(p.tok);
+            p.config.deinit(p.allocator);
+            p.allocator.destroy(p.config);
+        }
+        p.allocator.free(p.model_dir);
+        p.allocator.destroy(p);
+    }
+};
+
+var pending_preload_mu: std.c.pthread_mutex_t = .{};
+var pending_preloads: std.AutoHashMapUnmanaged(*LoadedModel, *AsyncCpuPreload) = .empty;
+
+pub fn attachAsyncCpuPreload(entry: *LoadedModel, preload: *AsyncCpuPreload) !void {
+    _ = std.c.pthread_mutex_lock(&pending_preload_mu);
+    defer _ = std.c.pthread_mutex_unlock(&pending_preload_mu);
+    try pending_preloads.put(std.heap.c_allocator, entry, preload);
+}
+
+pub fn detachAsyncCpuPreload(entry: *LoadedModel) void {
+    _ = std.c.pthread_mutex_lock(&pending_preload_mu);
+    defer _ = std.c.pthread_mutex_unlock(&pending_preload_mu);
+    _ = pending_preloads.remove(entry);
+}
+
+fn takeAsyncCpuPreload(entry: *LoadedModel) ?*AsyncCpuPreload {
+    _ = std.c.pthread_mutex_lock(&pending_preload_mu);
+    defer _ = std.c.pthread_mutex_unlock(&pending_preload_mu);
+    return if (pending_preloads.fetchRemove(entry)) |kv| kv.value else null;
+}
+
 /// Parse config.json, tokenizer, and chat config from `model_dir` into heap pointers ready to hand off to `LoadRequest`.
 pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !CpuState {
+    const t0 = load_clock.now();
+    defer load_clock.cpuPreloadDone(t0);
     if (model_discovery.isGgufModelPath(io, model_dir)) return error.ModelFormatUnsupported;
 
     const config = try allocator.create(ModelConfig);
@@ -215,19 +385,7 @@ pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
     cc.* = try chat_mod.loadChatConfig(io, allocator, model_dir, config.model_type);
     errdefer cc.deinit();
 
-    if (cc.eos_token) |eos_str| {
-        if (tok.special_tokens.get(eos_str)) |eos_id| {
-            if (!config.isEosToken(eos_id)) config.addEosToken(eos_id);
-        }
-    }
-    if (tok.special_tokens.get("<|endoftext|>")) |eot_id| {
-        if (!config.isEosToken(eot_id)) config.addEosToken(eot_id);
-    }
-    if (tok.special_tokens.get("<pad>")) |pad_id| {
-        if (pad_id > 0 and !config.isEosToken(pad_id)) {
-            config.addEosToken(pad_id);
-        }
-    }
+    mergeTokenizerEos(config, tok, cc);
 
     return .{ .config = config, .tok = tok, .chat_config = cc };
 }
@@ -371,6 +529,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     var txn = cooler_lifecycle.LoadTransaction.init(sch.allocator, params.config, own_load);
     errdefer txn.rollback();
+    // Ensure any in-flight deferred background `mlock` worker is cancelled & joined BEFORE `txn.rollback()`
+    // unmaps weight regions on early load error (no-op on success after `settleWiredPin()` already joined).
+    defer model_weights.cancelAndJoinAsyncPin();
     var donor_protect = SchedulerDonorProtect{ .sch = sch };
 
     if (params.config.unsupported_note) |note| log.warn("{s}\n", .{note});
@@ -645,6 +806,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const weights_ptr = txn.weights_ptr.?;
     const xfm_ptr = txn.xfm_ptr.?;
 
+    if (takeAsyncCpuPreload(params.entry)) |preload| {
+        const preload_t0 = load_clock.now();
+        try preload.awaitAndMerge(params.config, &xfm_ptr.config);
+        load_clock.cpuPreloadDone(preload_t0);
+    }
     try weights_mod.bindTokenizerRuntime(params.config, params.tok, params.chat_config, xfm_ptr);
 
     const kv_cache = bills_policy.kvCacheForLaunch(params.config, params.kv_quant);
@@ -743,13 +909,24 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     weights_mod.settleLoadLatch(had_error_at_start);
     try bills.refuseLoadChunkBelowMin(params.config);
     try cooler_lifecycle.sealLedger(params.config, xfm_ptr, txn.engine_before);
+    {
+        const wired_t0 = load_clock.now();
+        try weights_mod.settleWiredPin();
+        weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+        load_clock.wiredDone(wired_t0);
+    }
 
     if (txn.drafter_path_owned.len == 0 and drafter_dir.len > 0 and txn.dflash_ptr != null) {
         txn.drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
     }
 
     const entry = params.entry;
-    @import("arch/adaptive.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
+    @import("arch/handle.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
+    // Attach adaptive profiles and verify TP profile parity BEFORE `txn.commit` / `markReadyLocked`
+    // so a startup mismatch rolls back cleanly via `errdefer tp.deinit()` + `errdefer txn.rollback()`
+    // while `entry.state == .loading` (never publishing `.ready` to early HTTP readers), and cold
+    // loads expose attached profiles before `finishLoadRequest` wakes the waiting HTTP thread.
+    try attachLoadedProfiles(xfm_ptr, @TypeOf(params) == LoadParams);
     txn.commit(.{
         .entry = entry,
         .tok = params.tok,
@@ -805,6 +982,30 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 }
 
 // ── Cold-load, eviction, and unload request handlers ──
+
+/// Attaches active adaptive ablation profiles to `xfm_ptr` and, on startup loads (`verify_tp`),
+/// verifies profile-registry fingerprint parity across all TP ranks before committing residency.
+pub fn attachLoadedProfiles(xfm_ptr: *Trunk, verify_tp: bool) !void {
+    const profiles = @import("adaptive_config.zig").active_profiles.load(.acquire);
+    arch_handle.attachProfiles(xfm_ptr, profiles);
+    if (!verify_tp) return;
+    if (!tp.configured() or tp.isLost()) return;
+    try verifyTpProfilesWith(profiles, tp.bcastBytes, tp.minU32);
+}
+
+/// Pure TP profile-fingerprint consensus check factored out for deterministic host testing.
+pub fn verifyTpProfilesWith(
+    profiles: ?*const @import("ablation.zig").Registry,
+    comptime bcast_fn: fn ([]u8) anyerror!void,
+    comptime min_u32_fn: fn (u32) anyerror!u32,
+) !void {
+    const fp: [32]u8 = if (profiles) |reg| reg.fingerprint() else @splat(0);
+    var leader_fp = fp;
+    try bcast_fn(&leader_fp);
+    if (try min_u32_fn(@intFromBool(std.mem.eql(u8, &leader_fp, &fp))) == 0) {
+        return error.SushiTpConfigMismatch;
+    }
+}
 
 /// Propagates a TP-synchronized static prefill chunk to both the load config (installed on
 /// `LoadedModel` and read by warmup, `sealLedger`, and serving prefill) and the trunk's config copy,
@@ -879,7 +1080,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
-    weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+    _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;
 }
@@ -918,6 +1119,7 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     sch.registry.mutex.unlock(sch.io);
     scheduler_mod.publishDiskStats(sch);
 
+    if (left > 0) weights_mod.retryWiredPin();
     if (!(job.own and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
 
     req.done_mu.lockUncancelable(sch.io);
@@ -1062,4 +1264,59 @@ test "applySyncedPrefillChunk updates both load config and trunk config includin
     try testing.expectEqual(@as(u32, 512), xfm_cfg.pinned_prefill_chunk);
     try testing.expectEqual(load_cfg.interleave_prefill_chunk, xfm_cfg.interleave_prefill_chunk);
     try testing.expect(load_cfg.interleave_prefill_chunk <= 512);
+}
+
+test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EOS merge as preloadCpuState and cleans up on error" {
+    const io = std.testing.io;
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    const minimal_tok =
+        \\{
+        \\  "version": "1.0",
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"a": 0, "b": 1, "<|im_end|>": 2, "<|endoftext|>": 3, "<pad>": 4},
+        \\    "merges": []
+        \\  },
+        \\  "added_tokens": [
+        \\    {"id": 2, "content": "<|im_end|>", "special": true},
+        \\    {"id": 3, "content": "<|endoftext|>", "special": true},
+        \\    {"id": 4, "content": "<pad>", "special": true}
+        \\  ]
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = minimal_tok });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\":\"<|im_end|>\"}" });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var sync_state = try preloadCpuState(testing.allocator, io, dir);
+    defer freeCpuState(testing.allocator, &sync_state);
+
+    const async_preload = try AsyncCpuPreload.start(testing.allocator, io, dir);
+    defer async_preload.deinit();
+    var async_state = try async_preload.finish();
+    defer freeCpuState(testing.allocator, &async_state);
+
+    try testing.expectEqualStrings(sync_state.config.model_type, async_state.config.model_type);
+    try testing.expectEqualSlices(u32, sync_state.config.eosTokenSlice(), async_state.config.eosTokenSlice());
+    try testing.expect(async_state.config.isEosToken(2));
+    try testing.expect(async_state.config.isEosToken(3));
+    try testing.expect(async_state.config.isEosToken(4));
+    try testing.expectEqual(sync_state.tok.vocab.count(), async_state.tok.vocab.count());
+    try testing.expectEqual(sync_state.tok.special_tokens.count(), async_state.tok.special_tokens.count());
+
+    // Error path: invalid tokenizer.json must fail cleanly on awaitAndMerge / finish without leaking config or wrapper.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "not json" });
+    const bad = try AsyncCpuPreload.start(testing.allocator, io, dir);
+    defer bad.deinit();
+    if (bad.finish()) |st| {
+        var s = st;
+        freeCpuState(testing.allocator, &s);
+        return error.TestExpectedError;
+    } else |_| {}
 }

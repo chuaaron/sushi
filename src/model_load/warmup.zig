@@ -18,9 +18,9 @@ const log = @import("../log.zig");
 const tp = @import("../tp.zig");
 const services_mod = @import("../scheduler/services.zig");
 const arch_handle = @import("../arch/handle.zig");
-const arch_load = @import("../arch/load.zig");
-const arch_state = @import("../arch/arch_state.zig");
-const arch_cooler = @import("../arch/cooler.zig");
+const arch_load = @import("../arch/handle.zig");
+const arch_state = @import("../arch/handle.zig");
+const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
 const exl3_kernels = @import("sushi_exl3").kernels;
@@ -132,7 +132,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         return err;
     };
     arch_cooler.warmEnded(xfm);
-    if (plan) |p| p.store() else cooler_pipelines.finalizeLate();
+    if (plan) |p| p.storeAsync() else cooler_pipelines.finalizeLate();
 }
 
 /// The decode meter's context: `tokens` ids through the model in chunks of 2048, as a served prefill runs them. No

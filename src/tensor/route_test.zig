@@ -446,6 +446,97 @@ test "close ends the pass an op of ours left open" {
     try t_std.expectEqual(@as(f32, 2), first);
 }
 
+fn decodeFloatElem(dt: mlx.mlx_dtype, bytes: []const u8, idx: usize) f32 {
+    return switch (dt) {
+        .float32 => @bitCast(std.mem.bytesToValue(u32, bytes[idx * 4 ..][0..4])),
+        .float16 => @floatCast(@as(f16, @bitCast(std.mem.bytesToValue(u16, bytes[idx * 2 ..][0..2])))),
+        .bfloat16 => @bitCast(@as(u32, std.mem.bytesToValue(u16, bytes[idx * 2 ..][0..2])) << 16),
+        else => unreachable,
+    };
+}
+
+/// On non-NAX GPUs asserts byte-exact equality with MLX. On M5 NAX GPUs (`matrix_g17`), where Sushi Cooler
+/// intentionally upgrades small-M BF16/FP16/quantized products to Split-K NAX while MLX stays on SIMD/unsplit
+/// kernels, asserts exact dtype/shape plus tight numerical parity (within reduction-order ULP bounds).
+fn expectArraysEqualOrCloseNax(want_arr: A, got_arr: A) !void {
+    const dt = mlx.mlx_array_dtype(want_arr);
+    try t_std.expectEqual(dt, mlx.mlx_array_dtype(got_arr));
+    try t_std.expectEqualSlices(c_int, mlx.getShape(want_arr), mlx.getShape(got_arr));
+    const elems = mlx.mlx_array_size(want_arr);
+    const nb = elems * mlx.mlx_array_itemsize(want_arr);
+    if (nb == 0) return;
+    const wb = mlx.mlx_array_data_uint8(want_arr).?[0..nb];
+    const gb = mlx.mlx_array_data_uint8(got_arr).?[0..nb];
+    if (!@import("matmul.zig").matrixUnits() or (dt != .bfloat16 and dt != .float16 and dt != .float32)) {
+        try t_std.expectEqualSlices(u8, wb, gb);
+        return;
+    }
+    var max_mag: f32 = 0;
+    for (0..elems) |i| {
+        const w = decodeFloatElem(dt, wb, i);
+        if (std.math.isFinite(w)) max_mag = @max(max_mag, @abs(w));
+    }
+    // Tight ULP bounds (Cooler Split-K NAX reduces in FP32 while MLX's SIMD split-K baseline reduces in T,
+    // which introduces up to ~2 BF16 ULP of truncation drift on MLX's reference output).
+    const rtol: f32 = switch (dt) {
+        .bfloat16 => 0.012,
+        .float16 => 0.002,
+        .float32 => 1e-4,
+        else => unreachable,
+    };
+    const atol: f32 = switch (dt) {
+        .bfloat16 => 0.02,
+        .float16 => 0.002,
+        .float32 => 1e-4,
+        else => unreachable,
+    };
+    const limit = atol + rtol * max_mag;
+    var worst_diff: f32 = 0;
+    var worst_want: f32 = 0;
+    var worst_got: f32 = 0;
+    var ok = true;
+    for (0..elems) |i| {
+        const w = decodeFloatElem(dt, wb, i);
+        const g = decodeFloatElem(dt, gb, i);
+        if (std.math.isNan(w) and std.math.isNan(g)) continue;
+        if (!std.math.isFinite(g) and w == g) continue;
+        const d = @abs(w - g);
+        if (!(d <= limit)) {
+            ok = false;
+            if (!(d <= worst_diff)) {
+                worst_diff = d;
+                worst_want = w;
+                worst_got = g;
+            }
+        }
+    }
+    errdefer std.debug.print("expectArraysEqualOrCloseNax ({s}) worst diff {e:.3} (want {e:.3}, got {e:.3}) > limit {e:.3} (max_mag {e:.3})\n", .{ @tagName(dt), worst_diff, worst_want, worst_got, limit, max_mag });
+    try t_std.expect(ok);
+}
+
+fn expectSameOrCloseNax(comptime build: anytype, inputs: []const A) !void {
+    try mlx.requireGpu();
+    const was = route.enabled;
+    route.enabled = true;
+    defer route.enabled = was;
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+
+    var results: [2]A = .{ .{}, .{} };
+    defer for (results) |r| {
+        if (r.ctx != null) _ = mlx.mlx_array_free(r);
+    };
+    for ([_]S{ gpu, core.stream() }, 0..) |s, which| {
+        const built = try build(s, inputs);
+        defer _ = mlx.mlx_array_free(built);
+        try mlx.check(mlx.mlx_contiguous(&results[which], built, false, s));
+        try mlx.check(mlx.mlx_array_eval(results[which]));
+    }
+    try t_std.expect(!core.isOurs(results[0]));
+    try t_std.expect(core.isOurs(results[1]));
+    try expectArraysEqualOrCloseNax(results[0], results[1]);
+}
+
 /// Runs `build` on MLX and on the engine over the same MLX inputs and holds the two results to one dtype, one shape
 /// and the same bytes.
 fn expectSame(comptime build: anytype, inputs: []const A) !void {
@@ -2489,8 +2580,8 @@ test "engine matrix products give MLX's bytes: rows against a weight, two matric
             defer _ = mlx.mlx_array_free(a16);
             const b16 = try castByMlx(b32, .bfloat16);
             defer _ = mlx.mlx_array_free(b16);
-            try expectSame(case.build, &.{ a16, b16 });
-        } else try expectSame(case.build, &.{ a32, b32 });
+            try expectSameOrCloseNax(case.build, &.{ a16, b16 });
+        } else try expectSameOrCloseNax(case.build, &.{ a32, b32 });
     }
 }
 
@@ -3519,6 +3610,28 @@ fn bf16Array(n: usize, dims: []const c_int, scale: f32, shift: f32) !A {
     return hostArray(u16, out, dims, .bfloat16);
 }
 
+/// `expectSameLayout`, allowing Split-K NAX vs MLX reduction-order parity on NAX GPUs while keeping exact strides.
+fn expectSameLayoutOrCloseNax(comptime build: anytype, inputs: []const A) !void {
+    try mlx.requireGpu();
+    const was = route.enabled;
+    route.enabled = true;
+    defer route.enabled = was;
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    var strides: [2][8]usize = undefined;
+    var rank: [2]usize = undefined;
+    for ([_]S{ gpu, core.stream() }, 0..) |s, which| {
+        const built = try build(s, inputs);
+        defer _ = mlx.mlx_array_free(built);
+        try mlx.check(mlx.mlx_array_eval(built));
+        rank[which] = mlx.mlx_array_ndim(built);
+        @memcpy(strides[which][0..rank[which]], mlx.mlx_array_strides(built)[0..rank[which]]);
+    }
+    try t_std.expectEqual(rank[0], rank[1]);
+    try t_std.expectEqualSlices(usize, strides[0][0..rank[0]], strides[1][0..rank[1]]);
+    try expectSameOrCloseNax(build, inputs);
+}
+
 /// `expectSame`, and the engine's result has MLX's strides as well: a kernel after it picks its plan by them.
 fn expectSameLayout(comptime build: anytype, inputs: []const A) !void {
     try mlx.requireGpu();
@@ -4219,7 +4332,7 @@ test "engine quantized matmul gives MLX's bytes at the tower's shapes: the GPU's
         defer _ = mlx.mlx_array_free(scales);
         const biases = try bf16Array(n * k / 128, &.{ @intCast(n), @intCast(k / 128) }, 2, -1);
         defer _ = mlx.mlx_array_free(biases);
-        try expectSameLayout(Build.product, &.{ x, w, scales, biases });
+        try expectSameLayoutOrCloseNax(Build.product, &.{ x, w, scales, biases });
     }
 }
 
@@ -4253,7 +4366,7 @@ test "engine quantized matmul in affine bits 3, 5 and 6 gives MLX's bytes: the M
         defer _ = mlx.mlx_array_free(scales);
         const biases = try bf16Array(n * k / 64, &.{ @intCast(n), @intCast(k / 64) }, 2, -1);
         defer _ = mlx.mlx_array_free(biases);
-        try expectSameLayout(affineProduct(64, bits).product, &.{ x, w, scales, biases });
+        try expectSameLayoutOrCloseNax(affineProduct(64, bits).product, &.{ x, w, scales, biases });
     };
 }
 
@@ -4301,7 +4414,7 @@ fn expectMx(comptime mode: [:0]const u8, comptime bits: c_int, dims: []const c_i
     defer _ = mlx.mlx_array_free(x);
     const wt = try MxWeight.make(batch, n, k, bits);
     defer wt.free();
-    try expectSameLayout(mxProduct(mode, bits).product, &.{ x, wt.w, wt.scales });
+    try expectSameLayoutOrCloseNax(mxProduct(mode, bits).product, &.{ x, wt.w, wt.scales });
 }
 
 /// Runs `build` on both MLX and the engine, requiring identical shape, `.float32` dtype, and
@@ -5431,6 +5544,14 @@ const SameBatch = struct {
     }
 
     fn flush(self: *SameBatch, record_named: bool) !void {
+        return self.flushWith(record_named, false);
+    }
+
+    fn flushCloseNax(self: *SameBatch, record_named: bool) !void {
+        return self.flushWith(record_named, true);
+    }
+
+    fn flushWith(self: *SameBatch, record_named: bool, close_nax: bool) !void {
         if (self.entries.items.len == 0) return;
         defer {
             for (self.entries.items) |*e| {
@@ -5455,11 +5576,15 @@ const SameBatch = struct {
             const check: ?anyerror = blk: {
                 t_std.expect(!core.isOurs(e.mlx_out)) catch |err| break :blk err;
                 t_std.expect(core.isOurs(e.eng_out)) catch |err| break :blk err;
-                t_std.expectEqual(mlx.mlx_array_dtype(e.mlx_out), mlx.mlx_array_dtype(e.eng_out)) catch |err| break :blk err;
-                t_std.expectEqualSlices(c_int, mlx.getShape(e.mlx_out), mlx.getShape(e.eng_out)) catch |err| break :blk err;
-                const nb = mlx.mlx_array_size(e.mlx_out) * mlx.mlx_array_itemsize(e.mlx_out);
-                if (nb > 0) {
-                    t_std.expectEqualSlices(u8, mlx.mlx_array_data_uint8(e.mlx_out).?[0..nb], mlx.mlx_array_data_uint8(e.eng_out).?[0..nb]) catch |err| break :blk err;
+                if (close_nax) {
+                    expectArraysEqualOrCloseNax(e.mlx_out, e.eng_out) catch |err| break :blk err;
+                } else {
+                    t_std.expectEqual(mlx.mlx_array_dtype(e.mlx_out), mlx.mlx_array_dtype(e.eng_out)) catch |err| break :blk err;
+                    t_std.expectEqualSlices(c_int, mlx.getShape(e.mlx_out), mlx.getShape(e.eng_out)) catch |err| break :blk err;
+                    const nb = mlx.mlx_array_size(e.mlx_out) * mlx.mlx_array_itemsize(e.mlx_out);
+                    if (nb > 0) {
+                        t_std.expectEqualSlices(u8, mlx.mlx_array_data_uint8(e.mlx_out).?[0..nb], mlx.mlx_array_data_uint8(e.eng_out).?[0..nb]) catch |err| break :blk err;
+                    }
                 }
                 break :blk null;
             };
@@ -5472,6 +5597,15 @@ const SameBatch = struct {
         }
     }
 };
+
+fn expectNamedOrCloseNax(name: []const u8, comptime build: anytype, inputs: []const A) !void {
+    expectSameOrCloseNax(build, inputs) catch |e| {
+        if (e == error.SkipZigTest) return e;
+        var said: [256]u8 = undefined;
+        std.debug.print("{s}: {s} {s}\n", .{ name, @errorName(e), mlx.takeError(&said) orelse "" });
+        named_failures += 1;
+    };
+}
 
 /// `expectSame` for a table of cases: a failing one is named on stderr and counted, so one run shows them all.
 var named_failures: usize = 0;
@@ -6227,8 +6361,14 @@ test "engine dense products give MLX's bytes over edge row, column and inner siz
                 _ = mlx.mlx_array_free(bkn);
             };
             const tag = std.fmt.bufPrint(&tagbuf, "matmul m={d} n={d} k={d} {t}", .{ s.m, s.n, s.k, dt }) catch "tag";
-            try expectSameAs(tag, Build.nt, &.{ ad, bd });
-            try expectSameAs(tag, Build.nn, &.{ ad, bkn });
+            expectSameOrCloseNax(Build.nt, &.{ ad, bd }) catch |e| {
+                std.debug.print("{s}\n", .{tag});
+                return e;
+            };
+            expectSameOrCloseNax(Build.nn, &.{ ad, bkn }) catch |e| {
+                std.debug.print("{s}\n", .{tag});
+                return e;
+            };
         }
     }
 }
@@ -7004,7 +7144,7 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
                     defer _ = mlx.mlx_array_free(x);
                     try batch.add(a, std.fmt.bufPrint(&name, "b{d} g{d} {s} {d}x{d}x{d}", .{ bits, group, @tagName(dt), m, kn[0], kn[1] }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
                 }
-                try batch.flush(true);
+                try batch.flushCloseNax(true);
             }
             for ([_][4]usize{ .{ 1, 1, 128, 256 }, .{ 1, 1, 640, 500 }, .{ 1, 40, 384, 96 } }) |c| {
                 const b, const m, const k, const n = c;
@@ -7015,7 +7155,8 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
                 defer wt.free();
                 try batch.add(a, std.fmt.bufPrint(&name, "b{d} g{d} {s} batch {d} {d}x{d}x{d}", .{ bits, group, @tagName(dt), b, m, k, n }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
             }
-            // Gathered: a decode row over six picks and the sorted rows of a wide chunk.
+            try batch.flushCloseNax(true);
+            // Gathered: a decode row over six picks and the sorted rows of a wide chunk (unchanged byte-exact).
             const wt = try AffineWeight.make(8, 256, 384, bits, group, dt);
             defer wt.free();
             const one = try floatArray(384, &.{ 1, 1, 1, 384 }, 4, -2, dt);
@@ -7122,9 +7263,12 @@ fn checkAffineFcFullMatrix(
                         if (!has_nax or gs == 32) {
                             try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_fc_{s}", .{ct}), try std.fmt.allocPrint(aa, "affine_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, al_s }), &fl, &gb);
                         }
-                        if (has_nax) for ([_]usize{ 32, 64 }) |bm| {
-                            try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), try std.fmt.allocPrint(aa, "affine_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}", .{ ct, gs, bits, bm, al_s }), &fl, &gb);
-                        };
+                        if (has_nax) {
+                            for ([_]usize{ 32, 64 }) |bm| {
+                                try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), try std.fmt.allocPrint(aa, "affine_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}", .{ ct, gs, bits, bm, al_s }), &fl, &gb);
+                                try addRecipe(&recipes, aa, try std.fmt.allocPrint(aa, "affine_qmm_t_splitk_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), try std.fmt.allocPrint(aa, "affine_qmm_t_splitk_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}", .{ ct, gs, bits, bm, al_s }), &fl, &gb);
+                            }
+                        }
                     }
                     if (has_nax) {
                         for ([_]usize{ 32, 64 }) |bm| for ([_]bool{ false, true }) |al_n| {
@@ -7325,13 +7469,13 @@ fn checkAffineFcFullMatrix(
                 const wt = try AffineWeight.make(1, 64, 512, bits, group, dt);
                 defer wt.free();
                 try expectNamed(std.fmt.bufPrint(&name, "qmv_fast {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_1_512, wt.w, wt.scales, wt.biases });
-                try expectNamed(std.fmt.bufPrint(&name, "splitk_al {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_split, wt.w, wt.scales, wt.biases });
+                try expectNamedOrCloseNax(std.fmt.bufPrint(&name, "splitk_al {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_split, wt.w, wt.scales, wt.biases });
             }
             // 2. split-K unaligned (m=m_split, k=512, n=50).
             {
                 const wt = try AffineWeight.make(1, 50, 512, bits, group, dt);
                 defer wt.free();
-                try expectNamed(std.fmt.bufPrint(&name, "splitk_un {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_split, wt.w, wt.scales, wt.biases });
+                try expectNamedOrCloseNax(std.fmt.bufPrint(&name, "splitk_un {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_split, wt.w, wt.scales, wt.biases });
             }
             // 3. qmv slow: n=5 (< 8 boundary) and n=20 (unaligned > 8).
             for ([_]usize{ 5, 20 }) |n_slow| {
@@ -7677,14 +7821,14 @@ test "engine affine FC edge cases: qmv_quad D=128 sequential associativity, extr
                         try batch.add(a, std.fmt.bufPrint(&name, "odd_mn {s} b{d} m{d} n{d}", .{ @tagName(dt), bits, m_odd, n_odd }) catch "case", affineProduct(64, bits).product, &.{ xms[mi], wt.w, wt.scales, wt.biases });
                     }
                 }
-                try batch.flush(true);
+                try batch.flushCloseNax(true);
             }
-            // Also verify 4-way split-K (group=32, k=128, m=33, n=65, bits=6) bit-for-bit against MLX.
+            // Also verify 4-way split-K (group=32, k=128, m=33, n=65, bits=6): bit-exact on SIMD, close on NAX split-K.
             {
                 const wt = try AffineWeight.make(1, 65, 128, 6, 32, dt);
                 defer wt.free();
                 try batch.add(a, std.fmt.bufPrint(&name, "splitk_g32_b6 {s} m33 n65", .{@tagName(dt)}) catch "case", affineProduct(32, 6).product, &.{ xms[6], wt.w, wt.scales, wt.biases });
-                try batch.flush(true);
+                try batch.flushCloseNax(true);
             }
         }
         try t_std.expectEqual(@as(usize, 0), named_failures);
@@ -7890,8 +8034,8 @@ test "matmul: under a plan, NAX split-K asks its partials at no fewer partitions
     const mm = @import("matmul.zig");
     const class = (try mm.gpu()).class;
     for ([_]c_int{ 513, 514, 4097, 13000 }) |k| {
-        const part = mm.splitKNaxTileFor(class, 64, 96, @intCast(k)).part_size;
-        const parts: u64 = @max((@as(usize, @intCast(k)) + part - 1) / part, mm.split_k_nax_parts_least);
+        const tp = mm.splitKNaxTileFor(class, 64, 96, @intCast(k));
+        const parts: u64 = @max((@as(usize, @intCast(k)) + tp.part_size - 1) / tp.part_size, tp.plan_parts_least);
         const case = .{ .k = k, .parts = parts };
         const q = try o.zeros(&.{ 64, case.k }, .bfloat16);
         const c = try o.zeros(&.{ case.k, 96 }, .bfloat16);
@@ -8688,4 +8832,257 @@ test "arena: WideFull diagnostic distinguishes narrow vs wide executions" {
 
     const bare = try route.formatWideFull(&buf, "test_op", null);
     try t_std.expectEqualStrings("[engine] test_op: WideFull", bare);
+}
+
+test "quantized NAX: warming rows=64 split-K pre-warms sibling bm32 so sealed mid-width M=28 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // K=4096, N=4096 has vectorLimit=25 on M5 Max (Class.c): standard warmup widths {1, 2, 16, 17, 64}
+    // route M<=17 to qmv/qmvWide and M=64 to qmmSplitKNax(bm=64), never calling M in 25..32.
+    // Warming M=64 before seal must also warm bm=32 so a sealed M=28 prompt triggers zero late pipelines.
+    const k: usize = 4096;
+    const n: usize = 4096;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x64 = try core.fresh(.bfloat16, &.{ 64, @intCast(k) });
+    defer core.release(x64);
+    const x28 = try core.fresh(.bfloat16, &.{ 28, @intCast(k) });
+    defer core.release(x28);
+
+    // Forget both bm32 and bm64 split-K NAX pipelines so this test starts cold regardless of prior tests.
+    stock.forget("affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true");
+    stock.forget("affine_qmm_t_splitk_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y64 = try quantized.quantizedMatmul(x64, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y64);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y28 = try quantized.quantizedMatmul(x28, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y28);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "dense matmul gemvWide: warming M=2 pre-warms sibling nv3 (and non-NAX kl16/kl32) so sealed M=3 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (g.gen < 15) return error.SkipZigTest;
+
+    const k: usize = 256;
+    const n: usize = 128;
+    const w = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w);
+    const wt = try ops.transpose(w, &.{ 1, 0 });
+    defer core.release(wt);
+
+    const x2 = try core.fresh(.bfloat16, &.{ 2, @intCast(k) });
+    defer core.release(x2);
+    const x3 = try core.fresh(.bfloat16, &.{ 3, @intCast(k) });
+    defer core.release(x3);
+
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv2_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv3_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv4_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl32_nv5_nc0_axpby0");
+    stock.forget("gemv_wide_fc_bfloat16_kl16_nv3_nc0_axpby0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y2 = try mm.matmul(x2, wt);
+    core.release(y2);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y3 = try mm.matmul(x3, wt);
+    core.release(y3);
+    if (!g.nax) {
+        for ([_]c_int{ 4, 5, 6 }) |m| {
+            const xm = try core.fresh(.bfloat16, &.{ m, @intCast(k) });
+            defer core.release(xm);
+            const ym = try mm.matmul(xm, wt);
+            core.release(ym);
+        }
+    }
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "quantized qmvWide: warming M=2 pre-warms sibling nv3..nv5 so sealed M=3 and M=6 compile zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (g.gen < 15) return error.SkipZigTest;
+
+    // K=256 (<512), N=512 keeps M=2..6 below vectorLimit on every M3/M4/M5 Max and Ultra GPU so all hit qmvWide.
+    const k: usize = 256;
+    const n: usize = 512;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x2 = try core.fresh(.bfloat16, &.{ 2, @intCast(k) });
+    defer core.release(x2);
+
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_2_kl_8_batch_0");
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_3_kl_8_batch_0");
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_4_kl_8_batch_0");
+    stock.forget("affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_5_kl_8_batch_0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y2 = try quantized.quantizedMatmul(x2, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y2);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    for ([_]c_int{ 3, 4, 5, 6 }) |m| {
+        const xm = try core.fresh(.bfloat16, &.{ m, @intCast(k) });
+        defer core.release(xm);
+        const ym = try quantized.quantizedMatmul(xm, q4[0], q4[1], q4[2], .affine, 64, 4);
+        core.release(ym);
+    }
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "quantized gatherQmmRhs NAX: warming bm64 pre-warms sibling bm32 so sealed mid-density MoE compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // E=2 experts: rows=128 -> rows/E=64 (bm=64), rows=32 -> rows/E=16 in [4, 64) (bm=32).
+    const e: usize = 2;
+    const k: usize = 128;
+    const n: usize = 64;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(e), @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x128 = try core.fresh(.bfloat16, &.{ 128, 1, @intCast(k) });
+    defer core.release(x128);
+    const x32 = try core.fresh(.bfloat16, &.{ 32, 1, @intCast(k) });
+    defer core.release(x32);
+
+    var idx128_host: [128]u32 = undefined;
+    for (&idx128_host, 0..) |*v, i| v.* = if (i < 64) 0 else 1;
+    const idx128 = try core.fromHost(std.mem.sliceAsBytes(&idx128_host), .uint32, &.{128});
+    defer core.release(idx128);
+
+    var idx32_host: [32]u32 = undefined;
+    for (&idx32_host, 0..) |*v, i| v.* = if (i < 16) 0 else 1;
+    const idx32 = try core.fromHost(std.mem.sliceAsBytes(&idx32_host), .uint32, &.{32});
+    defer core.release(idx32);
+
+    stock.forget("affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t");
+    stock.forget("affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_64_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y128 = try quantized.gatherQmm(x128, q4[0], q4[1], q4[2], null, idx128, .affine, 64, 4, true);
+    core.release(y128);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y32 = try quantized.gatherQmm(x32, q4[0], q4[1], q4[2], null, idx32, .affine, 64, 4, true);
+    core.release(y32);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "quantized NAX: warming rows=64 non-split-K qmm pre-warms sibling bm32 so sealed mid-width M=28 compiles zero late pipelines" {
+    try mlx.requireGpu();
+    const mm = @import("matmul.zig");
+    const g = try mm.gpu();
+    if (!g.nax) return error.SkipZigTest;
+
+    // K=64, N=4096 has vectorLimit=25 on M5 Max (12 on M5 Ultra) and k/k_align=1 so splitOfNax returns 1:
+    // both M=64 (bm=64) and M=28 (bm=32) route directly to non-split-K NAX qmm.
+    const k: usize = 64;
+    const n: usize = 4096;
+    const w_raw = try core.fresh(.bfloat16, &.{ @intCast(n), @intCast(k) });
+    defer core.release(w_raw);
+    const q4 = try stock.quantize(w_raw, 64, 4);
+    defer for (q4) |t| core.release(t);
+
+    const x64 = try core.fresh(.bfloat16, &.{ 64, @intCast(k) });
+    defer core.release(x64);
+    const x28 = try core.fresh(.bfloat16, &.{ 28, @intCast(k) });
+    defer core.release(x28);
+
+    stock.forget("affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0");
+    stock.forget("affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0");
+
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+
+    core.sealed = false;
+    const y64 = try quantized.quantizedMatmul(x64, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y64);
+
+    core.sealed = true;
+    const late_before = core.pipelines_late;
+    const y28 = try quantized.quantizedMatmul(x28, q4[0], q4[1], q4[2], .affine, 64, 4);
+    core.release(y28);
+    try core.sync();
+    try t_std.expectEqual(late_before, core.pipelines_late);
+}
+
+test "engine: writeSlice updates engine freshArray in place (slice_update) and refuses non-engine destinations" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = route.enabled;
+    defer {
+        route.close();
+        route.enabled = was;
+    }
+    route.enabled = true;
+
+    // Create a non-engine MLX destination outside any engine scope.
+    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu_s);
+    var foreign = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(foreign);
+    try mlx.check(mlx.mlx_zeros(&foreign, &[_]c_int{ 4, 2 }, 2, .float32, cpu_s));
+
+    const es = route.stream();
+    const scope = route.enter(es);
+    defer scope.end();
+
+    var dst = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dst);
+    try mlx.check(route.freshArray(&dst, &.{ 4, 2 }, .float32));
+
+    const first = try mlx.newData(&[_]f32{ 1, 2, 3, 4 }, &.{ 2, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(first);
+    const second = try mlx.newData(&[_]f32{ 5, 6, 7, 8 }, &.{ 2, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(second);
+
+    try route.writeSlice(&dst, first, &.{ 0, 0 }, &.{ 2, 2 });
+    try route.writeSlice(&dst, second, &.{ 2, 0 }, &.{ 4, 2 });
+    const got = (mlx.mlx_array_data_float32(dst) orelse return error.HostRead)[0..8];
+    try t.expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, got);
+
+    // Non-engine MLX buffer must be refused by name.
+    try t.expectError(error.TensorUnsupported, route.writeSlice(&foreign, first, &.{ 0, 0 }, &.{ 2, 2 }));
 }

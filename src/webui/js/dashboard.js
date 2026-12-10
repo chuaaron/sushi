@@ -1,5 +1,13 @@
 (() => {
-  const $ = id => document.getElementById('dash' + id.replace(/(^|-)(\w)/g, (_, __, c) => c.toUpperCase()));
+  const elCache = new Map();
+  const $ = id => {
+    let node = elCache.get(id);
+    if (node === undefined) {
+      node = document.getElementById('dash' + id.replace(/(^|-)(\w)/g, (_, __, c) => c.toUpperCase()));
+      if (node) elCache.set(id, node);
+    }
+    return node;
+  };
   const store = {
     get(k, d) { try { return localStorage.getItem('sushi-dash:' + k) ?? d; } catch { return d; } },
     set(k, v) { try { localStorage.setItem('sushi-dash:' + k, v); } catch {} }
@@ -22,7 +30,19 @@
     const wider = windowMs() > shownWindow; shownWindow = windowMs();
     if (wider) { refetch = true; restart(true); } else { trim(srvNow || Date.now()); drawAll(); }
   });
-  const series = { t: [], gen: [], pre: [], run: [], rep: [], wait: [], pref: [], batch: [], gpu: [], mem: [], act: [], cache: [], other: [], mhz: [], clk: [] }; // clk: the clock as a share of its top, filled at draw time
+  const series = { t: [], gen: [], pre: [], run: [], rep: [], wait: [], pref: [], batch: [], gpu: [], mem: [], act: [], cache: [], other: [], mhz: [], clk: [] }; // clk: the clock as a share of its top, cached on seriesVersion
+  let seriesVersion = 0, clkVer = -1, clkMaxVer = -1;
+  const chartCache = new Map();
+  function lowerBound(arr, target) {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (arr[mid] < target) lo = mid + 1; else hi = mid; }
+    return lo;
+  }
+  function lowerBoundT(arr, target) {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (arr[mid].t < target) lo = mid + 1; else hi = mid; }
+    return lo;
+  }
   const lastGen = new Map(); // request_id -> {gen, t}
   const finished = []; // {t, rate, tokens, restored}: the prefill speed of each finished request, drawn as the prefill chart
   const reqs = []; // {t, computed, restored}: the prompt tokens of every request that read a prompt, for the cached-vs-computed bars
@@ -40,13 +60,60 @@
 
   $('pause').onclick = () => {
     paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause';
-    if (paused) { clearTimeout(timer); put($('status'), 'Paused'); $('status').className = ''; $('dot').className = 'dot off'; $('dot').title = 'Paused'; }
-    else restart();
+    if (paused) {
+      clearTimeout(timer);
+      syncServerTimer();
+      put($('status'), 'Paused');
+      putClass($('status'), '');
+      putClass($('dot'), 'dot off');
+      $('dot').title = 'Paused';
+      setData($('status-pill'), 'tone', 'neutral');
+    } else restart();
   };
 
   // Writes only what changed, so an unchanged poll touches no DOM.
-  const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
-  const putClass = (el, cls) => { if (el.className !== cls) el.className = cls; };
+  const put = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+  const putClass = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
+  const setAttr = (el, k, v) => {
+    if (!el) return;
+    if (v == null || v === false) { if (el.hasAttribute(k)) el.removeAttribute(k); }
+    else { const s = String(v); if (el.getAttribute(k) !== s) el.setAttribute(k, s); }
+  };
+  const setData = (el, k, v) => { if (!el) return; const s = String(v); if (el.dataset[k] !== s) el.dataset[k] = s; };
+  const setHidden = (el, h) => { if (el && el.hidden !== Boolean(h)) el.hidden = Boolean(h); };
+  function syncPill(el, label, tone, dot) {
+    if (!el) return;
+    if (el._lbl === undefined) el._lbl = el.querySelector('.ui-pill-label');
+    put(el._lbl || el, label);
+    if (tone != null) setData(el, 'tone', tone);
+    if (dot !== undefined) {
+      setData(el, 'dot', dot || 'none');
+      if (el._dot === undefined) el._dot = el.querySelector('.dot');
+      const d = el._dot;
+      if (d) { setHidden(d, !dot); putClass(d, dot ? 'dot ' + dot : 'dot'); }
+    }
+  }
+  function syncMeter(wrapEl, fillEl, value, max, thresholds, fallbackTone = 'info') {
+    const v = Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
+    const m = Number.isFinite(Number(max)) && Number(max) > 0 ? Number(max) : 0;
+    const pct = m > 0 ? Math.min(100, Math.max(0, Math.round(100 * v / m))) : 0;
+    let tone = fallbackTone;
+    if (thresholds) {
+      if (thresholds.err != null && thresholds.err !== '' && pct >= thresholds.err) tone = 'err';
+      else if (thresholds.warn != null && thresholds.warn !== '' && pct >= thresholds.warn) tone = 'warn';
+      else tone = 'ok';
+    }
+    if (wrapEl) {
+      setData(wrapEl, 'pct', pct);
+      setData(wrapEl, 'value', v);
+      setData(wrapEl, 'max', m);
+      setData(wrapEl, 'tone', tone);
+      if (wrapEl._track === undefined) wrapEl._track = wrapEl.getAttribute('role') === 'meter' ? wrapEl : wrapEl.querySelector('[role="meter"]');
+      if (wrapEl._track) setAttr(wrapEl._track, 'aria-valuenow', pct);
+    }
+    if (fillEl) setWidth(fillEl, pct);
+    return { pct, tone };
+  }
   const fmt = (n, d = 0) => n == null || !isFinite(n) ? '-' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
   const fmtInt = n => fmt(n, 0);
   const compact = n => n >= 999995000 ? fmt(n / 1e9, 2) + 'B' : n >= 999950 ? fmt(n / 1e6, 2) + 'M' : n >= 1e4 ? fmt(n / 1e3, 1) + 'k' : fmtInt(n);
@@ -56,21 +123,51 @@
   // Each unit is picked after rounding, so 59.996 s reads 1m 0s and not 60.00 s.
   const secs = s => !isFinite(s) ? '-' : s < 0.9995 ? fmt(s * 1000, 0) + ' ms' : s < 59.995 ? fmt(s, 2) + ' s' : Math.floor(Math.round(s) / 60) + 'm ' + Math.round(s) % 60 + 's';
   const mean = h => h && h.count ? h.sum / h.count : NaN;
+  // Standard Prometheus linear histogram_quantile interpolation over cumulative bucket_counts.
+  function histogramQuantile(h, q) {
+    if (!h || !h.count || !Number.isFinite(q) || !Array.isArray(h.bounds) || !Array.isArray(h.bucket_counts) || !h.bounds.length || h.bucket_counts.length < h.bounds.length) return null;
+    const total = h.bucket_counts[h.bucket_counts.length - 1] || h.count;
+    if (!(total > 0)) return null;
+    const rank = Math.max(0, Math.min(1, q)) * total;
+    if (rank <= 0) return { value: 0, overflow: false };
+    const n = h.bounds.length;
+    let lo = 0, hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (h.bucket_counts[mid] < rank) lo = mid + 1; else hi = mid;
+    }
+    if (lo >= n) return { value: h.bounds[n - 1], overflow: true };
+    const hiCount = h.bucket_counts[lo];
+    const loCount = lo ? h.bucket_counts[lo - 1] : 0;
+    const loBound = lo ? h.bounds[lo - 1] : 0;
+    const hiBound = h.bounds[lo];
+    const delta = hiCount - loCount;
+    const frac = delta > 0 ? Math.max(0, Math.min(1, (rank - loCount) / delta)) : 1;
+    return { value: loBound + (hiBound - loBound) * frac, overflow: false };
+  }
+  const fmtLatQ = r => !r ? '-' : (r.overflow ? '>' : '') + secs(r.value);
+  const fmtTokQ = r => !r ? '-' : (r.overflow ? '>' : '') + compact(Math.round(r.value));
 
   // tone: false = live, true = an error, 'off' = nothing is wrong, the feed is just not running.
   function setStatus(msg, tone, title) {
     if (paused) return;
     const dot = $('dot'), t = title || msg;
     if (dot.title !== t) dot.title = t;
-    put($('status'), msg); putClass($('status'), tone === true ? 'err' : ''); putClass(dot, 'dot ' + (tone === true ? 'err' : tone === 'off' ? 'off' : 'ok'));
+    put($('status'), msg);
+    putClass($('status'), tone === true ? 'err' : '');
+    putClass(dot, 'dot ' + (tone === true ? 'err' : tone === 'off' ? 'off' : 'ok'));
+    setData($('status-pill'), 'tone', tone === true ? 'err' : tone === 'off' ? 'neutral' : 'ok');
   }
 
   // The server answers 503 on /metrics.json exactly while metrics are off; POST /metrics/enable turns them on.
+  const offBanner = window.SushiUI?.Banner?.bind($('off-error')) || null;
   function syncEnableButton() {
-    if ($('off').hidden === metricsOff) $('off').hidden = !metricsOff;
+    setHidden($('off'), !metricsOff);
     const feed = metricsOff ? 'off' : 'on';
-    if ($('panel').dataset.feed !== feed) $('panel').dataset.feed = feed;
-    if (!metricsOff && !$('off-error').hidden) $('off-error').hidden = true;
+    setData($('panel'), 'feed', feed);
+    if (!metricsOff && !$('off-error').hidden) {
+      if (offBanner) offBanner.clear(); else { $('off-error').hidden = true; setData($('off-error'), 'visible', 'false'); }
+    }
   }
   $('enable-metrics').onclick = async () => {
     const button = $('enable-metrics');
@@ -86,12 +183,14 @@
       restart();
     } catch (e) {
       const why = 'Could not turn on live statistics: ' + (e instanceof TypeError ? 'cannot reach the server' : e.message) + '.';
-      setStatus(why, true); $('off-error').textContent = why; $('off-error').hidden = false;
+      setStatus(why, true);
+      if (offBanner) offBanner.show(why, { tone: 'err' });
+      else { $('off-error').textContent = why; $('off-error').hidden = false; setData($('off-error'), 'visible', 'true'); }
     } finally { button.disabled = false; }
   };
 
   // A poll in flight keeps its place: the change is polled for the moment it lands. `force` polls once even when paused.
-  function restart(force) { clearTimeout(timer); propsAt = 0; if (inflight) repoll = true; else if (!paused || force) tick(force); }
+  function restart(force) { clearTimeout(timer); propsAt = 0; if (typeof syncServerTimer === 'function') syncServerTimer(); if (inflight) repoll = true; else if (!paused || force) tick(force); }
 
   // Switching views and tab visibility ask for an immediate poll; the 2 s minimum still holds across them.
   function pollSoon() {
@@ -179,7 +278,7 @@
       if (changed) { histPrev = null; preRun = null; }
     }
     const at = (r, k) => (HIST[k] >= 0 ? r[HIST[k]] : 0) || 0;
-    let rates = lastRates;
+    let rates = lastRates, added = false;
     for (const r of samples) {
       const t = at(r, 't');
       if (!(t > lastHistT)) continue;
@@ -192,37 +291,59 @@
       push('run', run); push('rep', Math.max(0, run - pref)); push('wait', wait); push('pref', pref); push('batch', at(r, 'batch'));
       push('gpu', at(r, 'gpu')); push('mem', mem); push('act', act); push('cache', cache); push('other', Math.max(0, mem - act - cache)); push('mhz', at(r, 'mhz'));
       if (run + wait > 0) lively = true;
-      lastHistT = t; histPrev = r; rates = { gen: g, pre: p };
+      lastHistT = t; histPrev = r; rates = { gen: g, pre: p }; added = true;
     }
+    if (added) seriesVersion += 1;
     return rates;
   }
   function trim(now) {
     const cut = now - windowMs();
-    while (restarts.length && restarts[0] < now - 3600000) restarts.shift();
-    for (let i = finished.length; i--;) if (finished[i].t < cut) finished.splice(i, 1);
-    while (reqs.length && reqs[0].t < cut) reqs.shift();
-    while (specReqs.length && specReqs[0].t < cut) specReqs.shift();
+    const rIdx = lowerBound(restarts, now - 3600000);
+    if (rIdx > 0) restarts.splice(0, rIdx);
+    const fIdx = lowerBoundT(finished, cut);
+    if (fIdx > 0) finished.splice(0, fIdx);
+    const qIdx = lowerBoundT(reqs, cut);
+    if (qIdx > 0) reqs.splice(0, qIdx);
+    const sIdx = lowerBoundT(specReqs, cut);
+    if (sIdx > 0) specReqs.splice(0, sIdx);
     for (const [k, t] of seenReq) if (t < cut) seenReq.delete(k);
-    while (series.t.length && series.t[0] < cut) for (const k in series) series[k].shift();
+    const tIdx = lowerBound(series.t, cut);
+    if (tIdx > 0) {
+      for (const k in series) if (series[k].length) series[k].splice(0, tIdx);
+      seriesVersion += 1;
+    }
   }
 
   // One entry per finished request from the server's log. A prefill speed needs an "ok" request with prefill time; a
   // request that restored more than it computed is kept (hollow dot, its own label) but never feeds the tile.
   function ingestRequests(list) {
+    let finAdded = false, finOut = false, reqAdded = false, reqOut = false, specAdded = false, specOut = false;
     for (const r of list) {
       const key = r.request_id + '@' + r.t_ms;
       if (seenReq.has(key)) continue;
       seenReq.set(key, r.t_ms); lively = true;
-      if (r.spec?.drafted > 0) specReqs.push({ t: r.t_ms, ...r.spec });
-      if (r.outcome !== 'rejected' && r.prompt_tokens + (r.cached_tokens || 0) > 0) reqs.push({ t: r.t_ms, computed: r.prompt_tokens, restored: r.cached_tokens || 0 });
+      if (r.spec?.drafted > 0) {
+        if (specReqs.length && specReqs[specReqs.length - 1].t > r.t_ms) specOut = true;
+        specReqs.push({ t: r.t_ms, ...r.spec });
+        specAdded = true;
+      }
+      if (r.outcome !== 'rejected' && r.prompt_tokens + (r.cached_tokens || 0) > 0) {
+        if (reqs.length && reqs[reqs.length - 1].t > r.t_ms) reqOut = true;
+        reqs.push({ t: r.t_ms, computed: r.prompt_tokens, restored: r.cached_tokens || 0 });
+        reqAdded = true;
+      }
       if (r.outcome === 'ok' && r.prefill_seconds > 0 && r.prompt_tokens > 0) {
         const ev = { t: r.t_ms, rate: r.prompt_tokens / r.prefill_seconds, tokens: r.prompt_tokens, restored: r.cached_tokens || 0 };
+        if (finished.length && finished[finished.length - 1].t > ev.t) finOut = true;
         finished.push(ev);
+        finAdded = true;
         if (ev.restored <= ev.tokens && (!lastReq.pre || ev.t >= lastReq.pre.t)) lastReq.pre = ev;
       }
       if (r.outcome !== 'rejected' && r.generated_tokens > 0 && r.decode_seconds > 0 && (!lastReq.dec || r.t_ms >= lastReq.dec.t)) lastReq.dec = { rate: r.generated_tokens / r.decode_seconds, tokens: r.generated_tokens, t: r.t_ms };
     }
-    finished.sort((a, b) => a.t - b.t); reqs.sort((a, b) => a.t - b.t); specReqs.sort((a, b) => a.t - b.t);
+    if (finAdded && finOut) finished.sort((a, b) => a.t - b.t);
+    if (reqAdded && reqOut) reqs.sort((a, b) => a.t - b.t);
+    if (specAdded && specOut) specReqs.sort((a, b) => a.t - b.t);
   }
   // A new process: its counters, request log and history start over, so nothing derived from the old one is kept.
   function forgetProcess() {
@@ -239,6 +360,7 @@
     const started = d.history?.started_ms || 0;
     if (full) {
       for (const k in series) series[k].length = 0;
+      seriesVersion += 1;
       finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null; preRun = null;
     }
     if (startedMs && started && started !== startedMs) {
@@ -251,7 +373,8 @@
     clockMax = d.gauges?.gpu_clock_max_mhz || 0;
     syncGpuLegend();
     ingestRequests(d.requests ?? []);
-    srvNow = Math.max(lastHistT, ...finished.map(e => e.t), 0) || now;
+    const lastFinT = finished.length ? finished[finished.length - 1].t : 0;
+    srvNow = Math.max(lastHistT, lastFinT, 0) || now;
     trim(srvNow);
     let onDisk = 0;
     for (const p of modelProps.values()) if (p && typeof p === 'object') onDisk += p.settings?.prefix_cache?.disk_used_bytes || 0;
@@ -263,128 +386,354 @@
     if (dashActive) render(lastData);
   }
 
+  function renderPrimaryCardPills(d, gen, pre) {
+    const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
+    const sesPre = liveSessionPrefillRate(d.sessions);
+    const livePreRate = sesPre > 0 ? sesPre : pre;
+    const livePre = (g.requests_prefilling || 0) > 0 && livePreRate > 0;
+    const lastPre = lastReq.pre || meanRate(c, h, 'prefill_tokens_total', 'prefill_time_seconds');
+    syncPill($('card-pill-prefill'), livePre ? fmt(livePreRate, 0) + ' tok/s' : lastPre ? fmt(lastPre.rate, 0) + ' tok/s' : 'Idle', livePre ? 'info' : 'neutral');
+
+    const dec = gen > 0 ? { rate: gen, live: true } : lastReq.dec || meanRate(c, h, 'generation_tokens_total', 'decode_time_seconds');
+    syncPill($('card-pill-decode'), dec ? fmt(dec.rate, 1) + ' tok/s' : 'Idle', dec?.live ? 'ok' : 'neutral');
+
+    const gpuPct = g.gpu_utilization_pct;
+    const gpuTone = gpuPct >= 92 ? 'err' : gpuPct >= 75 ? 'warn' : 'ok';
+    const gpuTxt = gpuPct == null ? '-' : fmtInt(gpuPct) + '%' + (clockMax && g.gpu_clock_mhz ? ` · ${fmtInt(g.gpu_clock_mhz)} MHz` : '');
+    syncPill($('card-pill-gpu'), gpuTxt, gpuPct == null ? 'neutral' : gpuTone);
+
+    const used = (g.memory_mb || 0) / 1024, ceil = memCeiling();
+    const memPct = ceil && ceil.gib > 0 ? 100 * used / ceil.gib : 0;
+    const memTone = !ceil ? 'neutral' : memPct >= 92 ? 'err' : memPct >= 80 ? 'warn' : 'ok';
+    syncPill($('card-pill-memory'), g.memory_mb != null ? (ceil ? `${fmt(used, 1)} / ${fmt(ceil.gib, 0)} GiB` : `${fmt(used, 1)} GiB`) : '-', memTone);
+
+    const runN = g.requests_running || 0, waitN = g.requests_waiting || 0;
+    const reqTxt = runN || waitN ? [runN && `${fmtInt(runN)} active`, waitN && `${fmtInt(waitN)} queued`].filter(Boolean).join(' · ') : 'Idle';
+    syncPill($('card-pill-requests'), reqTxt, runN || waitN ? 'info' : 'neutral');
+  }
+
   function render({ d, now, gen, pre, writes, experts }) {
     renderCompact();
     if (!feedOffline) {
-      renderCards(d, writes, experts);
       renderServingStats(d.counters || {}, d.gauges || {}, d.histograms || {}, d);
+      renderPrimaryCardPills(d, gen, pre);
+      renderCards(d, writes, experts);
     }
     // The Advanced cards are display:none in Compact; they are filled when the toggle shows them.
     if (document.body.dataset.mode === 'compact') { drawAll(); return; }
     if (feedOffline) {
       speedTiles({ d, now, gen, pre }, 't-gen', 't-pre');
       for (const id of ['t-req', 't-gpu', 't-mem', 't-ttft', 't-cache', 't-served']) setValue($(id), '-', '');
+      syncMeter($('t-gpu-meter'), $('t-gpu-bar'), 0, 100, { warn: 75, err: 92 });
+      syncMeter($('t-mem-meter'), $('t-mem-bar'), 0, 100, { warn: 80, err: 92 });
+      syncMeter($('t-cache-meter'), $('t-cache-bar'), 0, 100, null, 'info');
+      syncPill($('kpi-throughput-pill'), 'Offline', 'err');
       drawAll(); return;
     }
     const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
 
     speedTiles({ d, now, gen, pre }, 't-gen', 't-pre');
-    put($('t-req'), `${g.requests_running || 0} / ${g.requests_waiting || 0}`);
+    const runN = g.requests_running || 0, waitN = g.requests_waiting || 0;
+    put($('t-req'), `${runN} / ${waitN}`);
     put($('t-req-s'), g.batched_group_size > 1 ? `running / waiting, ${g.batched_group_size} together` : 'running / waiting');
+    const tpLabel = runN || waitN ? [runN && `${runN} running`, waitN && `${waitN} queued`].filter(Boolean).join(' · ') : 'Idle';
+    syncPill($('kpi-throughput-pill'), tpLabel, runN || waitN ? 'info' : 'neutral');
+
     put($('t-gpu'), fmtInt(g.gpu_utilization_pct) + '%');
     put($('t-gpu-s'), clockMax ? `busy, ${fmtInt(g.gpu_clock_mhz)} MHz` : 'busy');
-    put($('t-mem'), fmt((g.memory_mb || 0) / 1024, 1) + ' GiB');
+    syncMeter($('t-gpu-meter'), $('t-gpu-bar'), g.gpu_utilization_pct || 0, 100, { warn: 75, err: 92 });
+
+    const usedGib = (g.memory_mb || 0) / 1024, ceil = memCeiling();
+    put($('t-mem'), fmt(usedGib, 1) + ' GiB');
+    syncMeter($('t-mem-meter'), $('t-mem-bar'), usedGib, ceil?.gib || 0, { warn: 80, err: 92 });
+    put($('kpi-hw-meta'), ceil ? `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'unified' : 'limit'}` : '');
     lastGauges = g;
     if (serverInfo.free == null) put($('t-mem-s'), `${fmt(gib(g.mlx_active_bytes || 0), 1)} GiB in use, ${fmt(gib(g.mlx_cache_bytes || 0), 1)} reusable cache`);
+
     put($('t-ttft'), secs(mean(h.time_to_first_token_seconds)));
     put($('t-ttft-s'), `average wait, ${fmtInt(h.time_to_first_token_seconds?.count || 0)} requests`);
-    const pt = c.prompt_tokens_total || 0;
-    put($('t-cache'), pt ? fmt(100 * (c.prefix_cache_tokens_total || 0) / pt, 0) + '%' : '-');
+    const pt = c.prompt_tokens_total || 0, pctCache = pt ? 100 * (c.prefix_cache_tokens_total || 0) / pt : 0;
+    put($('t-cache'), pt ? fmt(pctCache, 0) + '%' : '-');
     put($('t-cache-s'), 'of prompt tokens came from cache');
+    syncMeter($('t-cache-meter'), $('t-cache-bar'), pt ? pctCache : 0, 100, null, pctCache >= 60 ? 'ok' : 'info');
+    const ct = cacheTiers();
+    put($('kpi-cache-meta'), [ct.ramOn && (ct.ramBudget ? `${bytes(ct.ramBudget)} RAM` : 'RAM on'), ct.cap && `${bytes(ct.cap)} SSD`].filter(Boolean).join(' + '));
     put($('t-served'), compact(g.generation_tokens_live || c.generation_tokens_total || 0));
     put($('t-served-s'), `output tokens, ${compact(pt)} input`);
-    sessions(d.sessions || [], now, g);
+    sessions(d.sessions || [], now, g, c, d.prefix_cache_tiers || {});
     drawAll();
   }
 
-  // The chart cards that are not canvases. A card that is hidden is not filled until it is shown.
+  // The consolidated lower-tier reporting cards (5 cards). A card that is hidden is not filled until it is shown.
   function renderCards(d, writes, experts) {
-    const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {}, on = cardOn;
+    const c = d.counters || {}, h = d.histograms || {}, on = cardOn;
     const tip = (t, rows, help, term) => ({ t, rows, h: help, term });
     const tc = d.prefix_cache_tiers || {};
-    if (on('cachereuse')) { stacked(); reuse(c, tc); }
-    if (on('cachetiers')) tiers(d.sessions || [], tc);
-    if (on('specaccept')) specModes(d.speculative);
-    if (on('specrows')) specRows(d.speculative && blockRows(d.speculative));
-    if (on('cachewrites')) {
-      const share = v => writes.total ? ` (${fmt(100 * v / writes.total, 0)}%)` : '';
-      const rows = writes ? [...Object.entries(writes.kinds).map(([k, v]) => [WRITE_KINDS[k] || k, v, bytes(v), '--c4', tip(WRITE_KINDS[k] || k, [['Written', bytes(v) + share(v)]], 'Bytes the prompt cache wrote to the SSD for this kind since the server started.', WRITE_TERMS[k])]),
-        ...(writes.failed ? [['Failed or dropped', writes.failed, bytes(writes.failed), '--err', tip('Failed or dropped', [['Bytes', bytes(writes.failed)]], 'Writes that failed or were dropped before they reached the disk.', 'failed_bytes')]] : [])] : [];
-      bars('writes', rows, writes ? 'Nothing written yet' : NOT_REPORTED);
-      const known = writes ? [writes.rate != null && 'SSD writes ' + bytes(writes.rate) + '/s', writes.amplification != null && fmt(writes.amplification, 1) + 'x written per byte kept'].filter(Boolean) : [];
-      put($('writes-foot'), (known.length ? known.join(', ') + '. ' : '') + 'A file written again counts again; this does not measure SSD wear.');
+
+    if (on('latency')) {
+      latency(c, h);
+      outcomesSummary(c);
+      serialHealth(d.decode_serial, tip);
+    }
+    if (on('cachereuse')) {
+      stacked();
+      reuse(c, tc);
+      tiers(d.sessions || [], tc);
+      cacheWritesSection(writes, tip);
+    }
+    if (on('length')) {
+      lengthCard(h);
+    }
+    if (on('specaccept')) {
+      specCard(d.speculative);
     }
     if (on('experts')) {
-      const x = experts, pct = v => v == null ? '-' : fmt(100 * v, 0) + '%';
-      const rows = x?.routes ? [['In memory', x.hits, `${pct(x.hits / x.routes)} · ${compact(x.hits)}`, '--ok', tip('In memory', [['Experts', fmtInt(x.hits)], ['Share', pct(x.hits / x.routes)]], 'Routed experts a forward found already in the expert cache in memory.', 'expert cache hits')],
-        ['Read from the SSD', x.misses, `${pct(x.misses / x.routes)} · ${compact(x.misses)}`, '--warn', tip('Read from the SSD', [['Experts', fmtInt(x.misses)], ['Share', pct(x.misses / x.routes)]], 'Routed experts a forward had to read from the SSD before it could run them.', 'expert cache misses')]] : [];
-      bars('experts', rows, !x ? NOT_REPORTED : x.streaming ? 'No streamed forward yet' : 'No loaded model streams its experts from the SSD', x?.routes);
-      const known = x?.routes ? [x.recent != null && `${pct(x.recent)} in memory lately`, x.readRate != null && 'SSD reads ' + bytes(x.readRate) + '/s',
-        x.waitShare != null && `${pct(x.waitShare)} of forward time waiting on the SSD`, x.cacheBytes > 0 && `cache ${bytes(x.cacheBytes)}`].filter(Boolean) : [];
-      put($('experts-foot'), known.length ? known.join(', ') + '.' : 'Counts each layer\'s distinct experts once per forward.');
+      expertsCard(experts, tip);
     }
-    if (on('outcomes')) {
-      const row = (l, k, color, help) => [l, c[k] || 0, fmtInt(c[k]), color, tip(l, [['Requests', fmtInt(c[k])]], help, k)];
-      bars('outcomes', [row('Succeeded', 'requests_success_total', '--ok', 'Finished and answered.'), row('Cancelled', 'requests_cancelled_total', '--warn', 'Stopped by the client or by Cancel before they finished.'),
-        row('Failed', 'requests_failed_total', '--err', 'Ended with an error.'), row('Refused', 'requests_rejected_total', '--text-3', 'Refused before running, for instance a prompt that does not fit.')], 'No requests yet');
+  }
+
+  function outcomesSummary(c) {
+    const items = [
+      ['Succeeded', c.requests_success_total || 0, '--ok', 'Finished and answered.', 'requests_success_total'],
+      ['Cancelled', c.requests_cancelled_total || 0, '--warn', 'Stopped by the client or by Cancel before they finished.', 'requests_cancelled_total'],
+      ['Failed', c.requests_failed_total || 0, '--err', 'Ended with an error.', 'requests_failed_total'],
+      ['Refused', c.requests_rejected_total || 0, '--text-3', 'Refused before running, for instance a prompt that does not fit.', 'requests_rejected_total'],
+    ];
+    const total = items.reduce((a, x) => a + x[1], 0);
+    const succ = items[0][1];
+    if (total > 0) {
+      const okPct = 100 * succ / total;
+      const tone = okPct >= 98 ? 'ok' : okPct >= 90 ? 'warn' : 'err';
+      syncPill($('card-pill-latency'), `${fmt(okPct, 1)}% ok · ${fmtInt(total)} req`, tone);
+      const bar = items.filter(x => x[1] > 0).map(([, n, col]) => `<i style="flex-grow:${n};background:var(${col})"></i>`).join('');
+      const leg = items.map(([l, n, col, help, term], i) => `<span tabindex="${i ? -1 : 0}" data-tip="${esc(tipText({ t: l, rows: [['Requests', fmtInt(n)]], h: help }))}"${termAttr(term)}><i style="background:var(${col})"></i><b>${fmtInt(n)}</b> ${esc(l)}</span>`).join('');
+      setHtml($('outcomes'), `<div class="dash-sub-head"><span>Outcomes (since start)</span><span class="num">${fmtInt(total)} total</span></div><div class="dash-prop-bar" role="img" aria-label="Request outcomes breakdown">${bar}</div><div class="dash-inline-legend">${leg}</div>`);
+    } else {
+      syncPill($('card-pill-latency'), 'No requests', 'neutral');
+      setHtml($('outcomes'), `<div class="dash-sub-head"><span>Outcomes (since start)</span><span class="num">No requests yet</span></div>`);
     }
-    if (on('latency')) latency(c, h);
-    if (on('length')) {
-      hist('len', [h.prompt_tokens, h.output_tokens]);
-      put($('len-foot'), h.prompt_tokens?.count ? `Average: ${fmtInt(mean(h.prompt_tokens))} prompt tokens, ${fmtInt(mean(h.output_tokens))} generated tokens.` : '');
+  }
+
+  function serialHealth(serialMap, tip) {
+    const entries = Object.entries(serialMap || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((a, [, v]) => a + v, 0);
+    const rows = entries.map(([k, v]) => {
+      const l = SERIAL_REASON[k] ?? k.replace(/_/g, ' ');
+      return [l, v, fmtInt(v), '--warn', tip(l, [['Steps', fmtInt(v)]], 'Steps this reason kept a request out of the shared pass, so it ran on its own.', k)];
+    });
+    bars('serial', rows, 'No request had to run alone');
+    if (total > 0) {
+      const topName = SERIAL_REASON[entries[0][0]] ?? entries[0][0].replace(/_/g, ' ');
+      syncPill($('serial-pill'), `${fmtInt(total)} unbatched · ${topName}`, 'warn');
+    } else {
+      syncPill($('serial-pill'), 'All batched cleanly', 'ok');
     }
-    if (on('serial')) {
-      const rows = Object.entries(d.decode_serial || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([k, v]) => { const l = SERIAL_REASON[k] ?? k.replace(/_/g, ' '); return [l, v, fmtInt(v), '--warn', tip(l, [['Steps', fmtInt(v)]], 'Steps this reason kept a request out of the shared pass, so it ran on its own.', k)]; });
-      bars('serial', rows, 'No request had to run alone');
+  }
+
+  function cacheWritesSection(writes, tip) {
+    const share = v => writes.total ? ` (${fmt(100 * v / writes.total, 0)}%)` : '';
+    const rows = writes ? [...Object.entries(writes.kinds).map(([k, v]) => [WRITE_KINDS[k] || k, v, bytes(v), '--c4', tip(WRITE_KINDS[k] || k, [['Written', bytes(v) + share(v)]], 'Bytes the prompt cache wrote to the SSD for this kind since the server started.', WRITE_TERMS[k])]),
+      ...(writes.failed ? [['Failed or dropped', writes.failed, bytes(writes.failed), '--err', tip('Failed or dropped', [['Bytes', bytes(writes.failed)]], 'Writes that failed or were dropped before they reached the disk.', 'failed_bytes')]] : [])] : [];
+    bars('writes', rows, writes ? 'Nothing written yet' : NOT_REPORTED);
+    const known = writes ? [writes.rate != null && 'SSD writes ' + bytes(writes.rate) + '/s', writes.amplification != null && fmt(writes.amplification, 1) + 'x written per byte kept'].filter(Boolean) : [];
+    put($('writes-foot'), (known.length ? known.join(', ') + '. ' : '') + 'A file written again counts again; this does not measure SSD wear.');
+    const sumParts = writes ? [writes.rate != null && bytes(writes.rate) + '/s', writes.amplification != null && fmt(writes.amplification, 1) + '× amp'].filter(Boolean) : [];
+    put($('writes-summary'), sumParts.length ? 'SSD writes · ' + sumParts.join(' · ') : 'SSD writes');
+    if (!writes) syncPill($('writes-pill'), 'Not reported', 'neutral');
+    else if (writes.failed > 0) syncPill($('writes-pill'), bytes(writes.failed) + ' failed', 'err');
+    else syncPill($('writes-pill'), '0 errors', 'ok');
+  }
+
+  function lengthCard(h) {
+    hist('len', [h.prompt_tokens, h.output_tokens]);
+    const ph = h.prompt_tokens, oh = h.output_tokens;
+    const pMean = mean(ph), oMean = mean(oh);
+    const hasCount = Boolean(ph?.count || oh?.count);
+    setHidden($('len-summary'), !hasCount);
+    if (hasCount) {
+      const p50 = histogramQuantile(ph, 0.5), p95 = histogramQuantile(ph, 0.95);
+      const o50 = histogramQuantile(oh, 0.5), o95 = histogramQuantile(oh, 0.95);
+      const topBound = Math.max(1, ...(ph?.bounds || [1]), ...(oh?.bounds || [1]));
+      const logPct = r => !r || !(r.value > 0) ? 0 : Math.min(100, Math.max(4, Math.round(100 * Math.log10(1 + r.value) / Math.log10(1 + topBound))));
+      const box = (label, avgVal, q50, q95, col) => `<div class="dash-len-box"><div class="dash-len-top"><span>${esc(label)}</span><b>${isFinite(avgVal) ? compact(Math.round(avgVal)) + ' avg' : '-'}</b></div><div class="dash-range-track"><span class="dash-range-span" style="width:${logPct(q95)}%;background:var(${col})"></span><span class="dash-range-p50" style="width:${logPct(q50)}%;background:var(${col})"></span></div><div class="dash-len-meta"><span>p50 ${esc(fmtTokQ(q50))}</span><span>p95 ${esc(fmtTokQ(q95))}</span></div></div>`;
+      setHtml($('len-summary'), box('Prompt tokens', pMean, p50, p95, '--c2') + box('Generated tokens', oMean, o50, o95, '--c1'));
+      if (pMean > 0 && oMean > 0) {
+        const ratio = pMean / oMean;
+        const lbl = ratio >= 1 ? `${fmt(ratio, ratio < 10 ? 1 : 0)}:1 in/out` : `1:${fmt(1 / ratio, 1 / ratio < 10 ? 1 : 0)} in/out`;
+        syncPill($('card-pill-length'), lbl, 'neutral');
+      } else {
+        syncPill($('card-pill-length'), `${fmtInt(ph?.count || oh?.count || 0)} req`, 'neutral');
+      }
+      put($('len-foot'), `${fmtInt(ph?.count || oh?.count || 0)} finished requests · Average: ${fmtInt(pMean)} prompt tokens, ${fmtInt(oMean)} generated tokens.`);
+    } else {
+      syncPill($('card-pill-length'), 'No requests', 'neutral');
+      put($('len-foot'), '');
     }
+  }
+
+  function specCard(sp) {
+    specModes(sp);
+    const bRows = sp && blockRows(sp);
+    specRows(bRows);
+    const card = cardOf('specaccept');
+    let totRounds = 0, totDraft = 0, totAcc = 0;
+    if (sp) {
+      for (const [k] of SPEC_MODES) {
+        const m = sp[k];
+        if (m?.rounds) { totRounds += m.rounds; totDraft += m.drafted || 0; totAcc += m.accepted || 0; }
+      }
+    }
+    const active = totRounds > 0 || specReqs.length > 0;
+    setData(card, 'inactive', String(!active));
+    if (!sp) syncPill($('card-pill-spec'), 'Not reported', 'neutral');
+    else if (totRounds > 0 && totDraft > 0) syncPill($('card-pill-spec'), `${fmt(100 * totAcc / totDraft, 0)}% avg · ${fmt(totAcc / totRounds, 1)} tok/rd`, 'ok');
+    else syncPill($('card-pill-spec'), 'Inactive', 'neutral');
+
+    if (!sp) {
+      syncPill($('spec-rows-pill'), 'Not reported', 'neutral');
+    } else {
+      const list = Object.entries(bRows || {}).map(([r, n]) => [+r, n]);
+      const rdTotal = list.reduce((a, [, n]) => a + n, 0);
+      const tokTotal = list.reduce((a, [r, n]) => a + r * n, 0);
+      if (rdTotal > 0) syncPill($('spec-rows-pill'), `avg ${fmt(tokTotal / rdTotal, 2)} tok/rd · ${fmtInt(rdTotal)} rounds`, 'info');
+      else syncPill($('spec-rows-pill'), 'No rounds', 'neutral');
+    }
+  }
+
+  function expertsCard(x, tip) {
+    const card = cardOf('experts');
+    const pct = v => v == null ? '-' : fmt(100 * v, 0) + '%';
+    const inactive = Boolean(x && !x.streaming);
+    setData(card, 'inactive', String(inactive));
+    if (!x) {
+      syncPill($('card-pill-experts'), 'Not reported', 'neutral');
+      setHidden($('experts-stats'), true);
+      bars('experts', [], NOT_REPORTED, 0);
+      put($('experts-foot'), 'Counts each layer\'s distinct experts once per forward.');
+      return;
+    }
+    if (!x.streaming) {
+      syncPill($('card-pill-experts'), 'Resident (100% RAM)', 'neutral');
+      setHidden($('experts-stats'), true);
+      setHtml($('experts'), '<div class="dash-empty-box"><strong>Resident (100% RAM)</strong><p>All routed experts fit in unified memory — no loaded model streams its experts from the SSD.</p></div>');
+      put($('experts-foot'), 'Counts each layer\'s distinct experts once per forward.');
+      return;
+    }
+    if (!x.routes) {
+      syncPill($('card-pill-experts'), 'Streaming · idle', 'info');
+      setHidden($('experts-stats'), true);
+      bars('experts', [], 'No streamed forward yet', 0);
+      put($('experts-foot'), 'Counts each layer\'s distinct experts once per forward.');
+      return;
+    }
+    const hitPct = Math.min(100, Math.max(0, Math.round(100 * x.hits / x.routes)));
+    const hitTone = hitPct >= 85 ? 'ok' : hitPct >= 65 ? 'warn' : 'err';
+    syncPill($('card-pill-experts'), `Streaming · ${hitPct}% RAM hit`, hitTone);
+    setHidden($('experts-stats'), false);
+    const waitPct = x.waitShare != null ? 100 * x.waitShare : null;
+    const waitTone = waitPct == null ? '' : waitPct < 10 ? 'ok' : waitPct <= 25 ? 'warn' : 'err';
+    const statsHtml = `<div class="ui-meter" data-ui="meter-bar" data-value="${x.hits}" data-max="${x.routes}" data-pct="${hitPct}" data-tone="${hitTone}"><div class="ui-meter-head"><span class="ui-meter-left">In-memory expert hit rate</span><span class="ui-meter-right ui-meter-pct num">${hitPct}%</span></div><div class="ui-meter-track" role="meter" aria-label="In-memory expert hit rate" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${hitPct}"><span class="ui-meter-fill" style="width:${hitPct}%"></span></div></div>`
+      + `<div class="dash-stat-row">`
+      + `<div class="dash-stat-box"><span class="dash-stat-lab">SSD read rate</span><span class="dash-stat-val num">${x.readRate != null ? esc(bytes(x.readRate) + '/s') : '-'}</span><span class="dash-stat-sub num">${x.recent != null ? esc(pct(x.recent) + ' hit lately') : 'measuring…'}</span></div>`
+      + `<div class="dash-stat-box"><span class="dash-stat-lab">SSD wait share</span><span class="dash-stat-val num"${waitTone ? ` data-tone="${waitTone}"` : ''}>${esc(pct(x.waitShare))}</span><span class="dash-stat-sub">of forward time</span></div>`
+      + `<div class="dash-stat-box"><span class="dash-stat-lab">Expert RAM cache</span><span class="dash-stat-val num">${x.cacheBytes > 0 ? esc(bytes(x.cacheBytes)) : '-'}</span><span class="dash-stat-sub num">${compact(x.hits)} hits · ${compact(x.misses)} SSD</span></div>`
+      + `</div>`;
+    setHtml($('experts-stats'), statsHtml);
+    const rows = [
+      ['In memory', x.hits, `${pct(x.hits / x.routes)} · ${compact(x.hits)}`, '--ok', tip('In memory', [['Experts', fmtInt(x.hits)], ['Share', pct(x.hits / x.routes)]], 'Routed experts a forward found already in the expert cache in memory.', 'expert cache hits')],
+      ['Read from the SSD', x.misses, `${pct(x.misses / x.routes)} · ${compact(x.misses)}`, '--warn', tip('Read from the SSD', [['Experts', fmtInt(x.misses)], ['Share', pct(x.misses / x.routes)]], 'Routed experts a forward had to read from the SSD before it could run them.', 'expert cache misses')],
+    ];
+    bars('experts', rows, 'No streamed forward yet', x.routes);
+    const known = [x.recent != null && `${pct(x.recent)} in memory lately`, x.readRate != null && 'SSD reads ' + bytes(x.readRate) + '/s',
+      x.waitShare != null && `${pct(x.waitShare)} of forward time waiting on the SSD`, x.cacheBytes > 0 && `cache ${bytes(x.cacheBytes)}`].filter(Boolean);
+    put($('experts-foot'), known.length ? known.join(', ') + '.' : 'Counts each layer\'s distinct experts once per forward.');
   }
 
   // The server's reasons a request decoded alone, in words.
   const SERIAL_REASON = { spec_active: 'Speculative decoding', head_release_pending: 'Draft head still busy', grammar: 'Structured output (JSON)', forced_call: 'Forced tool call',
     penalty: 'Repetition penalty', arch: 'Model cannot share a pass', pad_waste: 'Too uneven to share', row_cap: 'Shared pass full', exclusive: 'Model runs one at a time' };
+  function setNone(node, text, tag = 'div') {
+    const key = 'NONE:' + tag + ':' + text;
+    if (node._html === key) return;
+    node._html = key;
+    node.replaceChildren(window.SushiUI.el(tag, { class: 'none', text }));
+  }
   // Horizontal bars with the exact value beside each. rows: [label, value, text, colour var, tip]. The rows are one Tab stop.
   function bars(id, rows, none, full) {
     const max = full ?? Math.max(0, ...rows.map(r => r[1]));
-    setHtml($(id), rows.length && (full || max > 0) ? rows.map(([l, v, text, color, tp], i) =>
-      `<div class="hb" tabindex="${i ? -1 : 0}" data-tip="${esc(tipText(tp))}"${termAttr(tp.term)}><span>${esc(l)}</span><span class="tr"><i style="width:${(100 * Math.min(1, v / max)).toFixed(1)}%;background:var(${color})"></i></span><b>${esc(text)}</b></div>`).join('')
-      : `<div class="none">${esc(none)}</div>`);
+    if (!(rows.length && (full || max > 0))) { setNone($(id), none); return; }
+    setHtml($(id), rows.map(([l, v, text, color, tp], i) =>
+      `<div class="hb" tabindex="${i ? -1 : 0}" data-tip="${esc(tipText(tp))}"${termAttr(tp.term)}><span>${esc(l)}</span><span class="tr"><i style="width:${(100 * Math.min(1, v / max)).toFixed(1)}%;background:var(${color})"></i></span><b>${esc(text)}</b></div>`).join(''));
   }
   const NOT_REPORTED = 'Not reported by this server';
 
   // One stacked bar per recent request: tokens restored from the cache on top of the tokens computed.
   function stacked() {
     const list = reqs.slice(-60), max = Math.max(0, ...list.map(r => r.computed + r.restored));
-    setHtml($('stk'), list.length ? list.map((r, i) => {
+    if (!list.length) setNone($('stk'), 'No request in this window yet');
+    else setHtml($('stk'), list.map((r, i) => {
       const tot = r.computed + r.restored;
       return `<div style="height:${(100 * tot / max).toFixed(1)}%" tabindex="${i ? -1 : 0}" role="img" aria-label="${fmtInt(r.restored)} reused, ${fmtInt(r.computed)} read now" data-tip="${esc(tipText({ t: new Date(r.t).toLocaleTimeString(), rows: [['Prompt tokens', fmtInt(tot)], ['Reused from cache', `${fmtInt(r.restored)} (${fmt(100 * r.restored / tot, 0)}%)`], ['Read now', fmtInt(r.computed)]] }))}"${termAttr('restored (prefix cache hit) and computed (prefill) prompt tokens')}><i style="flex:${r.restored}"></i><i style="flex:${r.computed}"></i></div>`;
-    }).join('') : '<div class="none">No request in this window yet</div>');
+    }).join(''));
     const rest = list.reduce((a, r) => a + r.restored, 0), comp = list.reduce((a, r) => a + r.computed, 0);
     put($('stk-foot'), list.length ? `Last ${list.length} request${list.length === 1 ? '' : 's'}: ${fmtInt(rest)} of ${fmtInt(rest + comp)} prompt tokens reused (${fmt(100 * rest / (rest + comp), 0)}%). Tallest bar: ${fmtInt(max)} tokens.` : '');
   }
 
-  // The share of prompt tokens served from the cache since start, then the share of requests that reused any, by tier.
+  // The share of prompt tokens served from the cache since start, then a compact hit-source proportional bar.
   function reuse(c, tc) {
     const comp = c.prefill_tokens_total || 0, rest = c.prefix_cache_tokens_total || 0, tot = comp + rest, f = tot ? rest / tot : 0;
     const hits = c.prefix_cache_hits_total || 0, qs = c.prefix_cache_queries_total || 0;
     const hot = tc.hits?.hot || 0, held = tc.hits?.held || 0, ssd = tc.hits?.ssd || 0, byTier = hot + held + ssd, hero = $('reuse-hero');
-    setHtml(hero, tot ? `<b>${fmt(100 * f, 0)}%</b><span>of prompt tokens came from the cache since the server started</span>` : '<b>-</b><span>no prompt read since the server started</span>');
     const tip = tot ? `${fmtInt(rest)} of ${fmtInt(tot)} prompt tokens were reused from the prompt cache; the model read ${fmtInt(comp)}.` : 'No prompt read yet.';
-    if (hero.dataset.tip !== tip) { hero.dataset.tip = tip; hero.dataset.term = 'prefix_cache_tokens_total / (prefill + prefix cache tokens)'; }
-    bars('reuse-bars', [valueRow('Requests that reused', qs ? hits / qs : 0, qs ? `${fmtInt(hits)} of ${fmtInt(qs)}` : '-', '--c3', 'Requests that reused any saved tokens, of all that looked.', 'prefix_cache_hits_total / prefix_cache_queries_total'),
-      ...(tc.hits ? [valueRow('Reused from memory', byTier ? hot / byTier : 0, fmtInt(hot), '--c4', 'Requests that reused a conversation kept in memory.', 'hot tier hits'), valueRow('Reused from a held point', byTier ? held / byTier : 0, fmtInt(held), '--c1', 'Requests that reused a restore point of a saved conversation that was still in memory, not yet written to the SSD.', 'held restore point hits'), valueRow('Reused from SSD', byTier ? ssd / byTier : 0, fmtInt(ssd), '--c2', 'Requests that reused a conversation saved on the SSD.', 'SSD tier hits')] : [])], '', 1);
-  }
-  const valueRow = (l, v, text, color, help, term) => [l, v, text, color, { t: l, rows: [['Value', text]], h: help, term }];
+    const tipChanged = hero.dataset.tip !== tip;
+    if (tipChanged) { hero.dataset.tip = tip; hero.dataset.term = 'prefix_cache_tokens_total / (prefill + prefix cache tokens)'; }
+    setHtml(hero, tot ? `<b>${fmt(100 * f, 0)}%</b><span>of prompt tokens came from the cache since the server started</span>` : '<b>-</b><span>no prompt read since the server started</span>');
+    if (tipChanged && (tipState.anchor === hero || (document.activeElement === hero && hero.matches?.('[data-tip]:focus-visible')))) tipOpen(hero);
+    syncPill($('card-pill-cache'), tot ? `${fmt(100 * f, 0)}% reused` : 'No prompts', !tot ? 'neutral' : f >= 0.6 ? 'ok' : 'info');
 
-  // Hot (memory) and SSD tiers as meters, then what each evicted. The hot tier's bytes are the server's; its entries are the idle cached conversations.
+    const hitText = qs ? `${fmtInt(hits)} of ${fmtInt(qs)} requests hit` : (byTier ? `${fmtInt(byTier)} hits` : 'No cache lookups yet');
+    if (tc.hits && byTier > 0) {
+      const srcs = [
+        ['RAM', hot, '--c4', 'Requests that reused a conversation kept in memory.', 'hot tier hits'],
+        ['Held', held, '--c1', 'Requests that reused a restore point of a saved conversation that was still in memory, not yet written to the SSD.', 'held restore point hits'],
+        ['SSD', ssd, '--c2', 'Requests that reused a conversation saved on the SSD.', 'SSD tier hits'],
+      ];
+      const segs = srcs.filter(s => s[1] > 0).map(([, n, col]) => `<i style="flex-grow:${n};background:var(${col})"></i>`).join('');
+      const leg = srcs.map(([lbl, n, col, help, term], i) => `<span tabindex="${i ? -1 : 0}" data-tip="${esc(tipText({ t: lbl, rows: [['Hits', fmtInt(n)], ['Share', fmt(100 * n / byTier, 0) + '%']], h: help }))}"${termAttr(term)}><i style="background:var(${col})"></i>${esc(lbl)} <b>${fmt(100 * n / byTier, 0)}%</b> (${fmtInt(n)})</span>`).join('');
+      setHtml($('reuse-bars'), `<div class="dash-sub-head"><span>Where cache hits came from</span><span class="num">${esc(hitText)}</span></div><div class="dash-prop-bar" role="img" aria-label="Prompt cache hit sources">${segs}</div><div class="dash-inline-legend">${leg}</div>`);
+    } else {
+      setHtml($('reuse-bars'), `<div class="dash-sub-head"><span>Where cache hits came from</span><span class="num">${esc(hitText)}</span></div>`);
+    }
+  }
+
+  // Paired Memory (RAM) and SSD storage tier cards with MeterBars and eviction summaries.
   function tiers(rows, tc) {
-    const t = cacheTiers(), v = t.cap ? t.volume : null, hot = rows.filter(r => r.phase === 'cached'), hotBytes = tc.hot_bytes ?? hot.reduce((a, r) => a + (r.state_bytes || 0), 0);
-    const row = valueRow, noun = n => `${fmtInt(n)} ${n === 1 ? 'entry' : 'entries'}`;
-    const ev = tc.evictions, evBytes = tc.evicted_bytes || {}, evMax = Math.max(1, ev?.hot || 0, ev?.ssd || 0);
-    const evRow = (l, k, color) => row(l, (ev[k] || 0) / evMax, `${fmtInt(ev[k])} (${bytes(evBytes[k] || 0)})`, color, 'Saved conversations dropped to make room (the space ran out, or a new prompt needed the memory) since the server started.', k === 'hot' ? 'evicted (hot tier evictions)' : 'evicted (SSD tier evictions)');
-    bars('tiers', [row('In memory', t.ramOn && t.ramBudget ? hotBytes / t.ramBudget : 0, t.ramOn ? `${bytes(hotBytes)}${t.ramBudget ? ' / ' + bytes(t.ramBudget) : ''}, ${noun(hot.length)}` : t.known ? 'off' : '-', '--c4', 'Conversations kept in memory for the fastest reuse. Off unless sushi was started with memory for it (--prefix-cache-mem).', 'hot tier (--prefix-cache-mem)'),
-      row('SSD', t.cap ? t.ssd / t.cap : 0, t.cap ? `${bytes(t.ssd)} / ${bytes(t.cap)}, ${noun(t.entries)}` : t.known ? 'off' : '-', '--c2', 'Conversations saved on the SSD, against the space assigned to the cache.', 'SSD tier (prefix_cache_disk_gb)'),
-      ...(v?.total_bytes > 0 && v.free_bytes != null ? [row('Disk free', v.free_bytes / v.total_bytes, `${bytes(v.free_bytes)} / ${bytes(v.total_bytes)}`, '--c3', 'Free space on the disk that holds the cache. The cache always leaves 4 GiB free.', 'volume free_bytes')] : []),
-      ...(ev ? [evRow('Dropped from memory', 'hot', '--c4'), evRow('Dropped from SSD', 'ssd', '--c2')] : [])], '', 1);
+    const t = cacheTiers(), hot = rows.filter(r => r.phase === 'cached'), hotBytes = tc.hot_bytes ?? hot.reduce((a, r) => a + (r.state_bytes || 0), 0);
+    const noun = n => `${fmtInt(n)} ${n === 1 ? 'entry' : 'entries'}`;
+    const ev = tc.evictions, evBytes = tc.evicted_bytes || {};
+
+    const ramPct = t.ramOn && t.ramBudget > 0 ? Math.min(100, Math.round(100 * hotBytes / t.ramBudget)) : 0;
+    const ramUsedTxt = t.ramOn ? `${bytes(hotBytes)}${t.ramBudget ? ' / ' + bytes(t.ramBudget) : ''}` : t.known ? 'off' : '-';
+    const ramEvTxt = ev ? ` · Dropped ${fmtInt(ev.hot || 0)} (${bytes(evBytes.hot || 0)})` : '';
+    const ramMeta = t.ramOn ? `${noun(hot.length)}${ramEvTxt}` : (ev && (ev.hot || 0) > 0 ? `Dropped ${fmtInt(ev.hot)} (${bytes(evBytes.hot || 0)})` : (t.known ? 'Memory cache off (--prefix-cache-mem)' : 'Waiting for model info'));
+    const ramTip = tipText({ t: 'Memory (RAM) tier', rows: [['Used', ramUsedTxt], ['Entries', noun(hot.length)], ...(ev ? [['Dropped', `${fmtInt(ev.hot || 0)} (${bytes(evBytes.hot || 0)})`]] : [])], h: 'Conversations kept in memory for the fastest reuse.' });
+
+    const ssdPct = t.cap > 0 ? Math.min(100, Math.round(100 * t.ssd / t.cap)) : 0;
+    const ssdTone = !t.cap ? 'info' : ssdPct >= 95 ? 'err' : ssdPct >= 85 ? 'warn' : 'info';
+    const ssdUsedTxt = t.cap ? `${bytes(t.ssd)} / ${bytes(t.cap)}` : t.known ? 'off' : '-';
+    const ssdEvTxt = ev ? ` · Dropped ${fmtInt(ev.ssd || 0)} (${bytes(evBytes.ssd || 0)})` : '';
+    const ssdMeta = t.cap ? `${noun(t.entries)}${ssdEvTxt}` : (ev && (ev.ssd || 0) > 0 ? `Dropped ${fmtInt(ev.ssd)} (${bytes(evBytes.ssd || 0)})` : (t.known ? 'SSD cache off' : 'Waiting for model info'));
+    const ssdTip = tipText({ t: 'SSD cache tier', rows: [['Used', ssdUsedTxt], ['Entries', noun(t.entries)], ...(ev ? [['Dropped', `${fmtInt(ev.ssd || 0)} (${bytes(evBytes.ssd || 0)})`]] : [])], h: 'Conversations saved on the SSD, against the space assigned to the cache.' });
+
+    const tierBox = (title, usedTxt, pct, tone, meta, tipStr, termStr, tab) =>
+      `<div class="dash-tier-box" tabindex="${tab}" data-tip="${esc(tipStr)}"${termAttr(termStr)}>`
+      + `<div class="dash-tier-top"><span class="dash-tier-name">${esc(title)}</span><span class="dash-tier-val">${esc(usedTxt)}</span></div>`
+      + `<div class="ui-meter" data-ui="meter-bar" data-value="${pct}" data-max="100" data-pct="${pct}" data-tone="${tone}"><div class="ui-meter-track" role="meter" aria-label="${esc(title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span class="ui-meter-fill" style="width:${pct}%"></span></div></div>`
+      + `<span class="dash-tier-meta">${esc(meta)}</span></div>`;
+
+    setHtml($('tiers'),
+      tierBox('In memory (RAM)', ramUsedTxt, ramPct, 'accent', ramMeta, ramTip, 'hot tier (--prefix-cache-mem), evicted (hot tier evictions)', 0)
+      + tierBox('SSD cache', ssdUsedTxt, ssdPct, ssdTone, ssdMeta, ssdTip, 'SSD tier (prefix_cache_disk_gb), evicted (SSD tier evictions)', -1));
     put($('tiers-foot'), t.cap ? cacheVolumeText(t.volume) : '');
   }
 
@@ -417,32 +766,69 @@
   }
 
   // Acceptance of each request that drafted: accepted over drafted, one dot per request at the time it finished.
-  function acceptChart(id, evs, tEnd) {
-    const f = frame(id, 100, { tEnd, plain: true, dec: 0, unit: '%' }), { cv, ctx, hgt, padT, padB, X, Y } = f;
-    charts[id] = { xs: evs.map(e => X(e.t)), y: (padT + hgt - padB) / 2 };
+  function acceptChart(id, evs, tEnd, size) {
+    const f = frame(id, 100, { tEnd, plain: true, dec: 0, unit: '%', size }), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
+    charts[id] = { len: evs.length, xAt: j => X(evs[j].t), y: (padT + hgt - padB) / 2 };
     if (!evs.length) { emptyNote(f, lastData && !lastData.d.speculative ? NOT_REPORTED : 'No request used speculative decoding in this window yet'); if (tipOwner === cv.id) hideTip(); return; }
     const hv = hover[id], pct = e => 100 * e.accepted / e.drafted;
     let near = -1, best = 24;
-    if (hv) evs.forEach((e, i) => { const dx = Math.abs(X(e.t) - hv.x); if (dx < best) { best = dx; near = i; } });
-    evs.forEach((e, i) => {
-      const x = Math.round(X(e.t)) + .5, y = Y(pct(e));
-      ctx.save(); ctx.strokeStyle = css('--c3'); ctx.globalAlpha = .35; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x, Y(0)); ctx.lineTo(x, y); ctx.stroke(); ctx.restore();
+    if (hv) {
+      const plotW = w - padL - padR;
+      const targetT = plotW > 0 ? tStart + (hv.x - padL) * win / plotW : tStart;
+      const pos = lowerBoundT(evs, targetT);
+      for (let j = Math.max(0, pos - 1); j <= Math.min(evs.length - 1, pos); j++) {
+        const dx = Math.abs(X(evs[j].t) - hv.x);
+        if (dx < best) { best = dx; near = j; }
+      }
+    }
+    const col = css('--c3'), surf = css('--surface'), y0 = Y(0);
+    ctx.save(); ctx.strokeStyle = col; ctx.globalAlpha = .35; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < evs.length; i++) {
+      const x = Math.round(X(evs[i].t)) + .5;
+      ctx.moveTo(x, y0); ctx.lineTo(x, Y(pct(evs[i])));
+    }
+    ctx.stroke(); ctx.restore();
+    ctx.fillStyle = col; ctx.strokeStyle = surf; ctx.lineWidth = 1.5;
+    for (let i = 0; i < evs.length; i++) {
+      const x = Math.round(X(evs[i].t)) + .5, y = Y(pct(evs[i]));
       ctx.beginPath(); ctx.arc(x, y, i === near ? 6 : 4.5, 0, 2 * Math.PI);
-      ctx.fillStyle = css('--c3'); ctx.fill(); ctx.strokeStyle = css('--surface'); ctx.lineWidth = 1.5; ctx.stroke();
-    });
+      ctx.fill(); ctx.stroke();
+    }
     if (near < 0) { if (tipOwner === cv.id) hideTip(); return; }
-    const e = evs[near], r = cv.getBoundingClientRect(), row = (k, v) => `<div class="r near" style="grid-template-columns:1fr auto"><span>${k}</span><b>${v}</b></div>`;
-    placeTip(r.left + X(e.t), r.top + hv.y, `<div class="t">${new Date(e.t).toLocaleTimeString()}</div>` + row('Acceptance', `${fmt(pct(e), 1)}%`) + row('Method', esc(SPEC_MODES.find(m => m[0] === e.mode)?.[1] ?? e.mode))
-      + row('Accepted / drafted', `${fmtInt(e.accepted)} / ${fmtInt(e.drafted)}`) + row('Per round', `${fmt(e.accepted / e.rounds, 2)} over ${fmtInt(e.rounds)} rounds`)
-      + '<div class="h">Drafted tokens the model kept after verifying, of all this request drafted.</div>' + termHtml('draft acceptance (accepted / drafted)'), cv.id);
+    const e = evs[near], r = cv.getBoundingClientRect();
+    placeTip(r.left + X(e.t), r.top + hv.y, {
+      title: new Date(e.t).toLocaleTimeString(),
+      rows: [
+        { label: 'Acceptance', val: `${fmt(pct(e), 1)}%`, near: true, wide: true },
+        { label: 'Method', val: SPEC_MODES.find(m => m[0] === e.mode)?.[1] ?? e.mode, near: true, wide: true },
+        { label: 'Accepted / drafted', val: `${fmtInt(e.accepted)} / ${fmtInt(e.drafted)}`, near: true, wide: true },
+        { label: 'Per round', val: `${fmt(e.accepted / e.rounds, 2)} over ${fmtInt(e.rounds)} rounds`, near: true, wide: true },
+      ],
+      help: 'Drafted tokens the model kept after verifying, of all this request drafted.',
+      term: 'draft acceptance (accepted / drafted)',
+    }, cv.id);
   }
-  window.addEventListener('sushi-mode', () => { applyLayout(); if (dashActive && lastData) render(lastData); });
+  window.addEventListener('sushi-mode', () => { topbarBottom = -1; applyLayout(); if (dashActive && lastData) render(lastData); });
 
   // The average request as one bar (waiting, reading the prompt, generating); under it the first-token and end times per bucket.
   function latency(c, h) {
     hist('lat', [h.time_to_first_token_seconds, h.e2e_request_latency_seconds]);
     const ttft = mean(h.time_to_first_token_seconds), pre = mean(h.prefill_time_seconds), dec = mean(h.decode_time_seconds), e2e = mean(h.e2e_request_latency_seconds);
+    const ptime = h.prefill_time_seconds?.sum || 0, dtime = h.decode_time_seconds?.sum || 0;
+    const preRate = ptime ? fmt((c.prefill_tokens_total || 0) / ptime, 0) + ' tok/s' : '-';
+    const genRate = dtime ? fmt((c.generation_tokens_total || 0) / dtime, 1) + ' tok/s' : '-';
+    const ttft50 = histogramQuantile(h.time_to_first_token_seconds, 0.5);
+    const ttft95 = histogramQuantile(h.time_to_first_token_seconds, 0.95);
+    const e2e95 = histogramQuantile(h.e2e_request_latency_seconds, 0.95);
+    const hasStats = Boolean(h.time_to_first_token_seconds?.count || h.e2e_request_latency_seconds?.count);
+    setHidden($('lat-stats'), !hasStats);
+    if (hasStats) {
+      setHtml($('lat-stats'),
+        `<div class="dash-stat-box"><span class="dash-stat-lab">First token (p50)</span><span class="dash-stat-val num">${esc(ttft50 ? fmtLatQ(ttft50) : secs(ttft))}</span><span class="dash-stat-sub num">p95 ${esc(fmtLatQ(ttft95))}</span></div>`
+        + `<div class="dash-stat-box"><span class="dash-stat-lab">Avg total</span><span class="dash-stat-val num">${esc(secs(e2e))}</span><span class="dash-stat-sub num">p95 ${esc(fmtLatQ(e2e95))}</span></div>`
+        + `<div class="dash-stat-box"><span class="dash-stat-lab">Avg speed</span><span class="dash-stat-val num">${esc(genRate)}</span><span class="dash-stat-sub num">prompt ${esc(preRate)}</span></div>`);
+    }
     if (!(e2e > 0)) { setHtml($('lat'), ''); put($('lat-foot'), ''); return; }
     const parts = [['Waiting', Math.max(0, (ttft || 0) - (pre || 0)), '--text-3', 'Time to first token less reading the prompt: waiting in line and the first generated token.', 'TTFT minus prefill'],
       ['Reading prompt', pre || 0, '--c2', 'Time spent reading the prompt.', 'prefill (prefill_time_seconds)'], ['Generating', dec || 0, '--c1', 'Time spent generating, thinking included.', 'decode (decode_time_seconds)']];
@@ -450,7 +836,6 @@
     setHtml($('lat'), `<div class="k" tabindex="0" data-tip="${esc(tipText({ t: 'Average request', rows: [['Total', secs(e2e)], ['First token', secs(ttft)], ['Requests', n]], h: 'From arrival to the last generated token.' }))}"${termAttr('e2e (e2e_request_latency_seconds)')}><span>Average request</span><b>${secs(e2e)}</b></div>`
       + `<div class="seg">${parts.map(([l, v, color, help, term], i) => `<i style="flex-grow:${v.toFixed(4)};background:var(${color})" tabindex="${i ? -1 : 0}" data-tip="${esc(tipText({ t: l, rows: [['Average', secs(v)]], h: help }))}"${termAttr(term)}></i>`).join('')}</div>`
       + `<div class="parts">${parts.map(([l, v, color]) => `<span><i style="background:var(${color})"></i>${l} ${secs(v)}</span>`).join('')}</div>`);
-    const ptime = h.prefill_time_seconds?.sum || 0, dtime = h.decode_time_seconds?.sum || 0;
     put($('lat-foot'), `Average speed: prompt ${ptime ? fmt((c.prefill_tokens_total || 0) / ptime, 0) : '-'} tokens/s, generation ${dtime ? fmt((c.generation_tokens_total || 0) / dtime, 1) : '-'} tokens/s.`);
   }
 
@@ -466,7 +851,7 @@
   // Columns per bucket, one per series side by side; the series share their bounds.
   function hist(id, hgs) {
     const el = $('h-' + id), lb = $('hl-' + id), m = HIST_META[id], known = hgs.filter(hg => hg?.bucket_counts);
-    if (!known.some(hg => hg.count)) { setHtml(el, `<span class="none">${known.length ? 'No finished request yet' : NOT_REPORTED}</span>`); setHtml(lb, ''); delete histData[id]; delete histHover[id]; return; }
+    if (!known.some(hg => hg.count)) { setNone(el, known.length ? 'No finished request yet' : NOT_REPORTED, 'span'); setHtml(lb, ''); delete histData[id]; delete histHover[id]; return; }
     const bounds = known[0].bounds, per = hgs.map(hg => hg?.bucket_counts?.map((v, i) => v - (i ? hg.bucket_counts[i - 1] : 0)));
     const max = Math.max(1, ...per.flatMap(p => p ?? []));
     histData[id] = { bounds, per, cum: hgs.map(hg => hg?.bucket_counts), totals: hgs.map(hg => hg?.count || 0) };
@@ -482,9 +867,13 @@
     const { bounds: b, per, cum, totals } = d, i = hv.i;
     const range = i === 0 ? `Up to ${m.unit(b[0])}` : i === b.length ? `Over ${m.unit(b[b.length - 1])}` : `${m.unit(b[i - 1])} to ${m.unit(b[i])}`;
     const pct = (v, t) => t ? fmt(100 * v / t, 0) + '%' : '-';
-    const rows = m.series.map(([name, color, noun], k) => !per[k] ? '' : `<div class="r near"><i style="background:var(${color})"></i><span>${name}</span><b>${fmtInt(per[k][i])} (${pct(per[k][i], totals[k])})</b></div>`
-      + (i < b.length ? `<div class="r"><i></i><span>${pct(cum[k][i], totals[k])} ${noun} ${m.unit(b[i])}</span></div>` : '')).join('');
-    placeTip(hv.cx, hv.cy, `<div class="t">${range}</div>${rows}<div class="h">${m.help}</div>${termHtml(m.term)}`, 'h-' + id);
+    const rows = [];
+    m.series.forEach(([name, color, noun], k) => {
+      if (!per[k]) return;
+      rows.push({ label: name, val: `${fmtInt(per[k][i])} (${pct(per[k][i], totals[k])})`, color, near: true });
+      if (i < b.length) rows.push({ label: `${pct(cum[k][i], totals[k])} ${noun} ${m.unit(b[i])}`, val: '' });
+    });
+    placeTip(hv.cx, hv.cy, { title: range, rows, help: m.help, term: m.term }, 'h-' + id);
   }
 
   for (const id of ['lat', 'len']) {
@@ -522,6 +911,7 @@
     if (!window.DOMPurify?.isSupported) { node.textContent = ''; return; }
     if (node._html === html) return;
     node._html = html;
+    if (!html) { node.replaceChildren(); return; }
     const tbody = node.tagName === 'TBODY', t = document.createElement('template');
     t.innerHTML = DOMPurify.sanitize(tbody ? '<table><tbody>' + html + '</tbody></table>' : html);
     const src = tbody ? t.content.querySelector('tbody') ?? t.content : t.content;
@@ -563,29 +953,33 @@
   const PHASE_HELP = {
     prefill: ['Reading prompt', 'The model is reading the prompt before it can answer. Text reused from the prompt cache is skipped, so only the new part is read here. The percentage beside it shows how much is done.'],
     decode: ['Generating', 'The model is generating tokens, thinking and answer alike, one step at a time. It stops at the end of its answer or at the request\'s token limit.'],
+    waiting: ['Waiting', 'The request is queued waiting for a free execution slot.'],
+    finishing: ['Finishing', 'The request has finished generating and is committing its state.'],
     cached: ['Cached', 'Not a running request: a finished conversation kept in memory, so a follow-up can continue without reading the whole prompt again. It leaves this list while a new request uses it.'],
   };
+  const PHASE_TONE = { prefill: 'info', decode: 'ok', waiting: 'neutral', finishing: 'ok', cached: 'neutral' };
   const sess = $('sessions');
-  // The whole Sessions card holds the phase chips: the active table, the cached toggle and the cached table.
+  // The whole Active Requests card holds the phase chips: the active table, the cached toggle and the cached table.
   const sessCard = sess.closest('section');
   let phasePtr = null; // last pointer position over the card, to re-check after each re-render
   function phaseTip(el) {
     const k = el.dataset.phase, r = el.getBoundingClientRect();
-    let html;
-    if (k === 'progress') html = `<div class="t">Reading progress</div><div style="line-height:1.4">${fmtInt(+el.dataset.done)} of ${fmtInt(+el.dataset.exp)} prompt tokens read.</div>${termHtml('prefill progress (prefill_done / prefill_expected)')}`;
-    else if (PHASE_HELP[k]) html = `<div class="t">${PHASE_HELP[k][0]}</div><div style="line-height:1.4">${PHASE_HELP[k][1]}</div>${termHtml(`${k} (phase)`)}`;
+    let spec;
+    if (k === 'progress') spec = { title: 'Reading progress', body: `${fmtInt(+el.dataset.done)} of ${fmtInt(+el.dataset.exp)} prompt tokens read.`, term: 'prefill progress (prefill_done / prefill_expected)' };
+    else if (PHASE_HELP[k]) spec = { title: PHASE_HELP[k][0], body: PHASE_HELP[k][1], term: `${k} (phase)` };
     else return;
-    placeTip(r.left + r.width / 2, r.top, html, 'phase', r.bottom + 12);
+    placeTip(r.left + r.width / 2, r.top, spec, 'phase', r.bottom + 12);
   }
+  const PHASE_SEL = '.phase[data-phase], [data-phase="progress"]';
   // Called after the tables are rebuilt: the hovered chip may have changed or its row may be gone.
   function refreshPhaseTip() {
     if (!phasePtr) return;
-    const el = document.elementFromPoint(phasePtr.x, phasePtr.y)?.closest('[data-phase]');
+    const el = document.elementFromPoint(phasePtr.x, phasePtr.y)?.closest(PHASE_SEL);
     if (el && sessCard.contains(el)) phaseTip(el); else if (tipOwner === 'phase') hideTip();
   }
   sessCard.addEventListener('pointermove', e => { phasePtr = { x: e.clientX, y: e.clientY }; });
-  sessCard.addEventListener('pointerover', e => { phasePtr = { x: e.clientX, y: e.clientY }; const el = e.target.closest('[data-phase]'); if (el) phaseTip(el); });
-  sessCard.addEventListener('pointerout', e => { if (e.target.closest('[data-phase]') && !e.relatedTarget?.closest?.('[data-phase]') && tipOwner === 'phase') hideTip(); });
+  sessCard.addEventListener('pointerover', e => { phasePtr = { x: e.clientX, y: e.clientY }; const el = e.target.closest(PHASE_SEL); if (el) phaseTip(el); });
+  sessCard.addEventListener('pointerout', e => { if (e.target.closest(PHASE_SEL) && !e.relatedTarget?.closest?.(PHASE_SEL) && tipOwner === 'phase') hideTip(); });
   sessCard.addEventListener('pointerleave', () => { phasePtr = null; if (tipOwner === 'phase') hideTip(); });
 
 
@@ -594,25 +988,127 @@
   // The cached conversations bar: closed by default, and its open state survives the poll re-renders.
   let cachedOpen = false, cachedCount = 0;
   function syncCached() {
-    const open = cachedOpen && cachedCount > 0, expanded = open ? 'true' : 'false';
-    const bar = $('cached-bar'), wrap = $('cached-wrap'), toggle = $('cached-toggle');
-    if (bar.hidden !== (cachedCount === 0)) bar.hidden = cachedCount === 0;
-    if (wrap.hidden !== !open) wrap.hidden = !open;
-    if (toggle.getAttribute('aria-expanded') !== expanded) toggle.setAttribute('aria-expanded', expanded);
+    const open = cachedOpen && cachedCount > 0, expanded = open ? 'true' : 'false', st = open ? 'open' : 'closed';
+    const bar = $('cached-bar'), wrap = $('cached-wrap'), toggle = $('cached-toggle'), quick = $('req-cached-quick');
+    setHidden(bar, cachedCount === 0);
+    setHidden(wrap, !open);
+    setData(wrap, 'state', st);
+    setAttr(toggle, 'aria-expanded', expanded);
+    setData(toggle, 'state', st);
+    if (quick) {
+      setHidden(quick, cachedCount === 0);
+      setAttr(quick, 'aria-expanded', expanded);
+      setData(quick, 'state', st);
+      if (cachedCount > 0) put($('req-cached-quick-label'), `${fmtInt(cachedCount)} cached ${open ? '▴' : '▾'}`);
+    }
   }
-  $('cached-toggle').addEventListener('click', () => { cachedOpen = !cachedOpen; syncCached(); refreshPhaseTip(); });
+  const toggleCached = () => { cachedOpen = !cachedOpen; syncCached(); refreshPhaseTip(); };
+  $('cached-toggle').addEventListener('click', toggleCached);
+  $('req-cached-quick')?.addEventListener('click', toggleCached);
   $('cached-wrap').addEventListener('scroll', () => { if (tipOwner === 'phase') hideTip(); }, { passive: true });
 
-  function sessions(rows, now, g = {}) {
-    // Running requests keep the Sessions table; finished conversations kept for a follow-up go under the toggle.
-    const active = rows.filter(r => r.phase !== 'cached'), cached = rows.filter(r => r.phase === 'cached');
-    const reading = new Set(active.filter(r => r.phase === 'prefill').map(r => r.request_id));
+  // Per-request_id cancel button state so 2s polls never clobber in-flight Stopping… / Cancelled / Failed feedback.
+  const cancelStates = new Map(); // reqKey -> { label, title, disabled, busy, timer }
+  function createSessionRow() {
+    const tr = document.createElement('tr');
+    const td0 = document.createElement('td'); td0.className = 'rid';
+    const idChip = document.createElement('span'); idChip.className = 'req-id-chip mono';
+    const td1 = document.createElement('td'); td1.className = 'req-model-name';
+    const td2 = document.createElement('td');
+    const phaseSpan = document.createElement('span'); phaseSpan.dataset.ui = 'status-pill';
+    td2.appendChild(phaseSpan);
+    const readSpace = document.createTextNode(' ');
+    const pbar = document.createElement('span'); pbar.className = 'pbar'; pbar.dataset.phase = 'progress';
+    const pbarTrack = document.createElement('span'); pbarTrack.className = 'pbar-track';
+    const pbarFill = document.createElement('span'); pbarFill.className = 'pbar-fill';
+    pbarTrack.appendChild(pbarFill);
+    const pbarLeft = document.createElement('span'); pbarLeft.className = 'pbar-left';
+    pbar.append(pbarTrack, pbarLeft);
+    const dLeft = document.createElement('span'); dLeft.className = 'd-left'; dLeft.dataset.phase = 'progress';
+    const td3 = document.createElement('td');
+    const ctxText = document.createTextNode(''); td3.appendChild(ctxText);
+    const ctxDim = document.createElement('span'); ctxDim.className = 'req-dim';
+    const td4 = document.createElement('td');
+    const bar = document.createElement('div'); bar.className = 'bar';
+    const barCached = document.createElement('span'); barCached.className = 'cached';
+    const barUsed = document.createElement('span'); barUsed.className = 'used';
+    const barGen = document.createElement('span'); barGen.className = 'gen';
+    bar.append(barCached, barUsed, barGen); td4.appendChild(bar);
+    const td5 = document.createElement('td');
+    const cachedText = document.createTextNode(''); td5.appendChild(cachedText);
+    const reuseSpan = document.createElement('span'); reuseSpan.className = 'req-reuse-pct num';
+    const td6 = document.createElement('td');
+    const genText = document.createTextNode(''); td6.appendChild(genText);
+    const genDim = document.createElement('span'); genDim.className = 'req-dim';
+    const td7 = document.createElement('td');
+    const td8 = document.createElement('td');
+    const td9 = document.createElement('td');
+    const td10 = document.createElement('td'); td10.className = 'n';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'btn xs danger ui-btn req-cancel-btn';
+    cancelBtn.dataset.ui = 'action-button';
+    cancelBtn.dataset.variant = 'danger';
+    cancelBtn.dataset.busy = 'false';
+    tr.append(td0, td1, td2, td3, td4, td5, td6, td7, td8, td9, td10);
+    tr._c = { td0, idChip, td1, td2, phaseSpan, readSpace, pbar, pbarFill, pbarLeft, dLeft, td3, ctxText, ctxDim, barCached, barUsed, barGen, td5, cachedText, reuseSpan, td6, genText, genDim, td7, td8, td9, td10, cancelBtn };
+    return tr;
+  }
+  function createEmptySessionRow() {
+    const tr = document.createElement('tr'); tr.className = 'req-empty-row';
+    const td = document.createElement('td'); td.setAttribute('colspan', '11'); td.className = 'empty';
+    const wrap = document.createElement('div'); wrap.className = 'req-empty-state';
+    const iconWrap = document.createElement('span'); iconWrap.className = 'req-empty-icon'; iconWrap.setAttribute('aria-hidden', 'true');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use'); use.setAttribute('href', '#i-pulse');
+    svg.appendChild(use); iconWrap.appendChild(svg);
+    const copy = document.createElement('div'); copy.className = 'req-empty-copy';
+    const title = document.createElement('span'); title.className = 'req-empty-title'; title.textContent = 'Server ready — no active requests';
+    const sub = document.createElement('span'); sub.className = 'req-empty-sub num';
+    copy.append(title, sub); wrap.append(iconWrap, copy); td.appendChild(wrap); tr.appendChild(td);
+    return { tr, sub };
+  }
+
+  function sessions(rows, now, g = {}, c = {}, tc = {}) {
+    // Single-pass classification: active vs cached, prefill/running/waiting counts, and cached totals.
+    const active = [], cached = [], reading = new Set(), activeCancelKeys = new Set();
+    let prefilling = 0, activeRunning = 0, activeWaiting = 0, cachedMem = 0, cachedToks = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.phase === 'cached') {
+        cached.push(r);
+        cachedMem += r.state_bytes || 0;
+        cachedToks += r.cached_tokens || 0;
+      } else {
+        active.push(r);
+        if (r.phase === 'prefill') { prefilling += 1; reading.add(r.request_id); }
+        if (r.phase === 'waiting') activeWaiting += 1; else activeRunning += 1;
+        if (r.request_id) activeCancelKeys.add(String(r.request_id));
+      }
+    }
     for (const id of readAnchors.keys()) if (!reading.has(id)) readAnchors.delete(id);
+    for (const [reqKey, st] of cancelStates) {
+      if (!activeCancelKeys.has(reqKey)) {
+        if (st.timer) clearTimeout(st.timer);
+        cancelStates.delete(reqKey);
+      }
+    }
     // The server tracks one in-flight prefill at a time, as two global gauges, so a
     // percentage can only be pinned to a row when exactly one row is prefilling.
-    const prefilling = active.filter(r => r.phase === 'prefill').length;
     const exp = g.prefill_tokens_expected || 0, done = Math.min(g.prefill_tokens_live || 0, exp);
     const prefillDone = prefilling === 1 && exp > 0 ? 100 * done / exp : null;
+    // Header status pill & summary stat
+    const runN = activeRunning || (g.requests_running || 0);
+    const waitN = Math.max(activeWaiting, g.requests_waiting || 0);
+    if (runN > 0 || waitN > 0) {
+      const parts = [runN && `${fmtInt(runN)} running`, waitN && `${fmtInt(waitN)} queued`].filter(Boolean);
+      syncPill($('req-status-pill'), parts.join(' · '), 'info', 'busy');
+    } else {
+      syncPill($('req-status-pill'), 'Idle', 'neutral', 'off');
+    }
+    const servedN = (c.requests_success_total || 0) + (c.requests_cancelled_total || 0) + (c.requests_failed_total || 0) + (c.requests_rejected_total || 0);
+    const metaParts = [servedN ? `${fmtInt(servedN)} served` : '', cached.length ? `${fmtInt(cached.length)} cached` : ''].filter(Boolean);
+    put($('req-meta'), metaParts.join(' · '));
+
     // A row the server reports its own read for draws that read: its bar and seconds, never the shared percentage.
     const ownRead = (p, id) => {
       const total = Math.max(0, Number(p?.total) || 0);
@@ -620,67 +1116,244 @@
       const reported = { total, cache: Math.max(0, Number(p.cache) || 0), processed: Math.min(total, Math.max(0, Number(p.processed) || 0)), time_ms: Math.max(0, Number(p.time_ms) || 0) };
       const anchor = reanchorRead(readAnchors.get(id), reported, now);
       readAnchors.set(id, anchor);
-      const c = carriedRead(anchor, now), cache = c.cache, read = c.processed;
+      const cr = carriedRead(anchor, now), cache = cr.cache, read = cr.processed;
       const work = total - cache;
       const pct = work > 0 ? Math.max(0, Math.min(100, 100 * (read - cache) / work)) : 100;
-      return ` <span class="pbar" data-phase="progress" data-done="${read}" data-exp="${total}"><span class="pbar-track"><span class="pbar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="pbar-left">${readMeterText(reported, c)}</span></span>`;
+      return { read, total, pct, text: readMeterText(reported, cr) };
     };
     const seen = new Set();
-    const rowHtml = s => {
+    const patchRow = (tr, s) => {
+      const cells = tr._c;
       const len = s.context_length || 0, ctx = s.context_tokens || 0;
-      const usedPct = len ? Math.min(100, 100 * ctx / len) : 0, cachePct = len ? Math.min(100, 100 * (s.cached_tokens || 0) / len) : 0;
+      const phaseKey = s.phase || 'decode';
+      const isCached = phaseKey === 'cached';
+      const genToks = isCached ? 0 : Math.min(ctx, Math.max(0, s.generated_tokens || 0));
+      const promptToks = Math.max(0, ctx - genToks);
+      const effCached = Math.min(promptToks, Math.max(0, s.cached_tokens || 0));
+      const freshToks = Math.max(0, promptToks - effCached);
+      const cachePct = len ? Math.min(100, 100 * effCached / len) : 0;
+      const freshPct = len ? Math.min(100 - cachePct, 100 * freshToks / len) : 0;
+      const genPct = len ? Math.min(100 - cachePct - freshPct, 100 * genToks / len) : 0;
+      const reuseShare = promptToks > 0 && effCached > 0 ? Math.round(100 * effCached / promptToks) : 0;
       let rate = '';
-      if (s.phase === 'decode' && s.request_id) {
+      if (phaseKey === 'decode' && s.request_id) {
         seen.add(s.request_id);
         const p = lastGen.get(s.request_id);
         if (p && now > p.t && s.generated_tokens >= p.gen) rate = fmt((s.generated_tokens - p.gen) / ((now - p.t) / 1000), 1) + ' tok/s';
         lastGen.set(s.request_id, { gen: s.generated_tokens, t: now });
       }
-      const genTxt = s.phase === 'cached' ? '' : fmtInt(s.generated_tokens) + (s.max_tokens ? ` / ${fmtInt(s.max_tokens)}` : '');
-      const canCancel = (s.phase === 'prefill' || s.phase === 'decode') && s.request_id;
-      const cancelBtn = canCancel
-        ? `<button class="btn xs danger" data-cancel="${esc(s.request_id)}" title="Cancel this in-flight request">Cancel</button>`
-        : '';
-      const read = s.phase === 'prefill' ? ownRead(s.prefill, s.request_id) : null;
-      return `<tr>
-        <td class="rid"${s.request_id ? ` title="Request ${esc(s.request_id)}"` : ''}>${esc(s.request_id || '')}</td>
-        <td title="${esc(s.model)}">${esc(String(s.model).split('/').pop())}</td>
-        <td><span class="phase ${esc(s.phase)}" data-phase="${esc(s.phase)}">${esc(PHASE_HELP[s.phase]?.[0] ?? s.phase)}</span>${read ?? (s.phase === 'prefill' && prefillDone != null ? ` <span class="d-left" data-phase="progress" data-done="${done}" data-exp="${exp}">${fmt(prefillDone, 0)}%</span>` : '')}</td>
-        <td>${fmtInt(ctx)}${len ? ' / ' + compact(len) : ''}</td>
-        <td><div class="bar"><span class="cached" style="width:${cachePct.toFixed(1)}%"></span><span class="used" style="left:${cachePct.toFixed(1)}%;width:${Math.max(0, usedPct - cachePct).toFixed(1)}%"></span></div></td>
-        <td>${fmtInt(s.cached_tokens)}</td>
-        <td>${genTxt}</td>
-        <td>${s.phase === 'cached' ? '' : secs(s.elapsed_seconds)}</td>
-        <td>${rate}</td>
-        <td>${bytes(s.state_bytes || 0)}</td>
-        <td class="n">${cancelBtn}</td></tr>`;
+      const idText = s.request_id && String(s.request_id) !== '0' ? String(s.request_id) : '';
+      const tone = PHASE_TONE[phaseKey] || 'neutral';
+      const readInfo = phaseKey === 'prefill' ? ownRead(s.prefill, s.request_id) : null;
+
+      setData(tr, 'rowPhase', phaseKey);
+      if (idText) {
+        setAttr(cells.td0, 'title', 'Request ' + idText);
+        put(cells.idChip, idText);
+        if (cells.idChip.parentNode !== cells.td0) cells.td0.appendChild(cells.idChip);
+      } else {
+        setAttr(cells.td0, 'title', null);
+        if (cells.idChip.parentNode === cells.td0) cells.idChip.remove();
+      }
+      const modelStr = String(s.model);
+      setAttr(cells.td1, 'title', modelStr);
+      put(cells.td1, shortName(modelStr));
+
+      putClass(cells.phaseSpan, 'phase ui-pill ' + phaseKey);
+      setData(cells.phaseSpan, 'tone', tone);
+      setData(cells.phaseSpan, 'phase', phaseKey);
+      put(cells.phaseSpan, PHASE_HELP[phaseKey]?.[0] ?? phaseKey);
+      if (readInfo) {
+        if (cells.dLeft.parentNode === cells.td2) cells.dLeft.remove();
+        if (cells.readSpace.parentNode !== cells.td2) cells.td2.appendChild(cells.readSpace);
+        if (cells.pbar.parentNode !== cells.td2) cells.td2.appendChild(cells.pbar);
+        setData(cells.pbar, 'done', readInfo.read);
+        setData(cells.pbar, 'exp', readInfo.total);
+        setAttr(cells.pbarFill, 'style', 'width:' + readInfo.pct.toFixed(1) + '%');
+        put(cells.pbarLeft, readInfo.text);
+      } else if (phaseKey === 'prefill' && prefillDone != null) {
+        if (cells.pbar.parentNode === cells.td2) cells.pbar.remove();
+        if (cells.readSpace.parentNode !== cells.td2) cells.td2.appendChild(cells.readSpace);
+        if (cells.dLeft.parentNode !== cells.td2) cells.td2.appendChild(cells.dLeft);
+        setData(cells.dLeft, 'done', done);
+        setData(cells.dLeft, 'exp', exp);
+        put(cells.dLeft, fmt(prefillDone, 0) + '%');
+      } else {
+        if (cells.readSpace.parentNode === cells.td2) cells.readSpace.remove();
+        if (cells.pbar.parentNode === cells.td2) cells.pbar.remove();
+        if (cells.dLeft.parentNode === cells.td2) cells.dLeft.remove();
+      }
+
+      const ctxStr = fmtInt(ctx);
+      if (cells.ctxText.nodeValue !== ctxStr) cells.ctxText.nodeValue = ctxStr;
+      if (len) {
+        put(cells.ctxDim, ' / ' + compact(len));
+        if (cells.ctxDim.parentNode !== cells.td3) cells.td3.appendChild(cells.ctxDim);
+      } else if (cells.ctxDim.parentNode === cells.td3) {
+        cells.ctxDim.remove();
+      }
+
+      setAttr(cells.barCached, 'style', 'width:' + cachePct.toFixed(1) + '%');
+      setAttr(cells.barUsed, 'style', 'left:' + cachePct.toFixed(1) + '%;width:' + freshPct.toFixed(1) + '%');
+      setAttr(cells.barGen, 'style', 'left:' + (cachePct + freshPct).toFixed(1) + '%;width:' + genPct.toFixed(1) + '%');
+
+      const cachedStr = fmtInt(s.cached_tokens);
+      if (cells.cachedText.nodeValue !== cachedStr) cells.cachedText.nodeValue = cachedStr;
+      if (reuseShare > 0) {
+        put(cells.reuseSpan, reuseShare + '%');
+        if (cells.reuseSpan.parentNode !== cells.td5) cells.td5.appendChild(cells.reuseSpan);
+      } else if (cells.reuseSpan.parentNode === cells.td5) {
+        cells.reuseSpan.remove();
+      }
+
+      if (isCached) {
+        if (cells.genText.nodeValue !== '') cells.genText.nodeValue = '';
+        if (cells.genDim.parentNode === cells.td6) cells.genDim.remove();
+      } else {
+        const genStr = fmtInt(s.generated_tokens);
+        if (cells.genText.nodeValue !== genStr) cells.genText.nodeValue = genStr;
+        if (s.max_tokens) {
+          put(cells.genDim, ' / ' + fmtInt(s.max_tokens));
+          if (cells.genDim.parentNode !== cells.td6) cells.td6.appendChild(cells.genDim);
+        } else if (cells.genDim.parentNode === cells.td6) {
+          cells.genDim.remove();
+        }
+      }
+
+      put(cells.td7, isCached ? '' : secs(s.elapsed_seconds));
+      putClass(cells.td8, rate ? 'req-speed-live' : '');
+      put(cells.td8, rate);
+      put(cells.td9, bytes(s.state_bytes || 0));
+
+      const canCancel = (phaseKey === 'prefill' || phaseKey === 'decode' || phaseKey === 'waiting') && s.request_id;
+      if (canCancel) {
+        const reqKey = String(s.request_id);
+        const cs = cancelStates.get(reqKey);
+        const btn = cells.cancelBtn;
+        setData(btn, 'cancel', reqKey);
+        const lbl = cs?.label ?? 'Cancel';
+        const ttl = cs?.title ?? 'Cancel this in-flight request';
+        const dis = Boolean(cs?.disabled);
+        const busy = Boolean(cs?.busy);
+        put(btn, lbl);
+        if (btn.title !== ttl) btn.title = ttl;
+        if (btn.disabled !== dis) btn.disabled = dis;
+        setAttr(btn, 'aria-busy', busy ? 'true' : null);
+        setData(btn, 'busy', busy ? 'true' : 'false');
+        if (btn.parentNode !== cells.td10) cells.td10.appendChild(btn);
+      } else if (cells.cancelBtn.parentNode === cells.td10) {
+        cells.cancelBtn.remove();
+      }
     };
-    const empty = active.length ? '' : `<tr><td colspan="11" class="empty">${cached.length ? 'No requests running.' : 'No requests running and no saved conversations.'}</td></tr>`;
-    setHtml(sess, active.map(rowHtml).join('') + empty);
-    setHtml($('cached-sessions'), cached.map(rowHtml).join(''));
+    const patchTbody = (tbody, list, emptySub) => {
+      if (!tbody._rows) tbody._rows = new Map();
+      const map = tbody._rows;
+      const held = tbody.contains(document.activeElement) ? document.activeElement : null;
+      if (!list.length) {
+        if (map.size) {
+          for (const tr of map.values()) tr.remove();
+          map.clear();
+        }
+        if (emptySub != null) {
+          if (!tbody._empty) tbody._empty = createEmptySessionRow();
+          put(tbody._empty.sub, emptySub);
+          if (tbody._empty.tr.parentNode !== tbody) tbody.appendChild(tbody._empty.tr);
+        } else if (tbody.firstChild) {
+          tbody.replaceChildren();
+        }
+        return;
+      }
+      if (tbody._empty?.tr.parentNode === tbody) tbody._empty.tr.remove();
+      const liveKeys = new Set();
+      const keys = new Array(list.length);
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        const rawKey = s.request_id && String(s.request_id) !== '0' ? 'id:' + s.request_id : 'idx:' + i;
+        const key = liveKeys.has(rawKey) ? rawKey + '#' + i : rawKey;
+        liveKeys.add(key);
+        keys[i] = key;
+      }
+      // Prune removed rows before positioning surviving rows so moving rows up never disturbs focus.
+      for (const [k, tr] of map) {
+        if (!liveKeys.has(k)) { tr.remove(); map.delete(k); }
+      }
+      for (let i = 0; i < list.length; i++) {
+        const key = keys[i], s = list[i];
+        let tr = map.get(key);
+        if (!tr) { tr = createSessionRow(); map.set(key, tr); }
+        patchRow(tr, s);
+        if (tbody.children[i] !== tr) tbody.insertBefore(tr, tbody.children[i] ?? null);
+      }
+      if (held?.isConnected && document.activeElement !== held) held.focus({ preventScroll: true });
+    };
+    const emptySub = cached.length
+      ? `${cached.length === 1 ? '1 cached conversation' : fmtInt(cached.length) + ' cached conversations'} ready for instant reuse${servedN ? ` · ${fmtInt(servedN)} served since start` : ''}`
+      : servedN
+        ? `No saved conversations · ${fmtInt(servedN)} served since start`
+        : 'No saved conversations yet — send a prompt to inspect live request activity.';
+    patchTbody(sess, active, emptySub);
+    patchTbody($('cached-sessions'), cached, null);
     for (const id of lastGen.keys()) if (!seen.has(id)) lastGen.delete(id);
     cachedCount = cached.length;
+    const tiersHost = $('cached-tiers');
     if (cachedCount) {
-      const mem = cached.reduce((a, r) => a + (r.state_bytes || 0), 0), toks = cached.reduce((a, r) => a + (r.cached_tokens || 0), 0);
-      put($('cached-summary'), `${cachedCount === 1 ? '1 cached conversation' : fmtInt(cachedCount) + ' cached conversations'} · ${bytes(mem)} · ${compact(toks)} tokens`);
+      put($('cached-summary'), `${cachedCount === 1 ? '1 cached conversation' : fmtInt(cachedCount) + ' cached conversations'} · ${bytes(cachedMem)} · ${compact(cachedToks)} tokens`);
+      const ct = cacheTiers();
+      const badges = [];
+      if (ct.ramOn || cachedMem > 0) badges.push(['accent', 'RAM ' + bytes(cachedMem)]);
+      if (tc.hits?.held > 0) badges.push(['info', 'Held ' + fmtInt(tc.hits.held)]);
+      if (ct.cap > 0) badges.push(['neutral', 'SSD ' + bytes(ct.ssd)]);
+      const sig = badges.map(b => b[0] + ':' + b[1]).join('|');
+      if (tiersHost._sig !== sig) {
+        tiersHost._sig = sig;
+        tiersHost.replaceChildren(...badges.map(([tone, text]) => {
+          const sp = document.createElement('span');
+          sp.className = 'ui-pill';
+          sp.dataset.ui = 'status-pill';
+          sp.dataset.tone = tone;
+          sp.textContent = text;
+          return sp;
+        }));
+      }
+    } else if (tiersHost._sig !== '') {
+      tiersHost._sig = '';
+      tiersHost.replaceChildren();
     }
     syncCached();
     refreshPhaseTip();
   }
 
   async function cancelSlot(btn) {
-    btn.disabled = true;
-    btn.textContent = 'Stopping…';
+    const reqKey = String(btn.dataset.cancel || '');
+    if (!reqKey) return;
+    const prev = cancelStates.get(reqKey);
+    if (prev?.timer) clearTimeout(prev.timer);
+    const applyState = (st) => {
+      if (st) cancelStates.set(reqKey, st);
+      else cancelStates.delete(reqKey);
+      const liveBtn = sess.querySelector(`button[data-cancel="${CSS.escape(reqKey)}"]`) || (btn.isConnected ? btn : null);
+      if (!liveBtn) return;
+      const label = st?.label ?? 'Cancel';
+      const title = st?.title ?? 'Cancel this in-flight request';
+      const disabled = Boolean(st?.disabled);
+      const busy = Boolean(st?.busy);
+      put(liveBtn, label);
+      if (liveBtn.title !== title) liveBtn.title = title;
+      if (liveBtn.disabled !== disabled) liveBtn.disabled = disabled;
+      setAttr(liveBtn, 'aria-busy', busy ? 'true' : null);
+      setData(liveBtn, 'busy', busy ? 'true' : 'false');
+    };
+    applyState({ label: 'Stopping…', title: 'Cancelling request…', disabled: true, busy: true, timer: null });
     try {
-      const res = await api('/v1/slots/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: Number(btn.dataset.cancel) }) });
+      const res = await api('/v1/slots/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: Number(reqKey) }) });
       if (!res.ok) throw new Error((await res.json().catch(() => null))?.error?.message || `HTTP ${res.status}`);
-      btn.textContent = 'Cancelled';
+      const t = setTimeout(() => { if (cancelStates.get(reqKey)?.timer === t) applyState(null); }, 2000);
+      applyState({ label: 'Cancelled', title: 'Cancellation requested', disabled: true, busy: false, timer: t });
       setTimeout(pollSoon, 100);
     } catch (e) {
-      btn.textContent = 'Failed';
-      btn.title = e.message;
+      const t = setTimeout(() => { if (cancelStates.get(reqKey)?.timer === t) applyState(null); }, 2000);
+      applyState({ label: 'Failed', title: e.message || 'Cancel failed', disabled: true, busy: false, timer: t });
     }
-    setTimeout(() => { btn.disabled = false; btn.textContent = 'Cancel'; }, 2000);
   }
   sess.addEventListener('click', e => { const btn = e.target.closest('button[data-cancel]'); if (btn && !btn.disabled) cancelSlot(btn); });
 
@@ -747,10 +1420,10 @@
     const { d, now, gen, pre } = lastData ?? { d: {}, now: Date.now() }, g = d.gauges || {}, c = d.counters || {}, h = d.histograms || {};
     const ready = modelList.filter(m => m.state === 'ready').map(m => shortName(m.id));
     const busy = (g.requests_running || 0) + (g.requests_waiting || 0) > 0;
-    const [state, cls] = feedOffline || modelStore.online === false ? ['Offline', 'err'] : !modelsKnown ? ['Connecting', ''] : modelList.some(m => m.state === 'loading') ? ['Loading', 'busy']
-      : !ready.length ? ['Not loaded', ''] : metricsOff ? ['Ready', ''] : !busy ? ['Idle', 'idle'] : g.requests_prefilling ? ['Reading prompt', 'busy']
-      : g.requests_running ? ['Generating', 'busy'] : ['Waiting', 'busy'];
-    put($('cm-state'), state); putClass($('cm-state'), 'badge ' + cls);
+    const [state, cls, tone] = feedOffline || modelStore.online === false ? ['Offline', 'err', 'err'] : !modelsKnown ? ['Connecting', '', 'neutral'] : modelList.some(m => m.state === 'loading') ? ['Loading', 'busy', 'info']
+      : !ready.length ? ['Not loaded', '', 'neutral'] : metricsOff ? ['Ready', '', 'ok'] : !busy ? ['Idle', 'idle', 'ok'] : g.requests_prefilling ? ['Reading prompt', 'busy', 'info']
+      : g.requests_running ? ['Generating', 'busy', 'info'] : ['Waiting', '', 'warn'];
+    put($('cm-state'), state); putClass($('cm-state'), 'badge ui-pill' + (cls ? ' ' + cls : '')); setData($('cm-state'), 'tone', tone);
     const stateTitle = metricsOff && cls === '' && state === 'Ready' ? 'Live statistics are off, so idle or busy is unknown' : '';
     if ($('cm-state').title !== stateTitle) $('cm-state').title = stateTitle;
     put($('cm-model'), ready.length ? ready[0] + (ready.length > 1 ? ` +${ready.length - 1}` : '') : modelsKnown ? 'No model loaded' : '-');
@@ -761,21 +1434,22 @@
 
     speedTiles(lastData, 'cm-dec', 'cm-pre');
     if (feedOffline) {
-      setValue($('cm-mem'), '-', ''); setWidth($('cm-mem-bar'), 0); put($('cm-mem-s'), UNREACHABLE);
-      setValue($('cm-ssd'), '-', ''); setWidth($('cm-ssd-bar'), 0); put($('cm-ssd-s'), UNREACHABLE);
+      setValue($('cm-mem'), '-', ''); syncMeter($('cm-mem-meter'), $('cm-mem-bar'), 0, 100, { warn: 80, err: 92 }); put($('cm-mem-s'), UNREACHABLE);
+      setValue($('cm-ssd'), '-', ''); syncMeter($('cm-ssd-meter'), $('cm-ssd-bar'), 0, 100, { warn: 85, err: 95 }); put($('cm-ssd-s'), UNREACHABLE);
+      put($('cm-ssd-volume'), ''); if ($('cm-ssd-volume').title) $('cm-ssd-volume').title = '';
       setValue($('cm-req'), '-', ''); put($('cm-req-s'), UNREACHABLE);
       return;
     }
 
     const used = (g.memory_mb || 0) / 1024, ceil = memCeiling();
     setValue($('cm-mem'), fmt(used, 1) + (ceil ? ' / ' + fmt(ceil.gib, 0) : ''), 'GiB');
-    setWidth($('cm-mem-bar'), ceil && ceil.gib > 0 ? Math.min(100, Math.max(0, 100 * used / ceil.gib)) : 0);
+    syncMeter($('cm-mem-meter'), $('cm-mem-bar'), used, ceil?.gib || 0, { warn: 80, err: 92 });
     put($('cm-mem-s'), serverInfo.free != null ? bytes(serverInfo.free) + ' available' : 'in use by sushi');
 
     const { ssd, cap, entries, known, volume } = cacheTiers();
     // "off" is a claim about a loaded model's settings; without one (or before /props answers) there is nothing to say.
     setValue($('cm-ssd'), cap ? bytes(ssd) : known ? 'off' : '-', cap ? '/ ' + bytes(cap) : '');
-    setWidth($('cm-ssd-bar'), cap ? Math.min(100, 100 * ssd / cap) : 0);
+    syncMeter($('cm-ssd-meter'), $('cm-ssd-bar'), ssd, cap, { warn: 85, err: 95 });
     put($('cm-ssd-s'), cap ? `${fmtInt(entries)} ${entries === 1 ? 'entry' : 'entries'}` : known ? 'Prompt cache is off' : modelsKnown && !ready.length ? 'no model loaded' : '');
     put($('cm-ssd-volume'), cap ? cacheVolumeText(volume) : '');
     const ssdTitle = volume?.path || '';
@@ -947,9 +1621,28 @@
   const hover = {}; // canvas id -> mouse x/y in CSS px while the pointer is over it
   const charts = {}; // canvas id -> last draw geometry, for hit-testing
 
+  const canvasSizes = new Map();
+  const hasRO = typeof ResizeObserver === 'function';
+  const canvasRO = hasRO ? new ResizeObserver(entries => {
+    let changed = false;
+    for (const entry of entries) {
+      const id = entry.target._dashChartId;
+      if (!id) continue;
+      const w = entry.contentRect.width, h = entry.contentRect.height;
+      const prev = canvasSizes.get(id);
+      if (!prev || prev.w !== w || prev.h !== h) {
+        canvasSizes.set(id, { w, h });
+        changed = true;
+      }
+    }
+    if (changed && dashActive) drawAll();
+  }) : null;
+
   // Sizes the canvas and draws the grid, axis labels and restart markers; returns what a chart needs to plot on it.
   function frame(id, max, opts) {
-    const cv = $(id), dpr = window.devicePixelRatio || 1, w = cv.clientWidth, hgt = cv.clientHeight;
+    const cv = $(id), dpr = window.devicePixelRatio || 1;
+    const sz = opts.size || canvasSizes.get(id);
+    const w = sz ? sz.w : cv.clientWidth, hgt = sz ? sz.h : cv.clientHeight;
     const pw = Math.round(w * dpr), ph = Math.round(hgt * dpr);
     if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
     const ctx = cv.getContext('2d');
@@ -983,7 +1676,7 @@
     }
     // Marks stay inside the plot (plus a dot's radius) while the time axis slides; the next frame() restores.
     ctx.save(); ctx.beginPath(); ctx.rect(padL, 0, w - padL, hgt - padB + 1); ctx.clip(); cv._clipped = true;
-    return { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y };
+    return { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win };
   }
 
   function emptyNote(f, text) {
@@ -1007,22 +1700,41 @@
   // when nothing is drawn), extra (tooltip rows for sample i).
   function chart(id, lines, opts = {}) {
     const t = series.t, n = t.length;
-    const runs = {}, data = {};
-    for (const [k] of lines) {
-      const s = series[k]; runs[k] = runsOf(s, opts.gapZero || opts.gapKeys?.includes(k)); data[k] = s;
-      if (opts.smooth) {
-        data[k] = s.slice();
-        for (const [a, b] of runs[k]) for (let i = a; i <= b; i++) { const lo = Math.max(a, i - 1), hi = Math.min(b, i + 1); let sum = 0; for (let j = lo; j <= hi; j++) sum += s[j]; data[k][i] = sum / (hi - lo + 1); }
+    const cacheKey = id === 'c-gpuc' ? `${seriesVersion}:${clockMax}:${lines.length}` : `${seriesVersion}:${lines.length}`;
+    let cached = chartCache.get(id);
+    if (!cached || cached.key !== cacheKey) {
+      const runs = {}, data = {};
+      for (const [k] of lines) {
+        const s = series[k]; runs[k] = runsOf(s, opts.gapZero || opts.gapKeys?.includes(k)); data[k] = s;
+        if (opts.smooth) {
+          const sm = s.slice();
+          for (const [a, b] of runs[k]) for (let i = a; i <= b; i++) { const lo = Math.max(a, i - 1), hi = Math.min(b, i + 1); let sum = 0; for (let j = lo; j <= hi; j++) sum += s[j]; sm[i] = sum / (hi - lo + 1); }
+          data[k] = sm;
+        }
       }
+      // A stacked chart plots each series on top of the ones before it; the tooltip keeps the series' own values.
+      const plot = { ...data }, under = {};
+      if (opts.stack) { let below = null; for (const [k] of lines) if (!opts.over?.includes(k)) { under[k] = below; plot[k] = below ? data[k].map((v, i) => v + below[i]) : data[k]; below = plot[k]; } }
+      let dataMax = 0;
+      for (const [k] of lines) { const pk = plot[k]; for (let i = 0; i < pk.length; i++) if (pk[i] > dataMax) dataMax = pk[i]; }
+      let activeIdx = null;
+      if (opts.gapZero) {
+        activeIdx = [];
+        for (let i = 0; i < n; i++) if (lines.some(([k]) => series[k][i] > 0)) activeIdx.push(i);
+      }
+      cached = { key: cacheKey, runs, data, plot, under, dataMax, activeIdx };
+      chartCache.set(id, cached);
     }
-    // A stacked chart plots each series on top of the ones before it; the tooltip keeps the series' own values.
-    const plot = { ...data }, under = {};
-    if (opts.stack) { let below = null; for (const [k] of lines) if (!opts.over?.includes(k)) { under[k] = below; plot[k] = below ? data[k].map((v, i) => v + below[i]) : data[k]; below = plot[k]; } }
+    const { runs, data, plot, under, dataMax, activeIdx } = cached;
     let max = opts.exact ? opts.max : opts.max || 0;
-    if (!opts.max || opts.exact) for (const [k] of lines) for (const v of plot[k]) if (v > max) max = v;
+    if ((!opts.max || opts.exact) && dataMax > max) max = dataMax;
     if (opts.count) { const step = countStep(max); max = step * Math.max(1, Math.ceil((max > 0 ? max : 0) / step)); opts = { ...opts, step }; } else if (!opts.exact || !(max > 0)) max = niceMax(max || (opts.empty ? 100 : 1));
-    const f = frame(id, max, opts), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y } = f;
-    charts[id] = { xs: t.filter((_, i) => !opts.gapZero || lines.some(([k]) => series[k][i] > 0)).map(X), y: (padT + hgt - padB) / 2 };
+    const f = frame(id, max, opts), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
+    charts[id] = {
+      len: activeIdx ? activeIdx.length : n,
+      xAt: activeIdx ? j => X(t[activeIdx[j]]) : j => X(t[j]),
+      y: (padT + hgt - padB) / 2,
+    };
     if (opts.ceiling) {
       ctx.save(); ctx.strokeStyle = css('--warn'); ctx.fillStyle = css('--warn'); ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]);
       const y = Math.round(Y(opts.ceiling)) + .5;
@@ -1031,14 +1743,26 @@
     }
     if (opts.empty && lines.every(([k]) => !runs[k].length)) emptyNote(f, opts.empty);
 
-    // Nearest drawn sample to the pointer, and the line closest to it vertically.
+    // Nearest drawn sample to the pointer via O(log N) binary search, and the line closest to it vertically.
     const hv = hover[id];
     let hi = -1, near = null;
     if (hv && n && hv.x >= padL - 4) {
+      const plotW = w - padL - padR;
+      const targetT = plotW > 0 ? tStart + (hv.x - padL) * win / plotW : tStart;
       let best = Infinity;
-      for (let i = 0; i < n; i++) {
-        if (opts.gapZero && !lines.some(([k]) => series[k][i] > 0)) continue;
-        const dx = Math.abs(X(t[i]) - hv.x); if (dx < best) { best = dx; hi = i; }
+      if (activeIdx) {
+        let lo = 0, hiB = activeIdx.length;
+        while (lo < hiB) { const mid = (lo + hiB) >>> 1; if (t[activeIdx[mid]] < targetT) lo = mid + 1; else hiB = mid; }
+        for (let j = Math.max(0, lo - 1); j <= Math.min(activeIdx.length - 1, lo); j++) {
+          const idx = activeIdx[j], dx = Math.abs(X(t[idx]) - hv.x);
+          if (dx < best) { best = dx; hi = idx; }
+        }
+      } else {
+        const pos = lowerBound(t, targetT);
+        for (let j = Math.max(0, pos - 1); j <= Math.min(n - 1, pos); j++) {
+          const dx = Math.abs(X(t[j]) - hv.x);
+          if (dx < best) { best = dx; hi = j; }
+        }
       }
       if (best > 24) hi = -1;
       if (hi >= 0) { let bd = Infinity; for (const [k] of lines) { const d = Math.abs(Y(plot[k][hi]) - hv.y); if (d < bd) { bd = d; near = k; } } }
@@ -1074,9 +1798,10 @@
       const x = Math.round(X(t[hi])) + .5;
       ctx.strokeStyle = css('--text-2'); ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, hgt - padB); ctx.stroke(); ctx.setLineDash([]);
+      const surf = css('--surface');
       for (const [k, color] of lines) {
         ctx.beginPath(); ctx.arc(x, Y(plot[k][hi]), near === k ? 4.5 : 3, 0, 2 * Math.PI);
-        ctx.fillStyle = css(color); ctx.fill(); ctx.strokeStyle = css('--surface'); ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = css(color); ctx.fill(); ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke();
       }
       showTip(cv, x, hv.y, t[hi], lines, hi, near, { ...opts, data });
     } else if (tipOwner === cv.id) hideTip();
@@ -1084,43 +1809,126 @@
 
   const mostlyRestored = e => e.restored > e.tokens;
   // One dot (on a stem) per finished request, at the time it finished and the speed it prefilled at.
-  function eventChart(id, evs, color, tEnd) {
-    const f = frame(id, niceMax(Math.max(evs.length ? 1 : 100, ...evs.map(e => e.rate))), { tEnd }), { cv, ctx, hgt, padT, padB, X, Y } = f;
-    charts[id] = { xs: evs.map(e => X(e.t)), y: (padT + hgt - padB) / 2 };
+  function eventChart(id, evs, color, tEnd, size) {
+    let maxRate = evs.length ? 1 : 100;
+    for (let i = 0; i < evs.length; i++) if (evs[i].rate > maxRate) maxRate = evs[i].rate;
+    const f = frame(id, niceMax(maxRate), { tEnd, size }), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
+    charts[id] = { len: evs.length, xAt: j => X(evs[j].t), y: (padT + hgt - padB) / 2 };
     if (!evs.length) { emptyNote(f, 'No request finished in this window yet'); if (tipOwner === cv.id) hideTip(); return; }
     const hv = hover[id];
     let near = -1, best = 24;
-    if (hv) evs.forEach((e, i) => { const dx = Math.abs(X(e.t) - hv.x); if (dx < best) { best = dx; near = i; } });
-    evs.forEach((e, i) => {
-      const x = Math.round(X(e.t)) + .5, y = Y(e.rate);
-      ctx.save(); ctx.strokeStyle = css(color); ctx.globalAlpha = .35; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x, Y(0)); ctx.lineTo(x, y); ctx.stroke(); ctx.restore();
+    if (hv) {
+      const plotW = w - padL - padR;
+      const targetT = plotW > 0 ? tStart + (hv.x - padL) * win / plotW : tStart;
+      const pos = lowerBoundT(evs, targetT);
+      for (let j = Math.max(0, pos - 1); j <= Math.min(evs.length - 1, pos); j++) {
+        const dx = Math.abs(X(evs[j].t) - hv.x);
+        if (dx < best) { best = dx; near = j; }
+      }
+    }
+    const col = css(color), surf = css('--surface'), y0 = Y(0);
+    ctx.save(); ctx.strokeStyle = col; ctx.globalAlpha = .35; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < evs.length; i++) {
+      const x = Math.round(X(evs[i].t)) + .5;
+      ctx.moveTo(x, y0); ctx.lineTo(x, Y(evs[i].rate));
+    }
+    ctx.stroke(); ctx.restore();
+    for (let i = 0; i < evs.length; i++) {
+      const e = evs[i], x = Math.round(X(e.t)) + .5, y = Y(e.rate);
       ctx.beginPath(); ctx.arc(x, y, i === near ? 6 : 4.5, 0, 2 * Math.PI);
-      if (mostlyRestored(e)) { ctx.fillStyle = css('--surface'); ctx.fill(); ctx.strokeStyle = css(color); ctx.lineWidth = 2; ctx.stroke(); } // hollow: not a plain prefill speed
-      else { ctx.fillStyle = css(color); ctx.fill(); ctx.strokeStyle = css('--surface'); ctx.lineWidth = 1.5; ctx.stroke(); }
-    });
+      if (mostlyRestored(e)) { ctx.fillStyle = surf; ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke(); } // hollow: not a plain prefill speed
+      else { ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke(); }
+    }
     if (near < 0) { if (tipOwner === cv.id) hideTip(); return; }
-    const e = evs[near], r = cv.getBoundingClientRect(), row = (k, v) => `<div class="r near" style="grid-template-columns:1fr auto"><span>${k}</span><b>${v}</b></div>`;
+    const e = evs[near], r = cv.getBoundingClientRect();
     const help = mostlyRestored(e) ? 'Mostly reused from the prompt cache. The time includes loading the saved part, so this is not a reading speed.'
       : e.restored ? 'New prompt tokens divided by the time spent reading. That time includes loading the reused part, so the true speed is at least this.'
       : 'The speed of one request: its prompt tokens divided by the time spent reading them.';
-    placeTip(r.left + X(e.t), r.top + hv.y, `<div class="t">${new Date(e.t).toLocaleTimeString()}</div>`
-      + (mostlyRestored(e) ? '' : row('Prompt speed', `${fmtInt(e.rate)} tokens/s`))
-      + row(e.restored ? 'Prompt tokens' : 'Prompt tokens read', e.restored ? `${fmtInt(e.tokens)} read, ${fmtInt(e.restored)} reused` : fmtInt(e.tokens))
-      + `<div class="h">${help}</div>${termHtml('prefill (tok/s)')}`, cv.id);
+    const rows = [];
+    if (!mostlyRestored(e)) rows.push({ label: 'Prompt speed', val: `${fmtInt(e.rate)} tokens/s`, near: true, wide: true });
+    rows.push({ label: e.restored ? 'Prompt tokens' : 'Prompt tokens read', val: e.restored ? `${fmtInt(e.tokens)} read, ${fmtInt(e.restored)} reused` : fmtInt(e.tokens), near: true, wide: true });
+    placeTip(r.left + X(e.t), r.top + hv.y, {
+      title: new Date(e.t).toLocaleTimeString(),
+      rows,
+      help,
+      term: 'prefill (tok/s)',
+    }, cv.id);
   }
 
   const tip = document.createElement('div'); tip.id = 'dashTip'; $('panel').appendChild(tip);
-  let tipOwner = null;
+  let tipOwner = null, topbarBottom = -1;
+  const getTopbarBottom = () => {
+    if (topbarBottom < 0) topbarBottom = document.getElementById('appTopbar')?.getBoundingClientRect().bottom ?? 0;
+    return topbarBottom;
+  };
+  // Builds #dashTip with safe DOM nodes (textContent, 0 DOMPurify calls on 60Hz hover).
+  function renderDashTip(spec) {
+    const frag = document.createDocumentFragment();
+    if (spec.title != null) {
+      const t = document.createElement('div'); t.className = 't';
+      t.appendChild(document.createTextNode(String(spec.title)));
+      if (spec.titleSub) {
+        t.appendChild(document.createTextNode(' '));
+        const sub = document.createElement('span'); sub.textContent = spec.titleSub;
+        t.appendChild(sub);
+      }
+      frag.appendChild(t);
+    }
+    if (spec.body) {
+      const b = document.createElement('div'); b.style.lineHeight = '1.4'; b.textContent = spec.body;
+      frag.appendChild(b);
+    }
+    if (spec.rows) {
+      for (const row of spec.rows) {
+        const r = document.createElement('div');
+        r.className = row.near ? 'r near' : 'r';
+        if (row.wide) r.style.gridTemplateColumns = '1fr auto';
+        else {
+          const sw = document.createElement('i');
+          if (row.color) sw.style.background = `var(${row.color})`;
+          r.appendChild(sw);
+        }
+        const sp = document.createElement('span'); sp.textContent = String(row.label ?? '');
+        r.appendChild(sp);
+        if (row.val !== '' && row.val != null) {
+          const bv = document.createElement('b'); bv.textContent = String(row.val);
+          r.appendChild(bv);
+        }
+        frag.appendChild(r);
+      }
+    }
+    if (spec.help) {
+      const h = document.createElement('div'); h.className = 'h'; h.textContent = spec.help;
+      frag.appendChild(h);
+    }
+    if (spec.term) {
+      const tm = document.createElement('div'); tm.className = 'term';
+      tm.appendChild(document.createTextNode('Technical name: '));
+      const tv = document.createElement('span'); tv.className = 'tip-term-v'; tv.textContent = spec.term;
+      tm.appendChild(tv);
+      frag.appendChild(tm);
+    }
+    tip.replaceChildren(frag);
+  }
   function showTip(cv, x, y, tm, lines, i, near, opts) {
     const ago = Math.round((series.t[series.t.length - 1] - tm) / 1000);
-    const rows = [...lines].reverse().map(([k, color]) => {
+    const rows = [];
+    for (let j = lines.length - 1; j >= 0; j--) {
+      const [k, color] = lines[j];
       const meta = LABELS[k], v = (opts.data?.[k] ?? series[k])[i];
-      return `<div class="r${near === k ? ' near' : ''}"><i style="background:var(${color})"></i><span>${meta.name}</span><b>${meta.fmt(v)}</b></div>`;
-    }).join('');
-    const extra = (opts.extra ? opts.extra(i) : []).map(([k, v]) => `<div class="r"><i></i><span>${k}</span><b>${v}</b></div>`).join('');
-    const help = near && LABELS[near].help ? `<div class="h">${LABELS[near].help}</div>${termHtml(LABELS[near].term)}` : '';
-    setHtml(tip, `<div class="t">${new Date(tm).toLocaleTimeString()}${ago ? ` <span>(${ago}s ago)</span>` : ' <span>(latest)</span>'}</div>${rows}${extra}${help}`);
+      rows.push({ label: meta.name, val: meta.fmt(v), color, near: near === k });
+    }
+    if (opts.extra) {
+      for (const [k, v] of opts.extra(i)) rows.push({ label: k, val: v });
+    }
+    renderDashTip({
+      title: new Date(tm).toLocaleTimeString(),
+      titleSub: ago ? `(${ago}s ago)` : '(latest)',
+      rows,
+      help: near && LABELS[near].help ? LABELS[near].help : '',
+      term: near && LABELS[near].help ? LABELS[near].term : '',
+    });
     tip.style.display = 'block'; tipOwner = cv.id;
     const r = cv.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
     let left = r.left + x + 14; if (left + tw > window.innerWidth - 8) left = r.left + x - tw - 14;
@@ -1129,11 +1937,11 @@
   }
   // Above the anchor when it fits under the top bar, else below; always inside the viewport.
   function tipTop(th, above, below) {
-    const min = document.getElementById('appTopbar').getBoundingClientRect().bottom + 8;
+    const min = getTopbarBottom() + 8;
     return Math.max(min, Math.min(above >= min ? above : below, window.innerHeight - th - 8));
   }
-  function placeTip(cx, cy, html, owner, below = cy + 24) {
-    setHtml(tip, html); tip.style.display = 'block'; tipOwner = owner;
+  function placeTip(cx, cy, spec, owner, below = cy + 24) {
+    renderDashTip(spec); tip.style.display = 'block'; tipOwner = owner;
     const tw = tip.offsetWidth, th = tip.offsetHeight;
     let left = cx + 14; if (left + tw > window.innerWidth - 8) left = cx - tw - 14;
     tip.style.left = Math.max(8, Math.min(left, window.innerWidth - tw - 8)) + 'px'; tip.style.top = tipTop(th, cy - th - 12, below) + 'px';
@@ -1165,6 +1973,8 @@
   const leave = id => { if (!hover[id]) return; delete hover[id]; if (tipOwner === $(id).id) hideTip(); drawSoon(id); };
   for (const id of CHART_IDS) {
     const cv = $(id);
+    cv._dashChartId = id;
+    canvasRO?.observe(cv);
     cv.tabIndex = 0; // the arrow keys step through its points
     const point = e => { const r = cv.getBoundingClientRect(); hover[id] = { x: e.clientX - r.left, y: e.clientY - r.top }; drawSoon(id); };
     cv.addEventListener('pointermove', point);
@@ -1173,16 +1983,23 @@
     cv.addEventListener('blur', () => leave(id));
     cv.addEventListener('keydown', e => {
       if (e.key === 'Escape') { leave(id); return; }
-      const dir = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0, xs = charts[id]?.xs;
-      if (!dir || !xs?.length) return;
-      let i = dir < 0 ? xs.length : -1;
-      if (hover[id]) { i = xs.reduce((best, x, j) => Math.abs(x - hover[id].x) < Math.abs(xs[best] - hover[id].x) ? j : best, 0); }
-      i = Math.max(0, Math.min(xs.length - 1, i + dir));
-      hover[id] = { x: xs[i], y: charts[id].y }; drawSoon(id); e.preventDefault();
+      const dir = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0, ch = charts[id];
+      if (!dir || !ch?.len) return;
+      let i = dir < 0 ? ch.len : -1;
+      if (hover[id]) {
+        const hx = hover[id].x;
+        let lo = 0, hi = ch.len;
+        while (lo < hi) { const mid = (lo + hi) >>> 1; if (ch.xAt(mid) < hx) lo = mid + 1; else hi = mid; }
+        if (lo === 0) i = 0;
+        else if (lo >= ch.len) i = ch.len - 1;
+        else i = Math.abs(ch.xAt(lo - 1) - hx) <= Math.abs(ch.xAt(lo) - hx) ? lo - 1 : lo;
+      }
+      i = Math.max(0, Math.min(ch.len - 1, i + dir));
+      hover[id] = { x: ch.xAt(i), y: ch.y }; drawSoon(id); e.preventDefault();
     });
   }
   // A tap anywhere else puts the tooltip away.
-  document.addEventListener('pointerdown', e => { for (const id of CHART_IDS) if (e.target !== $(id)) leave(id); });
+  document.addEventListener('pointerdown', e => { if (!dashActive) return; for (const id of CHART_IDS) if (e.target !== $(id)) leave(id); });
 
   // Utilization and the clock share one 0-100% scale: the clock as a share of its top speed.
   const gpuLines = () => clockMax ? [['gpu', '--c3', true], ['clk', '--c1']] : [['gpu', '--c3', true]];
@@ -1208,23 +2025,48 @@
   const places = x => [0, 1, 2].find(d => Math.abs(x * 10 ** d - Math.round(x * 10 ** d)) < 1e-6) ?? 3;
   function axis(v, dec, plain) { return v >= 1000 && !plain ? fmt(v / 1000, places(v / 1000)) + 'k' : fmt(v, dec ?? places(v)); }
 
+  function ensureClk() {
+    if (clkVer === seriesVersion && clkMaxVer === clockMax) return;
+    clkVer = seriesVersion; clkMaxVer = clockMax;
+    const mhz = series.mhz, out = new Array(mhz.length);
+    const scale = clockMax ? 100 / clockMax : 0;
+    for (let i = 0; i < mhz.length; i++) out[i] = scale ? mhz[i] * scale : 0;
+    series.clk = out;
+  }
+
   function drawAll(only) {
     if (!dashActive) return;
-    const on = id => (!only || only.has(id)) && $(id).offsetWidth > 0;
+    // Batch any uncached canvas geometry reads before any canvas writes so drawAll causes zero forced reflows.
+    const sizes = {};
+    for (let i = 0; i < CHART_IDS.length; i++) {
+      const id = CHART_IDS[i];
+      if (only && !only.has(id)) continue;
+      const cached = canvasSizes.get(id);
+      if (cached) {
+        if (cached.w > 0 && cached.h > 0) sizes[id] = cached;
+      } else {
+        const cv = $(id);
+        const w = cv.offsetWidth > 0 ? cv.clientWidth : 0;
+        const h = w > 0 ? cv.clientHeight : 0;
+        if (w > 0 && h > 0) {
+          sizes[id] = { w, h };
+          if (hasRO) canvasSizes.set(id, sizes[id]);
+        }
+      }
+    }
     const ceil = memCeiling();
     const memOpts = ceil ? { max: ceil.gib, exact: true, dec: ceil.gib % 4 ? 1 : 0, ceiling: ceil.gib, ceilingLabel: `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'machine memory' : 'available to sushi'}` } : { dec: 1 };
     // Every time chart ends at the newest server time seen; a busy poll slides it there.
     const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, finished[finished.length - 1]?.t ?? 0, specReqs[specReqs.length - 1]?.t ?? 0) || Date.now());
-    const decOpts = { tEnd, smooth: true, gapZero: true, empty: 'Nothing generated in this window' };
-    if (on('c-cpre')) eventChart('c-cpre', finished, '--c2', tEnd);
-    if (on('c-cdec')) chart('c-cdec', [['gen', '--c1', true]], decOpts);
-    if (on('c-req')) chart('c-req', [['rep', '--c1'], ['pref', '--c2'], ['wait', '--text-3'], ['batch', '--c4']], { tEnd, count: true, stack: true, over: ['batch'] });
-    if (on('c-gpuc')) { series.clk = series.mhz.map(v => clockMax ? 100 * v / clockMax : 0); chart('c-gpuc', gpuLines(), { tEnd, max: 100, exact: true, dec: 0, unit: '%', gapKeys: ['clk'] }); }
-    if (on('c-spec')) acceptChart('c-spec', specReqs, tEnd);
-    if (on('c-mem')) chart('c-mem', [['act', '--c2'], ['cache', '--c4'], ['other', '--c1']], { ...memOpts, tEnd, stack: true,
+    if (sizes['c-cpre']) eventChart('c-cpre', finished, '--c2', tEnd, sizes['c-cpre']);
+    if (sizes['c-cdec']) chart('c-cdec', [['gen', '--c1', true]], { tEnd, smooth: true, gapZero: true, empty: 'Nothing generated in this window', size: sizes['c-cdec'] });
+    if (sizes['c-req']) chart('c-req', [['rep', '--c1'], ['pref', '--c2'], ['wait', '--text-3'], ['batch', '--c4']], { tEnd, count: true, stack: true, over: ['batch'], size: sizes['c-req'] });
+    if (sizes['c-gpuc']) { ensureClk(); chart('c-gpuc', gpuLines(), { tEnd, max: 100, exact: true, dec: 0, unit: '%', gapKeys: ['clk'], size: sizes['c-gpuc'] }); }
+    if (sizes['c-spec']) acceptChart('c-spec', specReqs, tEnd, sizes['c-spec']);
+    if (sizes['c-mem']) chart('c-mem', [['act', '--c2'], ['cache', '--c4'], ['other', '--c1']], { ...memOpts, tEnd, stack: true, size: sizes['c-mem'],
       extra: i => [['Used by sushi', gb(series.mem[i])], ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : [])] });
   }
-  window.addEventListener('resize', () => drawAll());
+  window.addEventListener('resize', () => { topbarBottom = -1; canvasSizes.clear(); drawAll(); });
   // A new device pixel ratio (a window dragged to another screen, browser zoom) needs a sharper canvas without a poll or resize.
   let dprQuery = null;
   const onDpr = () => { watchDpr(); drawAll(); };
@@ -1234,33 +2076,60 @@
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', themeChanged);
 
   // Which charts show and in what order is a preference of this browser. Until one is made, Compact shows four and
-  // Advanced all but the block drafters' card.
-  const CHARTS = [['prefill', 'Prompt speed'], ['decode', 'Generation speed'], ['requests', 'Requests'], ['latency', 'Response time'], ['gpu', 'GPU speed and load'], ['memory', 'Memory'],
-    ['cachereuse', 'Prompt cache reuse'], ['cachetiers', 'Prompt cache storage'], ['specaccept', 'Draft acceptance'], ['length', 'Prompt and generated length'], ['outcomes', 'Request outcomes'],
-    ['serial', "Why requests weren't batched"], ['cachewrites', 'Prompt cache writes'], ['specrows', 'Tokens verified per round'], ['experts', 'Expert streaming']];
-  const COMPACT_SET = ['prefill', 'decode', 'memory', 'gpu'], ADVANCED_OFF = ['specrows'], ALL = CHARTS.map(c => c[0]);
+  // Advanced shows all 10 balanced reporting cards (2x5 grid).
+  const CHART_DOMAINS = [
+    ['throughput', 'Speed & Latency'],
+    ['hardware', 'Hardware & Memory'],
+    ['cache', 'Prompt Cache & Volume'],
+    ['engine', 'Engine Accelerators'],
+  ];
+  const CHARTS = [
+    ['prefill', 'Prompt speed', 'throughput'],
+    ['decode', 'Generation speed', 'throughput'],
+    ['gpu', 'GPU speed and load', 'hardware'],
+    ['memory', 'Memory', 'hardware'],
+    ['requests', 'Requests', 'throughput'],
+    ['latency', 'Request latency & health', 'throughput'],
+    ['cachereuse', 'Prompt cache health', 'cache'],
+    ['length', 'Prompt & output length', 'cache'],
+    ['specaccept', 'Speculative drafting', 'engine'],
+    ['experts', 'Expert streaming', 'engine'],
+  ];
+  const COMPACT_SET = new Set(['prefill', 'decode', 'gpu', 'memory']), ADVANCED_OFF = [], ALL = CHARTS.map(c => c[0]), ALL_SET = new Set(ALL);
+  const CHART_META = new Map(CHARTS.map(c => [c[0], c]));
   // Cards merged into another: a stored choice that names them reads as the card that replaced them.
-  const MERGED = { memsplit: 'memory', specmodes: 'specaccept', cachetok: 'cachereuse', ttft: 'latency', e2e: 'latency', ptok: 'length', otok: 'length' };
-  const grid = $('charts'), cardOf = id => grid.querySelector(`[data-chart="${id}"]`);
+  const MERGED = {
+    memsplit: 'memory', specmodes: 'specaccept', cachetok: 'cachereuse', ttft: 'latency', e2e: 'latency', ptok: 'length', otok: 'length',
+    cachetiers: 'cachereuse', cachewrites: 'cachereuse', outcomes: 'latency', serial: 'latency', specrows: 'specaccept',
+  };
   let layout = null; // {order, hidden} once chosen
   try { const j = JSON.parse(store.get('charts', 'null')); if (Array.isArray(j?.order) && Array.isArray(j?.hidden)) layout = migrateLayout(j); } catch { /* a stale value */ }
   // Old ids map to their merged card, which keeps the first place of any part and hides only when every part was hidden.
   function migrateLayout({ order, hidden }) {
     const was = [...new Set([...order, ...hidden])], to = id => MERGED[id] ?? id;
-    if (!was.some(id => id in MERGED || !ALL.includes(id))) return { order, hidden };
-    const next = { order: [...new Set(order.map(to).filter(id => ALL.includes(id)))], hidden: ALL.filter(id => { const parts = was.filter(p => to(p) === id); return parts.length && parts.every(p => hidden.includes(p)); }) };
+    if (!was.some(id => id in MERGED || !ALL_SET.has(id))) return { order, hidden };
+    const hidSet = new Set(hidden);
+    const next = { order: [...new Set(order.map(to).filter(id => ALL_SET.has(id)))], hidden: ALL.filter(id => { const parts = was.filter(p => to(p) === id); return parts.length && parts.every(p => hidSet.has(p)); }) };
     store.set('charts', JSON.stringify(next));
     return next;
   }
-  const order = () => [...new Set([...(layout?.order ?? []).filter(id => ALL.includes(id)), ...ALL])];
-  const cardOn = id => layout ? !layout.hidden.includes(id) : document.body.dataset.mode === 'advanced' ? !ADVANCED_OFF.includes(id) : COMPACT_SET.includes(id);
+  const order = () => [...new Set([...(layout?.order ?? []).filter(id => ALL_SET.has(id)), ...ALL])];
+  let hiddenSet = layout ? new Set(layout.hidden) : null;
+  const grid = $('charts'), cardMap = new Map([...grid.children].map(c => [c.dataset.chart, c])), cardOf = id => cardMap.get(id);
+  const cardOn = id => hiddenSet ? !hiddenSet.has(id) : document.body.dataset.mode === 'advanced' ? true : COMPACT_SET.has(id);
   const domOrder = () => [...grid.children].map(c => c.dataset.chart);
-  const keep = hidden => { layout = { order: domOrder(), hidden }; store.set('charts', JSON.stringify(layout)); };
+  const keep = hidden => { layout = { order: domOrder(), hidden }; hiddenSet = new Set(hidden); store.set('charts', JSON.stringify(layout)); };
 
+  function syncPickerCount() {
+    const shown = ALL.filter(cardOn).length;
+    syncPill($('pick-count'), `${shown} / ${ALL.length} shown`, shown === ALL.length ? 'ok' : 'accent');
+  }
   function applyLayout() {
     order().forEach((id, i) => { const c = cardOf(id); if (grid.children[i] !== c) grid.insertBefore(c, grid.children[i] ?? null); c.hidden = !cardOn(id); });
     for (const box of $('pick-list').querySelectorAll('input')) box.checked = cardOn(box.dataset.chart);
+    syncPickerCount();
     markEnds();
+    canvasSizes.clear();
     if (dashActive && lastData && !feedOffline) renderCards(lastData.d, lastData.writes, lastData.experts);
     drawAll();
   }
@@ -1280,10 +2149,15 @@
   let drag = null;
   // The arrows at either end of the shown order have nowhere to go; aria-disabled keeps the focus where it is.
   function markEnds() {
-    const shown = [...grid.children].filter(c => !c.hidden);
-    for (const c of grid.children) for (const b of c.querySelectorAll('[data-move]')) {
-      const at = shown.indexOf(c), edge = at < 0 || at + +b.dataset.move < 0 || at + +b.dataset.move >= shown.length;
-      if (edge) b.setAttribute('aria-disabled', 'true'); else b.removeAttribute('aria-disabled');
+    let shownCount = 0;
+    for (const c of grid.children) if (!c.hidden) shownCount += 1;
+    let pos = 0;
+    for (const c of grid.children) {
+      const at = c.hidden ? -1 : pos++;
+      for (const b of c.querySelectorAll('[data-move]')) {
+        const edge = at < 0 || at + +b.dataset.move < 0 || at + +b.dataset.move >= shownCount;
+        if (edge) b.setAttribute('aria-disabled', 'true'); else b.removeAttribute('aria-disabled');
+      }
     }
   }
   const saveOrder = () => { keep(ALL.filter(id => !cardOn(id))); markEnds(); if (!$('picker').hidden) buildPicker(); };
@@ -1317,12 +2191,31 @@
   });
 
   function buildPicker() {
-    $('pick-list').replaceChildren(...order().map(id => {
-      const label = document.createElement('label'), box = document.createElement('input');
-      box.type = 'checkbox'; box.checked = cardOn(id); box.dataset.chart = id;
-      label.append(box, CHARTS.find(c => c[0] === id)[1]);
-      return label;
-    }));
+    const curOrder = order();
+    const groups = CHART_DOMAINS.map(([domId, domTitle]) => {
+      const grp = document.createElement('div');
+      grp.className = 'pick-group';
+      grp.dataset.domain = domId;
+      const head = document.createElement('div');
+      head.className = 'pick-group-h';
+      const pip = document.createElement('span');
+      pip.className = 'kpi-pip';
+      head.append(pip, domTitle);
+      const rowsWrap = document.createElement('div');
+      rowsWrap.className = 'pick-rows';
+      for (const id of curOrder) {
+        const meta = CHART_META.get(id);
+        if (!meta || meta[2] !== domId) continue;
+        const label = document.createElement('label'), box = document.createElement('input');
+        box.type = 'checkbox'; box.checked = cardOn(id); box.dataset.chart = id;
+        label.append(box, meta[1]);
+        rowsWrap.append(label);
+      }
+      grp.append(head, rowsWrap);
+      return grp;
+    });
+    $('pick-list').replaceChildren(...groups);
+    syncPickerCount();
   }
   $('pick-list').addEventListener('change', e => {
     const id = e.target.dataset.chart; if (!id) return;
@@ -1331,13 +2224,20 @@
   });
   function setConfig(open) {
     if (!open && drag) { drag.card.classList.remove('dragging'); drag.over?.classList.remove('over'); drag = null; }
-    $('picker').hidden = !open; $('charts-btn').setAttribute('aria-expanded', String(open)); grid.toggleAttribute('data-config', open);
+    const st = open ? 'open' : 'closed';
+    setHidden($('picker'), !open);
+    setData($('picker'), 'state', st);
+    setAttr($('charts-btn'), 'aria-expanded', String(open));
+    setData($('charts-btn'), 'state', st);
+    grid.toggleAttribute('data-config', open);
     if (open) { buildPicker(); $('picker').scrollIntoView({ block: 'nearest' }); $('pick-list').querySelector('input')?.focus({ preventScroll: true }); } else $('charts-btn').focus();
   }
   $('charts-btn').onclick = () => setConfig($('picker').hidden);
   $('pick-done').onclick = () => setConfig(false);
-  $('pick-reset').onclick = () => { layout = null; store.set('charts', ''); applyLayout(); buildPicker(); };
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !$('picker').hidden) setConfig(false); });
+  $('pick-reset').onclick = () => { layout = null; hiddenSet = null; store.set('charts', ''); applyLayout(); buildPicker(); };
+  $('pick-essentials')?.addEventListener('click', () => { keep(ALL.filter(id => !COMPACT_SET.has(id))); applyLayout(); });
+  $('pick-all')?.addEventListener('click', () => { keep([]); applyLayout(); });
+  document.addEventListener('keydown', e => { if (dashActive && e.key === 'Escape' && !e.defaultPrevented && !$('picker').hidden) setConfig(false); });
   applyLayout();
 
 
@@ -1382,6 +2282,7 @@
       polling = false;
       // A generation bump mid-poll retries at once: the poll that just ran must not hold the retry back.
       if (gen !== propsGen) { lastServerAt = 0; pollServer(); }
+      else if (typeof syncServerTimer === 'function') syncServerTimer();
     }
   }
   // The strip reads the shared model list; a change in what is loaded refreshes the per-model figures at once, past the
@@ -1404,9 +2305,11 @@
   syncModels();
   let serverTimer = null; // runs only while the dashboard is shown and the tab is visible
   function syncServerTimer() {
-    const want = dashActive && !document.hidden;
-    if (want && !serverTimer) serverTimer = setInterval(pollServer, 1000);
-    else if (!want && serverTimer) { clearInterval(serverTimer); serverTimer = null; }
+    if (serverTimer) { clearTimeout(serverTimer); serverTimer = null; }
+    if (!dashActive || document.hidden || paused || polling) return;
+    const now = Date.now();
+    const wait = Math.max(0, Math.max(SERVER_EVERY - (now - propsAt), MIN_GAP - (now - lastServerAt)));
+    serverTimer = setTimeout(() => { serverTimer = null; pollServer(); if (!polling && !serverTimer) syncServerTimer(); }, wait);
   }
 
   const shortName = id => String(id).split('/').pop();
@@ -1444,8 +2347,12 @@
   const tileTip = el => {
     if (!el || !TILE_TIPS[el.dataset.tile]) return;
     const [title, rows, help, term] = TILE_TIPS[el.dataset.tile](), r = el.getBoundingClientRect();
-    placeTip(r.left + 20, r.top, `<div class="t">${title}</div>` + rows.map(([k, v]) =>
-      `<div class="r near" style="grid-template-columns:1fr auto"><span>${k}</span><b>${v}</b></div>`).join('') + `<div class="h">${help}</div>${termHtml(term)}`, 'tile', r.bottom + 12);
+    placeTip(r.left + 20, r.top, {
+      title,
+      rows: rows.map(([k, v]) => ({ label: k, val: v, near: true, wide: true })),
+      help,
+      term,
+    }, 'tile', r.bottom + 12);
   };
   for (const tiles of $('panel').querySelectorAll('.tiles')) {
     tiles.addEventListener('pointerover', e => tileTip(e.target.closest('[data-tile]')));
@@ -1493,7 +2400,7 @@
     window.sushiBoard?.show(view);
     if (dash) {
       $('panel').scrollTop = panelScroll;
-      bgStopped = false; propsAt = 0;
+      bgStopped = false; propsAt = 0; topbarBottom = -1; canvasSizes.clear();
       if (lastData) render(lastData);
       drawAll(); pollServer(); pollSoon();
     } else if (chat && chatFocus?.isConnected) chatFocus.focus({ preventScroll: true });

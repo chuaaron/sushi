@@ -8,7 +8,7 @@ const expert_metrics = @import("expert_stream/metrics.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const chains = @import("tensor/chains.zig");
 const mlx = @import("mlx.zig");
-const arch_kernels = @import("arch/kernels.zig");
+const arch_kernels = @import("arch/config.zig");
 const kv_cache = @import("kv_cache.zig");
 const model_handle = @import("model_handle.zig");
 const ForwardCtx = model_handle.ForwardCtx;
@@ -26,9 +26,9 @@ const affine_int8_nax = @import("affine_int8_nax.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
 const fp8_block = @import("fp8_block.zig");
 const forward_diag = @import("forward_diag.zig");
-const arch_state_mod = @import("arch/arch_state.zig");
+const arch_state_mod = @import("arch/handle.zig");
 const arch_config = @import("arch/config.zig");
-const arch_moe = @import("arch/moe.zig");
+const arch_moe = @import("arch/handle.zig");
 const MAX_BATCH_ROWS = kv_cache.MAX_BATCH_ROWS;
 const ImatrixTap = moe_stream_compute.ImatrixTap;
 const MoeLayerWeights = layer_weights.MoeLayerWeights;
@@ -60,7 +60,6 @@ const getLayerWeightOpt = layer_weights.getLayerWeightOpt;
 const lastDim = mlx_util.lastDim;
 const loadHcWeights = layer_weights.loadHcWeights;
 const loadPleWeights = layer_weights.loadPleWeights;
-const loadSwitchMlpBank = layer_weights.loadSwitchMlpBank;
 const maybeTransposeForBf16 = layer_weights.maybeTransposeForBf16;
 const moeRouterFusedEnabled = moe_router.moeRouterFusedEnabled;
 const moeRouterTopKGate = moe_router.moeRouterTopKGate;
@@ -89,7 +88,7 @@ const standinOnes = forward_diag.standinOnes;
 const standinRef = forward_diag.standinRef;
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
-const arch_load = @import("arch/load.zig");
+const arch_load = @import("arch/handle.zig");
 const log = @import("log.zig");
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
@@ -1709,6 +1708,11 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     const hyper_connected = arch_config.hyperConnected(&config);
     const qkv_split_rows = arch_config.fact(&config, "qkv_split_rows");
     const bias_routed_moe = arch_config.fact(&config, "bias_routed_moe");
+    var exl3_idx: ?layer_weights.Exl3LayerIndex = if (config.isMoe() and config.expert_layout == .exl3_k4 and !shouldStreamExpertBank(&config, prefix))
+        try layer_weights.Exl3LayerIndex.build(allocator, weights, prefix)
+    else
+        null;
+    defer if (exl3_idx) |*idx| idx.deinit();
 
     for (0..config.num_hidden_layers) |i| {
         const li: u32 = @intCast(i);
@@ -1973,7 +1977,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_w = mlx.mlx_array_new(),
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
-            } else try loadSwitchMlpBank(weights, name_buf, prefix, li, exl3, &config, s);
+            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (exl3_idx) |*idx| idx else null);
             if (switch_bank.ragged) |*rb| {
                 errdefer rb.deinit();
                 try rb.handOff(allocator, &owned_bf16);
@@ -2053,7 +2057,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_w = mlx.mlx_array_new(),
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
-            } else try loadSwitchMlpBank(weights, name_buf, prefix, li, exl3, &config, s);
+            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (exl3_idx) |*idx| idx else null);
             if (switch_bank.ragged) |*rb| {
                 errdefer rb.deinit();
                 try rb.handOff(allocator, &owned_bf16);

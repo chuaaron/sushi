@@ -10,8 +10,9 @@ const qwen4_sched = @import("qwen4_sched.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
-const admission = @import("../arch/admission.zig");
+const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const traits = @import("../arch/traits.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -23,7 +24,7 @@ pub const Ctx = qwen4_state.Ctx;
 pub const packs = struct { // slot:packs (S2h)
     pub const dflash_target = true;
     pub const product = "Qwen3.8-Flash-Next";
-    pub const aliases = [_]@import("../arch/packs.zig").Alias{
+    pub const aliases = [_]@import("../arch/config.zig").Alias{
         .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", .tier_gb = 48, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .tier_gb = 96, .recommend_gb = 96, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
@@ -68,7 +69,7 @@ pub const kernels = struct {
         @import("../log.zig").info("[qwen] shared expert rides the routed launches engaged\n", .{});
     }
 
-    pub inline fn moeStandin() @import("../arch/kernels.zig").MoeStandin {
+    pub fn moeStandin() traits.MoeStandin {
         const s = qwen4_common.qwen4Standin();
         return .{ .moe_shared = s.moe_shared, .moe_router = s.moe_router, .moe_gateup = s.moe_gateup, .moe_down = s.moe_down };
     }
@@ -78,7 +79,7 @@ const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
 pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
-pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .ssd_tables = &.{".ple.ple_embedding.ngram_embedding.shard_"}, .resident_bf16 = true, .mtp_head_markers = &.{ "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\"" }, .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
+pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .ssd_tables = &.{".ple.ple_embedding.ngram_embedding.shard_"}, .resident_bf16 = true, .mtp_head_markers = &.{ "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\"" }, .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 16384, .static_chunk_default = 4096 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
 pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
@@ -221,19 +222,16 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
     // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
     // reads this scope, and `loadForConfig` stamps the exact same values once loaded, so in-place `<model>/loop/`
-    // adapter upgrades always invalidate cached pipeline manifests and warm markers.
+    // adapter upgrades always invalidate cached pipeline manifests and warm markers while pure scalar/pass
+    // runtime knobs (`depth`, `cd_omega`, `cd_ref`, `dir`) share compiled MSL kernels.
     const lp = config.loop;
     if (lp.spec.isRequested() or lp.active) {
         d.addInt("loop active", 1);
-        d.addInt("loop depth", lp.spec.depth orelse 0);
-        d.addInt("loop cd omega", @as(u32, @bitCast(lp.spec.cd_omega)));
-        d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
         d.addInt("loop digest", lp.digest);
         d.addInt("loop delta rms match", @intFromBool(lp.delta_rms_match));
         d.addInt("loop w dtype", lp.w_dtype_tag);
         d.addInt("loop core start", lp.core_start);
         d.addInt("loop core end", lp.core_end);
-        if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
     }
     if (qwen4_state.controlVectorPath() != null) d.addInt("control vector", 1);
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
@@ -256,7 +254,7 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
 
 pub fn warmup(xfm: Model) !void {
     const on_engine = @import("../cooler_side.zig").onEngine(&xfm.config);
-    const kv = @import("../bills_policy.zig").configuredKvQuantFor(&xfm.config);
+    const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
     const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
         @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
@@ -274,8 +272,8 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const qs = &xfm.arch_state.qwen4;
     if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null or qs.recorded != null) return;
     if (qs.model == null) return;
-    const bills_policy = @import("../bills_policy.zig");
-    const bills_ledger = @import("../bills_ledger.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const reach: usize = bills_ledger.recordReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
@@ -452,35 +450,184 @@ pub const memory_bill = struct {
     }
 };
 
-test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and the same after" {
+pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .commit_bytes = bill.commitBytes,
+    .cooler_pipeline_scope = coolerPipelineScope,
+    .dense_rebuild_rows = bill.denseRebuildRows,
+    .fp8_scratch = bill.fp8Scratch,
+    .gathered_mask_bytes = bill.gatheredMaskBytes,
+    .head_kv_bits = bill.headKvBits,
+    .head_kv_per_token = bill.headKvPerToken,
+    .head_qsa_ring = bill.headQsaRing,
+    .head_state_per_token = bill.headStatePerToken,
+    .holds_off_grid_points = prefix.holds_off_grid_points,
+    .ledger_terms = bill.ledgerTerms,
+    .load_fused_stream_folds_norm = load.fusedStreamFoldsNorm,
+    .load_fused_stream_key = load.fusedStreamKey,
+    .resident_checkpoint_cap = bill.residentCheckpointCap,
+    .thought_point = bill.thoughtPoint,
+    .transient_reserve_credit = bill.transientReserveCredit,
+});
+
+pub const kernel_traits: traits.KernelTraits = traits.make(traits.KernelTraits, .{
+    .batched_gather_on = kernels.batchedGatherOn,
+    .batched_gather_floor = kernels.batchedGatherFloor,
+    .score_fused_for = kernels.scoreFusedFor,
+    .moe_standin = kernels.moeStandin,
+    .shared_fold_engaged = kernels.sharedFoldEngaged,
+    .diag_armed = kernels.diagArmed,
+    .warm_env_caches = kernels.warmEnvCaches,
+});
+
+pub fn reconfigLoopParams(
+    _: std.mem.Allocator,
+    xfm: Model,
+    config: *Config,
+    depth_opt: ?u32,
+    cd_omega_opt: ?f64,
+    cd_ref_opt: ?@import("../loop_spec.zig").CdRef,
+    exit_cos_opt: ?f64,
+) bool {
+    const loop_spec = @import("../loop_spec.zig");
+    const qwen4_loop = @import("qwen4_loop.zig");
+    if (exit_cos_opt) |ec| if (ec < loop_spec.default_exit_cos) return false;
+    const qs = &xfm.arch_state.qwen4;
+    const lp = qs.loop orelse return false;
+    const spec: loop_spec.LoopSpec = .{
+        .enabled = true,
+        .depth = depth_opt,
+        .cd_omega = if (cd_omega_opt) |o| @floatCast(o) else 0,
+        .cd_omega_given = cd_omega_opt != null,
+        .cd_ref = cd_ref_opt orelse .prev,
+        .cd_ref_given = cd_ref_opt != null,
+    };
+    if (qwen4_loop.refusal(spec, lp.meta, config.num_hidden_layers) != null) return false;
+    const eff_depth: u32 = @intCast(lp.meta.effectiveDepth(spec));
+    const eff_omega: f32 = lp.meta.effectiveCdOmega(spec, eff_depth);
+    const eff_ref = lp.meta.effectiveCdRef(spec);
+    if (qs.plans != null) {
+        const cur_cd_armed = lp.cd_omega != 0.0 and lp.depth >= 2;
+        const next_cd_armed = eff_omega != 0.0 and eff_depth >= 2;
+        if (eff_depth != lp.depth or next_cd_armed != cur_cd_armed or eff_ref != lp.cd_ref) {
+            return false;
+        }
+        lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
+    } else {
+        xfm.resetTrunk() catch return false;
+        lp.depth = eff_depth;
+        lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
+        lp.cd_ref = eff_ref;
+    }
+    xfm.config.loop.active = lp.depth > 1;
+    xfm.config.loop.depth = lp.depth;
+    xfm.config.loop.cd_omega = lp.cd_omega;
+    xfm.config.loop.cd_ref = lp.cd_ref;
+    config.loop = xfm.config.loop;
+    return true;
+}
+
+pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTraits, .{
+    .init = init,
+    .deinit = deinit,
+    .reset_cache = resetCache,
+    .warmup = warmup,
+    .forward = forward,
+    .lm_head_for_draft = lmHeadForDraft,
+    .owns_module_decode_state = ownsModuleDecodeState,
+    .warm_packed_gather = warmPackedGather,
+    .warm_logits_dtypes = warm_logits_dtypes,
+    .plan_record = planRecord,
+    .plan_arena = planArena,
+    .plan_build = planBuild,
+    .sample_begin = sampleBegin,
+    .sample_token = sampleToken,
+    .sample_forced = sampleForced,
+    .sample_end = sampleEnd,
+    .sample_fail = sampleFail,
+    .forward_ids = forwardIds,
+    .glue_begin = glueBegin,
+    .glue_keep = glueKeep,
+    .glue_end = glueEnd,
+    .glue_abort = glueAbort,
+    .load_resident_bytes = load.residentLoadBytes,
+    .load_warm_verify = load.warmVerify,
+    .load_check_ple_placement = load.checkPlePlacement,
+    .load_drafter_chosen = load.drafterChosen,
+    .load_bind_dflash = load.bindDflash,
+    .load_dflash_row_bounds = load.dflashRowBounds,
+    .load_log_dflash_ready = load.logDflashReady,
+    .reconfig_loop_params = reconfigLoopParams,
+});
+
+pub const PrefixTypes = traits.PrefixTraits(void, void, void);
+pub const prefix_traits: PrefixTypes = traits.make(
+    PrefixTypes,
+    .{
+        .capture_checkpoint = prefix.captureCheckpoint,
+        .bind_rows = prefix.bindRows,
+        .disk_layout_key = prefix.diskLayoutKey,
+        .adopt_spec_head = prefix.adoptSpecHead,
+        .head_digest = prefix.headDigest,
+    },
+);
+
+pub const SpecTypes = traits.SpecTraits(drafter.Head, drafter.Cache);
+pub const spec_traits: SpecTypes = traits.make(
+    SpecTypes,
+    .{
+        .kinds = &drafter.kinds,
+        .head_kind = drafter.head_kind,
+        .batches_head_rows = drafter.batches_head_rows,
+        .dflash_adaptive_rows = drafter.dflash_adaptive_rows,
+        .dflash_cost_ladder = drafter.dflash_cost_ladder,
+        .head_of = drafter.headOf,
+        .module_owned = drafter.moduleOwned,
+        .make_cache = drafter.makeCache,
+        .forward = drafter.forward,
+        .append_history = drafter.appendHistory,
+        .forward_batched_step = drafter.forwardBatchedStep,
+        .draft_select_batched = drafter.draftSelectBatched,
+        .can_rerank_drafts = drafter.canRerankDrafts,
+        .draft_select = drafter.draftSelect,
+        .draft_shortlist = drafter.draftShortlist,
+        .cost_surface = drafter.costSurface,
+        .ev_seed = drafter.evSeed,
+        .set_ev_seed = drafter.setEvSeed,
+    },
+);
+
+pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRoundTraits, .{
+    .next_dflash = spec_rounds.nextDflash,
+});
+
+test "qwen4 coolerPipelineScope keys a looped load apart from stock before the loop loads, and shares scope across runtime loop knobs" {
     const base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
+    const stock_key = coolerPipelineScope(&base);
     const specs = [_]@import("../loop_spec.zig").LoopSpec{
-        .{},
         .{ .enabled = true, .dir = "/loops/default_t2", .depth = 2 },
         .{ .enabled = true, .dir = "/loops/default_t2", .depth = 3 },
         .{ .enabled = true, .dir = "/loops/default_t2", .cd_omega = 0.3, .cd_omega_given = true },
-        .{ .enabled = true, .dir = "/loops/other", .depth = 2 },
+        .{ .enabled = true, .dir = "/loops/other", .depth = 2, .cd_ref = .first, .cd_ref_given = true },
     };
-    var keys: [specs.len][16]u8 = undefined;
-    for (specs, &keys) |spec, *key| {
+    var looped_key: ?[16]u8 = null;
+    for (specs) |spec| {
         var cfg = base;
         cfg.loop.spec = spec;
         // `model_load.beginPipelinesAsync` reads the scope here: no loop is active yet.
         try std.testing.expect(!cfg.loop.active);
-        key.* = coolerPipelineScope(&cfg);
+        const key = coolerPipelineScope(&cfg);
+        try std.testing.expect(!std.mem.eql(u8, &stock_key, &key));
+        if (looped_key) |k| try std.testing.expectEqualSlices(u8, &k, &key) else looped_key = key;
         // The loaded loop leaves the key as the load began it (the manifest the warm writes is the one it read).
-        if (spec.isRequested()) {
-            cfg.loop.active = true;
-            cfg.loop.depth = spec.depth orelse 2;
-            cfg.loop.trained_passes = 3;
-            cfg.loop.cd_omega = spec.cd_omega;
-            try std.testing.expectEqualSlices(u8, key, &coolerPipelineScope(&cfg));
-        }
+        cfg.loop.active = true;
+        cfg.loop.depth = spec.depth orelse 2;
+        cfg.loop.trained_passes = 3;
+        cfg.loop.cd_omega = spec.cd_omega;
+        try std.testing.expectEqualSlices(u8, &key, &coolerPipelineScope(&cfg));
     }
-    for (keys, 0..) |a, i| for (keys[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, &a, &b));
     // Stock and looped warm markers follow their scopes apart.
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
-    try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
+    try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(stock_key, kv), &trunkWarmMarker(looped_key.?, kv)));
 }
 
 test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop adapter v3 vs v4 delta_rms_match swap" {

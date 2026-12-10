@@ -1,12 +1,12 @@
 //! Architecture-geometry host-tier unit tests for `src/memory_bill.zig`.
 //! Kept separate from `src/memory_bill.zig` so the production dry-load module carries zero
 //! concrete architecture names or `src/<arch>/*` imports (`memory-bill-arch-seam` lint).
-//! Test names stay generic (no arch-specific names) per `tests/suite_guards.py`.
+//! Test names stay generic (no arch-specific names) per `scripts/lint/arch_test_scope.zig`.
 const std = @import("std");
 const memory_bill = @import("memory_bill.zig");
 const model_parse = @import("model_parse.zig");
-const bills_machine = @import("bills_machine.zig");
-const bills_mlx = @import("bills_mlx.zig");
+const bills_machine = @import("billing/machine.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
 const cooler_side = @import("cooler_side.zig");
 const arch_registry = @import("arch/registry.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");

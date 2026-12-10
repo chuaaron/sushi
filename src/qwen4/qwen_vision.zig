@@ -45,7 +45,7 @@ const Widths = struct {
 };
 
 fn scratchOf(w: Widths, on_engine: bool, attn_rows: u64, n_patches: u64) u64 {
-    if (on_engine) return if (n_patches == 0) 0 else EngineHeld.of(w, attn_rows, n_patches).kept() + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    if (on_engine) return if (n_patches == 0) 0 else EngineHeld.of(w, attn_rows, n_patches).kept() + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
     const scores = 4 * @max(w.heads, 1) * n_patches * n_patches;
     const per_patch: u64 = 4 * (12 * w.hidden + 3 * w.intermediate);
     return (32 << 20) + scores * 13 / 10 + n_patches * per_patch;
@@ -233,7 +233,7 @@ pub const QwenVision = struct {
         const own = @import("../cooler_side.zig").onEngine(&config);
         if (own and !mlx.engine.enabled) return error.EngineNotEnabled;
         // The requantization's kernels are this load's to make, as the warm's are.
-        const making = @import("../arch/cooler.zig").making(own);
+        const making = @import("../arch/handle.zig").making(own);
         defer if (making) |seal| seal.end();
         const s = if (own) mlx.engine.stream() else mlx.mlx_default_gpu_stream_new();
         errdefer if (!own) {
@@ -894,7 +894,7 @@ pub const QwenVision = struct {
             return;
         }
         warms += 1;
-        const making = @import("../arch/cooler.zig").making(true).?;
+        const making = @import("../arch/handle.zig").making(true).?;
         defer making.end();
         var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         const made_before = mlx.engine.pipelinesMade().count;
@@ -1573,7 +1573,7 @@ test "qwen vision: on Sushi Cooler a 1536^2 image's encode bills a chunk of quer
     // residual, norm, qkv, roped q and k and chunk outputs; f32 q, k and v), within 32 at the pool's classes; and the
     // MLP's fc1 with its GELU's eight bf16 temporaries, 18 bytes an intermediate channel a patch.
     const sheet = 4 * @as(u64, cfg.qv_heads) * ATTN_QUERY_ROWS * n;
-    const bound = 2 * sheet + 32 * @as(u64, cfg.qv_hidden) * n + 18 * @as(u64, cfg.qv_intermediate) * n + @import("../bills_policy.zig").BILL_MARGIN_BYTES;
+    const bound = 2 * sheet + 32 * @as(u64, cfg.qv_hidden) * n + 18 * @as(u64, cfg.qv_intermediate) * n + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
     try std.testing.expect(encodeScratchBytes(&cfg, n) <= bound);
     try std.testing.expect(bound < 2 << 30);
 }
@@ -1942,8 +1942,17 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
         t: *QwenVision,
         p: mlx.mlx_array,
         gt: u32,
-        fn run(h: *const @This()) !mlx.mlx_array {
-            return if (h.gt > 1) h.t.forwardVideo(h.p, h.gt, 4, 4) else h.t.forward(h.p, 4, 4);
+        noinline fn run(h: *const @This()) !mlx.mlx_array {
+            const out = if (h.gt > 1) h.t.forwardVideo(h.p, h.gt, 4, 4) else h.t.forward(h.p, 4, 4);
+            std.mem.doNotOptimizeAway(h.gt);
+            return out;
+        }
+        // One non-inlined entry shared by both `sweepSites` recording and `armAt` replay so shallow
+        // pool asks inside `forward` hash the exact same 4-frame leaf stack under ReleaseFast.
+        noinline fn invoke(h: @This()) !mlx.mlx_array {
+            const out = h.run();
+            std.mem.doNotOptimizeAway(h.p.ctx);
+            return out;
         }
         fn inUse() u64 {
             mlx.engine.close();
@@ -1990,7 +1999,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
             const G = struct {
                 // The encode alone, as the sweep arms it.
                 fn go(hh: H) anyerror!void {
-                    _ = mlx.mlx_array_free(try hh.run());
+                    _ = mlx.mlx_array_free(try hh.invoke());
                 }
             };
             var points: std.ArrayList(mlx.FaultSites.SitePoint) = .empty;
@@ -2017,7 +2026,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
                 const base = H.inUse();
                 const doubles = core.double_releases;
                 if (pool) mlx.engine.fault.armAt(pt) else mlx.fault.arm(pt.n);
-                const r = h.run();
+                const r = h.invoke();
                 const fired = if (pool) !mlx.engine.fault.armed() else mlx.fault.didFire();
                 mlx.fault.disarm();
                 mlx.engine.fault.disarm();
@@ -2147,7 +2156,7 @@ test "qwen vision: on the engine an encode's bill is what the pool keeps for it 
         try mlx.check(mlx.mlx_array_eval(out));
         const held = EngineHeld.of(Widths.of(&cfg), ATTN_QUERY_ROWS, n);
         try std.testing.expectEqual(@max(held.attention, held.mlp), mlx.engine.poolPeak(.process) - in_use);
-        try std.testing.expectEqual(held.kept() + @import("../bills_policy.zig").BILL_MARGIN_BYTES, encodeScratchBytes(&cfg, n));
+        try std.testing.expectEqual(held.kept() + @import("../billing/policy.zig").BILL_MARGIN_BYTES, encodeScratchBytes(&cfg, n));
         // The next encode under the bill finds every buffer it takes in the pool.
         const evictions = mlx.engine.stats().pool_evictions;
         const again = try tower.forward(patches, grid[0], grid[1]);

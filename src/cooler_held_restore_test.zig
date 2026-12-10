@@ -205,7 +205,7 @@ test "cooler contract: a served request cancelled at its prefill leaves the pool
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
-            const rest = @import("arch/cooler.zig").restCap(&ld.config);
+            const rest = @import("arch/handle.zig").restCap(&ld.config);
             const prompt = ids[0..@min(ids.len, 40)];
             var from: u32 = 0;
             var done = try sv.request(prompt, 8, &from);
@@ -239,12 +239,14 @@ test "cooler contract: a served SSD restore refused at any pool buffer site its 
             try plain.go();
             defer cold.deinit(a);
             // Each point replays the whole conversation on a fresh tier, so every recorded point is reached again. The
-            // restore's own sites only: the cold requests' are the request sweep's.
+            // restore's own sites only (recording paused outside `.restore` so post-restore `growToReservation` / chunks
+            // are not misclassified as restore sites under ReleaseFast inlining): the cold requests' are the request sweep's.
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
             a.free(try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .cold_only = true }, SsdRestore.go));
-            const points = try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other }, SsdRestore.go);
+            const points = try firstAsks(a, &seen, Q, SsdRestore{ .ld = ld, .dir = dir, .long = &long, .other = other, .record_restore_only = true }, SsdRestore.go);
             defer a.free(points);
+            try testing.expect(points.len > 0);
             for (points, 0..) |pt, at| {
                 var got: std.ArrayList(u32) = .empty;
                 mlx.engine.fault.armAt(pt);
@@ -873,7 +875,7 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
             // The load fixed room for two points of the pack a request it serves at once.
-            const bills_policy = @import("bills_policy.zig");
+            const bills_policy = @import("billing/policy.zig");
             const config = sv.entry.config.?;
             try testing.expectEqual(bills_policy.heldPointsBudget(config), disk.held_cap);
             try testing.expect(disk.held_cap > 0);
@@ -1078,7 +1080,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
     // Run QWEN4_TEST_MODEL first so it reuses the cut load still held by the #109 test above instead of ping-ponging.
     try servedOn("qwen4", &.{ "QWEN4_TEST_MODEL", "QWEN4_STQ_TINY" }, struct {
         /// The warm inputs of the last admission probe that took the entry over.
-        var taken: ?@import("bills_policy.zig").WarmPrefix = null;
+        var taken: ?@import("billing/policy.zig").WarmPrefix = null;
         var seq: usize = 0;
 
         fn fitsTaken(_: *const @import("model.zig").ModelConfig, prompt_len: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, capacity: u64, will_donate: bool, mtp: bool, cps: @import("scheduler.zig").CheckpointPlan) bool {
@@ -1099,8 +1101,8 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
 
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            const bills_policy = @import("bills_policy.zig");
-            const bills_mlx = @import("bills_mlx.zig");
+            const bills_policy = @import("billing/policy.zig");
+            const bills_mlx = @import("billing/legacy_mlx.zig");
             const ld = try heldLoad(Q, dir);
             const c = &ld.config;
             const kv = bills_policy.configuredKvQuantFor(c);
@@ -1159,9 +1161,20 @@ const SsdRestore = struct {
     restored: ?*std.ArrayList(u32) = null,
     /// The two cold requests alone, no restore.
     cold_only: bool = false,
+    /// Record `mlx.engine.fault.sites` only inside `prefill_driver`'s `.restore` phase.
+    record_restore_only: bool = false,
 
     fn go(self: SsdRestore) anyerror!void {
         const a = testing.allocator;
+        const prefill_driver = @import("scheduler/prefill_driver.zig");
+        if (self.record_restore_only) {
+            mlx.engine.fault.sites.paused = true;
+            prefill_driver.record_restore_only_for_test = true;
+        }
+        defer if (self.record_restore_only) {
+            prefill_driver.record_restore_only_for_test = false;
+            mlx.engine.fault.sites.paused = false;
+        };
         var sv: Served = undefined;
         try sv.init(self.ld, self.dir);
         defer sv.deinit();

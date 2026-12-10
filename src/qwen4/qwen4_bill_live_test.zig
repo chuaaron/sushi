@@ -1,17 +1,17 @@
 //! Flash-Next bills against live memory: the request chunk chooser, SSD-first and the reservation clamp.
-const bills = @import("../bills.zig");
-const bills_policy = @import("../bills_policy.zig");
-const bills_mlx = @import("../bills_mlx.zig");
-const bills_ledger = @import("../bills_ledger.zig");
-const bills_machine = @import("../bills_machine.zig");
-const bills_refusal = @import("../bills_refusal.zig");
-const fixtures = @import("../bills_fixtures_test.zig");
+const bills = @import("../billing/root.zig");
+const bills_policy = @import("../billing/policy.zig");
+const bills_mlx = @import("../billing/legacy_mlx.zig");
+const bills_ledger = @import("../billing/ledger_plan.zig");
+const bills_machine = @import("../billing/machine.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const fixtures = @import("../billing/fixtures_test.zig");
 const launch_state = @import("../server_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
-const streaming_budget = @import("../streaming_budget.zig");
+const streaming_budget = @import("../billing/budget.zig");
 const http_conn = @import("../http_conn.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -289,9 +289,9 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     defer prefix_cache_mod.ssd_first_override = orig_over;
     prefix_cache_mod.ssd_first_override = true; // the env switch is not what is on trial
     // The budget is a property of the machine; the test's machine is a 128 GB one, not the runner.
-    const orig_ceiling = bills_machine.static_ceiling_override;
-    defer bills_machine.static_ceiling_override = orig_ceiling;
-    bills_machine.static_ceiling_override = 109_395 * (1 << 20);
+    const orig_ceiling = bills_machine.static_ceiling_override.*;
+    defer bills_machine.static_ceiling_override.* = orig_ceiling;
+    bills_machine.static_ceiling_override.* = 109_395 * (1 << 20);
 
     try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
     try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));
@@ -336,9 +336,9 @@ test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     const mb: u64 = 1024 * 1024;
     const total_ram: u64 = 131_072 * mb;
     const working_set: u64 = 120_000 * mb;
-    const saved = bills_machine.wired_limit_mb_override;
-    defer bills_machine.wired_limit_mb_override = saved;
-    bills_machine.wired_limit_mb_override = 120_000;
+    const saved = bills_machine.wired_limit_mb_override.*;
+    defer bills_machine.wired_limit_mb_override.* = saved;
+    bills_machine.wired_limit_mb_override.* = 120_000;
 
     const one_gib: u64 = 1 << 30;
     try t.expectEqual(@as(u64, 0), launch_state.WIRED_LIMIT_MARGIN_BYTES);
@@ -471,8 +471,8 @@ test "Flash-Next streamed: a request refused at admission for its max_tokens nam
     const ram = @import("../status.zig").getTotalMemBytes();
     const saved_margin = launch_state.wired_margin_flag_bytes;
     defer launch_state.wired_margin_flag_bytes = saved_margin;
-    bills_machine.wired_limit_mb_override = ram >> 20;
-    defer bills_machine.wired_limit_mb_override = null;
+    bills_machine.wired_limit_mb_override.* = ram >> 20;
+    defer bills_machine.wired_limit_mb_override.* = null;
     var prompt: [15]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
     const asked: u32 = @intCast(config.contextCap() - prompt.len);
@@ -647,13 +647,18 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
     defer fused_off.deinit();
     const gib: u64 = 1 << 30;
     const mib: u64 = 1 << 20;
+    const status_mod = @import("../status.zig");
+    const saved_mem = status_mod.total_mem_override;
+    status_mod.total_mem_override = 32 * gib;
+    defer status_mod.total_mem_override = saved_mem;
     const affine_int8 = @import("../affine_int8_nax.zig");
     const nax_gate = @import("../nax_gate.zig");
     const saved_affine_i8 = affine_int8.override;
     affine_int8.override = false;
     defer affine_int8.override = saved_affine_i8;
     const plan_at = model_load_streaming.BudgetPlanner{ .io = t.io, .allocator = a, .config = &config, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
-    // A 32 GB M1 has no NAX, so INT8 NAX prefill is inactive and the FP16 bill holds verbatim.
+    // A 32 GB M1 has no NAX, so INT8 NAX prefill is inactive and the FP16 bill holds verbatim (including PR #733's
+    // unconditional 7_281_664 B PLE NgramRowCache host RAM bill for `qwen4-stq-cut`'s 66,816 100-byte rows).
     {
         const no_nax = sushi_exl3.device.forceMatrix(false);
         defer no_nax.end();
@@ -661,16 +666,16 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         for ([_]u64{ 17, 18 }) |budget| got.add(plan_at.needAt(budget * gib).?);
         // A 32 GB M1 at iogpu.wired_limit_mb 28000 (floor 26976 MB under the 1 GiB margin): about 21 GB free, then free RAM
         // 200 MB over and under the cut's need.
-        for ([_]u64{ 21 * gib, 6_670_866_778 + 200 * mib, 6_670_866_778 - 200 * mib }) |free| {
+        for ([_]u64{ 21 * gib, 6_678_148_442 + 200 * mib, 6_678_148_442 - 200 * mib }) |free| {
             const readings = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 28000 * mib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib }, .free = free };
             const planner = model_load_streaming.LoadPlanner{ .plan = plan_at, .readings = readings };
             for ([_]u64{ 17, 18 }) |budget| got.add(planner.needAt(budget * gib).? == 0);
             got.add(streaming_budget.streamedBudgetThatFits(512 * gib, 0, planner));
         }
-        try fixtures.pinEq("the 32 GB recipe", &.{ 6670866778, 6670866778, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
+        try fixtures.pinEq("the 32 GB recipe", &.{ 6678148442, 6678148442, 1, 1, 26, 1, 1, 26, 0, 0, 4 }, got.slice());
     }
-    // On NAX hardware, routed MoE INT8 (default on) drops the bill to `6_625_612_978`, while opting out (`int8_moe_force = false`)
-    // or disabling INT8 restores the FP16 MoE bill `6_670_866_778`.
+    // On NAX hardware, routed MoE INT8 (default on) drops the bill to `6_632_894_642`, while opting out (`int8_moe_force = false`)
+    // or disabling INT8 restores the FP16 MoE bill `6_678_148_442`.
     {
         const nax = sushi_exl3.device.forceMatrix(true);
         defer nax.end();
@@ -680,22 +685,22 @@ test "Flash-Next streamed: the 32 GB recipe's verdicts at --ssd-budget-gb 17 and
         defer sushi_exl3.kernels.int8_moe_force = was_moe;
         sushi_exl3.kernels.int8_prefill_force = true;
         sushi_exl3.kernels.int8_moe_force = false;
-        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(17 * gib).?);
-        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(18 * gib).?);
+        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(17 * gib).?);
+        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(18 * gib).?);
         sushi_exl3.kernels.int8_moe_force = true;
-        try t.expectEqual(@as(u64, 6_625_612_978), plan_at.needAt(17 * gib).?);
-        try t.expectEqual(@as(u64, 6_625_612_978), plan_at.needAt(18 * gib).?);
+        try t.expectEqual(@as(u64, 6_632_894_642), plan_at.needAt(17 * gib).?);
+        try t.expectEqual(@as(u64, 6_632_894_642), plan_at.needAt(18 * gib).?);
         if (nax_gate.verifyQmmNaxAvailable()) {
             affine_int8.override = true;
             // Producer -> int8 fusion reduces dense INT8 scratch on `QWEN4_TEST_MODEL` from 10240-wide
             // (`+10_027_008` B) to residual 2560-wide (`+2_506_752` B), saving `7_520_256` B.
-            try t.expectEqual(@as(u64, 6_628_119_730), plan_at.needAt(17 * gib).?);
-            try t.expectEqual(@as(u64, 6_628_119_730), plan_at.needAt(18 * gib).?);
+            try t.expectEqual(@as(u64, 6_635_401_394), plan_at.needAt(17 * gib).?);
+            try t.expectEqual(@as(u64, 6_635_401_394), plan_at.needAt(18 * gib).?);
             affine_int8.override = false;
         }
         sushi_exl3.kernels.int8_prefill_force = false;
-        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(17 * gib).?);
-        try t.expectEqual(@as(u64, 6_670_866_778), plan_at.needAt(18 * gib).?);
+        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(17 * gib).?);
+        try t.expectEqual(@as(u64, 6_678_148_442), plan_at.needAt(18 * gib).?);
     }
 }
 
@@ -816,22 +821,22 @@ test "under a declared wired limit the RAM hot-cache budget leaves the unplanned
     cfg.pinned_context = 0;
     // #110's box: 64 GB, iogpu.wired_limit_mb=59392, --wired-margin-gib 4; the working set tracks the sysctl.
     const saved_total = status.total_mem_override;
-    const saved_wired = bills_machine.wired_limit_mb_override;
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
     const saved_margin = launch_state.wired_margin_flag_bytes;
     const saved_avail = status.available_mem_override;
-    const saved_static = bills_machine.static_ceiling_override;
+    const saved_static = bills_machine.static_ceiling_override.*;
     defer {
         status.total_mem_override = saved_total;
-        bills_machine.wired_limit_mb_override = saved_wired;
+        bills_machine.wired_limit_mb_override.* = saved_wired;
         launch_state.wired_margin_flag_bytes = saved_margin;
         status.available_mem_override = saved_avail;
-        bills_machine.static_ceiling_override = saved_static;
+        bills_machine.static_ceiling_override.* = saved_static;
     }
     status.total_mem_override = 64 * GiB;
-    bills_machine.wired_limit_mb_override = 59_392;
+    bills_machine.wired_limit_mb_override.* = 59_392;
     launch_state.wired_margin_flag_bytes = 4 * GiB;
     status.available_mem_override = 3_501 * MiB;
-    bills_machine.static_ceiling_override = 59_392 * MiB;
+    bills_machine.static_ceiling_override.* = 59_392 * MiB;
 
     var idle: u64 = 0;
     const budget = bills.prefixCacheMemForLoad(&cfg, 64 * GiB, .{}, &idle);

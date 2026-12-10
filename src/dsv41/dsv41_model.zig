@@ -9,7 +9,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
-const arch_seats = @import("../arch/seats.zig");
+const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
@@ -237,7 +237,7 @@ pub const Model = struct {
     lookup_ablation: ?@import("../ablation.zig").Active = null,
     profile_registry: ?*const @import("../ablation.zig").Registry = null,
     adaptive_tp: bool = false,
-    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, release: *const fn (*Model) void } = null,
+    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, full_markov_head: A = none, release: *const fn (*Model) void } = null,
     act: mlx.mlx_dtype,
     qat_on: bool,
     embed: Embed,
@@ -323,6 +323,9 @@ pub const Model = struct {
     rows_lm_head_nax: ?bool = null,
     /// The next chunk's Engram rows, read while this one runs; the next pass takes them when its row ids are the same.
     engram_ahead: ?*engram.Prefetch = null,
+    /// Table-0 Engram warmup started during solo `draftPass` to populate `engrams[0].table.cache` before Layer 1.
+    /// Kept separate from `engram_ahead` so `prefetchEngram` never cancels or blocks on it before Layer 0 submits.
+    draft_engram_warm: ?*engram.Prefetch = null,
     /// Persistent worker pool for Engram prefetch and multi-part shard preads.
     engram_pool: ?*engram.ReadPool = null,
     engram_ahead_used: u64 = 0,
@@ -776,7 +779,7 @@ pub const Model = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
-        try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{1}, .uint32, stateStream(self));
+        try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
         self.logits_turn = 0;
         self.pick_turn = 0;
     }
@@ -790,11 +793,12 @@ pub const Model = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
-        try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{1}, .uint32, stateStream(self));
+        try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
     }
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
         if (!self.vocabSharded() or suppress_mask.ctx == null) return false;
+        if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
         if (self.suppress_src != suppress_mask.ctx or self.suppress_slice == null) {
             const mask_bools = mlx.mlx_array_data_bool(suppress_mask) orelse blk: {
                 if (mlx.engine.isOurs(suppress_mask)) {
@@ -808,7 +812,6 @@ pub const Model = struct {
             };
             const mask_bytes: [*]const u8 = @ptrCast(mask_bools);
             const n = self.localVocab();
-            if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
             if (self.suppress_slice) |old| {
                 _ = mlx.mlx_array_free(old);
                 self.suppress_slice = null;
@@ -825,7 +828,7 @@ pub const Model = struct {
         return self.suppress_slice != null;
     }
 
-    pub const ids_rows: c_int = @import("../bills_policy.zig").PREFILL_CHUNK_LADDER[0];
+    pub const ids_rows: c_int = @import("../billing/policy.zig").PREFILL_CHUNK_LADDER[0];
 
     pub fn makeIdsBlock(self: *Model) !void {
         if (self.ids_fixed == null) {
@@ -913,9 +916,15 @@ pub const Model = struct {
         return made;
     }
 
+    pub fn dropDraftEngramWarm(self: *Model) void {
+        if (self.draft_engram_warm) |pf| pf.finish();
+        self.draft_engram_warm = null;
+    }
+
     pub fn dropAhead(self: *Model) void {
         if (self.engram_ahead) |pf| pf.finish();
         self.engram_ahead = null;
+        self.dropDraftEngramWarm();
     }
 
     /// Whether this model's forwards (decode, DSpark rounds and prefill chunks of every width) run on the engine of our
@@ -1049,6 +1058,15 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     qat_mod.invFreqs(freqs[0..half], c.rope_dim, c.yarn_orig, c.compress_rope_theta, c.yarn_factor, c.beta_fast, c.beta_slow);
     m.rope_yarn.freqs = try lc.own(try mlx.newData(&freqs, &[_]c_int{ci(half)}, .float32));
 
+    // Overlap Engram RAM-resident e8m0 scale `pread`s on a background thread while the main thread
+    // builds all layers, expert banks, and DSpark; joined cleanly in `initEngramWithPreload` or
+    // cancelled/cleaned up on any error teardown.
+    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0)
+        try w_mod.EngramPreload.start(gpa, c.engram, dir_path, opts.engram_headroom_bytes)
+    else
+        null;
+    defer if (engram_preload) |ep| ep.deinit();
+
     m.layers = try gpa.alloc(Layer, c.layers);
     @memset(m.layers, std.mem.zeroes(Layer));
     for (0..c.layers) |li| m.layers[li] = try w_mod.loadLayer(&lc, weights, "layers", li, li);
@@ -1064,7 +1082,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         }
     }
     if (opts.dspark) try w_mod.initDspark(&lc, weights);
-    if (c.engram.n > 0) try w_mod.initEngram(&lc, weights, dir_path);
+    if (c.engram.n > 0) try w_mod.initEngramWithPreload(&lc, weights, dir_path, engram_preload);
     try batch.flush();
     if (mlx.streamIsGpu(s)) try kernels.probeHc(gpa, s, c.hc_mult, c.dim, c.hc_iters);
     if (mlx.streamIsGpu(s)) try kernels.probeTopk(s);
@@ -1158,13 +1176,17 @@ pub const BlockOut = struct { x: A, pre: A, pend_ex: ?PendEx = null };
 
 /// `segs`, when any, are the requests whose rows the layer joins: the attention runs per request, the rest over all rows.
 pub fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg) !Pair {
-    const out = try blockWith(sc, m, st, li, x, null, cpre, p0, sh, span, ds, segs, false);
+    return blockInto(sc, m, st, li, x, cpre, p0, sh, span, ds, segs, null);
+}
+
+pub fn blockInto(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, dst_x: ?A) !Pair {
+    const out = try blockWith(sc, m, st, li, x, null, cpre, p0, sh, span, ds, segs, false, dst_x);
     return .{ .x = out.x, .pre = out.pre };
 }
 
 const projection = @import("dsv41_projection.zig");
 
-pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool) !BlockOut {
+pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool, dst_x: ?A) !BlockOut {
     const c = &m.cfg;
     const active = st.ablation;
     const project = active != null or projection.any();
@@ -1214,7 +1236,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const seg_ok = tp.on() and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
         m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li)) and
-        kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
+        kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
         try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on)
     else blk: {
@@ -1263,6 +1285,9 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         var sub = sc.child();
         defer sub.deinit();
         const yp = try projection.write(&sub, y, active);
+        if (try w_mod.hcExpandIntoFixed(&sub, m.fused, dst_x, x1, yp, sf.post, sf.comb)) |fx| {
+            return .{ .x = fx, .pre = sc.out(sf.pre) };
+        }
         return .{ .x = sub.out(try w_mod.hcExpand(&sub, m.fused, x1, yp, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
     }
     if (defer_expand and !folded) {
@@ -1271,6 +1296,11 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
             .pre = sc.out(sf.pre),
             .pend_ex = .{ .y = sc.out(y), .post = sc.out(sf.post), .comb = sc.out(sf.comb) },
         };
+    }
+    if (!folded) {
+        if (try w_mod.hcExpandIntoFixed(sc, m.fused, dst_x, x1, y, sf.post, sf.comb)) |fx| {
+            return .{ .x = fx, .pre = sc.out(sf.pre) };
+        }
     }
     return .{ .x = sc.out(if (folded) y else try w_mod.hcExpand(sc, m.fused, x1, y, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
 }
@@ -1442,10 +1472,13 @@ pub const Request = struct {
 pub const Seat = arch_seats.Seat(Request);
 
 /// Fixes the load's seats: `n` conversations stay live between their turns (a load that joins rows: its
-/// `max_concurrent`).
+/// `max_concurrent`). Seats fixed before are refitted in place when none is held or parks live state.
 pub fn setSeats(m: *Model, n: usize) !void {
-    std.debug.assert(m.seats.len == 0);
-    const seats = try m.gpa.alloc(Seat, @min(n, arch_seats.max));
+    for (m.seats) |*seat| if (seat.holder != null or seat.req.state != null) return error.Dsv41SeatsInUse;
+    const want = @min(n, arch_seats.max);
+    if (m.seats.len == want and want > 0) return;
+    const seats = try m.gpa.alloc(Seat, want);
+    if (m.seats.len > 0) m.gpa.free(m.seats);
     for (seats, 0..) |*seat, i| seat.* = .{ .req = .{ .seat = @intCast(i) } };
     m.seats = seats;
 }
@@ -4299,7 +4332,8 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
             !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
             m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
             kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base });
-        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer);
+        const dst_x: ?A = if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS) pf.x[p.x_turn ^ 1] else null else null;
+        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer, dst_x);
         if (p.pend_ex) |ex| {
             ex.deinit();
             p.pend_ex = null;
@@ -4465,32 +4499,32 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const xs = if (want == .last) try sc.slice(p.x, 0, L - 1, L) else p.x;
     const ps = if (want == .last) try sc.slice(p.cpre, 0, L - 1, L) else p.cpre;
     const local = try projectHead(&sc, m, xs, ps);
+    const rows: usize = if (want == .last) 1 else L;
     const greedy = m.greedy_head and !m.want_logprobs;
-    if (m.vocabSharded() and (want == .last or L == 1) and
+    if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
         (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
     {
         if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);
-        const pick = sc.out(try kernels.globalPickU32(&sc, gathered));
-        if (m.pick_fixed[0] != null) {
+        const pick = sc.out(try kernels.globalPickU32Rows(&sc, gathered, rows));
+        if (m.pick_fixed[0] != null and m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows))) {
             defer _ = mlx.mlx_array_free(pick);
             const blocks: *[2]?A = if (m.bound) |r| &r.pick_fixed else &m.pick_fixed;
             const turn_ptr: *u1 = if (m.bound) |r| &r.pick_turn else &m.pick_turn;
             const turn = try store_mod.pickSolePair(blocks, turn_ptr, sc.s);
             const out_blk = &blocks[turn];
-            try store_mod.writeFixed(out_blk, pick, &.{1}, sc.s);
+            try store_mod.writeFixed(out_blk, pick, &.{m.logits_rows}, sc.s);
             var view = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, sc.s));
+            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{0}, 1, &[_]c_int{ci(rows)}, 1, &[_]c_int{1}, 1, sc.s));
             return view;
         }
         return pick;
     }
     const raw = sc.out(if (m.vocabSharded()) try mla.allGatherVocab(&sc, local, m.head_plan.?) else local);
-    const rows: usize = if (want == .last) 1 else L;
-    if (m.logits_fixed[0] != null and rows <= @as(usize, @intCast(m.logits_rows))) {
+    if (m.logits_fixed[0] != null and m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows))) {
         defer _ = mlx.mlx_array_free(raw);
         const blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
         const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
@@ -4533,6 +4567,7 @@ pub fn extendVision(m: *Model, ids: []const u32, want: Want, span: usize, vision
 /// this chunk runs, and the next pass starts with them when it is that chunk. Any other pass reads its own.
 pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision: ?VisionRows, ahead: []const u32) !A {
     errdefer m.dropAhead();
+    defer m.dropDraftEngramWarm();
     const st = try ensureState(m);
     transient_peak.begin();
     defer transient_peak.end(if (st.verify != null) .verify else if (ids.len > NARROW_ROWS) .prefill_chunk else .decode, ids.len, null);
@@ -4623,6 +4658,33 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
         }
         if (pf.finished()) aheadEngram(m, p) catch {};
     }
+}
+
+/// Prefetches `t1`'s Table-0 Engram rows on `m.engram_pool` while the GPU runs `draftPass`,
+/// hiding Layer 1's `t1` SSD reads behind the draft pass without blocking on Table 1.
+/// Stored in `m.draft_engram_warm` (separate from `m.engram_ahead`) so `prefetchEngram` does not
+/// cancel or wait on it before Layer 0 submits; joined/freed after verify or on next draft/reset/deinit.
+pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+    m.dropDraftEngramWarm();
+    if (plan_api.session.mode == .dry) return;
+    const pool = m.engram_pool orelse return;
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return;
+    const hs = &(m.hash orelse return);
+    const e0 = &m.engrams[0];
+    const cache = e0.table.cache orelse return;
+    if (e0.wkv.stq == null) return;
+    const nc = hs.cols();
+    const n_layers = hs.n_layers;
+    if (n_layers == 0 or n_layers != m.engrams.len or nc == 0 or nc > engram.MAX_COLS) return;
+    const n_total = n_layers * nc;
+    var all_rows: [cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    if (n_total > all_rows.len) return;
+    const comp = [1]u32{m.compressedId(t1)};
+    hs.rows(st.hist.items, &comp, all_rows[0..n_total]);
+    const mine0 = all_rows[0..nc];
+    if (cache.hasAll(mine0)) return;
+    const tables = [_]*const engram.Table{&e0.table};
+    m.draft_engram_warm = engram.Prefetch.startWithPool(pool, m.gpa, &tables, &.{.{ .at = st.n, .len = 1, .ids = mine0 }}, nc, 1) catch null;
 }
 
 /// Starts reading the rows of `p.ahead` (a chunk of the request after this one) once this pass's own are in RAM, so they

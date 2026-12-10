@@ -34,6 +34,8 @@ const forbidden_runtime = [_][]const u8{
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
 /// concrete architecture folder and cannot be imported by the memory-bill seam.
 const shared_subdirs = [_][]const u8{
+    "billing",
+    "prefix",
     "arch",
     "assets",
     "encoder",
@@ -43,6 +45,7 @@ const shared_subdirs = [_][]const u8{
     "fixtures",
     "kernels",
     "model_load",
+    "spec",
     "scheduler",
     "sushibar",
     "template",

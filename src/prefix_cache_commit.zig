@@ -167,7 +167,7 @@ pub fn donorShared(
     media_chain: []const MediaSpan,
     quant_config: kv_quant.KVQuantConfig,
 ) ?usize {
-    if (e.has_tools != has_tools) return null;
+    _ = has_tools;
     if (!std.meta.eql(e.quant_config, quant_config)) return null;
     const limit = mediaShareLimit(e.vision_key, e.media_start, vision_key, media_start, media_chain) orelse return null;
     const max_shared = @min(@min(e.tokens.len, tokens.len), limit);
@@ -393,9 +393,9 @@ fn findReplaceTarget(
     quant_config: kv_quant.KVQuantConfig,
     commit_slot: ?usize,
 ) ?usize {
+    _ = has_tools;
     var replace_idx: ?usize = null;
     for (entries, 0..) |*e, i| {
-        if (e.has_tools != has_tools) continue;
         if (e.vision_key != eff_vision_key) continue;
         if (!std.meta.eql(e.quant_config, quant_config)) continue;
         // Never hijack another slot's checked-out entry when slot identity is known; prefer our own checkout.
@@ -405,9 +405,8 @@ fn findReplaceTarget(
             }
         }
         if (e.tokens.len <= tokens.len) {
-            var shared: usize = 0;
-            while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
-            if (shared == e.tokens.len) {
+            if (e.tokens.len > 0 and e.tokens[e.tokens.len - 1] != tokens[e.tokens.len - 1]) continue;
+            if (prefix_policy.commonPrefixLen(e.tokens, tokens, e.tokens.len) == e.tokens.len) {
                 replace_idx = i;
                 // Keep scanning if `commit_slot` is set and this match is not our own checkout, in case our own
                 // checked-out entry sits later in `entries`.
@@ -1113,16 +1112,20 @@ fn buildPendingDiskRecord(
     const cut = text_len < all_tokens.len;
     const dflash = if (cut) null else all_dflash;
     const mtp = if (cut) null else all_mtp;
+    const had_error = mlx.errorPending();
     var snap = source_cache.snapshotRetained(types.arraysStream(arrays_on)) catch |err| {
+        mlx.dropLatchedErrorUnless(had_error);
         log.warn("  [disk-cache] live snapshot failed: {s} — flushing the RAM entry instead\n", .{@errorName(err)});
+        return null;
+    };
+    const owned_tokens = allocator.dupe(u32, tokens) catch {
+        snap.deinit();
         return null;
     };
     var rec: PendingDiskFlush = .{
         .snapshot = snap,
-        .tokens = allocator.dupe(u32, tokens) catch {
-            snap.deinit();
-            return null;
-        },
+        .tokens = owned_tokens,
+        .tokens_hash = disk_format.hashTokens(owned_tokens),
         .has_tools = has_tools,
         .media = MediaStamp.of(vision_key, media_start),
         .media_chain = if (media_chain.len > 0) allocator.dupe(MediaSpan, media_chain) catch &.{} else &.{},
@@ -1130,11 +1133,15 @@ fn buildPendingDiskRecord(
     };
     if (ring_cps) |cps| rec.ring_cps = shareRingCpsUpTo(allocator, cps, std.math.maxInt(usize), null) catch null;
     if (rows) |r| rec.rows = r.share() catch {
+        mlx.dropLatchedErrorUnless(had_error);
         rec.deinit(allocator);
         return null;
     };
     if (ssm_cps) |cps| {
-        rec.ssm_cps = cloneCheckpointsWithBank(allocator, cps, text_len, null, types.arraysStream(arrays_on)) catch null;
+        rec.ssm_cps = cloneCheckpointsWithBank(allocator, cps, text_len, null, types.arraysStream(arrays_on)) catch blk: {
+            mlx.dropLatchedErrorUnless(had_error);
+            break :blk null;
+        };
     }
     const quant = source_cache.config;
     const cap = @min(if (prompt_len == 0) text_len else prompt_len, text_len);
@@ -1154,7 +1161,10 @@ fn buildPendingDiskRecord(
         const inherited = (if (max_own_bank < limit)
             cloneCheckpointsWithBank(allocator, donor_cps, limit, null, types.arraysStream(arrays_on))
         else
-            cloneCheckpointsUpTo(allocator, donor_cps, limit, null)) catch break :inherit orelse break :inherit;
+            cloneCheckpointsUpTo(allocator, donor_cps, limit, null)) catch {
+            mlx.dropLatchedErrorUnless(had_error);
+            break :inherit;
+        } orelse break :inherit;
         rec.ssm_cps = mergeDiskCheckpoints(allocator, inherited, rec.ssm_cps) catch null;
         if (rec.ssm_cps) |cps| keepOnlyLatestQsaHistory(cps);
     }
@@ -1165,12 +1175,12 @@ fn buildPendingDiskRecord(
     if (dflash) |d| {
         if (d.cache.snapshot()) |ds| {
             rec.dflash = .{ .snapshot = ds, .base_pos = d.base_pos };
-        } else |_| {}
+        } else |_| mlx.dropLatchedErrorUnless(had_error);
     }
     if (mtp) |m2| {
         if (m2.cache.snapshot()) |ms| {
             rec.mtp = DflashSnap.ofCommit(m2, ms, types.arraysStream(arrays_on));
-        } else |_| {}
+        } else |_| mlx.dropLatchedErrorUnless(had_error);
     }
     return rec;
 }
@@ -1193,70 +1203,84 @@ fn entryDurableOnDisk(d: *kv_disk_cache.DiskTier, disk_id: ?u64, errs_before: u6
     return d.entryWholeOnDisk(id);
 }
 
-/// Resolve the SSD entry id holding `e`'s state after `persistEntryToDisk` returned `.persisted`.
+/// Resolve the SSD entry id holding `e`'s state after persistence returned `.persisted`.
+/// Validates `(has_tools, quant_config, vision_key, media_start)` and handles split-rows,
+/// `points_hold_state`, ringed, and standard KV entries uniformly.
 fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 {
     if (d.last_store_id) |id| return id;
     const text_len = diskTextLen(e.tokens.len, e.vision_key, e.media_start);
     if (text_len == 0) return null;
     const tokens = e.tokens[0..text_len];
-    if (e.rows) |*rows| {
-        for (d.entries.items) |*de| {
-            if (!de.poisoned and de.has_tools == e.has_tools and std.meta.eql(de.quant, e.quant_config) and
-                de.tokens.len >= tokens.len and std.mem.eql(u32, de.tokens[0..tokens.len], tokens) and de.kv_len >= rows.len())
-                return de.id;
+    const media = MediaStamp.of(e.vision_key, e.media_start);
+    const state_only = e.rows == null and d.points_hold_state and !kv_disk_cache.anyInitialized(e.snapshot.entries);
+    const kv_target: usize = if (e.rows) |*rows|
+        rows.len()
+    else if (state_only)
+        @min(e.snapshot.step, tokens.len)
+    else
+        kv_disk_cache.persistTargetLen(e.snapshot.entries, e.snapshot.step, tokens.len);
+    if (kv_target == 0) return null;
+    const is_ringed = e.rows == null and !state_only and e.snapshot.swa_ring_window > 0 and blk: {
+        for (e.snapshot.entries) |*en| {
+            if (en.initialized and en.ringed) break :blk true;
         }
-        return null;
+        break :blk false;
+    };
+    for (d.entries.items) |*de| {
+        if (de.poisoned) continue;
+        if (!std.meta.eql(de.quant, e.quant_config)) continue;
+        if (de.vision_key != media.key or de.media_start != media.start) continue;
+        if (de.tokens.len < tokens.len or !std.mem.eql(u32, de.tokens[0..tokens.len], tokens)) continue;
+        if (de.kv_len < kv_target) continue;
+        if (e.rows != null) return de.id;
+        if (state_only) {
+            if (de.ssm_positions.len > 0) return de.id;
+            continue;
+        }
+        if (is_ringed and de.rings.len == 0) continue;
+        if (d.chunk_tokens == 0) continue;
+        const want: usize = (@as(usize, de.kv_len) + d.chunk_tokens - 1) / d.chunk_tokens;
+        if (de.chunk_bytes.len < want) continue;
+        var whole = true;
+        for (de.chunk_bytes[0..want]) |b| {
+            if (b == 0) {
+                whole = false;
+                break;
+            }
+        }
+        if (whole) return de.id;
     }
-    return d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, tokens, e.has_tools, e.snapshot.config);
+    return null;
 }
 
 /// Write one idle RAM entry to the SSD tier and verify durability; returns true when marked `spill_durable`.
 fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s: mlx.mlx_stream) bool {
     defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const specs = entrySpecCommits(e);
-    if (e.rows) |*rows| {
-        const media = MediaStamp.of(e.vision_key, e.media_start);
-        const outcome = rows.persist(d, e.tokens, e.has_tools, media, e.ssm_checkpoints, specs.dflash, true, s) catch |err| {
-            log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
-            return false;
-        };
-        if (outcome != .persisted) return false;
-        const disk_id = d.last_store_id orelse blk: {
-            for (d.entries.items) |*de| {
-                if (!de.poisoned and de.has_tools == e.has_tools and de.tokens.len >= e.tokens.len and
-                    std.mem.eql(u32, de.tokens[0..e.tokens.len], e.tokens) and de.kv_len >= rows.len())
-                    break :blk de.id;
-            }
-            break :blk null;
-        } orelse return false;
-        if (d.entryWritesPending(disk_id)) return false;
-        if (d.writeErrors() != errs_before) {
-            log.warn("  [hot-cache] idle spill: background write failed — entry stays resident\n", .{});
-            return false;
-        }
-        if (!d.entryWholeOnDisk(disk_id)) {
-            log.warn("  [hot-cache] idle spill: the persisted chunks do not match the index — entry stays resident\n", .{});
-            return false;
-        }
-        e.spill_durable = true;
-        return true;
-    }
-    const outcome = d.appendCommitWithSpec(
-        e.snapshot.entries,
-        e.snapshot.step,
-        e.snapshot.config,
-        e.tokens,
-        e.has_tools,
-        e.ssm_checkpoints,
-        specs.dflash,
-        specs.mtp,
-        s,
-    ) catch |err| {
+    const media = MediaStamp.of(e.vision_key, e.media_start);
+    d.last_store_id = null;
+    const outcome = (if (e.rows) |*rows|
+        rows.persist(d, e.tokens, e.has_tools, media, e.ssm_checkpoints, specs.dflash, true, s)
+    else
+        d.appendCommitWith(.{
+            .kv_entries = e.snapshot.entries,
+            .step = e.snapshot.step,
+            .config = e.snapshot.config,
+            .tokens = e.tokens,
+            .has_tools = e.has_tools,
+            .ssm_checkpoints = e.ssm_checkpoints,
+            .dflash_snap = specs.dflash,
+            .mtp_snap = specs.mtp,
+            .ring = ringCommitOf(&e.snapshot, e.ring_cps),
+            .vision_key = media.key,
+            .media_start = media.start,
+            .restored = e.disk_restored,
+        }, s, .{})) catch |err| {
         log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
         return false;
     };
     if (outcome != .persisted) return false;
-    const disk_id = d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens, e.has_tools, e.snapshot.config) orelse {
+    const disk_id = entryPersistedDiskId(d, e) orelse {
         log.warn("  [hot-cache] idle spill: the tier does not hold the full prefix — entry stays resident\n", .{});
         return false;
     };
@@ -1616,7 +1640,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (record_taken) self.disk_dirty = true;
                 if (split_disk_exceeds_ram and record_taken) oversized_pending = true;
             }
-            errdefer if (self.pending_disk) |*p| {
+            errdefer if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
                 p.deinit(self.allocator);
                 self.pending_disk = null;
                 self.disk_dirty = false;
@@ -1718,7 +1742,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             return .{ .kept_resident = self.entries.items[idx].tokens.len };
                         }
                     }
+                    const had_trim_err = mlx.errorPending();
                     var cand_snap = new_snap.trimmedCopy(tl, ring_cp, types.arraysStream(self.arrays_on)) catch |err| {
+                        mlx.dropLatchedErrorUnless(had_trim_err);
                         decline = .snapshot_copy_failed;
                         decline_err = err;
                         if (self.cp_thin == .min_span) break :trim_blk;
@@ -1730,6 +1756,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     var cand_rows: ?prefix_arch.Rows = null;
                     if (new_rows) |*rows| if (tl < rows.len()) {
                         cand_rows = rows.trimmedCopy(tl, types.arraysStream(self.arrays_on)) catch |err| {
+                            mlx.dropLatchedErrorUnless(had_trim_err);
                             cand_snap.deinit();
                             decline = .snapshot_copy_failed;
                             decline_err = err;
@@ -1740,6 +1767,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     var cand_cap = eff_cap;
                     if (eff_cps) |cps| {
                         cand_cps = truncateCheckpointsCap(self.allocator, cps, eff_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
+                            mlx.dropLatchedErrorUnless(had_trim_err);
                             cand_snap.deinit();
                             if (cand_rows) |*cr| cr.deinit();
                             decline = switch (err) {
@@ -1860,7 +1888,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         if (above >= CHECKPOINT_HOT_KEPT) break :inherit;
                     }
                 }
+                const had_inherit_err = mlx.errorPending();
                 const cloned = (cloneCheckpointsWithBank(self.allocator, donor_cps, inherit_limit, budget, types.arraysStream(self.arrays_on)) catch |err| {
+                    mlx.dropLatchedErrorUnless(had_inherit_err);
                     log.warn("  [hot-cache] checkpoint inheritance failed: {s}\n", .{@errorName(err)});
                     break :inherit;
                 }) orelse break :inherit;
@@ -2011,6 +2041,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
                 }
                 e.tokens = tokens_owned;
+                e.tokens_hash = disk_format.hashTokens(tokens_owned);
                 e.snapshot = new_snap;
                 e.snapshot_gen = types.bumpCounter(&self.counter);
                 e.has_tools = has_tools;
@@ -2041,6 +2072,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const replaced_id = e.id;
                 const replaced_gen = e.snapshot_gen;
                 e.last_used = replaced_used;
+                e.hit_count +|= 1;
                 self.disk_only_written_id = null;
                 self.disk_only_written_seq = 0;
                 self.current_kv_bytes += e.kv_bytes;
@@ -2089,6 +2121,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self.disk_only_written_seq = 0;
             const incoming: Entry = .{
                 .tokens = tokens_owned,
+                .tokens_hash = disk_format.hashTokens(tokens_owned),
                 .has_tools = has_tools,
                 .vision_key = eff_vision_key,
                 .cache_key = cache_key,
@@ -2503,4 +2536,99 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             keepNewestCheckpointsCapAlloc(self.allocator, list, cap, text_len);
         }
     };
+}
+
+test "S4 findReplaceTarget: O(1) tail reject + SIMD commonPrefixLen matches scalar reference" {
+    const t = std.testing;
+    const scalarRef = struct {
+        fn run(
+            entries: []const Entry,
+            tokens: []const u32,
+            has_tools: bool,
+            eff_vision_key: u64,
+            quant_config: kv_quant.KVQuantConfig,
+            commit_slot: ?usize,
+        ) ?usize {
+            _ = has_tools;
+            var replace_idx: ?usize = null;
+            for (entries, 0..) |*e, i| {
+                if (e.vision_key != eff_vision_key) continue;
+                if (!std.meta.eql(e.quant_config, quant_config)) continue;
+                if (e.checkout) |c| {
+                    if (commit_slot) |sid| {
+                        if (c.slot != sid) continue;
+                    }
+                }
+                if (e.tokens.len <= tokens.len) {
+                    var shared: usize = 0;
+                    while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
+                    if (shared == e.tokens.len) {
+                        replace_idx = i;
+                        if (commit_slot == null or (e.checkout != null and e.checkout.?.slot == commit_slot.?)) break;
+                    }
+                }
+            }
+            return replace_idx;
+        }
+    }.run;
+
+    const dense = kv_quant.KVQuantConfig.dense;
+    const q4 = kv_quant.KVQuantConfig.affine(4);
+    var empty_kv = [_]trunk_mod.KVCacheEntry{};
+    const snap: KVCacheSnapshot = .{ .entries = &empty_kv, .step = 0, .allocator = t.allocator, .config = dense };
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast(i + 100);
+
+    var sib_tail: [33]u32 = undefined;
+    @memcpy(&sib_tail, prompt[0..33]);
+    sib_tail[32] = 999_999; // diverges only at last token
+
+    var sib_mid: [33]u32 = undefined;
+    @memcpy(&sib_mid, prompt[0..33]);
+    sib_mid[16] = 888_888; // diverges in middle, tail matches
+
+    var sib_head: [9]u32 = undefined;
+    @memcpy(&sib_head, prompt[0..9]);
+    sib_head[0] = 777_777; // diverges at index 0, tail matches
+
+    var longer: [65]u32 = undefined;
+    @memcpy(longer[0..64], &prompt);
+    longer[64] = 555;
+
+    var exact_prefix: [33]u32 = undefined;
+    @memcpy(&exact_prefix, prompt[0..33]);
+
+    const entries = [_]Entry{
+        .{ .tokens = &sib_tail, .has_tools = false, .snapshot = snap, .last_used = 1, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &sib_mid, .has_tools = false, .snapshot = snap, .last_used = 2, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &sib_head, .has_tools = false, .snapshot = snap, .last_used = 3, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &longer, .has_tools = false, .snapshot = snap, .last_used = 4, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = true, .snapshot = snap, .last_used = 5, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .vision_key = 99, .snapshot = snap, .last_used = 6, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 7, .quant_config = q4, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 8, .quant_config = dense, .kv_bytes = 0, .checkout = .{ .slot = 11, .kind = .whole } },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 9, .quant_config = dense, .kv_bytes = 0 },
+        .{ .tokens = &exact_prefix, .has_tools = false, .snapshot = snap, .last_used = 10, .quant_config = dense, .kv_bytes = 0, .checkout = .{ .slot = 42, .kind = .whole } },
+    };
+
+    for ([_]?usize{ null, 11, 42, 99 }) |slot| {
+        for ([_]bool{ false, true }) |tools| {
+            for ([_]u64{ 0, 99 }) |vkey| {
+                for ([_]kv_quant.KVQuantConfig{ dense, q4 }) |qc| {
+                    try t.expectEqual(
+                        scalarRef(&entries, &prompt, tools, vkey, qc, slot),
+                        findReplaceTarget(&entries, &prompt, tools, vkey, qc, slot),
+                    );
+                }
+            }
+        }
+    }
+    // Empty entries & empty e.tokens edge cases.
+    try t.expectEqual(@as(?usize, null), findReplaceTarget(&.{}, &prompt, false, 0, dense, null));
+    var empty_toks = [_]u32{};
+    const empty_tok_entry = [_]Entry{.{ .tokens = &empty_toks, .has_tools = false, .snapshot = snap, .last_used = 1, .quant_config = dense, .kv_bytes = 0 }};
+    try t.expectEqual(
+        scalarRef(&empty_tok_entry, &.{}, false, 0, dense, null),
+        findReplaceTarget(&empty_tok_entry, &.{}, false, 0, dense, null),
+    );
 }

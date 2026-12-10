@@ -143,6 +143,9 @@ fn loadInto(w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: ml
 fn loadIntoWith(alloc: std.mem.Allocator, w: *model_weights.Weights, dir: []const u8, shard: []const u8, s: mlx.mlx_stream) !void {
     const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}.safetensors", .{ dir, shard }, 0);
     defer alloc.free(path);
+    const own_was = mlx.engine.own_weights;
+    if (mlx.engine.isStream(s)) mlx.engine.own_weights = true;
+    defer mlx.engine.own_weights = own_was;
     try model_weights.loadSafetensorsFile(alloc, w, path.ptr, s, true);
 }
 
@@ -1241,7 +1244,7 @@ test "hy4 stq served: the pack's expert banks are checked at the experts' own wi
 test "hy4 stq served: a streamed load's budget and fill peak price no union workspace at the release's geometry, as the engine allocates none (Hy4 routes within its cache)" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     const ep = @import("../expert_plan.zig");
     var config = try model_parse.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
@@ -1269,19 +1272,19 @@ test "hy4 stq served: a request that omits max_tokens gets the release's served 
 test "hy4 stq served: with no flag and no setting the release takes the RAM-tier default of its Mac" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const streaming_budget = @import("../streaming_budget.zig");
+    const streaming_budget = @import("../billing/budget.zig");
     var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     try testing.expect(config.serve_defaults.ram_budget);
     try testing.expectEqual(streaming_budget.ramTier(@import("../status.zig").getTotalMemBytes()), streaming_budget.ramDefaultTierFor(&config));
 }
 
-test "hy4 stq served: the RAM-tier default holds every routed expert resident, its vision tower beside them, on a 192 or 256 GB Mac and on a 128 GB one, and 390 of 512 slots on a 96 GB one" {
+test "hy4 stq served: the RAM-tier default holds every routed expert resident, its vision tower beside them, on a 192 or 256 GB Mac and on a 128 GB one, and 388 of 512 slots on a 96 GB one" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_load_settings = @import("../model_load/settings.zig");
-    const streaming_budget = @import("../streaming_budget.zig");
-    const bills_machine = @import("../bills_machine.zig");
+    const streaming_budget = @import("../billing/budget.zig");
+    const bills_machine = @import("../billing/machine.zig");
     var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     // The 4bpw pack: a 6.28 GB trunk and 512 slots a layer of 3.557 MB experts (74.68 GB), none of Engram's tables
@@ -1307,7 +1310,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
         .{ .tier = .gb256, .ram = 256, .slots = 512 },
         .{ .tier = .gb192, .ram = 192, .slots = 512 },
         .{ .tier = .gb128, .ram = 128, .slots = 512 },
-        .{ .tier = .gb96, .ram = 96, .slots = 390 },
+        .{ .tier = .gb96, .ram = 96, .slots = 388 },
     }) |c| {
         const limits = bills_machine.BudgetLimits{ .ceiling = c.ram * GiB * 3 / 4, .ceiling_name = "the GPU working-set limit", .margin = 8 * GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
         const d = streaming_budget.ramDefaultBudget(c.tier, need, 4 * GiB, limits, flat);
@@ -2253,6 +2256,7 @@ test "hy4 rows: batchedForward joins two slots as rows of one forward, each its 
     const hy4_sched = @import("hy4_sched.zig");
     const kv_cache = @import("../kv_cache.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2365,6 +2369,7 @@ test "hy4 rows: batchedForward joins two slots as rows of one forward, each its 
 test "hy4 rows: a joined forward reads the MoE, head and attention-side banks once, not once per row (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2506,6 +2511,7 @@ test "hy4 rows: a joined forward reads the MoE, head and attention-side banks on
 test "hy4 rows: projectRows over N rows at distinct positions gives each row its solo projected bytes (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2612,6 +2618,7 @@ test "hy4 rows: projectRows over N rows at distinct positions gives each row its
 test "hy4 rows: a joined W_o and post_proj_norm over 2 to 8 gated rows gives each row its one-row bytes, W_o's rows up to three and its partials past them (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2744,6 +2751,7 @@ fn ihcInput(o: *Ops, arm: IhcArm, y: Arr, gated: Arr, attn: fwd.Attn, ri: ?c_int
 test "hy4 rows: a joined iHC write-back and mix over 2 to 8 rows gives each row its one-row bytes, on W_o's normed rows, finished rows and partials (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2877,6 +2885,7 @@ test "hy4 rows: a load at BF16 KV warms its joined ticks, both attention arms, a
 test "hy4 rows: a joined two-row decode finishes W_o once a layer, not once a row (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -2941,6 +2950,7 @@ test "hy4 rows: a joined two-row decode finishes W_o once a layer, not once a ro
 test "hy4 rows: N requests at different positions, each row's logits and end state its solo one-row step's bytes (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -3071,6 +3081,7 @@ fn joinedTick(a: std.mem.Allocator, m: *@import("hy4_model.zig").Model, ids: []c
 test "hy4 rows: a joined tick of rows all past the window runs its sliding layers' attention once for every row, with each row's bytes (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -3118,6 +3129,7 @@ test "hy4 rows: a joined tick of rows all past the window runs its sliding layer
 test "hy4 rows: groups of 1 to 8 rows at different positions, to a 16-row join, give each group its solo verify's logits, byte for byte (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -3827,6 +3839,7 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
 test "hy4 rows: a joined tick leaves each drafting request the hidden its solo one-row step does (HY4_STQ_TINY)" {
     const hy4_model = @import("hy4_model.zig");
     try mlx.requireGpu();
+    hy4_held.releaseHeld();
     const a = testing.allocator;
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -4108,4 +4121,101 @@ test "hy4 rows: linearF32 chunks 17..32 rows across 2x16 hy4_row dispatches bit-
         errdefer std.debug.print("hy4 linearF32 row32 t={d}: mismatch vs solo\n", .{t});
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(solo_buf[0..want_len]), got_bytes);
     }
+}
+
+test "hy4 stq: EmbedGather validates malformed shapes, accounts for Blocks in cacheBytes, and eliminates duplicate embed PSOs" {
+    const hy4_embed = @import("hy4_embed.zig");
+    const hy4_metallib = @import("metallib.zig");
+    const exl3 = @import("sushi_exl3");
+
+    // Live Drift #1: Hy4 shares `exl3.stq_embed.Gather` and has zero duplicate `hy4_embed_*` PSOs.
+    try testing.expect(hy4_embed.Gather == exl3.stq_embed.Gather);
+    for (hy4_metallib.specs) |sp| {
+        try testing.expect(!std.mem.startsWith(u8, sp.name, "hy4_embed_"));
+    }
+
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+
+    // Live Drift #4: Hy4 now enforces full shape validation (128-alignment, packed rate, scale sizes).
+    var bad_vocab_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_vocab_w);
+    try mlx.check(mlx.mlx_zeros(&bad_vocab_w, &[_]c_int{ 1, 8, 4, 64 }, 4, .uint16, s));
+    var ok_suh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ok_suh);
+    try mlx.check(mlx.mlx_zeros(&ok_suh, &[_]c_int{ 1, 128 }, 2, .float16, s));
+    var short_svh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(short_svh);
+    try mlx.check(mlx.mlx_zeros(&short_svh, &[_]c_int{ 1, 64 }, 2, .float16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = bad_vocab_w,
+        .suh = ok_suh,
+        .svh = short_svh,
+        .dec = dec,
+    }, 0));
+
+    var bad_dim_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_dim_w);
+    try mlx.check(mlx.mlx_zeros(&bad_dim_w, &[_]c_int{ 1, 2, 8, 64 }, 4, .uint16, s));
+    var short_suh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(short_suh);
+    try mlx.check(mlx.mlx_zeros(&short_suh, &[_]c_int{ 1, 32 }, 2, .float16, s));
+    var ok_svh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ok_svh);
+    try mlx.check(mlx.mlx_zeros(&ok_svh, &[_]c_int{ 1, 128 }, 2, .float16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = bad_dim_w,
+        .suh = short_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
+
+    var bad_n_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_n_w);
+    try mlx.check(mlx.mlx_zeros(&bad_n_w, &[_]c_int{ 1, 8, 8, 7 }, 4, .uint16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = bad_n_w,
+        .suh = ok_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
+
+    var ok_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ok_w);
+    try mlx.check(mlx.mlx_zeros(&ok_w, &[_]c_int{ 1, 8, 8, 64 }, 4, .uint16, s));
+    try testing.expectError(error.BadExl3Shape, hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = short_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0));
+
+    var plain = try hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = ok_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 0);
+    defer plain.deinit(testing.allocator);
+    var out: [2 * 128]f32 = @splat(0);
+    try testing.expectError(error.TokenOutOfRange, plain.rows(testing.allocator, &.{ 0, 128 }, &out));
+
+    // Cache bytes include `@sizeOf(Blocks)` and match `bytes()` delta.
+    const block_bytes: u64 = 128 * 128 * @sizeOf(f32);
+    var cached = try hy4_stq.EmbedGather.ofWith(testing.allocator, .{
+        .w = ok_w,
+        .suh = ok_suh,
+        .svh = ok_svh,
+        .dec = dec,
+    }, 2 * block_bytes);
+    defer cached.deinit(testing.allocator);
+    const expected_cache = 2 * (block_bytes + @sizeOf(u32) + @sizeOf(u64)) + @sizeOf(hy4_stq.EmbedGather.Blocks);
+    try testing.expectEqual(expected_cache, hy4_stq.EmbedGather.cacheBytes(128, 2 * block_bytes));
+    try testing.expectEqual(plain.bytes() + expected_cache, cached.bytes());
 }

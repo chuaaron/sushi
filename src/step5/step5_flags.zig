@@ -6,12 +6,11 @@ const model = @import("../model.zig");
 const flags = @import("../arch/flags.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
-const arch_serve = @import("../arch/serve.zig");
+const arch_serve = @import("../arch/handle.zig");
 const log = @import("../log.zig");
 
 pub const think_rank = 1;
 pub const think_help = "Step-5 low|medium|high|xhigh|max;\n";
-pub const think_refusal = "Step-5 low|medium|high|xhigh|max";
 
 /// Maximum MTP drafts supported in one Step-5 verify round (3 MTP layers -> 4 verify rows).
 pub const max_verify_drafts: u32 = 3;

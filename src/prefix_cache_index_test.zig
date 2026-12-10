@@ -84,8 +84,10 @@ test "HotPrefixCache: findBestMatch returns longest shared prefix" {
     try testing.expectEqual(@as(usize, 1), m2.idx);
     try testing.expectEqual(@as(usize, 6), m2.shared);
 
-    // has_tools mismatch returns null.
-    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, true, 0, kv_quant.KVQuantConfig.dense));
+    // C1: toggling has_tools still hits (tools are rendered into prompt tokens and never enter forward math).
+    const m_tools = cache.findBestMatch(&lookup_ids, true, 0, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 0), m_tools.idx);
+    try testing.expectEqual(@as(usize, 5), m_tools.shared);
     // vision_key mismatch returns null both ways: a text entry never serves an
     // image request and an image entry only serves the same pixels.
     try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, 7, kv_quant.KVQuantConfig.dense));
@@ -146,8 +148,10 @@ test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's me
     try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, next, false, dense, tok.speller()));
     const other = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '!', 'd', 'o', 'n', 'e', 257 };
     try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &other, false, dense, tok.speller()));
-    // A record the request cannot restore from (run with tools, or under another KV width) is not followed.
-    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, true, dense, tok.speller()));
+    // C1: toggling has_tools still respells from the record; another KV width is not followed.
+    const next_tools = (try cache.respelledPrompt(a, &prompt, true, dense, tok.speller())) orelse return error.TestExpectedRespell;
+    defer a.free(next_tools);
+    try testing.expectEqualSlices(u32, next, next_tools);
     var other_width = dense;
     other_width.bits = 8;
     try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, other_width, tok.speller()));
@@ -245,12 +249,13 @@ test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk qua
     cache.entries.items[0].vision_key = 0;
     const s_tools0 = cache.recordsStamp();
     cache.entries.items[0].has_tools = true;
-    try testing.expect(s_tools0 != cache.recordsStamp());
+    // C1: has_tools no longer partitions respelling, so flipping it keeps recordsStamp stable.
+    try testing.expectEqual(s_tools0, cache.recordsStamp());
     cache.entries.items[0].has_tools = false;
 
     // (d) Arch live record: unready dsv41 record is skipped and flipping ready moves recordsStamp.
     if (comptime prefix_arch.has("dsv41")) {
-        cache.entries.items[0].has_tools = true; // exclude RAM entry so only live record can serve
+        cache.entries.items[0].quant_config = q4; // exclude RAM entry so only live record can serve
         cache.arch.dsv41.recs[0].tokens = try a.dupe(u32, &record);
         cache.arch.dsv41.recs[0].has_tools = false;
         cache.arch.dsv41.recs[0].quant = dense;
@@ -327,7 +332,8 @@ test "HotPrefixCache: admission credits a retained entry only where the lookup w
     try testing.expectEqual(@as(u64, tokens.len), cache.restoreEntry(&prompt, own).tokens);
     var other = own;
     other.has_tools = true;
-    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
+    // C1: has_tools toggle preserves 100% prefix restore credit.
+    try testing.expectEqual(@as(u64, tokens.len), cache.restoreEntry(&prompt, other).tokens);
     other = own;
     other.quant_config = kv_quant.KVQuantConfig.affine(4);
     try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
@@ -1497,6 +1503,10 @@ test "a fork entry keeps its donor's ring checkpoint, so evicting the donor stil
         if (e.tokens.len == toks.len) try testing.expectEqual(end_bytes + 2 * cp_bytes, e.kv_bytes);
     }
 
+    // Promote fork to match donor's SLRU tier so an unrelated commit under the count cap evicts the older donor.
+    for (hc.entries.items) |*e| {
+        if (e.tokens.len == toks.len) e.hit_count = 1;
+    }
     // An unrelated request under the count cap evicts the donor, the LRU entry.
     var other = try KVCache.init(testing.allocator, n_layers);
     defer other.deinit();
@@ -2863,4 +2873,143 @@ test "HotPrefixCache: recordsStamp moves on post-media edits and tracks SSD toke
     try testing.expectEqual(@as(usize, 12), reloaded.entries.items[0].tokens.len);
     try testing.expectEqual(cut_hash, reloaded.entries.items[0].tokens_hash);
     try testing.expectEqual(disk_format.hashTokens(reloaded.entries.items[0].tokens), reloaded.entries.items[0].tokens_hash);
+}
+
+test "R2P-04: ringed SSD restore populates disk_restore while preserving admission contract" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer hc.deinit();
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "fp-r2p-ring-owned", 0, 128);
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1 << 40, 2 << 40);
+
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(500 + i);
+    var src_kv = try KVCache.init(testing.allocator, 2);
+    defer src_kv.deinit();
+    src_kv.setSwaRing(128);
+    try util.ringFill(&src_kv, s, 2, 128, 0, 600, 64);
+
+    _ = try hc.commit(&src_kv, &prompt, false);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const disk_id = hc.disk.?.entries.items[0].id;
+
+    var dst_kv = try KVCache.init(testing.allocator, 2);
+    defer dst_kv.deinit();
+    dst_kv.setSwaRing(128);
+    var moe_off: usize = 0;
+    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0, null, null);
+    try testing.expectEqual(@as(usize, 599), hit.matched);
+    try testing.expect(!hit.ownsRestoredRows());
+    try testing.expect(hit.disk_restore != null);
+    try testing.expectEqual(disk_id, hit.disk_restore.?.id);
+    try testing.expectEqual(@as(u32, 599), hit.disk_restore.?.rows);
+}
+
+test "S10 highestCheckpointAtOrBelow and highestCoveringCheckpoint: binary search matches linear/retry references" {
+    const prefix_arch = @import("arch/prefix.zig");
+    const linearRef = struct {
+        fn run(cps: []const trunk_mod.SSMCheckpoint, limit: usize) ?*const trunk_mod.SSMCheckpoint {
+            var picked: ?*const trunk_mod.SSMCheckpoint = null;
+            for (cps) |*cp| {
+                if (cp.layers.len == 0 or cp.isReleased()) continue;
+                if (cp.pos > limit) break;
+                picked = cp;
+            }
+            return picked;
+        }
+    }.run;
+    const coverRef = struct {
+        fn run(cps: []const trunk_mod.SSMCheckpoint, limit: usize) ?*const trunk_mod.SSMCheckpoint {
+            var cap = limit;
+            while (linearRef(cps, cap)) |cp| {
+                const src = HotPrefixCache.qsaHistorySource(cps, cp) orelse cp;
+                if (prefix_arch.aux.checkpointQsaCoversPos(cp, src, cp.pos)) return cp;
+                if (cp.pos == 0) break;
+                cap = cp.pos - 1;
+            }
+            return null;
+        }
+    }.run;
+
+    var empty_layers = [_]trunk_mod.SSMCacheEntrySnapshot{};
+    var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+    }};
+    var cps: [160]trunk_mod.SSMCheckpoint = undefined;
+    for (&cps, 0..) |*cp, i| {
+        const pos: usize = if (i > 0 and i % 11 == 0) cps[i - 1].pos else (i + 1) * 64;
+        cp.* = .{
+            .pos = pos,
+            .layers = if (i % 13 == 0) &empty_layers else &dummy_layer,
+            .released = (i % 7 == 0),
+        };
+    }
+    for ([_]usize{ 0, 1, 2, 16, 64, 160 }) |n| {
+        const slice = cps[0..n];
+        for ([_]usize{ 0, 63, 64, 65, 512, 704, 1024, 5000, 10_240, 999_999 }) |limit| {
+            try testing.expectEqual(linearRef(slice, limit), HotPrefixCache.highestCheckpointAtOrBelow(slice, limit));
+            try testing.expectEqual(coverRef(slice, limit), HotPrefixCache.highestCoveringCheckpoint(slice, limit));
+        }
+    }
+}
+
+test "S1 recordsStamp: cached tokens_hash moves on token updates while preserving fallback when tokens_hash == 0" {
+    const df = @import("disk_format.zig");
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+
+    const toks_a = try a.dupe(u32, &.{ 10, 20, 30, 40, 50 });
+    const toks_b = try a.dupe(u32, &.{ 10, 20, 99, 40, 50 });
+    defer a.free(toks_b);
+    try cache.entries.append(a, .{
+        .tokens = toks_a,
+        .tokens_hash = df.hashTokens(toks_a),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 0,
+    });
+    const s0 = cache.recordsStamp();
+    try testing.expectEqual(s0, cache.recordsStamp());
+
+    // Update entry tokens + cached hash -> stamp moves.
+    @memcpy(cache.entries.items[0].tokens, toks_b);
+    cache.entries.items[0].tokens_hash = df.hashTokens(cache.entries.items[0].tokens);
+    const s1 = cache.recordsStamp();
+    try testing.expect(s0 != s1);
+
+    // Raw literal with `tokens_hash == 0` still falls back to hashing slice directly.
+    cache.entries.items[0].tokens_hash = 0;
+    const s_raw0 = cache.recordsStamp();
+    cache.entries.items[0].tokens[2] = 777;
+    try testing.expect(s_raw0 != cache.recordsStamp());
+
+    // PendingDiskFlush cached `tokens_hash`.
+    const pd_toks = try a.dupe(u32, &.{ 1, 2, 3, 4, 5 });
+    cache.pending_disk = .{
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .tokens = pd_toks,
+        .tokens_hash = df.hashTokens(pd_toks),
+        .has_tools = false,
+    };
+    const s_pd0 = cache.recordsStamp();
+    cache.pending_disk.?.tokens[3] = 888;
+    cache.pending_disk.?.tokens_hash = df.hashTokens(cache.pending_disk.?.tokens);
+    try testing.expect(s_pd0 != cache.recordsStamp());
 }

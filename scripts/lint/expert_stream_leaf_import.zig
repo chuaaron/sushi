@@ -8,6 +8,8 @@
 //!       -> `slabs.zig`
 //!       -> `txn.zig`
 //!       -> `prefetch.zig`
+//!       -> orchestrator helpers (`prepare.zig`, `bulk.zig`, `borrow.zig`, `prefetch_ctl.zig`,
+//!          `spec.zig`, `decode_overlap.zig` — no lateral cross-imports among themselves)
 //! - Sibling streaming leaves (`expert_plan.zig`, `expert_store.zig`, `expert_quant.zig`,
 //!   `expert_io.zig`, `expert_drop.zig`, `expert_usage.zig`, `expert_stats.zig`,
 //!   `expert_bf16_kernels.zig`, `prefetch_plan.zig`, `ngram_store.zig`, `streaming_budget.zig`)
@@ -25,6 +27,7 @@ const forbidden_files = [_][]const u8{
     "src/server.zig",
     "src/model_load.zig",
     "src/bills.zig",
+    "src/billing/root.zig",
     "src/generate.zig",
     "src/trunk.zig",
     "src/trunk_moe.zig",
@@ -32,13 +35,11 @@ const forbidden_files = [_][]const u8{
     "src/arch_host.zig",
     "src/arch_host_stub.zig",
     "src/arch/sched.zig",
-    "src/arch/arch_state.zig",
+    "src/arch/handle.zig",
+    "src/arch/config.zig",
+    "src/arch/traits.zig",
     "src/arch/registry.zig",
     "src/arch/prefix.zig",
-    "src/arch/serve.zig",
-    "src/arch/load.zig",
-    "src/arch/cooler.zig",
-    "src/arch/admission.zig",
 };
 
 const sibling_streaming_leaves = [_][]const u8{
@@ -53,6 +54,16 @@ const sibling_streaming_leaves = [_][]const u8{
     "src/prefetch_plan.zig",
     "src/ngram_store.zig",
     "src/streaming_budget.zig",
+    "src/billing/budget.zig",
+};
+
+const orchestrator_helpers = [_][]const u8{
+    "src/expert_stream/prepare.zig",
+    "src/expert_stream/bulk.zig",
+    "src/expert_stream/borrow.zig",
+    "src/expert_stream/prefetch_ctl.zig",
+    "src/expert_stream/spec.zig",
+    "src/expert_stream/decode_overlap.zig",
 };
 
 const store_forbidden = [_][]const u8{
@@ -60,23 +71,28 @@ const store_forbidden = [_][]const u8{
     "src/expert_stream/slabs.zig",
     "src/expert_stream/txn.zig",
     "src/expert_stream/prefetch.zig",
-};
+} ++ orchestrator_helpers;
 
 const slabs_forbidden = [_][]const u8{
     "src/tensor/core.zig",
     "src/expert_stream/txn.zig",
     "src/expert_stream/prefetch.zig",
-};
+} ++ orchestrator_helpers;
 
 const txn_forbidden = [_][]const u8{
     "src/expert_stream/prefetch.zig",
-};
+} ++ orchestrator_helpers;
+
+const prefetch_forbidden = orchestrator_helpers;
 
 /// Non-architecture shared subdirectories under `src/`. Any other `src/<subdir>/...` path is a
 /// concrete architecture folder and cannot be imported by an expert_stream leaf module.
 const shared_subdirs = [_][]const u8{
+    "billing",
+    "prefix",
     "expert_stream",
     "scheduler",
+    "spec",
     "arch",
     "tensor",
     "exl3",
@@ -164,7 +180,15 @@ fn violationFor(
         }
     } else if (std.mem.eql(u8, file, "src/expert_stream/txn.zig")) {
         if (inList(&txn_forbidden, resolved)) {
-            return "expert_stream/txn.zig cannot import expert_stream/prefetch.zig";
+            return "expert_stream/txn.zig cannot import prefetch.zig or higher orchestrator helpers";
+        }
+    } else if (std.mem.eql(u8, file, "src/expert_stream/prefetch.zig")) {
+        if (inList(&prefetch_forbidden, resolved)) {
+            return "expert_stream/prefetch.zig cannot import higher orchestrator helpers";
+        }
+    } else if (inList(&orchestrator_helpers, file)) {
+        if (!std.mem.eql(u8, file, resolved) and inList(&orchestrator_helpers, resolved)) {
+            return "expert_stream orchestrator helpers cannot cross-import each other";
         }
     }
     return null;

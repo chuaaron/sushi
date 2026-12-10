@@ -89,7 +89,7 @@ pub fn sampleJoinedRows(
 ) !bool {
     const m = xfm.arch_state.dsv41.model orelse return false;
     const p = m.plans orelse return false;
-    return @import("../arch/cooler.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
+    return @import("../arch/handle.zig").sampleJoinedRows(xfm, &p.sample, 0, gens, rows, params, out);
 }
 
 /// Maximum concurrent request slots (decoupled from the 32-row grouped DSpark verify ceiling).
@@ -582,7 +582,8 @@ const GroupTraits = struct {
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
             const gen = &slot.legacy_gen.?;
-            const max_d = group_sched.slotMaxDrafts(gen, m.cfg.dspark.block, std.math.maxInt(usize), cap, n);
+            const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else dsv41_config.ring_slack;
+            const max_d = group_sched.slotMaxDrafts(gen, m.cfg.dspark.block, verify_rows_max, cap, n);
             var min_d: usize = 1;
             switch (gen.drafter_diag) {
                 .rows => |r| min_d = @min(max_d, @max(@as(usize, 1), r -| 1)),
@@ -804,6 +805,8 @@ const GroupTraits = struct {
             const ids = scope.idsFor(d);
             var cut = Rounds.roundRows(gen, ids, ids.len);
             cut = @import("../mtp_plan.zig").rowsThroughId(ids[0..cut], gen.drafter_round_ends_at);
+            const max_verify: usize = if (scope.planned) dsv41_plan.groupVerifyMax(m) else @as(usize, dsv41_config.ring_slack);
+            cut = @min(cut, max_verify);
             max_rows_slot[i] = cut;
             min_rows_slot[i] = group_sched.minRowsForDiag(gen, cut, fair_budget);
             const n_drafts = cut -| 1;
@@ -1082,7 +1085,7 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     const m = xfm.arch_state.dsv41.model orelse return;
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        const freed = if (@import("../bills_policy.zig").pricing_ablation)
+        const freed = if (@import("../billing/policy.zig").isPricingAblation())
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
             dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
@@ -1349,7 +1352,7 @@ pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
 }
 
 pub fn endRequest(config: *const ModelConfig) void {
-    if (!@import("../bills_ledger.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
+    if (!@import("../billing/ledger_plan.zig").ledgerArch(config)) dsv41_borrow.endRequestMlx(config);
 }
 
 pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
@@ -1699,7 +1702,7 @@ test "dsv41 groupForward error unwind resets verifying slots committed before a 
 
 test "dsv41 cleanupSlot parks exclusive request state before billing static ledger .parked" {
     const testing = std.testing;
-    const ledger = @import("../ledger.zig");
+    const ledger = @import("../billing/ledger.zig");
     const store = @import("dsv41_store.zig");
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1890,8 +1893,8 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
 test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
     const testing = std.testing;
     const store = @import("dsv41_store.zig");
-    const ledger_mod = @import("../ledger.zig");
-    const static_bill = @import("../static_bill.zig");
+    const ledger_mod = @import("../billing/ledger.zig");
+    const static_bill = @import("../billing/static_bill.zig");
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 
@@ -2841,7 +2844,8 @@ test "dsv41 streamed plain_gain ticks with prior strike/window do not trip Episo
         }
         var total_rows: usize = 0;
         for (out4) |w| total_rows += w;
-        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, 7, false, false);
+        const emitted: u32 = @intFromFloat(@round(4.0 + @as(f64, @floatFromInt(total_rows - 4)) * 0.95));
+        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, emitted, false, false);
     }
     try testing.expect(gs.cost.row_ms < 8.0);
 }
@@ -3082,7 +3086,7 @@ test "dsv41 Wave-4B: streamed B=3 skips wasted drafting on low prior, approves r
     gs.ensure(cost_policy, false);
     gs.cost.observePlainWithFill(3, 63.1, 3.4);
     gs.gates[3].serial_ms = 63.1 / 3.0;
-    for (0..25) |i| {
+    for (0..50) |i| {
         if (i % 5 < 3) {
             gs.observeVerifyWithLookupFill(3, 6, 5.4, 98.6, 1.0, 4.2, 5, false, false, false);
         } else {
@@ -3178,4 +3182,58 @@ test "dsv41 Wave-4B: streamed B=3 skips wasted drafting on low prior, approves r
         try testing.expect(recovered_tick != null and recovered_tick.? <= group_policy.GroupSchedState.predraft_probe_interval);
         try testing.expect(spec_after_recovery >= 15);
     }
+}
+
+test "dsv41_sched: block=16 fillSlotBounds clamps verify rows to ring_slack" {
+    const testing = std.testing;
+    var m: dsv41_model.Model = undefined;
+    m.cfg = .{ .dspark = .{ .block = 16 } };
+    m.plans = null;
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+
+    var gen: Generator = undefined;
+    gen.drafter_on = true;
+    gen.done = false;
+    gen.spec_disabled_runtime = false;
+    gen.drafter_copy = false;
+    gen.drafter_copy_rows = null;
+    gen.drafter_round_ends_at = null;
+    gen.opts = .{};
+    gen.drafter_diag = .off;
+    gen.drafter_policy = .{ .range = .{ .min_rows = 2, .max_rows = 17 } };
+    gen.sampling = .{ .temperature = 0.0, .seed = null };
+    gen.max_tokens = 64;
+    gen.completion_tokens = 0;
+    gen.eos_token_ids = &.{2};
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.prompt_ids_owned = &.{};
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    slot.legacy_gen = gen;
+    defer slot.legacy_gen.?.generated_ids.deinit(testing.allocator);
+    var slot2 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    slot2.legacy_gen = gen;
+    defer slot2.legacy_gen.?.generated_ids.deinit(testing.allocator);
+
+    var scope: GroupTraits.DraftScope = .{};
+    defer scope.deinit();
+    // Simulate a 16-draft block (17 total rows: 1 pending + 16 drafts) produced for slot 0.
+    for (0..17) |j| scope.ids_buf[0][j] = @intCast(10 + j);
+    scope.ids_len[0] = 17;
+    scope.is_copy[0] = true;
+    scope.slot_draft_idx[0] = 0;
+    scope.n_drafting = 1;
+
+    const batch = [_]*Slot{ &slot, &slot2 };
+    var min_rows = [_]usize{ 1, 1 };
+    var max_rows_slot = [_]usize{ 1, 1 };
+    var prob_buf: [max_rows][max_rows]f32 = undefined;
+    var prob_slices: [2][]const f32 = .{ &.{}, &.{} };
+    var unused = [_]usize{ 0, 0 };
+    GroupTraits.fillSlotBounds(&m, &gs, &batch, &scope, 32, 2, &min_rows, &max_rows_slot, &prob_buf, &prob_slices, &unused);
+    try testing.expect(max_rows_slot[0] <= dsv41_config.ring_slack);
+    try testing.expect(group_sched.slotMaxDrafts(&gen, m.cfg.dspark.block, dsv41_config.ring_slack, 32, 2) <= dsv41_config.ring_slack - 1);
 }

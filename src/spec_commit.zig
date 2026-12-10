@@ -1,191 +1,45 @@
 //! Shared Rank 2 pure speculation commit, acceptance, prompt-lookup, round-cost observation,
-//! and constrained-pending helpers. Strictly paradigm-neutral (zero arch names, zero `Generator`
-//! dependency) so autoregressive MTP, parallel block drafters, and legacy 1.x DFlash2 share
-//! common mechanics without cross-paradigm imports.
+//! and constrained-pending helpers. Re-exported from `src/spec/commit.zig`.
 const std = @import("std");
+const commit = @import("spec/commit.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
-const log = @import("log.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const round_cost = @import("round_cost.zig");
-const row_grammar = @import("text/row_grammar.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const sampler = @import("sampler.zig");
 const sched_policy = @import("sched_policy.zig");
-const spec_types = @import("spec_types.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 
 const Constraint = decode_constraints.Constraint;
 const Tokenizer = tokenizer_mod.Tokenizer;
 
-/// Prefix of accepted drafts ending before any EOS token.
-pub const StopPrefix = struct {
-    accepted: u32,
-    stop: ?u32,
-};
-
-/// Caps accepted drafts so `1 + accepted` never crosses the request's `max_tokens` ceiling.
-pub fn capAcceptedForBudget(accepted: u32, completion_tokens: u32, max_tokens: u32) u32 {
-    const remaining = max_tokens -| completion_tokens;
-    if (remaining <= 1) return 0;
-    return @min(accepted, remaining - 1);
-}
-
-/// Cuts an accepted draft prefix before the first EOS token, leaving that EOS pending for `checkStop`.
-pub fn stopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) StopPrefix {
-    for (drafts[0..accepted], 0..) |token, i| {
-        if (spec_types.isEosId(token, eos)) return .{ .accepted = @intCast(i), .stop = token };
-    }
-    return .{ .accepted = accepted, .stop = null };
-}
-
-/// True when `--max-mtp-ctx` is armed (> 0) and context length has exceeded it.
-pub fn maxCtxExceeded(max_mtp_ctx: u32, kv_len: usize) bool {
-    return max_mtp_ctx != 0 and kv_len > @as(usize, max_mtp_ctx);
-}
-
-/// Full Leviathan acceptance ratio `min(1, p / q)`; `q` clamped so a sampled draft never divides by zero.
-pub fn acceptProb(p_target: f32, q_draft: f32) f32 {
-    return @min(1.0, p_target / @max(q_draft, 1e-12));
-}
-
-/// Allocates the next request-local keyed draw index for non-greedy sampling.
-pub fn positionDraw(draw_counter: *u64, params: sampler.SamplingParams) sampler.SamplingParams {
-    if (sampler.isGreedyTemperature(params.temperature)) return params;
-    var draw = params;
-    draw.draw = draw_counter.*;
-    draw_counter.* +%= 1;
-    return draw;
-}
-
-/// Returns `params` keyed to `base_draw +% step` (used for position-keyed draft draws).
-pub fn positionDrawAt(base_draw: u64, params: sampler.SamplingParams, step: u32) sampler.SamplingParams {
-    var at = params;
-    at.draw = base_draw +% step;
-    return at;
-}
-
-/// Line-boundary predicate adapter for `mtp_lookup.Index.extend`.
-pub const LookupLines = struct {
-    tok: *const Tokenizer,
-
-    pub fn hasNewline(self: LookupLines, id: u32) bool {
-        return self.tok.tokenHasNewline(id);
-    }
-};
-
-/// Ensures the request's prompt+output n-gram lookup index is initialized and caught up to `generated_ids`.
-pub fn ensureLookupIndex(
-    idx_slot: *?mtp_lookup.Index,
-    indexed_gen: *usize,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    generated_ids: []const u32,
-    allocator: std.mem.Allocator,
-) !*mtp_lookup.Index {
-    const lines = LookupLines{ .tok = tok };
-    if (idx_slot.* == null) {
-        var idx = mtp_lookup.Index.init(allocator);
-        errdefer idx.deinit();
-        try idx.extend(prompt_ids, lines);
-        idx_slot.* = idx;
-        indexed_gen.* = 0;
-    }
-    try idx_slot.*.?.extend(generated_ids[indexed_gen.*..], lines);
-    indexed_gen.* = generated_ids.len;
-    return &idx_slot.*.?;
-}
-
-/// Inter-round wall time since the previous round ended (falls back to `round_ms` on the first
-/// round or after an epoch move).
-pub fn mtpRegimeWallMs(clock: *sched_policy.EpochClock, now_ns: u64, work_epoch: u64, round_ms: f32) f32 {
-    const ns = clock.lap(now_ns, work_epoch) orelse return round_ms;
-    return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
-}
-
-/// Feeds the model's shared `round_cost.Table`, tracking the previous two widths so width/shape
-/// transitions are marked accurately and rejected outliers log loudly.
-pub fn specObserveRound(
-    table: *round_cost.Table,
-    prev_width: *?u32,
-    prev_width2: *?u32,
-    kv_len: u32,
-    cost_solo: bool,
-    width: u32,
-    wall_ms: f32,
-    tokens: f32,
-    observe: bool,
-    shape_changed: bool,
-) void {
-    const transition = shape_changed or
-        (if (prev_width.*) |p| p != width else true) or
-        (if (prev_width2.*) |p| p != width else true);
-    prev_width2.* = prev_width.*;
-    prev_width.* = width;
-    if (!observe) return;
-    const v = table.observe(width, kv_len, wall_ms, tokens, cost_solo, transition);
-    if (v == .bad_sample or v == .out_of_range) {
-        log.warn("[spec-cost] table rejected sample ({s}): width={d} kv={d} ms={d:.2} tokens={d:.1}\n", .{ @tagName(v), width, kv_len, wall_ms, tokens });
-    }
-}
-
-/// Decision for a pending grammar-constrained token before committing it.
-pub const ConstraintPendingAction = enum {
-    commit,
-    force_boundary,
-    stop,
-};
-
-/// Evaluates whether pending constrained `token` should commit, force a reasoning-protocol boundary,
-/// or stop the turn (updating `consecutive_pad` only on `.commit`).
-pub fn judgeConstraintPending(
-    token: u32,
-    eos_token_ids: []const u32,
-    consecutive_pad: *u32,
-    c: *const Constraint,
-) ConstraintPendingAction {
-    const eos = spec_types.isEosId(token, eos_token_ids);
-    const pad_run = token == 0 and consecutive_pad.* + 1 >= 3;
-    if (c.pstate.phase == .reasoning) {
-        const proto = c.proto.?;
-        const closes = eos and proto.closer_atomic != null and token == proto.closer_atomic.?;
-        if ((eos and !closes) or pad_run) return .force_boundary;
-    } else if (eos or pad_run) {
-        return .stop;
-    }
-    consecutive_pad.* = if (token == 0) consecutive_pad.* + 1 else 0;
-    return .commit;
-}
-
-/// Builds a `row_grammar.View` for `c` and the request's EOS ids.
-pub fn rowGrammarView(c: *Constraint, eos_token_ids: []const u32) row_grammar.View {
-    return .{
-        .grammar = c.grammar,
-        .token_bytes = c.token_bytes,
-        .proto = c.proto,
-        .pstate = &c.pstate,
-        .eos_ids = eos_token_ids,
-    };
-}
-
-/// Advances `c`'s row-grammar state on committed `token` at `index`, updating `pending_span` and
-/// `loop_guard_start` when the reasoning boundary is crossed.
-pub fn advanceConstraintToken(
-    c: *Constraint,
-    eos_token_ids: []const u32,
-    index: usize,
-    token: u32,
-    loop_guard_start: *usize,
-) !void {
-    const adv = try row_grammar.advance(rowGrammarView(c, eos_token_ids), token);
-    if (!adv.crossed) return;
-    const bytes = if (token < c.token_bytes.bytes.len) c.token_bytes.bytes[token] else null;
-    c.pending_span = if (bytes == null)
-        .{ .token_index = @intCast(index + 1), .byte_offset = 0 }
-    else
-        .{ .token_index = @intCast(index), .byte_offset = rp_mod.payloadByteOffset(bytes, adv.suffix) };
-    loop_guard_start.* = index;
-    log.info("[grammar] reasoning boundary reached; enforcing final-answer schema\n", .{});
-}
+pub const StopPrefix = commit.StopPrefix;
+pub const capAcceptedForBudget = commit.capAcceptedForBudget;
+pub const stopPrefix = commit.stopPrefix;
+pub const maxCtxExceeded = commit.maxCtxExceeded;
+pub const acceptProb = commit.acceptProb;
+pub const positionDraw = commit.positionDraw;
+pub const positionDrawAt = commit.positionDrawAt;
+pub const LookupLines = commit.LookupLines;
+pub const ensureLookupIndex = commit.ensureLookupIndex;
+pub const mtpRegimeWallMs = commit.mtpRegimeWallMs;
+pub const specObserveRound = commit.specObserveRound;
+pub const ConstraintPendingAction = commit.ConstraintPendingAction;
+pub const judgeConstraintPending = commit.judgeConstraintPending;
+pub const rowGrammarView = commit.rowGrammarView;
+pub const advanceConstraintToken = commit.advanceConstraintToken;
+pub const DRAFT_DRAW_SALT = commit.DRAFT_DRAW_SALT;
+pub const ACCEPT_DRAW_SALT = commit.ACCEPT_DRAW_SALT;
+pub const RESIDUAL_DRAW_SALT = commit.RESIDUAL_DRAW_SALT;
+pub const BONUS_DRAW_SALT = commit.BONUS_DRAW_SALT;
+pub const drawUniform = commit.drawUniform;
+pub const stochasticSpecEligible = commit.stochasticSpecEligible;
+pub const ProbEntry = commit.ProbEntry;
+pub const FilteredRow = commit.FilteredRow;
+pub const sampleResidualFromRows = commit.sampleResidualFromRows;
+pub const sampleFromLogits = commit.sampleFromLogits;
+pub const RejectionVerdict = commit.RejectionVerdict;
+pub const rejectionSampleVerdict = commit.rejectionSampleVerdict;
 
 const testing = std.testing;
 
@@ -289,4 +143,188 @@ test "spec_commit: judgeConstraintPending distinguishes reasoning force_boundary
     try testing.expectEqual(ConstraintPendingAction.stop, judgeConstraintPending(0, &eos, &pads, &c));
     try testing.expectEqual(ConstraintPendingAction.commit, judgeConstraintPending(42, &eos, &pads, &c));
     try testing.expectEqual(@as(u32, 0), pads);
+}
+
+test "spec_commit: stochasticSpecEligible gates greedy, seeded, degenerate filters, penalties, and grammar" {
+    try testing.expect(stochasticSpecEligible(.{ .temperature = 0.8, .top_p = 0.95 }));
+    try testing.expect(stochasticSpecEligible(.{ .temperature = 1.0, .top_k = 40, .top_p = 0.95, .min_p = 0.05 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.0 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.005 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = std.math.nan(f32) }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .seed = 7 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .top_k = 1 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .top_p = 0.0 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .min_p = 1.0 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .repeat_penalty = 1.2 }));
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .presence_penalty = 0.3 }));
+    var dummy_c: Constraint = undefined;
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .constraint = &dummy_c }));
+    var dummy_cf: sampler.CallForce = undefined;
+    try testing.expect(!stochasticSpecEligible(.{ .temperature = 0.8, .call_force = &dummy_cf }));
+}
+
+test "spec_commit: rejectionSampleVerdict recovers exact target marginal P across mismatched Q and filters" {
+    const a = testing.allocator;
+    const V: usize = 8;
+    // Distinct target P and mismatched proposal Q (peaks on different tokens).
+    const p_logits = [_]f32{ 2.1, 1.4, 0.9, 0.2, -0.4, -1.0, 1.8, -0.7 };
+    const q_logits = [_]f32{ 0.5, 2.3, 1.6, -0.1, 0.8, -0.5, 0.3, 1.1 };
+    const mask = [_]bool{ false, false, false, false, true, false, false, false };
+
+    const cases = [_]struct {
+        sampling: sampler.SamplingParams,
+        suppress: ?[]const bool,
+    }{
+        .{ .sampling = .{ .temperature = 0.9, .top_p = 1.0, .top_k = 0, .min_p = 0.0 }, .suppress = null },
+        .{ .sampling = .{ .temperature = 0.8, .top_p = 0.9, .top_k = 5, .min_p = 0.0 }, .suppress = null },
+        .{ .sampling = .{ .temperature = 0.7, .top_p = 0.95, .top_k = 0, .min_p = 0.1 }, .suppress = &mask },
+    };
+
+    const trials: usize = 40_000;
+    for (cases, 0..) |tc, ci| {
+        var p_ref = try FilteredRow.init(a, &p_logits, tc.suppress, tc.sampling);
+        defer p_ref.deinit(a);
+        var q_ref = try FilteredRow.init(a, &q_logits, tc.suppress, tc.sampling);
+        defer q_ref.deinit(a);
+
+        // Build 2-row verify logits: row 0 = p_logits (verified), row 1 = p_logits (bonus, unused for position 0 marginal).
+        const verify_buf = p_logits ++ p_logits;
+        var counts: [V]usize = @splat(0);
+        var accepted_n: usize = 0;
+
+        for (0..trials) |t| {
+            const root: u64 = 0x1000_0001 + @as(u64, ci) * 0x10000 + t;
+            const d0 = try sampleFromLogits(a, &q_logits, tc.suppress, tc.sampling, root, 0);
+            const v = try rejectionSampleVerdict(a, &verify_buf, &q_logits, &.{d0}, V, tc.sampling, tc.suppress, root, 0);
+            const emitted = if (v.accepted == 1) d0 else v.pending;
+            if (v.accepted == 1) accepted_n += 1;
+            counts[emitted] += 1;
+        }
+
+        // Exact acceptance rate E[accept] = sum_x min(P(x), Q(x)) = 1 - TV(P, Q).
+        var expected_acc: f64 = 0.0;
+        var l1: f64 = 0.0;
+        var chi2: f64 = 0.0;
+        for (0..V) |id| {
+            const p_i = p_ref.probOf(&p_logits, tc.suppress, @intCast(id));
+            const q_i = q_ref.probOf(&q_logits, tc.suppress, @intCast(id));
+            expected_acc += @min(p_i, q_i);
+            const emp = @as(f64, @floatFromInt(counts[id])) / @as(f64, @floatFromInt(trials));
+            if (p_i == 0.0) {
+                try testing.expectEqual(@as(usize, 0), counts[id]);
+            } else {
+                const exp_cnt = p_i * @as(f64, @floatFromInt(trials));
+                const diff = @as(f64, @floatFromInt(counts[id])) - exp_cnt;
+                chi2 += (diff * diff) / exp_cnt;
+            }
+            l1 += @abs(emp - p_i);
+        }
+        const emp_acc = @as(f64, @floatFromInt(accepted_n)) / @as(f64, @floatFromInt(trials));
+        try testing.expectApproxEqAbs(expected_acc, emp_acc, 0.015);
+        try testing.expect(l1 < 0.025);
+        // 7 degrees of freedom: chi2 < 35 has p > 1e-5, catches any systematic bias immediately.
+        try testing.expect(chi2 < 35.0);
+    }
+}
+
+test "spec_commit: Q == P accepts 100% of drafts and beats point-mass argmax acceptance" {
+    const a = testing.allocator;
+    const V: usize = 6;
+    // Flat distribution where argmax has ~25% mass (< 100%).
+    const logits = [_]f32{ 1.0, 0.9, 0.8, 0.7, 0.6, 0.5 };
+    const bonus = [_]f32{ -10.0, -10.0, -10.0, 20.0, -10.0, -10.0 };
+    const verify_buf = logits ++ logits ++ logits ++ bonus;
+    const draft_buf = logits ++ logits ++ logits;
+    const sampling: sampler.SamplingParams = .{ .temperature = 1.0, .top_p = 0.95 };
+
+    var p_row = try FilteredRow.init(a, &logits, null, sampling);
+    defer p_row.deinit(a);
+    const p_argmax = p_row.probOf(&logits, null, 0);
+    try testing.expect(p_argmax < 0.35);
+
+    for (0..200) |t| {
+        const root: u64 = 0x5555_0000 + t;
+        var drafts: [3]u32 = undefined;
+        for (0..3) |k| drafts[k] = try sampleFromLogits(a, &logits, null, sampling, root, k);
+        const v = try rejectionSampleVerdict(a, &verify_buf, &draft_buf, &drafts, V, sampling, null, root, 0);
+        // Exact Q == P accepts all 3 drafts and draws bonus token 3 from P_{rows-1}.
+        try testing.expectEqual(@as(u32, 3), v.accepted);
+        try testing.expectEqual(@as(u32, 3), v.pending);
+    }
+}
+
+test "spec_commit: rejectionSampleVerdict handles q==0, p==0, top_k/top_p/min_p truncation, and point-mass suffix" {
+    const a = testing.allocator;
+    const V: usize = 6;
+    const sampling: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 2 };
+
+    // Target keeps only {0, 1}; draft keeps only {2, 3}.
+    const p_row0 = [_]f32{ 5.0, 4.0, 0.0, 0.0, -5.0, -5.0 };
+    const q_row0 = [_]f32{ 0.0, 0.0, 5.0, 4.0, -5.0, -5.0 };
+    const bonus_row = [_]f32{ -10.0, -10.0, -10.0, -10.0, 10.0, -10.0 };
+    const verify2 = p_row0 ++ bonus_row;
+
+    // 1. p(d) == 0 with q(d) > 0: NEVER accepts; correction must be in target support {0, 1}.
+    for (0..64) |t| {
+        const v = try rejectionSampleVerdict(a, &verify2, &q_row0, &.{2}, V, sampling, null, 0x9000 + t, 0);
+        try testing.expectEqual(@as(u32, 0), v.accepted);
+        try testing.expect(v.pending == 0 or v.pending == 1);
+    }
+
+    // 2. q(d) == 0 with p(d) > 0: ALWAYS accepts (min(1, p/0) = 1), draws bonus token 4.
+    for (0..32) |t| {
+        const v = try rejectionSampleVerdict(a, &verify2, &q_row0, &.{0}, V, sampling, null, 0xA000 + t, 0);
+        try testing.expectEqual(@as(u32, 1), v.accepted);
+        try testing.expectEqual(@as(u32, 4), v.pending);
+    }
+
+    // 3. Both p(d) == 0 and q(d) == 0 (token 5 outside both top_k=2 supports): NEVER accepts!
+    for (0..32) |t| {
+        const v = try rejectionSampleVerdict(a, &verify2, &q_row0, &.{5}, V, sampling, null, 0xB000 + t, 0);
+        try testing.expectEqual(@as(u32, 0), v.accepted);
+        try testing.expect(v.pending == 0 or v.pending == 1);
+    }
+
+    // 4. Mixed stochastic prefix (row 0 has Q) + point-mass suffix (row 1 has no Q, e.g. copy extension).
+    const p_row1 = [_]f32{ -10.0, -10.0, 10.0, -10.0, -10.0, -10.0 };
+    const verify3 = p_row0 ++ p_row1 ++ bonus_row;
+    const v_mix = try rejectionSampleVerdict(a, &verify3, &p_row0, &.{ 0, 2 }, V, sampling, null, 0xC000, 0);
+    try testing.expectEqual(@as(u32, 2), v_mix.accepted);
+    try testing.expectEqual(@as(u32, 4), v_mix.pending);
+
+    // Point-mass suffix mismatch rejects at position 1 and emits target's token 2.
+    const v_mix_rej = try rejectionSampleVerdict(a, &verify3, &p_row0, &.{ 0, 1 }, V, sampling, null, 0xC001, 0);
+    try testing.expectEqual(@as(u32, 1), v_mix_rej.accepted);
+    try testing.expectEqual(@as(u32, 2), v_mix_rej.pending);
+
+    // 5. Shortlist path vs full-sort fallback produce identical probabilities on wide vocab (> inline_cap).
+    const wide_v: usize = 2048;
+    const wide_logits = try a.alloc(f32, wide_v);
+    defer a.free(wide_logits);
+    for (wide_logits, 0..) |*x, i| {
+        x.* = if (i < 20) 20.0 - @as(f32, @floatFromInt(i)) * 0.4 else -5.0 + @as(f32, @floatFromInt(i % 7)) * 0.1;
+    }
+    const wide_sp: sampler.SamplingParams = .{ .temperature = 0.8, .top_p = 0.95, .min_p = 0.02 };
+    var via_init = try FilteredRow.init(a, wide_logits, null, wide_sp);
+    defer via_init.deinit(a);
+    const inv_t = 1.0 / wide_sp.temperature;
+    var via_full = try FilteredRow.buildFullSorted(a, wide_logits, null, wide_sp, inv_t, 20.0 * inv_t, false, true, true);
+    defer via_full.deinit(a);
+    try testing.expectEqual(via_full.entries().len, via_init.entries().len);
+    for (via_full.entries(), via_init.entries()) |e_full, e_init| {
+        try testing.expectEqual(e_full.id, e_init.id);
+        try testing.expectApproxEqAbs(e_full.prob, e_init.prob, 1e-6);
+    }
+
+    // 6. Signed-zero parity with GPU `sushi_float_key`: -0.0 and +0.0 tie-break by ascending token id.
+    const signed_zeros = [_]f32{ -0.0, 0.0, -5.0, -5.0 };
+    const sz_sp: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 1 };
+    var sz_short = try FilteredRow.init(a, &signed_zeros, null, sz_sp);
+    defer sz_short.deinit(a);
+    try testing.expectEqual(@as(usize, 1), sz_short.entries().len);
+    try testing.expectEqual(@as(u32, 0), sz_short.entries()[0].id);
+    var sz_full = try FilteredRow.buildFullSorted(a, &signed_zeros, null, sz_sp, 1.0, 0.0, true, false, false);
+    defer sz_full.deinit(a);
+    try testing.expectEqual(@as(usize, 1), sz_full.entries().len);
+    try testing.expectEqual(@as(u32, 0), sz_full.entries()[0].id);
 }

@@ -25,7 +25,9 @@ const rules = .{
     @import("utf8_decode_raw.zig"),
     @import("json_unchecked_shape.zig"),
     @import("owned_insert_arg.zig"),
+    @import("arch_test_scope.zig"),
     @import("arch_test_unlisted.zig"),
+    @import("bench_no_tests.zig"),
     @import("test_unrooted.zig"),
     @import("template_text_search.zig"),
     @import("device_probe.zig"),
@@ -85,6 +87,7 @@ const rules = .{
     @import("text_layer_import.zig"),
     @import("spec_layer_import.zig"),
     @import("shared_arch_seam.zig"),
+    @import("cooler_no_mlx_import.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

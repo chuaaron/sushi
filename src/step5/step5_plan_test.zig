@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
+const api = @import("../tensor/api.zig");
 const test_support = @import("../test_support.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -26,6 +27,7 @@ const Tiny = struct {
     cpu: mlx.mlx_stream,
 
     fn openOn(s: ?mlx.mlx_stream) !Tiny {
+        try mlx.requireGpu();
         const dir = std.mem.span(std.c.getenv("STEP5_BF16_TINY") orelse return error.SkipZigTest);
         const a = testing.allocator;
         var t: Tiny = .{
@@ -37,7 +39,18 @@ const Tiny = struct {
         errdefer t.pack.deinit();
         const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
         defer a.free(path);
-        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, s orelse t.cpu, true);
+        const es = s orelse mlx.engine.stream();
+        const was = mlx.engine.enabled;
+        const was_own = mlx.engine.own_weights;
+        mlx.engine.enabled = true;
+        mlx.engine.own_weights = true;
+        defer {
+            mlx.engine.own_weights = was_own;
+            mlx.engine.enabled = was;
+        }
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        try model_weights.loadSafetensorsFile(a, &t.pack, path.ptr, es, true);
         const io = std.Io.Threaded.global_single_threaded.io();
         var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
         defer d.close(io);
@@ -130,7 +143,8 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
 
         var c_drop = base_cfg;
         c_drop.drop_expert = 4;
-        try testing.expect(!std.mem.eql(u8, &base_scope, &arch.coolerPipelineScope(&c_drop)));
+        // `drop_expert` does not specialize compiled MSL shaders (shared scope), while `archWarmMarker` tracks it.
+        try testing.expectEqualSlices(u8, &base_scope, &arch.coolerPipelineScope(&c_drop));
         try testing.expect(!std.mem.eql(u8, &base_mark, &arch.archWarmMarker(base_scope, &c_drop, 4, kv, &.{ 80, 80 })));
 
         var c_pf = base_cfg;
@@ -156,26 +170,24 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         try testing.expect(!std.mem.eql(u8, &arch.coolerPipelineScope(&c_vq), &arch.coolerPipelineScope(&c_vq2)));
     }
 
-    // EnvelopeKeyInput differentiation: vision mlp_inter, vision quant, trunk_rates_hash, expert_rates_hash, prefetch_lead_rows, image_id.
+    // EnvelopeKeyInput differentiation: optional vision encode, vision quant, trunk/expert rates, drafter, and streaming.
     const mk: manifest.Key = .{ .scope = base_scope, .build = @splat('a') };
     const env_base: step5_plan.EnvelopeKeyInput = .{
         .manifest_key = mk,
         .reach = 2048,
         .joined = 4,
         .kv = kv,
-        .has_encode = true,
-        .max_patches = 64,
-        .vision = own.vision_config.?,
+        .encode = .{ .max_patches = 64, .vision = own.vision_config.? },
         .image_id = own.image_token_id,
     };
     const k0 = step5_plan.envelopeKey(env_base);
     {
         var e1 = env_base;
-        e1.vision.mlp_inter += 64;
+        e1.encode.?.vision.mlp_inter += 64;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e1)));
 
         var e2 = env_base;
-        e2.vision.quant = .{ .bits = 8, .group = 64 };
+        e2.encode.?.vision.quant = .{ .bits = 8, .group = 64 };
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e2)));
 
         var e3 = env_base;
@@ -195,13 +207,12 @@ test "step5 plan: coolerPipelineScope, archWarmMarker, and envelopeKey distingui
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e6)));
 
         var e7 = env_base;
-        e7.has_drafter = true;
         e7.mtp_layers = 3;
         e7.keep_hidden = true;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e7)));
 
         var e8 = env_base;
-        e8.cache_bias_on = true;
+        e8.streaming.cache_bias_on = true;
         try testing.expect(!std.mem.eql(u8, &k0, &step5_plan.envelopeKey(e8)));
     }
 
@@ -471,12 +482,22 @@ test "step5 plan: qkv_packed drops originals on GPU with kernels_on=false fallba
         try testing.expectEqual(arg_r, arg_g);
     }
 
-    // 2. CPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
+    // 2. Non-GPU stream: qkv_packed is NOT allocated and original q/k/v_proj.weight remain untouched in `pack`.
     {
-        mlx.engine.enabled = false;
-        var tiny = try Tiny.open();
+        const was_own = mlx.engine.own_weights;
+        defer mlx.engine.own_weights = was_own;
+        mlx.engine.enabled = true;
+        mlx.engine.own_weights = true;
+        defer {
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        var tiny = try Tiny.openOn(es);
         defer tiny.close();
-        var m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, tiny.cpu);
+        var m = try step5_model.Model.init(testing.allocator, tiny.config, &tiny.pack, api.nonGpuStream());
         defer m.deinit();
         for (0..tiny.config.num_hidden_layers) |l| {
             try testing.expect(m.layers[l].attn.qkv == null);
@@ -509,8 +530,18 @@ test "step5 plan: rankStep5Picks ranks sigmoid+bias+penalty descending and skips
 }
 
 test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    defer {
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const cpu = api.nonGpuStream();
 
     // Minimal 1-layer all-dense Step-5 config on the 128 grid (`trunk_stq.load` requires in % 128 == 0 and out % 128 == 0).
     const cfg = try step5_config.parseText(
@@ -527,10 +558,9 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     defer w.deinit();
 
     const putZeros = struct {
-        fn add(wt: *model_weights.Weights, s: mlx.mlx_stream, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !void {
-            var arr = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(arr);
-            try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, shape.len, dt, s));
+        fn add(wt: *model_weights.Weights, _: api.Stream, name: []const u8, shape: []const c_int, dt: api.Dtype) !void {
+            const arr = try api.zeros(shape, dt);
+            errdefer api.free(arr);
             const k = try testing.allocator.dupe(u8, name);
             errdefer testing.allocator.free(k);
             try wt.map.put(k, arr);
@@ -538,22 +568,22 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     }.add;
 
     // One-bank STQ embed_tokens: 3D [dim/16=8, vocab/16=8, n=64] U16 + 1D suh [128] F16 + 1D svh [128] F16.
-    try putZeros(&w, cpu, "model.embed_tokens.trellis", &.{ 8, 8, 64 }, .uint16);
-    try putZeros(&w, cpu, "model.embed_tokens.suh", &.{128}, .float16);
-    try putZeros(&w, cpu, "model.embed_tokens.svh", &.{128}, .float16);
-    try putZeros(&w, cpu, "model.norm.weight", &.{128}, .float32);
-    try putZeros(&w, cpu, "lm_head.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.input_layernorm.weight", &.{128}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.post_attention_layernorm.weight", &.{128}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.q_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.k_proj.weight", &.{ 64, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.v_proj.weight", &.{ 64, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.o_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.q_norm.weight", &.{64}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.self_attn.k_norm.weight", &.{64}, .float32);
-    try putZeros(&w, cpu, "model.layers.0.mlp.gate_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.mlp.up_proj.weight", &.{ 128, 128 }, .bfloat16);
-    try putZeros(&w, cpu, "model.layers.0.mlp.down_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.embed_tokens.trellis", &.{ 8, 8, 64 }, .uint16);
+    try putZeros(&w, es, "model.embed_tokens.suh", &.{128}, .float16);
+    try putZeros(&w, es, "model.embed_tokens.svh", &.{128}, .float16);
+    try putZeros(&w, es, "model.norm.weight", &.{128}, .float32);
+    try putZeros(&w, es, "lm_head.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.input_layernorm.weight", &.{128}, .float32);
+    try putZeros(&w, es, "model.layers.0.post_attention_layernorm.weight", &.{128}, .float32);
+    try putZeros(&w, es, "model.layers.0.self_attn.q_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.k_proj.weight", &.{ 64, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.v_proj.weight", &.{ 64, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.o_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.self_attn.q_norm.weight", &.{64}, .float32);
+    try putZeros(&w, es, "model.layers.0.self_attn.k_norm.weight", &.{64}, .float32);
+    try putZeros(&w, es, "model.layers.0.mlp.gate_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.mlp.up_proj.weight", &.{ 128, 128 }, .bfloat16);
+    try putZeros(&w, es, "model.layers.0.mlp.down_proj.weight", &.{ 128, 128 }, .bfloat16);
 
     var m = try step5_model.Model.initWith(testing.allocator, cfg, &w, cpu, .{ .quant = quant });
     defer m.deinit();
@@ -562,8 +592,8 @@ test "step5 plan: CPU stream wires EmbedGather for STQ embed_tokens bank" {
     try testing.expect(m.layers[0].attn.qkv == null);
 
     const emb = try m.embedRows(&.{ 0, 5, 127 });
-    defer _ = mlx.mlx_array_free(emb);
-    try testing.expectEqualSlices(c_int, &.{ 3, 128 }, mlx.getShape(emb));
+    defer api.free(emb);
+    try testing.expectEqualSlices(c_int, &.{ 3, 128 }, api.getShape(emb));
     try testing.expectError(error.TokenOutOfRange, m.embedRows(&.{ 0, 128 }));
 }
 
@@ -599,25 +629,49 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
     try testing.expectEqual(step5_bill.joinedRowsCap(&cfg), @as(u64, step5_plan.joinedRows(&cfg)));
     try testing.expect(step5_bill.joinedRowsCap(&cfg) > 1);
 
-    // 4. Host-tier `step5_bill.affineSplitKPartialsBytes` matches `tensor/quantized.partialsBytesMost` across vision shapes.
+    // 4. Host-tier `step5_bill.{affineSplitKPartialsBytes,denseSplitKNaxPartialsBytes}` match `tensor/{quantized,matmul}`
+    //    across small-M (`M <= 64`), high-K `M > 64` Step-5 vision downsamplers, and narrow-N quantized shapes.
     const quantized = @import("../tensor/quantized.zig");
+    const matmul = @import("../tensor/matmul.zig");
     for ([_][4]usize{
         .{ 2704, 1536, 1536, 64 },
         .{ 2704, 4608, 1536, 64 },
         .{ 2704, 6144, 1536, 128 },
+        .{ 676, 3072, 13824, 64 }, // Step-5 9d -> 2d high-K downsampler (m > 64)
+        .{ 169, 6144, 27648, 64 }, // Step-5 18d -> 4d high-K downsampler (m > 64)
+        .{ 256, 1024, 8192, 64 }, // m > 64, m/n <= 2048 high-K (Class.d part_size=2048)
+        .{ 256, 576, 7168, 64 }, // narrow-N DS4.1 wkv_a above m=64 (NAX split-K capped at m <= 64)
+        .{ 448, 576, 7168, 64 }, // narrow-N DS4.1 wkv_a at m=448
+        .{ 256, 512, 5120, 64 }, // narrow-N Qwen4 k/v_proj above m=64
         .{ 169, 4096, 1536, 64 },
+        .{ 64, 4096, 1536, 64 },
         .{ 16, 256, 256, 64 },
     }) |s| {
         try testing.expectEqual(
             @as(u64, quantized.partialsBytesMost(s[0], s[1], s[2], s[3], 2)),
             step5_bill.affineSplitKPartialsBytes(s[0], s[1], s[2], s[3], 2),
         );
+        try testing.expectEqual(
+            @as(u64, matmul.splitKNaxPartialsBytesMost(s[0], s[1], s[2])),
+            step5_bill.denseSplitKNaxPartialsBytes(s[0], s[1], s[2]),
+        );
     }
+    // Verify high-K `m > 64` Step-5 BF16 downsamplers are billed (not zeroed by the `m <= 64` small-M cap).
+    try testing.expectEqual(@as(u64, 4 * 676 * 3072 * 4), step5_bill.denseSplitKNaxPartialsBytes(676, 3072, 13824));
+    try testing.expectEqual(@as(u64, 7 * 169 * 6144 * 4), step5_bill.denseSplitKNaxPartialsBytes(169, 6144, 27648));
+    // Verify narrow-N quantized `splitOfNax` is capped at `m <= 64` (only SIMD split=2 remains at m=256/448,
+    // staying strictly below the probed `m=64` NAX peak rather than spiking 2x-2.5x above it).
+    const m64_wkv = quantized.partialsBytesMost(64, 576, 7168, 64, 2);
+    try testing.expectEqual(@as(usize, 16 * 64 * 576 * 4), m64_wkv);
+    try testing.expectEqual(@as(usize, 2 * 256 * 576 * 2), quantized.partialsBytesMost(256, 576, 7168, 64, 2));
+    try testing.expectEqual(@as(usize, 2 * 448 * 576 * 2), quantized.partialsBytesMost(448, 576, 7168, 64, 2));
+    try testing.expect(quantized.partialsBytesMost(256, 576, 7168, 64, 2) < m64_wkv);
+    try testing.expect(quantized.partialsBytesMost(448, 576, 7168, 64, 2) < m64_wkv);
 }
 
 test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {
-    const bills_mlx = @import("../bills_mlx.zig");
-    const bills_policy = @import("../bills_policy.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const step5_bill = @import("step5_bill.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try @import("../model_parse.zig").parseConfigText(io, testing.allocator, "", step5_fixtures.config);
@@ -644,7 +698,7 @@ test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config 
 
 test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live measured D97 encode arena (STEP5_BF16_TINY)" {
     try mlx.requireGpu();
-    const bills_mlx = @import("../bills_mlx.zig");
+    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const step5_bill = @import("step5_bill.zig");
     const s = try step5_held.acquire(.bf16_vision);
     const m = s.ld.xfm.arch_state.step5.model.?;
@@ -1086,4 +1140,172 @@ test "R5A-02c step5_plan: runDraftBatch falls back to serial when p.joined < 4 i
     try step5_plan.runDraftBatch(m, &drafter, &ptrs, &t1s, drafter.num_layers, &batch_out);
     defer for (&batch_out) |*b| b.deinit();
     try testing.expectEqual(ref0, core.pool_refusals);
+}
+
+test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, sumAxis, fastRope, and prefix_compat latch" {
+    try mlx.requireGpu();
+    step5_held.releaseHeld();
+    const was_en = mlx.engine.enabled;
+    defer test_support.restoreEngine(was_en);
+
+    // Build a genuine non-Cooler MLX array before entering Cooler scope.
+    mlx.engine.enabled = false;
+    const mlx_raw = blk: {
+        const v = [_]u8{7};
+        break :blk try mlx.newData(&v, &.{1}, .uint8);
+    };
+    defer _ = mlx.mlx_array_free(mlx_raw);
+    try testing.expect(!api.isOurs(mlx_raw));
+
+    mlx.engine.enabled = true;
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    defer {
+        api.engine.close();
+        api.engine.trim();
+    }
+
+    // 1. Null and non-Cooler boundary safety.
+    try testing.expectEqual(@as(usize, 0), api.getShape(api.none).len);
+    try testing.expectEqual(@as(usize, 0), api.ndim(api.none));
+    try testing.expectEqual(@as(usize, 0), api.size(api.none));
+    try testing.expect(!api.isAvailable(api.none));
+    try testing.expect(!api.isAvailable(mlx_raw));
+    try testing.expectError(error.TensorNull, api.eval(api.none));
+    try testing.expectError(error.TensorNull, api.data(f32, api.none));
+    try testing.expectError(error.TensorUnsupported, api.eval(mlx_raw));
+    try testing.expectError(error.TensorUnsupported, api.evalAll(&.{ api.none, mlx_raw }));
+    try testing.expectError(error.TensorUnsupported, api.asyncEval(&.{ api.none, mlx_raw }));
+    try testing.expectError(error.TensorUnsupported, api.data(u8, mlx_raw));
+    try api.evalAll(&.{api.none});
+    try api.asyncEval(&.{api.none});
+
+    // 2. data(T, a) divisibility and alignment guards.
+    const u8_arr = try api.newData(&[_]u8{ 1, 2, 3, 4, 5 }, &.{5}, .uint8);
+    defer api.free(u8_arr);
+    try testing.expectError(error.TensorDtype, api.data(u32, u8_arr));
+    const odd_slice = try api.slice(u8_arr, &.{1}, &.{5}, &.{1});
+    defer api.free(odd_slice);
+    try testing.expectError(error.TensorDtype, api.data(u32, odd_slice));
+
+    // 3. unary float promotion on int32 inputs and bool refusal on .negative.
+    const i_in = try api.newData(&[_]i32{ 0, 1, 4 }, &.{3}, .int32);
+    defer api.free(i_in);
+    const sq = try api.unary(.sqrt, i_in);
+    defer api.free(sq);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(sq));
+    const sq_v = try api.data(f32, sq);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), sq_v[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), sq_v[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), sq_v[2], 1e-5);
+
+    const ex = try api.unary(.exp, i_in);
+    defer api.free(ex);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(ex));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), (try api.data(f32, ex))[0], 1e-5);
+
+    const b_arr = try api.newData(&[_]bool{ true, false }, &.{2}, .bool_);
+    defer api.free(b_arr);
+    try testing.expectError(error.TensorDtype, api.unary(.negative, b_arr));
+
+    // 4. binary promotion + floor_divide signed/unsigned/float/bool edge cases.
+    const si_a = try api.newData(&[_]i32{ -7, 7, -6, -7 }, &.{4}, .int32);
+    defer api.free(si_a);
+    const si_b = try api.newData(&[_]i32{ 3, -3, 3, -3 }, &.{4}, .int32);
+    defer api.free(si_b);
+    const fd_i = try api.binary(.floor_divide, si_a, si_b);
+    defer api.free(fd_i);
+    try testing.expectEqual(api.Dtype.int32, api.dtype(fd_i));
+    try testing.expectEqualSlices(i32, &.{ -3, -3, -2, 2 }, try api.data(i32, fd_i));
+
+    const ui_a = try api.newData(&[_]u32{ 7, 6 }, &.{2}, .uint32);
+    defer api.free(ui_a);
+    const ui_b = try api.newData(&[_]u32{ 3, 3 }, &.{2}, .uint32);
+    defer api.free(ui_b);
+    const fd_u = try api.binary(.floor_divide, ui_a, ui_b);
+    defer api.free(fd_u);
+    try testing.expectEqual(api.Dtype.uint32, api.dtype(fd_u));
+    try testing.expectEqualSlices(u32, &.{ 2, 2 }, try api.data(u32, fd_u));
+
+    const f_a = try api.newData(&[_]f32{ -7.0, 7.0 }, &.{2}, .float32);
+    defer api.free(f_a);
+    const f_b = try api.newData(&[_]f32{ 3.0, -3.0 }, &.{2}, .float32);
+    defer api.free(f_b);
+    const fd_f = try api.binary(.floor_divide, f_a, f_b);
+    defer api.free(fd_f);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(fd_f));
+    const fd_fv = try api.data(f32, fd_f);
+    try testing.expectEqual(@as(f32, -3.0), fd_fv[0]);
+    try testing.expectEqual(@as(f32, -3.0), fd_fv[1]);
+
+    // int32 / int32 true divide promotes to float32; floor_divide on bool is refused.
+    const td = try api.binary(.divide, si_a, si_b);
+    defer api.free(td);
+    try testing.expectEqual(api.Dtype.float32, api.dtype(td));
+    try testing.expectError(error.TensorDtype, api.binary(.floor_divide, b_arr, b_arr));
+
+    // 5. sumAxis dtype promotion (bool/u8 -> i32/u32), negative axis, keepdims.
+    const u8_mat = try api.newData(&[_]u8{ 200, 100, 50, 250 }, &.{ 2, 2 }, .uint8);
+    defer api.free(u8_mat);
+    const sum_keep = try api.sumAxis(u8_mat, -1, true);
+    defer api.free(sum_keep);
+    try testing.expectEqual(api.Dtype.uint32, api.dtype(sum_keep));
+    try testing.expectEqualSlices(c_int, &.{ 2, 1 }, api.getShape(sum_keep));
+    try testing.expectEqualSlices(u32, &.{ 300, 300 }, try api.data(u32, sum_keep));
+
+    const sum_drop = try api.sumAxis(b_arr, -1, false);
+    defer api.free(sum_drop);
+    try testing.expectEqual(api.Dtype.int32, api.dtype(sum_drop));
+    try testing.expectEqual(@as(usize, 0), api.getShape(sum_drop).len);
+    try testing.expectEqualSlices(i32, &.{1}, try api.data(i32, sum_drop));
+
+    // 6. fastRope validation and set self-assignment / copy / partial config refusal.
+    try testing.expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, null, 1.0, 0, api.none));
+    try testing.expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, 10000.0, 1.0, 0, f_b));
+    try testing.expectError(error.TensorShape, api.fastRope(f_a, 0, false, 10000.0, 1.0, 0, api.none));
+
+    var self_arr = try api.copy(f_a);
+    defer api.free(self_arr);
+    try api.set(&self_arr, self_arr);
+    try testing.expectEqualSlices(f32, &.{ -7.0, 7.0 }, try api.data(f32, self_arr));
+
+    var partial_cfg: api.KernelConfig = .{ .partial = true };
+    var dummy_out: [1]api.Arr = .{api.none};
+    try testing.expectError(error.TensorUnsupported, api.launch(undefined, &.{}, &partial_cfg, &dummy_out));
+    try testing.expectError(error.TensorUnsupported, api.launchInto(undefined, &.{}, &partial_cfg, api.none));
+    try testing.expectError(error.TensorUnsupported, api.launchInPlace(undefined, &.{}, &partial_cfg, &.{}));
+    try testing.expectError(error.TensorUnsupported, api.launchCounted(undefined, &.{}, &partial_cfg, &dummy_out));
+
+    // 7. prefix_compat error-latch clearing/preservation and boundary array metadata (null + foreign MLX).
+    try testing.expectEqual(@as(usize, 0), api.getShape(api.none).len);
+    try testing.expectEqual(@as(usize, 0), api.ndim(api.none));
+    try testing.expectEqual(api.Dtype.float32, api.dtype(api.none));
+    try testing.expectEqual(@as(usize, 0), api.size(api.none));
+    try testing.expectEqual(@as(usize, 0), api.itemsize(api.none));
+    try testing.expectEqualSlices(c_int, &.{1}, api.getShape(mlx_raw));
+    try testing.expectEqual(@as(usize, 1), api.ndim(mlx_raw));
+    try testing.expectEqual(api.Dtype.uint8, api.dtype(mlx_raw));
+    try testing.expectEqual(@as(usize, 1), api.size(mlx_raw));
+    try testing.expectEqual(@as(usize, 1), api.itemsize(mlx_raw));
+
+    const P = api.prefix_compat;
+    try testing.expectEqual(@as(usize, 0), P.getShape(api.none).len);
+    try testing.expectEqual(@as(usize, 0), P.mlx_array_size(api.none));
+    try testing.expectEqual(api.Dtype.float32, P.mlx_array_dtype(api.none));
+    try testing.expectEqual(api.Dtype.uint8, P.mlx_array_dtype(mlx_raw));
+    try testing.expectEqualSlices(c_int, &.{1}, P.getShape(mlx_raw));
+    try testing.expectEqual(@as(usize, 1), P.mlx_array_size(mlx_raw));
+    try testing.expectEqual(mlx.memoryRefusals(), P.memoryRefusals());
+
+    try testing.expect(!P.errorPending());
+    mlx.latchErrorForTest("synthetic prefix_compat latch test");
+    try testing.expect(P.errorPending());
+    // When had_error == true, dropLatchedErrorUnless must preserve the pre-existing latch.
+    P.dropLatchedErrorUnless(true);
+    try testing.expect(P.errorPending());
+    // When had_error == false, dropLatchedErrorUnless must clear the newly latched error.
+    P.dropLatchedErrorUnless(false);
+    try testing.expect(!P.errorPending());
+    try testing.expect(!mlx.errorPending());
 }
