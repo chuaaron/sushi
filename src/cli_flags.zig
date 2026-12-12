@@ -29,6 +29,7 @@ const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
 const wired_pin = @import("wired_pin.zig");
+const script_ban = @import("text/script_ban.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
 const parent_watch = @import("parent_watch.zig");
@@ -126,6 +127,7 @@ pub const LaunchArgs = struct {
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     loop: loop_spec.LoopSpec = .{},
+    ban_script_flag: ?script_ban.Script = null,
     run_opts: cli_mod.ReplOptions = .{},
 
     pub fn launchServe(self: *const LaunchArgs) LaunchServe {
@@ -265,6 +267,9 @@ pub fn tryParseLaunchArgs(
                 },
                 .mcp_root => {
                     i += 1;
+                    if (args[i].len == 0) {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--mcp-root: workspace directory path cannot be empty", .{}) };
+                    }
                     out.mcp_root = cli_mod.resolveRelativeDir(allocator, io, args[i]) orelse args[i];
                 },
                 .mcp_legacy_tools => out.mcp_legacy_tools = true,
@@ -629,6 +634,12 @@ pub fn tryParseLaunchArgs(
                         },
                     }
                 },
+                .ban_script => {
+                    i += 1;
+                    out.ban_script_flag = script_ban.Script.parse(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ban-script: expected one of {{off, cjk}}; got '{s}'", .{args[i]}) };
+                    };
+                },
             }
         } else if (removedFlagRefusal(arg)) |line| {
             return .{ .refused = ParseDiagnostic.fmt(.removed_flag, "{s}", .{line}) };
@@ -757,7 +768,10 @@ pub fn tryValidateAndFinalize(
 
     server_state.loop_flag = parsed.loop;
     server_state.mcp_root = parsed.mcp_root;
+    server_state.mcp_root_flag = parsed.mcp_root;
+    server_state.mcp_root_locked = parsed.mcp_root != null;
     server_state.fast_model_flag = parsed.fast_model_flag;
+    server_state.ban_script_flag = parsed.ban_script_flag;
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
@@ -770,11 +784,16 @@ pub fn tryValidateAndFinalize(
         .hf_cache = parsed.hf_cache,
         .port = parsed.port_flag,
         .mcp_port = parsed.mcp_port_flag,
+        .mcp_root = parsed.mcp_root,
         .fast_model = parsed.fast_model_flag,
         .memory_budget_tenths = parsed.memory_budget_tenths,
         .ssd_budget_bytes = parsed.ssd_budget_bytes,
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
+        .temp_flag = parsed.temp_flag,
+        .top_p_flag = parsed.top_p_flag,
+        .top_k_flag = parsed.top_k_flag,
         .loop = parsed.loop,
+        .ban_script = parsed.ban_script_flag,
     });
     if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--drafter-min-depth {d} is above --drafter-max-depth {d}", .{ lo, hi }) };
@@ -834,11 +853,16 @@ pub fn pinLaunchFlags(given: struct {
     hf_cache: bool = false,
     port: ?u16 = null,
     mcp_port: ?u16 = null,
+    mcp_root: ?[]const u8 = null,
     fast_model: ?[]const u8 = null,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
+    temp_flag: ?f32 = null,
+    top_p_flag: ?f32 = null,
+    top_k_flag: ?u32 = null,
     loop: loop_spec.LoopSpec = .{},
+    ban_script: ?script_ban.Script = null,
 }) void {
     const locks = &model_settings_mod.launch_locks;
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
@@ -866,6 +890,9 @@ pub fn pinLaunchFlags(given: struct {
     if (settings_resolve.launch.prefill_chunk_max) |n| locks.modelMut("prefill_chunk_max").pin("{d}", .{n});
     if (settings_resolve.launch.prefill_chunk_min) |n| locks.modelMut("prefill_chunk_min").pin("{d}", .{n});
     if (given.serve_default_max_tokens > 0) locks.modelMut("max_tokens").pin("{d}", .{given.serve_default_max_tokens});
+    if (given.temp_flag) |t| locks.modelMut("temperature").pin("{d}", .{if (t == 0) @as(f32, 0.0) else t});
+    if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{if (p == 0) @as(f32, 0.0) else p});
+    if (given.top_k_flag) |k| locks.modelMut("top_k").pin("{d}", .{k});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
     if (server_state.prefix_cache_disk_flag) |disk| {
@@ -888,10 +915,12 @@ pub fn pinLaunchFlags(given: struct {
     if (given.models_dir) |d| locks.models_dir.pin("{s}", .{d});
     if (given.port) |p| locks.port.pin("{d}", .{p});
     if (given.mcp_port) |p| locks.mcp_port.pin("{d}", .{p});
+    if (given.mcp_root) |r| locks.mcp_root.pin("{s}", .{r});
     if (given.fast_model) |m| locks.fast_model.pin("{s}", .{m});
     if (given.skip_mem_preflight) locks.skip_mem_preflight.pin("--skip-mem-preflight", .{});
     if (given.no_continue_after_thought) locks.continue_after_thought.pin("--no-continue-after-thought", .{});
     if (given.hf_cache) locks.hf_cache.pin("--hf-cache", .{});
+    if (given.ban_script) |s| locks.ban_script.pin("{s}", .{s.wireName()});
     if (given.no_update_check) {
         locks.update_check.pin("--no-update-check", .{});
         locks.pack_update_check.pin("--no-update-check", .{});
@@ -1004,6 +1033,25 @@ test "launch flags: --prefill-chunk-max and --prefill-chunk-min pin their keys, 
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expectEqualStrings("4096", model_settings_mod.launch_locks.model("prefill_chunk_max").?.text());
     try std.testing.expectEqualStrings("512", model_settings_mod.launch_locks.model("prefill_chunk_min").?.text());
+}
+
+test "launch flags: --temp, --top-p and --top-k pin their keys, and no flag leaves them free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.model("temperature").?.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("top_p").?.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.model("top_k").?.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .temp_flag = 0.6, .top_p_flag = 0.95, .top_k_flag = 40 });
+    try std.testing.expectEqualStrings("0.6", model_settings_mod.launch_locks.model("temperature").?.text());
+    try std.testing.expectEqualStrings("0.95", model_settings_mod.launch_locks.model("top_p").?.text());
+    try std.testing.expectEqualStrings("40", model_settings_mod.launch_locks.model("top_k").?.text());
+    // Explicit 0 flags pin too: greedy / top-k off are real values.
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .temp_flag = 0, .top_k_flag = 0 });
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("temperature").?.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("top_k").?.text());
 }
 
 test "launch flags: --port pins server.port as typed, and no flag leaves it free" {
@@ -1621,10 +1669,14 @@ test "launch flags: --fast-model parses model ID and pins server.board.fast_mode
     const saved_locks = model_settings_mod.launch_locks;
     const saved_fast = server_state.fast_model_flag;
     const saved_root = server_state.mcp_root;
+    const saved_root_flag = server_state.mcp_root_flag;
+    const saved_root_locked = server_state.mcp_root_locked;
     defer {
         model_settings_mod.launch_locks = saved_locks;
         server_state.fast_model_flag = saved_fast;
         server_state.mcp_root = saved_root;
+        server_state.mcp_root_flag = saved_root_flag;
+        server_state.mcp_root_locked = saved_root_locked;
     }
     model_settings_mod.launch_locks = .{};
     server_state.fast_model_flag = null;
@@ -1648,4 +1700,80 @@ test "launch flags: --fast-model parses model ID and pins server.board.fast_mode
     model_settings_mod.launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.fast_model.set);
+    try std.testing.expect(!model_settings_mod.launch_locks.mcp_root.set);
+}
+
+test "launch flags: --mcp-root sets server_state.mcp_root_locked/flag and pins launch_locks.mcp_root" {
+    const a = std.testing.allocator;
+    const saved_locks = model_settings_mod.launch_locks;
+    const saved_root = server_state.mcp_root;
+    const saved_root_flag = server_state.mcp_root_flag;
+    const saved_root_locked = server_state.mcp_root_locked;
+    defer {
+        model_settings_mod.launch_locks = saved_locks;
+        server_state.mcp_root = saved_root;
+        server_state.mcp_root_flag = saved_root_flag;
+        server_state.mcp_root_locked = saved_root_locked;
+    }
+    model_settings_mod.launch_locks = .{};
+    server_state.mcp_root = null;
+    server_state.mcp_root_flag = null;
+    server_state.mcp_root_locked = false;
+
+    const args = [_][]const u8{ "sushi", "--serve", "--mcp-root", "/workspace/custom" };
+    var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
+        .ok => |p| p,
+        else => return error.UnexpectedNonOk,
+    };
+    try validateAndFinalize(a, std.testing.io, &parsed, .{
+        .has_bench_run = false,
+        .has_run_model_dir = false,
+        .use_default_models_root = false,
+    });
+    try std.testing.expectEqualStrings("/workspace/custom", server_state.mcp_root.?);
+    try std.testing.expectEqualStrings("/workspace/custom", server_state.mcp_root_flag.?);
+    try std.testing.expect(server_state.mcp_root_locked);
+    try std.testing.expect(model_settings_mod.launch_locks.mcp_root.set);
+    try std.testing.expectEqualStrings("/workspace/custom", model_settings_mod.launch_locks.mcp_root.text());
+
+    // Empty `--mcp-root ""` is refused instead of silently falling through.
+    const empty_args = [_][]const u8{ "sushi", "--serve", "--mcp-root", "" };
+    switch (tryParseLaunchArgs(a, std.testing.io, &empty_args, 1)) {
+        .refused => |d| try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, d.kind),
+        else => return error.TestExpectedRejection,
+    }
+}
+
+test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pins server.ban_script" {
+    const a = std.testing.allocator;
+    const saved_locks = model_settings_mod.launch_locks;
+    const saved_flag = server_state.ban_script_flag;
+    defer {
+        model_settings_mod.launch_locks = saved_locks;
+        server_state.ban_script_flag = saved_flag;
+    }
+
+    const r_cjk = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script", "cjk" }, 1);
+    try std.testing.expectEqual(@as(?script_ban.Script, .cjk), r_cjk.ok.ban_script_flag);
+
+    const r_off = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script", "off" }, 1);
+    try std.testing.expectEqual(@as(?script_ban.Script, .off), r_off.ok.ban_script_flag);
+
+    const r_bad = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script", "latin" }, 1);
+    try std.testing.expect(r_bad == .refused);
+    try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, r_bad.refused.kind);
+    try std.testing.expect(std.mem.indexOf(u8, r_bad.refused.message(), "--ban-script") != null);
+
+    const r_miss = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--ban-script" }, 1);
+    try std.testing.expect(r_miss == .refused);
+    try std.testing.expectEqual(ParseDiagnostic.Kind.missing_value, r_miss.refused.kind);
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .ban_script = .cjk });
+    try std.testing.expect(model_settings_mod.launch_locks.ban_script.set);
+    try std.testing.expectEqualStrings("cjk", model_settings_mod.launch_locks.ban_script.text());
+
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.ban_script.set);
 }

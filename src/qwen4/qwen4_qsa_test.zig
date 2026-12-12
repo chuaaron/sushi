@@ -71,6 +71,9 @@ const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
 const qsaNaxEnabled = qwen4_qsa_gather.qsaNaxEnabled;
 const qsaNaxAssertNoWorseThanStock = qwen4_qsa_gather.qsaNaxAssertNoWorseThanStock;
+const qsaNaxPaired = qwen4_qsa_gather.qsaNaxPaired;
+const qsaGatherGroups = qwen4_qsa_gather.qsaGatherGroups;
+const qsaNaxTgBytes = qwen4_qsa_gather.qsaNaxTgBytes;
 const attn256SliceLastDim = qwen4_qsa_gather.attn256SliceLastDim;
 const attn256Contiguous = qwen4_qsa_gather.attn256Contiguous;
 const attn256ReferenceRows = qwen4_qsa_gather.attn256ReferenceRows;
@@ -736,6 +739,129 @@ test "gatherQsa256 NAX: online softmax rescale across 32-key tiles vs f32 gather
     defer _ = mlx.mlx_array_free(k);
     const scale: f32 = 1.0 / 16.0;
     try qsaNaxAssertNoWorseThanStock(s, q, k, v, scale, fx.blocks, 4, 4.9e-4);
+}
+
+test "gatherQsa256 NAX: a GQA-8 tile pairs two adjacent queries (odd counts, 8k keys) and GQA-12 does not" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!qsaNaxOsOk()) return error.SkipZigTest;
+    qwen4_qsa_gather.qsa_nax_override = true;
+    defer qwen4_qsa_gather.qsa_nax_override = null;
+    if (!qsaNaxEnabled()) return error.SkipZigTest;
+
+    // The launch geometry: GQA 8 pairs, GQA 12 keeps one query a threadgroup.
+    try testing.expect(qsaNaxPaired(8, 512, false));
+    try testing.expect(!qsaNaxPaired(8, 512, true));
+    try testing.expect(!qsaNaxPaired(12, 512, false));
+    try testing.expectEqual(@as(c_int, 21), qsaGatherGroups(41, true));
+    try testing.expectEqual(@as(c_int, 41), qsaGatherGroups(41, false));
+    try testing.expectEqual(@as(usize, 2 * 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
+    try testing.expect(qsaNaxTgBytes(true) > qsaNaxTgBytes(false));
+
+    const s = mlx.gpuStream();
+    qwen4_qsa_gather.qsa_gather_override = true;
+    defer qwen4_qsa_gather.qsa_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0x8a8a);
+    const rnd = prng.random();
+    const kb: c_int = 512;
+    // 41 rows: the last tile holds one query (its row 8..15 half has no second query). 16 and 17 rows
+    // cross the 16-row tile boundary; 17/17 exercises complete==0 and ntail in {1,2,3}; 8192 keys deep selection.
+    for ([_][3]c_int{ .{ 17, 17, 16 }, .{ 41, 101, 16 }, .{ 16, 2153, 16 }, .{ 17, 8192, 16 } }) |dims| {
+        const qL = dims[0];
+        const kL = dims[1];
+        const hq = dims[2];
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, 4);
+        defer fx.deinit();
+        try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, fx.blocks, 4, 4.9e-4);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_nax);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_pair);
+    }
+
+    // Completely disjoint adjacent block lists in PAIR mode (row 0 picks blocks 0..7, row 1 picks 8..15,
+    // so step 0 is all -INFINITY for row 1 and step 1 is all -INFINITY for row 0).
+    {
+        const qL: c_int = 17;
+        const kL: c_int = 256;
+        const kb_d: c_int = 8;
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var bhost: [17 * 8]i32 = undefined;
+        for (0..17) |r| {
+            const base: i32 = if ((r & 1) == 0) 0 else 8;
+            for (0..8) |j| bhost[r * 8 + j] = base + @as(i32, @intCast(j));
+        }
+        const blks = try mlx.newData(&bhost, &[_]c_int{ 1, qL, kb_d }, .int32);
+        defer _ = mlx.mlx_array_free(blks);
+        try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, blks, 4, 4.9e-4);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_nax);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_pair);
+    }
+
+    // GQA 12 (Flash-Next 24/2) and GQA 16 (32/2) do not pair and match stock/f32 reference.
+    for ([_]c_int{ 24, 32 }) |hq| {
+        const qL24: c_int = 41;
+        const kL24: c_int = 2153;
+        const q24 = try attn256RandBf16(rnd, &[_]c_int{ 1, hq, qL24, 256 }, s);
+        defer _ = mlx.mlx_array_free(q24);
+        const k24 = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL24, 256 }, s);
+        defer _ = mlx.mlx_array_free(k24);
+        const v24 = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL24, 256 }, s);
+        defer _ = mlx.mlx_array_free(v24);
+        var fx24 = try QsaBlockFixture.build(rnd, qL24, kL24, kb, 4);
+        defer fx24.deinit();
+        try qsaNaxAssertNoWorseThanStock(s, q24, k24, v24, 1.0 / 16.0, fx24.blocks, 4, 4.9e-4);
+        try testing.expect(qwen4_qsa_gather.qsa_gather_used_nax);
+        try testing.expect(!qwen4_qsa_gather.qsa_gather_used_pair);
+    }
+}
+
+test "qsaScoreFusedDispatch NAX: partial slabs and odd row counts bit-equal to composed across KDIM 128 and 256" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const qsel = @import("qwen4_qsa_select.zig");
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5C04);
+    const rnd = prng.random();
+    const strides3 = [_]c_int{ 1, 1, 1 };
+    const strides4 = [_]c_int{ 1, 1, 1, 1 };
+    for ([_]c_int{ 128, 256 }) |kdim| {
+        // Compute the NAX-backed composed reference once at full width (129x701) so slicing stays on
+        // MLX's NAX matmul path even at tiny rows=1 / nb=1 where standalone matmul uses scalar GEMV.
+        const q_full = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, 129, kdim }, s);
+        defer _ = mlx.mlx_array_free(q_full);
+        const pool_full = try attn256RandBf16(rnd, &[_]c_int{ 1, 701, kdim }, s);
+        defer _ = mlx.mlx_array_free(pool_full);
+        const k32t_full = try qsel.qsaScoreK32tFromPooled(s, pool_full);
+        defer _ = mlx.mlx_array_free(k32t_full);
+        const want_full = try qsel.qsaScoreSheetComposed(s, q_full, k32t_full);
+        defer _ = mlx.mlx_array_free(want_full);
+        for ([_][2]c_int{ .{ 1, 1 }, .{ 17, 63 }, .{ 17, 65 }, .{ 129, 701 } }) |geo| {
+            const rows = geo[0];
+            const nb = geo[1];
+            var q = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q);
+            try mlx.check(mlx.mlx_slice(&q, q_full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 4, rows, kdim }, 4, &strides4, 4, s));
+            var pooled = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pooled);
+            try mlx.check(mlx.mlx_slice(&pooled, pool_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, nb, kdim }, 3, &strides3, 3, s));
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            try mlx.check(mlx.mlx_slice(&want, want_full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, rows, nb }, 3, &strides3, 3, s));
+            const got = try qsel.qsaScoreFusedDispatch(s, q, pooled);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
+        }
+    }
 }
 
 test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows)" {
@@ -1505,4 +1631,183 @@ test "R2L-02: VerifyRollback.capture and restore preserve QsaEntryAccel.loop_ext
     var val: f32 = 0;
     try mlx.check(mlx.mlx_array_item_float32(&val, sum_f32));
     try testing.expectApproxEqAbs(@as(f32, 8.0), val, 1e-3);
+}
+
+test "qwen4AttnWith: Cooler batched unpadded per-slot SDPA matches solo across ragged KV lengths (S=1 and S>1)" {
+    try mlx.requireGpu();
+    const qwen4_attn = @import("qwen4_attn.zig");
+
+    const N: usize = 3;
+    const hidden: c_int = 64;
+    const hq: c_int = 8;
+    const hkv: c_int = 2;
+    const hd: c_int = 256;
+    const init_kvs = [N]c_int{ 7, 13, 5 };
+
+    for ([_]bool{ false, true }) |on_engine| {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = on_engine;
+        defer test_support.restoreEngine(was);
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+
+        var prng = std.Random.DefaultPrng.init(0x1668_A77A);
+        const rnd = prng.random();
+
+        var dummy_cache = try KVCache.init(testing.allocator, 0);
+        defer dummy_cache.deinit();
+        var xfm = std.mem.zeroInit(Trunk, .{
+            .s = s,
+            .allocator = testing.allocator,
+            .cache = dummy_cache,
+            .config = .{ .model_type = "qwen4_exp" },
+        });
+        defer xfm.clearQkAngleCache();
+        xfm.config.num_hidden_layers = 1;
+        xfm.config.hidden_size = @intCast(hidden);
+        xfm.config.num_attention_heads = @intCast(hq);
+        xfm.config.num_key_value_heads = @intCast(hkv);
+        xfm.config.head_dim = @intCast(hd);
+        xfm.config.query_pre_attn_scalar = @intCast(hd);
+        xfm.config.partial_rotary_factor = 0.25;
+        xfm.config.rope_theta = 10000.0;
+        xfm.config.rms_norm_eps = 1e-6;
+        xfm.config.attn_output_gate = true;
+        var q4_bytes: [@sizeOf(qwen4_exp.Qwen4State)]u8 align(@alignOf(qwen4_exp.Qwen4State)) = @splat(0);
+        xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+
+        const q_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hq * hd * 2 }, s);
+        defer _ = mlx.mlx_array_free(q_w);
+        const k_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hkv * hd }, s);
+        defer _ = mlx.mlx_array_free(k_w);
+        const v_w = try testRandWeightBf16(rnd, &[_]c_int{ hidden, hkv * hd }, s);
+        defer _ = mlx.mlx_array_free(v_w);
+        const o_w = try testRandWeightBf16(rnd, &[_]c_int{ hq * hd, hidden }, s);
+        defer _ = mlx.mlx_array_free(o_w);
+        const q_norm = try testRandUniformBf16(rnd, &[_]c_int{hd}, 0.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(q_norm);
+        const k_norm = try testRandUniformBf16(rnd, &[_]c_int{hd}, 0.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(k_norm);
+
+        const none: mlx.mlx_array = .{ .ctx = null };
+        const fa = FullAttnWeights{
+            .q_w = q_w,
+            .q_s = none,
+            .q_b = none,
+            .k_w = k_w,
+            .k_s = none,
+            .k_b = none,
+            .v_w = v_w,
+            .v_s = none,
+            .v_b = none,
+            .o_w = o_w,
+            .o_s = none,
+            .o_b = none,
+            .q = .{ .dense = q_w },
+            .k = .{ .dense = k_w },
+            .v = .{ .dense = v_w },
+            .o = .{ .dense = o_w },
+            .q_norm = q_norm,
+            .k_norm = k_norm,
+        };
+
+        var solo_caches: [N]KVCache = undefined;
+        var bat_caches: [N]KVCache = undefined;
+        var solo_entries: [N]SSMCacheEntry = undefined;
+        var bat_entries: [N]SSMCacheEntry = undefined;
+        var solo_offs: [N]usize = undefined;
+        var bat_offs: [N]usize = undefined;
+        for (0..N) |i| {
+            solo_caches[i] = try KVCache.init(testing.allocator, 1);
+            solo_caches[i].bound(64);
+            bat_caches[i] = try KVCache.init(testing.allocator, 1);
+            bat_caches[i].bound(64);
+            solo_entries[i] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            bat_entries[i] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            const k0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, init_kvs[i], hd }, s);
+            defer _ = mlx.mlx_array_free(k0);
+            const v0 = try attn256RandBf16(rnd, &[_]c_int{ 1, hkv, init_kvs[i], hd }, s);
+            defer _ = mlx.mlx_array_free(v0);
+            var sv = try solo_caches[i].update(0, k0, v0, s, 64);
+            sv.deinit();
+            var bv = try bat_caches[i].update(0, k0, v0, s, 64);
+            bv.deinit();
+            solo_offs[i] = @intCast(init_kvs[i]);
+            bat_offs[i] = @intCast(init_kvs[i]);
+        }
+        defer for (0..N) |i| {
+            solo_caches[i].deinit();
+            bat_caches[i].deinit();
+            ssmFreeQsaState(&solo_entries[i]);
+            ssmFreeQsaState(&bat_entries[i]);
+        };
+
+        // Cover both decode width (S=1) and multi-row causal width (S=3).
+        for ([_]c_int{ 1, 3 }) |seq_len| {
+            var x_slots: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (x_slots) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            var solo_outs: [N]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (solo_outs) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            var slot_ctxs: [N]ForwardCtx = undefined;
+            var slot_ptrs: [N]*ForwardCtx = undefined;
+            var off_buf: [N]i32 = undefined;
+            for (0..N) |i| {
+                x_slots[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, seq_len, hidden }, s);
+                var sctx: ForwardCtx = .{
+                    .cache = &solo_caches[i],
+                    .moe_seq_offset = &solo_offs[i],
+                    .ssm_entries = null,
+                    .capture_hidden = null,
+                    .vision_embeddings = null,
+                };
+                solo_outs[i] = try qwen4_attn.qwen4AttnWith(&xfm, &sctx, x_slots[i], &fa, &solo_entries[i], 0, @intCast(solo_offs[i]), 0, 1, seq_len, seq_len > 1);
+                solo_offs[i] += @intCast(seq_len);
+
+                slot_ctxs[i] = .{
+                    .cache = &bat_caches[i],
+                    .moe_seq_offset = &bat_offs[i],
+                    .ssm_entries = null,
+                    .capture_hidden = null,
+                    .vision_embeddings = null,
+                };
+                slot_ptrs[i] = &slot_ctxs[i];
+                off_buf[i] = @intCast(bat_offs[i]);
+            }
+
+            const x_bat = try Trunk.concatAxis0(s, &x_slots);
+            defer _ = mlx.mlx_array_free(x_bat);
+            const off_shape = [_]c_int{@intCast(N)};
+            const rope_offs = try mlx.newData(&off_buf, &off_shape, .int32);
+            defer _ = mlx.mlx_array_free(rope_offs);
+            var scratch_off: usize = bat_offs[0];
+            var bctx: ForwardCtx = .{
+                .cache = &bat_caches[0],
+                .moe_seq_offset = &scratch_off,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .batch_slots = &slot_ptrs,
+                .batch_rope_offsets = rope_offs,
+            };
+
+            const bat_out = try qwen4_attn.qwen4AttnWith(&xfm, &bctx, x_bat, &fa, &bat_entries[0], 0, 0, 0, @intCast(N), seq_len, seq_len > 1);
+            defer _ = mlx.mlx_array_free(bat_out);
+            for (0..N) |i| {
+                bat_offs[i] += @intCast(seq_len);
+                try testing.expect(slot_ctxs[i].arch_ctx.qwen4.qsa_mask.ctx == null);
+                try testing.expect(slot_ctxs[i].arch_ctx.qwen4.qsa_blocks.ctx == null);
+            }
+            try testing.expect(bctx.arch_ctx.qwen4.qsa_mask.ctx == null);
+            try testing.expect(bctx.arch_ctx.qwen4.qsa_blocks.ctx == null);
+
+            const want = try Trunk.concatAxis0(s, &solo_outs);
+            defer _ = mlx.mlx_array_free(want);
+            try testing.expect((try attn256MaxDiff(bat_out, want, s)) <= 2e-2);
+        }
+    }
 }

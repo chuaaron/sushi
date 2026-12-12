@@ -186,6 +186,13 @@ pub const Generator = struct {
     stop_token: ?u32 = null,
     eos_token_ids: []const u32,
     generated_ids: std.ArrayList(u32),
+    /// The occurrence counts of `generated_ids` the penalties read, kept across ticks (`seen_penalty.Counter`).
+    /// Host memory only, allocated by the first penalised tick and freed by `deinit`.
+    seen_counter: seen_penalty.Counter = .{},
+    /// One-time logit-vocab-width grammar mask buffer when `constraint.mask_buf.len < vocab_size`
+    /// (pre-zeroed tail `[defined_vocab..vocab_size)` so `applyGrammarMask` never allocates per token).
+    constrained_mask_buf: []bool = &.{},
+    constrained_mask_alloc: ?std.mem.Allocator = null,
     /// Degenerate-tail detection must not reconsider a reasoning loop after
     /// its boundary has activated the final-answer grammar. The scheduler
     /// scans only this suffix; a later loop in the answer is still handled by
@@ -871,6 +878,13 @@ pub const Generator = struct {
         adaptive_chunk_width: bool = false,
         /// Per-token top-k logprobs (`0..2048`) to record; null = disabled.
         top_logprobs: ?u32 = null,
+        /// Packed multi-prompt prefill (`*prefill_job.PackedGroup`, type-erased to respect layer rank):
+        /// this prompt forwards jointly with the group's others when admitted. Null runs solo prefill.
+        packed_group: ?*anyopaque = null,
+        /// The scheduler's recruit chain: runs the next queued member's prefill unit (which arrives in turn) before
+        /// the joint forwards. Called by `PackedGroup.arrive` with `packed_recruit_ctx`.
+        packed_recruit: ?*const fn (ctx: *anyopaque) void = null,
+        packed_recruit_ctx: *anyopaque = undefined,
     };
 
     /// Wakes a reader parked on the slot's live prefill progress, once per chunk right after its stores.
@@ -1175,6 +1189,12 @@ pub const Generator = struct {
             }
         }
         self.generated_ids.deinit(allocator);
+        self.seen_counter.deinit();
+        if (self.constrained_mask_alloc) |a| {
+            a.free(self.constrained_mask_buf);
+            self.constrained_mask_buf = &.{};
+            self.constrained_mask_alloc = null;
+        }
     }
 
     /// Transfer ownership of accumulated SSM checkpoints to the caller.
@@ -1246,13 +1266,38 @@ pub const Generator = struct {
         defer self.sampling.draw +%= 1;
         // A penalised slot reaches here only from the constrained steps and a forced call's
         // name choice, whose logits follow `generated_ids` (`samplesSync`, `draftsRefused`).
-        return sampleRun(self.xfm, .{ .logits = logits, .sampling = self.sampling, .generated = self.generated_ids.items, .grammar = mask });
+        return sampleRun(self.xfm, .{
+            .logits = logits,
+            .sampling = self.sampling,
+            .generated = self.generated_ids.items,
+            .grammar = mask,
+            .counter = &self.seen_counter,
+        });
+    }
+
+    /// Returns a `vocab_size`-width mask buffer whose padding tail `[defined_vocab..vocab_size)`
+    /// stays permanently `false` so `sampler.applyGrammarMask` never allocates per token.
+    fn logitMaskBuf(self: *Generator, allocator: std.mem.Allocator, constraint: *const Constraint) ![]bool {
+        const vocab_size: usize = @max(constraint.token_bytes.bytes.len, self.xfm.config.vocab_size);
+        if (constraint.mask_buf.len >= vocab_size) return constraint.mask_buf[0..vocab_size];
+        if (self.constrained_mask_buf.len != vocab_size) {
+            if (self.constrained_mask_alloc) |prev_a| {
+                prev_a.free(self.constrained_mask_buf);
+                self.constrained_mask_buf = &.{};
+                self.constrained_mask_alloc = null;
+            }
+            const buf = try allocator.alloc(bool, vocab_size);
+            @memset(buf, false);
+            self.constrained_mask_buf = buf;
+            self.constrained_mask_alloc = allocator;
+        }
+        return self.constrained_mask_buf;
     }
 
     /// `sampleToken` after the committed ids, the serial draw that reads its token back.
     fn sampleSync(self: *Generator, logits: mlx.mlx_array) !sampler.SampleResult {
         const run = try arch_cooler.beginSample(self.xfm, sampler.syncMix(self.sampling, self.generated_ids.items));
-        const r = sampler.sampleToken(logits, self.sampling, self.generated_ids.items, self.xfm.outStream()) catch |e| {
+        const r = sampler.sampleTokenCounted(logits, self.sampling, self.generated_ids.items, &self.seen_counter, self.xfm.outStream()) catch |e| {
             run.fail();
             return e;
         };
@@ -1276,6 +1321,7 @@ pub const Generator = struct {
             .logits = logits,
             .sampling = self.sampling,
             .generated = self.generated_ids.items,
+            .counter = &self.seen_counter,
         };
     }
 
@@ -1291,7 +1337,7 @@ pub const Generator = struct {
             const host = mlx.engine.enter(self.xfm.outStream());
             defer host.end();
             const shape = mlx.getShape(logits.*);
-            const committed = try seen_penalty.buildCounts(std.heap.page_allocator, self.generated_ids.items, @intCast(shape[shape.len - 1]));
+            const committed = try self.seen_counter.array(self.generated_ids.items, @intCast(shape[shape.len - 1]));
             defer _ = mlx.mlx_array_free(committed);
             try seen_penalty.shiftRows(&out, logits.*, ids, committed, sampler.penaltiesOf(self.sampling), self.xfm.outStream());
             try glue.keep(&out);
@@ -1453,13 +1499,28 @@ pub const Generator = struct {
         const tok_input = try idsArray(self.xfm, ids_i32.ptr, &shape);
         defer _ = mlx.mlx_array_free(tok_input);
         const all_logits = try self.xfm.forwardWith(&self.ctx, tok_input);
-        defer _ = mlx.mlx_array_free(all_logits);
         const shp = mlx.getShape(all_logits);
-        var logits = mlx.mlx_array_new();
-        const start = [_]c_int{ 0, shp[1] - 1, 0 };
-        const stop = [_]c_int{ shp[0], shp[1], shp[2] };
-        const strides = [_]c_int{ 1, 1, 1 };
-        try mlx.check(mlx.mlx_slice(&logits, all_logits, &start, 3, &stop, 3, &strides, 3, self.xfm.outStream()));
+        // Copy last-row logits into a decode-sized fixed ring via `beginGlue`/`glue.keep` when
+        // `all_logits` spans multiple rows so single-slot wide rings (`Plans.final_span_logits_fixed`)
+        // and verify rings are released immediately rather than pinned across ticks in `self.pending.logits`
+        // (mirrors `prefill_job.zig:finish`).
+        const logits = if (shp[1] == 1) all_logits else blk: {
+            defer _ = mlx.mlx_array_free(all_logits);
+            const glue = try arch_cooler.beginGlue(self.xfm);
+            errdefer glue.abort();
+            var sliced = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sliced);
+            const start = [_]c_int{ 0, shp[1] - 1, 0 };
+            const stop = [_]c_int{ shp[0], shp[1], shp[2] };
+            const strides = [_]c_int{ 1, 1, 1 };
+            try mlx.check(mlx.mlx_slice(&sliced, all_logits, &start, 3, &stop, 3, &strides, 3, self.xfm.outStream()));
+            try glue.keep(&sliced);
+            try glue.end();
+            break :blk sliced;
+        };
+        errdefer _ = mlx.mlx_array_free(logits);
+        const emitted_slice = try emitted.toOwnedSlice(allocator);
+        errdefer allocator.free(emitted_slice);
         const arr = [_]mlx.mlx_array{logits};
         const host = mlx.engine.enter(self.xfm.outStream());
         const vec = mlx.mlx_vector_array_new_data(&arr, 1);
@@ -1469,7 +1530,7 @@ pub const Generator = struct {
         self.pending = .{ .logits = logits };
         self.next_token_id = forced[forced.len - 1];
         self.mtp_hidden_stale = true;
-        return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = false };
+        return .{ .emitted = emitted_slice, .stopped = false };
     }
 
     /// The absolute position the request's state stands at: GLM's request offset, else the model's position counter.
@@ -1620,9 +1681,10 @@ pub const Generator = struct {
     /// Decision for a pending grammar-constrained token before committing it.
     pub const DrafterPending = union(enum) { commit, stop, forced: u32 };
 
-    /// Prompt + committed-output n-gram lookup index, lazily initialized and caught up to `generated_ids`.
+    /// Prompt + committed-output n-gram lookup index, lazily initialized (with the prompt's shadow views) and caught up to `generated_ids`.
     pub fn ensureLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_lookup.Index {
-        return spec_commit.ensureLookupIndex(
+        const fresh = self.mtp_lookup.idx == null;
+        const idx = try spec_commit.ensureLookupIndex(
             &self.mtp_lookup.idx,
             &self.mtp_lookup.gen,
             self.tok,
@@ -1630,6 +1692,9 @@ pub const Generator = struct {
             self.generated_ids.items,
             allocator,
         );
+        if (fresh) idx.buildShadow(self.tok, spec_commit.LookupLines{ .tok = self.tok }, self.prompt_ids_owned) catch
+            log.debug("[lookup] shadow views skipped\n", .{});
+        return idx;
     }
 
     /// Wall time since the previous speculative round ended, or `round_ms` on the first round / epoch move.
@@ -2046,8 +2111,10 @@ pub const Generator = struct {
         // plus a payload suffix) are validated BEFORE they can be sampled: a
         // suffix the schema rejects is masked out here, never sampled and
         // degraded afterwards.
-        const invalid_crossers = try rp_mod.applyReasoningMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, constraint.mask_buf);
-        const lazy = try self.sampleMasked(step_logits, if (invalid_crossers == 0) null else constraint.mask_buf);
+        const full_mask = try self.logitMaskBuf(allocator, constraint);
+        const active_mask = full_mask[0..constraint.token_bytes.bytes.len];
+        const invalid_crossers = try rp_mod.applyReasoningMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, active_mask);
+        const lazy = try self.sampleMasked(step_logits, if (invalid_crossers == 0) null else full_mask);
         defer _ = mlx.mlx_array_free(lazy);
         try mlx.check(mlx.mlx_array_eval(lazy));
         var val: i32 = 0;
@@ -2102,7 +2169,7 @@ pub const Generator = struct {
             // every crossing candidate's suffix. A mismatch is an internal
             // error and must never disable the constraint.
             for (suffix) |b| {
-                const ok = try constraint.grammar.acceptByte(b);
+                const ok = constraint.grammar.acceptByte(b);
                 if (!ok) {
                     return error.InvalidProtocolPayload;
                 }
@@ -2147,10 +2214,12 @@ pub const Generator = struct {
     /// are in flight only opener continuations remain. The JSON grammar never
     /// consumes protocol bytes.
     fn nextChoiceStep(self: *Generator, allocator: std.mem.Allocator, constraint: *Constraint, proto: *const rp_mod.Protocol) !?u32 {
+        const full_mask = try self.logitMaskBuf(allocator, constraint);
+        const active_mask = full_mask[0..constraint.token_bytes.bytes.len];
         const allowed = if (constraint.pstate.phase == .header)
-            try rp_mod.applyHeaderMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, constraint.mask_buf)
+            try rp_mod.applyHeaderMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, active_mask)
         else
-            try rp_mod.applyChoiceMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, constraint.mask_buf);
+            try rp_mod.applyChoiceMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, active_mask);
         if (allowed == 0) {
             return error.NoValidProtocolToken;
         }
@@ -2158,7 +2227,7 @@ pub const Generator = struct {
         const step_logits = try self.takeLogits();
         defer _ = mlx.mlx_array_free(step_logits);
 
-        const lazy = try self.sampleMasked(step_logits, constraint.mask_buf);
+        const lazy = try self.sampleMasked(step_logits, full_mask);
         defer _ = mlx.mlx_array_free(lazy);
         try mlx.check(mlx.mlx_array_eval(lazy));
         var val: i32 = 0;
@@ -2203,7 +2272,7 @@ pub const Generator = struct {
                 const payload = if (outcome == .payload) outcome.payload else token_bytes;
                 if (payload) |bytes| {
                     for (bytes) |b| {
-                        const ok = try constraint.grammar.acceptByte(b);
+                        const ok = constraint.grammar.acceptByte(b);
                         if (!ok) {
                             return error.InvalidProtocolPayload;
                         }
@@ -2265,12 +2334,14 @@ pub const Generator = struct {
             if (constraint.pstate.phase != .json_body) return self.nextReasoningStep(allocator, constraint, proto);
         }
 
-        var allowed = (try token_mask.buildMask(constraint.grammar, constraint.token_bytes, constraint.mask_buf)).allowed;
+        const full_mask = try self.logitMaskBuf(allocator, constraint);
+        const active_mask = full_mask[0..constraint.token_bytes.bytes.len];
+        var allowed = token_mask.buildMask(constraint.grammar, constraint.token_bytes, active_mask).allowed;
         // The tokenizer's EOS is not necessarily the model's only stop id.
         if (constraint.grammar.isComplete()) {
             for (self.eos_token_ids) |eos_id| {
-                if (eos_id < constraint.mask_buf.len and !constraint.mask_buf[eos_id]) {
-                    constraint.mask_buf[eos_id] = true;
+                if (eos_id < active_mask.len and !active_mask[eos_id]) {
+                    active_mask[eos_id] = true;
                     allowed += 1;
                 }
             }
@@ -2278,14 +2349,14 @@ pub const Generator = struct {
         if (allowed == 0) {
             // 0 legal bytes is a grammar dead end; otherwise the vocabulary lacks a token for them.
             const legal_bytes = blk: {
-                const m = constraint.grammar.allowedBytes() catch break :blk 0;
+                const m = constraint.grammar.allowedBytes();
                 var n: u32 = 0;
                 for (m.bits) |w| n += @popCount(w);
                 break :blk n;
             };
             log.warn("[grammar] no token satisfies the schema at this position ({d} legal bytes) — disabling further mask enforcement\n", .{legal_bytes});
             constraint.grammar.dead = true;
-            @memset(constraint.mask_buf, true);
+            @memset(active_mask, true);
         }
 
         const step_logits = try self.takeLogits();
@@ -2295,7 +2366,7 @@ pub const Generator = struct {
         // build overlaps this step's GPU work; the token is realized after
         // dispatch and only then advances the grammar (the mask for the next
         // logits is built on the next call, off the realized state).
-        const lazy = try self.sampleMasked(step_logits, constraint.mask_buf);
+        const lazy = try self.sampleMasked(step_logits, full_mask);
         defer _ = mlx.mlx_array_free(lazy);
         var next_logits: ?mlx.mlx_array = null;
         if (self.step + 1 < self.max_tokens) {
@@ -2344,7 +2415,7 @@ pub const Generator = struct {
         if (token < constraint.token_bytes.bytes.len) {
             if (constraint.token_bytes.bytes[token]) |bytes| {
                 for (bytes) |b| {
-                    const ok = try constraint.grammar.acceptByte(b);
+                    const ok = constraint.grammar.acceptByte(b);
                     if (!ok) {
                         log.warn("[grammar] sampled token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
                         constraint.grammar.dead = true;
@@ -3005,6 +3076,50 @@ test "rowMaxFinite: the 8-lane scan matches the scalar finite-max over edge leng
             }
             if (!std.math.isFinite(want)) want = 0.0;
             try t.expectEqual(want, rowMaxFinite(row));
+        }
+    }
+}
+
+test "sumExpFinite: 4-lane Cody-Waite exp matches scalar over edge lengths, extreme logits, and non-finite rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 63, 257, 4096 };
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..6) |kind| {
+            var prng = std.Random.DefaultPrng.init(0x517_0001 + @as(u64, n) * 17 + kind);
+            const r = prng.random();
+            for (row, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    0 => (r.float(f32) - 0.5) * 40.0,
+                    1 => std.math.nan(f32),
+                    2 => if (i % 3 == 0) std.math.inf(f32) else if (i % 3 == 1) -std.math.inf(f32) else std.math.nan(f32),
+                    3 => switch (i % 6) {
+                        0 => std.math.nan(f32),
+                        1 => std.math.inf(f32),
+                        2 => -std.math.inf(f32),
+                        3 => -0.0,
+                        4 => -708.0,
+                        else => -@as(f32, @floatFromInt(i % 20)) * 0.75,
+                    },
+                    4 => if (i == 0) std.math.floatMax(f32) else -std.math.floatMax(f32),
+                    else => -@as(f32, @floatFromInt(i % 800)),
+                };
+            }
+            const max_val = rowMaxFinite(row);
+            var want: f64 = 0.0;
+            for (row) |x| {
+                const v: f64 = @floatCast(x);
+                if (std.math.isFinite(v)) want += @exp(v - max_val);
+            }
+            const got = spec_logprobs.sumExpFinite(row, max_val);
+            if (want == 0.0) {
+                try t.expectEqual(@as(f64, 0.0), got);
+            } else {
+                const rel = @abs(got - want) / want;
+                try t.expect(rel < 1e-13);
+            }
         }
     }
 }

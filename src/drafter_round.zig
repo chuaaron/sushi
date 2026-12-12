@@ -187,6 +187,7 @@ pub fn Rounds(comptime A: type) type {
                 var agreed: usize = 1;
                 while (agreed < neural_limit and ids[1 + agreed] == match.draft[agreed]) : (agreed += 1) {}
                 @memcpy(ids[1 .. 1 + n], match.draft[0..n]);
+                idx.lock(match);
                 return .{ .rows = 1 + n, .neural_drafts = agreed, .assisted = true };
             }
 
@@ -194,6 +195,7 @@ pub fn Rounds(comptime A: type) type {
                 const n: usize = @min(match.draft.len, blind_replace_max_drafts, cap -| 1);
                 if (n >= 2 and self.drafter_copy_backoff.take()) {
                     @memcpy(ids[1 .. 1 + n], match.draft[0..n]);
+                    idx.lock(match);
                     return .{ .rows = 1 + n, .neural_drafts = 0, .assisted = true, .replaced = true };
                 }
             }
@@ -214,10 +216,11 @@ pub fn Rounds(comptime A: type) type {
             const idx = try self.ensureLookupIndex(allocator);
             const match = idx.matchBest(t1, @intCast(cap)) orelse return 0;
             const available = idx.copyAvailable(t1, match, copy_floor);
-            const width_cap = if (match.suffix >= mtp_lookup.STRONG_SUFFIX) cap else @min(cap, copy_narrow);
+            const width_cap = if (mtp_lookup.wideCopyOk(match)) cap else @min(cap, copy_narrow);
             const n = @min(available, self.drafter_copy_backoff.width(width_cap, copy_narrow));
             if (n == 0 or !self.drafter_copy_backoff.take()) return 0;
             @memcpy(drafts[0..n], match.draft[0..n]);
+            idx.lock(match);
             return n;
         }
 
@@ -825,6 +828,8 @@ pub fn Rounds(comptime A: type) type {
             sampling: sampler.SamplingParams,
             /// The committed ids the penalties count, when they apply.
             committed: ?[]const u32 = null,
+            /// The request's running counts of `committed` (`seen_penalty.Counter`); a tally made anew when null.
+            counter: ?*seen_penalty.Counter = null,
             masks: ?[]const bool = null,
             /// Where the shifts run, the argmax's stream and the draws' (`A.verdictStream` of the trunk's output stream
             /// and of its own).
@@ -842,7 +847,7 @@ pub fn Rounds(comptime A: type) type {
         pub fn sampleVerdict(self: *Generator, logits: mlx.mlx_array, ids: []const u32, masks: ?[]const bool) !Verdict {
             const xfm = self.xfm;
             const streams: Streams = .{ .ops = xfm.outStream(), .greedy = A.verdictStream(xfm, xfm.outStream()), .draws = A.verdictStream(xfm, xfm.s) };
-            const in: VerdictIn = .{ .logits = logits, .ids = ids, .sampling = self.sampling, .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null, .masks = masks, .streams = streams };
+            const in: VerdictIn = .{ .logits = logits, .ids = ids, .sampling = self.sampling, .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null, .counter = &self.seen_counter, .masks = masks, .streams = streams };
             if (mlx.mlx_array_dtype(logits) == .uint32 and mlx.mlx_array_ndim(logits) == 1) {
                 return verdictOf(in);
             }
@@ -1052,7 +1057,8 @@ pub fn Rounds(comptime A: type) type {
                 const row_ids_arr = try mlx.newData(&row_ids, &[_]c_int{ 1, @intCast(rows) }, .int32);
                 defer _ = mlx.mlx_array_free(row_ids_arr);
                 const shape = mlx.getShape(cur);
-                const counts = try seen_penalty.buildCounts(std.heap.page_allocator, committed, @intCast(shape[shape.len - 1]));
+                const vocab: usize = @intCast(shape[shape.len - 1]);
+                const counts = if (in.counter) |c| try c.array(committed, vocab) else try seen_penalty.buildCounts(std.heap.page_allocator, committed, vocab);
                 defer _ = mlx.mlx_array_free(counts);
                 lv.held[lv.n_held] = mlx.mlx_array_new();
                 lv.n_held += 1;
@@ -1081,6 +1087,7 @@ pub fn Rounds(comptime A: type) type {
                 .ids = ids,
                 .sampling = self.sampling,
                 .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null,
+                .counter = &self.seen_counter,
                 .masks = masks,
                 .streams = .{ .ops = xfm.outStream(), .greedy = A.verdictStream(xfm, xfm.outStream()), .draws = A.verdictStream(xfm, xfm.s) },
             };
@@ -2298,6 +2305,9 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     defer gen.drafter_masks.deinit(testing.allocator);
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
+    // `sampleVerdict` under the active penalty (case 2e) tallies into this counter.
+    gen.seen_counter = .{};
+    defer gen.seen_counter.deinit();
     gen.completion_tokens = 0;
     gen.max_tokens = 128;
     gen.step = 0;
@@ -3259,4 +3269,50 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     }
     try testing.expectEqual(@as(usize, 10), State.sampled_calls);
     try testing.expectEqual(@as(usize, 1), State.greedy_calls);
+}
+
+test "drafter_round: resident drafter-round arches provide non-streamed SoloPolicy priors while streamed loads keep defaults" {
+    const drafter_arch = @import("arch/drafter.zig");
+    const registry = @import("arch/registry.zig");
+    const logit = struct {
+        fn f(p: f32) f32 {
+            return @log(p / (1.0 - p));
+        }
+    }.f;
+
+    const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
+    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
+        const uses_rounds = comptime blk: {
+            const Mod = registry.Mod(arch_tag);
+            if (!@hasDecl(Mod, "spec_traits")) break :blk false;
+            const st = Mod.spec_traits;
+            const hk = st.head_kind orelse break :blk false;
+            break :blk hk.blockDrafter() or st.uses_drafter_rounds;
+        };
+        if (comptime uses_rounds) {
+            var xfm: Trunk = undefined;
+            xfm.arch = arch_tag;
+            xfm.arch_state = .{};
+
+            xfm.config = .{ .expert_resident = true };
+            const priors = drafter_arch.soloCostPriors(&xfm) orelse return error.MissingResidentSoloPriors;
+            try testing.expect(priors.step_ms < 5.0);
+
+            var res = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
+            res.observePlain(priors.plain_ms);
+            const res_tail_before = res.calib_tail.seen;
+            for (0..3) |_| res.observeRound(&conf, 4, 1, 1.5, priors.plain_ms + 1.5);
+            try testing.expectEqual(@as(?u32, null), res.draftLimit());
+            try testing.expect(!std.mem.eql(f32, &res_tail_before, &res.calib_tail.seen));
+
+            xfm.config = .{ .expert_resident = false };
+            try testing.expectEqual(@as(?drafter_rows.CostPriors, null), drafter_arch.soloCostPriors(&xfm));
+
+            var streamed = drafter_rows.Policy.initWithPriors(.{}, 5, null);
+            const str_tail_before = streamed.calib_tail.seen;
+            for (0..3) |_| streamed.observeRound(&conf, 4, 1, 6.0, 55.0);
+            try testing.expect(streamed.draftLimit() != null);
+            try testing.expectEqualSlices(f32, &str_tail_before, &streamed.calib_tail.seen);
+        }
+    }
 }

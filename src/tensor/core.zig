@@ -19,6 +19,7 @@ const mlx = @import("../mlx.zig");
 const plan = @import("plan/plan_api.zig");
 const matmul = @import("matmul.zig");
 const storage = @import("storage.zig");
+const timeline = @import("../timeline_trace.zig");
 const pass_mod = @import("pass.zig");
 const pool_mod = @import("pool.zig");
 const arena_mod = @import("arena.zig");
@@ -153,6 +154,8 @@ pub var pool_refusals: u64 = 0;
 
 /// What the host is building, set by the model: a pause is charged to the phase of the pass that ends it.
 pub var phase: u8 = 0;
+/// Rich per-pass serving phase + batch shape metadata threaded into `SUSHI_TIMELINE_TRACE`.
+pub var pass_phase: timeline.PassPhase = .{};
 
 pub var rdma_cb_stride: u32 = 1;
 pub var use_input_coherent: bool = false;
@@ -209,7 +212,7 @@ var arena_mgr: arena_mod.Manager = .{};
 fn st() Error!*State {
     if (state == null) {
         try profiler.initDoubleEnv();
-        state = .{ .dev = try metal.device() };
+        state = .{ .dev = try metal.device(), .sched = .{ .rdma_active = rdma_sync != null } };
     }
     return &state.?;
 }
@@ -221,6 +224,7 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .narrow_mode = plan.session.mode == .narrow,
         .pass_bounds = execution_pass_bounds,
         .phase = phase,
+        .pass_phase = pass_phase,
         .rdma_cfg = rdma_sync,
         .use_input_coherent = use_input_coherent,
         .rdma_cb_stride = rdma_cb_stride,
@@ -230,12 +234,16 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .retired = &s.mapped.retired,
         .mapped_counters = &mapped_counters,
         .take_back_fn = takeBack,
+        .release_tail_borrow_fn = releaseTailBorrow,
     };
 }
 
 pub fn setRdmaSync(cfg: ?RdmaSync) void {
     rdma_sync = cfg;
-    if (state) |*s| s.sched.rdma.reset();
+    if (state) |*s| {
+        s.sched.rdma.reset();
+        s.sched.rdma_active = cfg != null;
+    }
     storage.changeRdmaQueue();
 }
 
@@ -268,13 +276,13 @@ pub fn aliasedMappedTotal() u64 {
 /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
 pub fn touch() void {
     const s = &(state orelse return);
-    storage.MappedStorage.touch(&s.stats);
+    storage.MappedStorage.touch(&s.stats, arena_mgr.hasTailBorrows());
 }
 
 /// Like `touch`, waiting for Metal to finish wiring the committed residency sets before returning.
 pub fn touchSync() void {
     const s = &(state orelse return);
-    storage.MappedStorage.touchSync(&s.stats);
+    storage.MappedStorage.touchSync(&s.stats, arena_mgr.hasTailBorrows());
 }
 
 pub fn poolPeak(which: Peak) u64 {
@@ -491,11 +499,18 @@ pub fn capped(was: Uncapped) void {
 
 // ── Store lifecycle & MLX lending ──
 
+fn releaseTailBorrow(owner: *storage.ArenaHandle) void {
+    arena_mgr.releaseTailBorrow(owner);
+}
+
 fn freeAlias(s: *State, store: *Store) void {
     const Remover = struct {
         writers: *@TypeOf(s.sched.writers),
         pub fn removeWriter(r: @This(), st_ptr: *Store) void {
             _ = r.writers.remove(st_ptr);
+        }
+        pub fn releaseTailBorrow(_: @This(), owner: *storage.ArenaHandle) void {
+            arena_mgr.releaseTailBorrow(owner);
         }
     };
     storage.MappedStorage.freeAlias(&mapped_counters, &s.stats, store, Remover{ .writers = &s.sched.writers });
@@ -693,6 +708,17 @@ pub fn dryOn() bool {
     return plan.session.mode == .dry;
 }
 
+/// True under any planned mode (`.real`, `.dry`, `.narrow`, or `.wide`): a process-global
+/// cache must not capture transient recorded or arena-backed allocations here.
+pub fn planActive() bool {
+    return plan.planned();
+}
+
+/// True while executing on `core`'s first-fit arena region (`.narrow` or `.wide`).
+pub fn arenaActive() bool {
+    return plan.arenaActive();
+}
+
 /// A dry pass that makes the pipelines its dispatches name, as a real launch would, and still drops every dispatch:
 /// a warm read off recorded plans, with no forward run.
 pub var dry_makes: bool = false;
@@ -856,6 +882,7 @@ pub fn narrowArenaDestroy(na: *NarrowArena) Error!void {
 /// Makes the arena `layout` asks for, at a planned load's end, or keeps/grows the shared wide arena.
 pub fn arenaFor(layout: plan.region.Layout) Error!void {
     const s = try st();
+    takeBack();
     return arena_mgr.arenaFor(layout, plan.session.mode != .off, plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
@@ -863,6 +890,7 @@ pub fn arenaFor(layout: plan.region.Layout) Error!void {
 pub fn arenaRelease() Error!void {
     if (arena_mgr.isSuspended()) return refusing("the arena released while an execution is suspended", error.TensorUnsupported);
     const s = &(state orelse return);
+    takeBack();
     return arena_mgr.arenaRelease(plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
@@ -878,6 +906,7 @@ pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
 
 /// Claims exclusive ownership of the mapped arena tail for aliasing (`expert_stream.installAliasedLayers`).
 pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
+    takeBack();
     return arena_mgr.arenaBindTail(refusal());
 }
 
@@ -922,6 +951,7 @@ pub const SavedExecution = struct {
     refused_wide: ?WideRefusal,
     refused_why: ?[]const u8,
     phase: u8,
+    pass_phase: timeline.PassPhase,
     wide_phase: u32,
     exact_f32: bool,
 };
@@ -982,6 +1012,7 @@ pub fn suspendExecution() Error!SavedExecution {
         .refused_wide = refused_wide,
         .refused_why = refused_why,
         .phase = phase,
+        .pass_phase = pass_phase,
         .wide_phase = s.pool.wide,
         .exact_f32 = matmul.swapExactF32(false),
     };
@@ -1009,6 +1040,7 @@ pub fn resumeExecution(saved: SavedExecution) void {
     refused_wide = saved.refused_wide;
     refused_why = saved.refused_why;
     phase = saved.phase;
+    pass_phase = saved.pass_phase;
     s.pool.wide = saved.wide_phase;
     _ = matmul.swapExactF32(saved.exact_f32);
 }
@@ -1124,16 +1156,34 @@ pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Te
     return t;
 }
 
+const TailBorrowHooks = struct {
+    pub fn borrow(_: @This(), ptr: [*]u8, len: usize) ?storage.TailBorrow {
+        return arena_mgr.borrowTailBuffer(ptr, len);
+    }
+};
+
 /// A tensor over `ptr`, page-aligned memory its maker mapped and filled: no copy, and the pages are wired once.
 pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false, TailBorrowHooks{});
 }
 
 /// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (e.g. static arena tail).
 pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true);
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false, TailBorrowHooks{});
+}
+
+/// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
+pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true, TailBorrowHooks{});
+}
+
+/// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
+pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true, TailBorrowHooks{});
 }
 
 /// `wrapMapped` for a state owner's buffer (a request's `Media`): written in place by an op while it is sole.
@@ -1264,6 +1314,7 @@ pub fn adopt(t: *Tensor, from: *Tensor) void {
     t.store = from.store;
     t.offset = from.offset;
     t.strides = from.strides;
+    t.row_contiguous = from.row_contiguous;
     state.?.boxes.unbox(from);
 }
 
@@ -1298,58 +1349,81 @@ pub fn freePending(p: *Pending) void {
 /// The open pass, begun now if none is.
 pub fn pass() Error!metal.Pass {
     const s = try st();
-    if (dryOn()) return .{ .pool = null, .cmd = null, .encoder = null, .rec = &dry_rec };
-    return s.sched.openPass(execEnv(s), kernelProfOn());
+    const dry = dryOn();
+    const prof = kernelProfOn();
+    const rec = recordingOn();
+    const dbl = (if (comptime builtin.is_test) kernel_double_hook != null else false) or profiler.double_env != null;
+    s.sched.pass_flags = .{
+        .dry_on = dry,
+        .kernel_prof_on = prof,
+        .recording_on = rec,
+        .doubling_on = dbl,
+    };
+    if (dry) return .{ .pool = null, .cmd = null, .encoder = null, .rec = &dry_rec };
+    return s.sched.openPass(execEnv(s), prof);
 }
 
 /// Binds the bytes of `t`, which the dispatch being encoded reads, at `index` of the open pass.
 pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
-    const dry = dryOn();
-    const tail_range = if (!dry and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bind(p, t, index, dry, kernelProfOn(), tail_range);
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bind(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
 }
 
 /// `bind` for bytes the dispatch being encoded writes.
 pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
-    const dry = dryOn();
-    const tail_range = if (!dry and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOut(p, t, index, dry, kernelProfOn(), tail_range);
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOut(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
 }
 
 /// `bindOut` for a write that misses every element the dispatches before it write to `t`.
 pub fn bindOutDisjoint(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
-    const dry = dryOn();
-    const tail_range = if (!dry and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOutDisjoint(p, t, index, dry, kernelProfOn(), tail_range);
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOutDisjoint(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
 }
 
-fn beforeDispatch() void {
+inline fn beforeDispatch() void {
     const s = &state.?;
-    s.sched.beforeDispatch(&s.stats, dryOn(), &dry_rec, s.boxes.counters, recordingOn(), recording.gen, kernelProfOn(), &profiler);
+    const flags = s.sched.pass_flags;
+    s.sched.beforeDispatch(&s.stats, flags.dry_on, &dry_rec, s.boxes.counters, flags.recording_on, recording.gen, flags.kernel_prof_on, &profiler);
 }
 
 /// Records the dispatch whose buffers were just bound, at its level in the pass.
 pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
     beforeDispatch();
-    if (dryOn()) return;
+    if (flags.dry_on) return;
     p.dispatch(grid, group);
-    if (profiler.kernelDoubled(kernel_double_hook, &state.?.stats)) {
-        state.?.sched.doubledLevel();
-        p.dispatch(grid, group);
+    if (flags.doubling_on) {
+        @branchHint(.unlikely);
+        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatch(grid, group);
+        }
     }
 }
 
 /// `dispatch` with `grid` in threadgroups.
 pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
     beforeDispatch();
-    if (dryOn()) return;
+    if (flags.dry_on) return;
     p.dispatchGroups(grid, group);
-    if (profiler.kernelDoubled(kernel_double_hook, &state.?.stats)) {
-        state.?.sched.doubledLevel();
-        p.dispatchGroups(grid, group);
+    if (flags.doubling_on) {
+        @branchHint(.unlikely);
+        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatchGroups(grid, group);
+        }
     }
 }
 
@@ -1444,6 +1518,20 @@ pub fn submit() Error!void {
 pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void {
     const s = try st();
     return s.sched.submitForRdma(src, dst, rdma_seq, execEnv(s), kernelProfOn());
+}
+
+/// Returns the coherent RDMA staging pointer `submitForRdma` will copy `src` into for `rdma_seq`,
+/// or `null` when staging is unavailable, `src` exceeds `stage_slot_bytes`, or `src` is unaligned.
+pub fn rdmaStagePtr(src: *const Tensor, rdma_seq: u64) ?[*]const u8 {
+    const rs = rdma_sync orelse return null;
+    const sl = rs.stageSlice(src, rdma_seq) orelse return null;
+    return sl.ptr;
+}
+
+/// Records RDMA read/write watermarks for a collective whose source was synchronized via `hostRead`.
+pub fn recordHostSyncedRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+    const s = &(state orelse return);
+    s.sched.recordHostSyncedRdma(src, dst, rdma_seq);
 }
 
 /// Dispatches encoded into the open pass and not yet handed to the GPU.

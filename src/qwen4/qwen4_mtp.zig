@@ -580,15 +580,37 @@ fn prepareTruncateToMarkLive(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_
     };
 }
 
+/// The pooled bank clamped to the blocks `keep` completes. The shared snapshot's bank is
+/// read-only here: when blocks actually drop, slice the kept prefix through a READ-ONLY VIEW
+/// and materialize exactly those rows ONCE (`#1654`); the previous detach-copy-then-truncate
+/// passed over the whole (mostly dead) bank before copying its prefix again — two full
+/// allocations and GPU passes per rollback/adopt clamp of the MTP head's QSA history. With no
+/// block dropping, a single owned detach is what the caller needs.
 fn prepareTruncatedPooled(pooled: mlx.mlx_array, keep: c_int, ratio: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     if (pooled.ctx == null) return .{ .ctx = null };
-    var next = mlx.mlx_array_new();
-    errdefer if (next.ctx != null) {
-        _ = mlx.mlx_array_free(next);
+    const ps = mlx.getShape(pooled);
+    const keep_blocks = qwen4_qsa_state.keptPooledBlocks(keep, ratio);
+    if (keep_blocks >= ps[1]) {
+        var next = mlx.mlx_array_new();
+        errdefer if (next.ctx != null) {
+            _ = mlx.mlx_array_free(next);
+        };
+        try mlx.check(mlx.mlx_array_set(&next, pooled));
+        return next;
+    }
+    if (keep_blocks <= 0) return .{ .ctx = null };
+    const start = [_]c_int{ 0, 0, 0 };
+    const stop = [_]c_int{ ps[0], keep_blocks, ps[2] };
+    const strides = [_]c_int{ 1, 1, 1 };
+    var view = mlx.mlx_array_new();
+    errdefer if (view.ctx != null) {
+        _ = mlx.mlx_array_free(view);
     };
-    try mlx.check(mlx.mlx_array_set(&next, pooled));
-    try truncatePooled(&next, keep, ratio, s, true);
-    return next;
+    try mlx.check(mlx.mlx_slice(&view, pooled, &start, 3, &stop, 3, &strides, 3, s));
+    const owned = try materializedOwnedCopy(s, view);
+    _ = mlx.mlx_array_free(view);
+    view = .{ .ctx = null };
+    return owned;
 }
 
 /// Adopt a committed head history from the prefix cache: the head's KV plus the QSA aux
@@ -843,42 +865,116 @@ pub fn qwen4MtpForwardBatched(
             if (mlp_mix[i].ctx != null) _ = mlx.mlx_array_free(mlp_mix[i]);
             if (mlp_inj[i].ctx != null) _ = mlx.mlx_array_free(mlp_inj[i]);
         };
-        {
-            const hsh = mlx.getShape(h);
-            for (rows, 0..) |r, i| {
-                const i_c: c_int = @intCast(i);
-                var h_i = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(h_i);
-                try mlx.check(mlx.mlx_slice(&h_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seqs[i], hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-                var pre = try qwen4_hc.hcRead(self, h_i, &lw.hc_attn.?, 1, seqs[i]);
-                defer pre.deinit();
-                const ao = try qwen4_attn.qwen4AttnWith(self, slot_ptrs[i], pre.mixed, fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, seqs[i], seqs[i] > 1);
-                defer _ = mlx.mlx_array_free(ao);
-                var slot_pending: ?HcPending = null;
-                defer if (slot_pending) |*pd| pd.deinit();
-                try qwen4_hc.hcWriteOrDefer(self, &h_i, ao, pre.inj, 1, seqs[i], lw.hc_mlp.?.inject_flat, &slot_pending);
-                const pre2 = try qwen4_hc.hcReadPending(self, &h_i, &lw.hc_mlp.?, 1, seqs[i], &slot_pending);
-                mlp_mix[i] = pre2.mixed;
-                mlp_inj[i] = pre2.inj;
-                h_parts[i] = h_i;
-            }
-        }
-        _ = mlx.mlx_array_free(h);
-        h = .{ .ctx = null };
-        const mix_all = try Trunk.concatAxis0(self.s, mlp_mix[0..rows.len]);
-        defer _ = mlx.mlx_array_free(mix_all);
-        const mo_all = switch (lw.mlp) {
-            .moe => |*mw| try qwen4_moe.mtpMoeRows(self, mix_all, mw),
-            .dense => |*dw| try self.denseMLP(mix_all, dw),
+
+        const equal_seq = for (seqs[1..rows.len]) |sq| {
+            if (sq != seqs[0]) break false;
+        } else true;
+        const batch_attn = equal_seq and rows.len > 1 and @import("../nax_gate.zig").verifyQmmNaxAvailable();
+
+        var fused_mixer_h: mlx.mlx_array = .{ .ctx = null };
+        defer if (fused_mixer_h.ctx != null) {
+            _ = mlx.mlx_array_free(fused_mixer_h);
         };
-        defer _ = mlx.mlx_array_free(mo_all);
-        const msh = mlx.getShape(mo_all);
-        for (0..rows.len) |i| {
-            const i_c: c_int = @intCast(i);
-            var mo_i = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(mo_i);
-            try mlx.check(mlx.mlx_slice(&mo_i, mo_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seqs[i], msh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            h_parts[i] = try qwen4_hc.hcWrite(self, h_parts[i], mo_i, mlp_inj[i], 1, seqs[i]);
+        var fused_mix: ?qwen4_hc.HcRead = null;
+        defer if (fused_mix) |*fm| fm.deinit();
+
+        if (batch_attn) {
+            var off_buf: [MAX_BATCH_ROWS]i32 = undefined;
+            for (rows, 0..) |r, i| {
+                off_buf[i] = r.st.pos_base + @as(c_int, @intCast(r.st.seq_offset));
+            }
+            const off_shape = [_]c_int{N};
+            const rope_offset_arr = try mlx.newData(&off_buf, &off_shape, .int32);
+            defer _ = mlx.mlx_array_free(rope_offset_arr);
+
+            var scratch_off: usize = rows[0].st.seq_offset;
+            var bctx: ForwardCtx = .{
+                .cache = &rows[0].st.cache,
+                .moe_seq_offset = &scratch_off,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .batch_slots = slot_ptrs[0..rows.len],
+                .batch_rope_offsets = rope_offset_arr,
+                .arch_ctx = .{ .qwen4 = .{ .qsa_entry = &rows[0].st.entry, .qsa_pos_base = rows[0].st.pos_base } },
+            };
+
+            var pre = try qwen4_hc.hcRead(self, h, &lw.hc_attn.?, N, s_max);
+            defer pre.deinit();
+            const ao = try qwen4_attn.qwen4AttnWith(self, &bctx, pre.mixed, fa, &rows[0].st.entry, li, 0, 0, N, s_max, s_max > 1);
+            defer _ = mlx.mlx_array_free(ao);
+
+            var pending: ?HcPending = null;
+            defer if (pending) |*pd| pd.deinit();
+            try qwen4_hc.hcWriteOrDefer(self, &h, ao, pre.inj, N, s_max, lw.hc_mlp.?.inject_flat, &pending);
+
+            var pre2 = try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, N, s_max, &pending);
+            defer pre2.deinit();
+
+            const mo_all = switch (lw.mlp) {
+                .moe => |*mw| try qwen4_moe.mtpMoeRows(self, pre2.mixed, mw),
+                .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+            };
+            defer _ = mlx.mlx_array_free(mo_all);
+
+            if (project != .none and s_max == 1) {
+                // Keep the post-MLP stream + mixer read alive in one batched
+                // pass so the projection below skips the slice/concat round trip.
+                try qwen4_hc.hcWriteOrDefer(self, &h, mo_all, pre2.inj, N, 1, m.mixer.inject_flat, &pending);
+                fused_mix = try qwen4_hc.hcReadPending(self, &h, &m.mixer, N, 1, &pending);
+                fused_mixer_h = h;
+                h = .{ .ctx = null };
+            } else {
+                h = try qwen4_hc.hcWrite(self, h, mo_all, pre2.inj, N, s_max);
+                const hsh = mlx.getShape(h);
+                for (0..rows.len) |i| {
+                    const i_c: c_int = @intCast(i);
+                    var h_i = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(h_i);
+                    try mlx.check(mlx.mlx_slice(&h_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, s_max, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                    h_parts[i] = h_i;
+                }
+                _ = mlx.mlx_array_free(h);
+                h = .{ .ctx = null };
+            }
+        } else {
+            {
+                const hsh = mlx.getShape(h);
+                for (rows, 0..) |r, i| {
+                    const i_c: c_int = @intCast(i);
+                    var h_i = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(h_i);
+                    try mlx.check(mlx.mlx_slice(&h_i, h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seqs[i], hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                    var pre = try qwen4_hc.hcRead(self, h_i, &lw.hc_attn.?, 1, seqs[i]);
+                    defer pre.deinit();
+                    const ao = try qwen4_attn.qwen4AttnWith(self, slot_ptrs[i], pre.mixed, fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, seqs[i], seqs[i] > 1);
+                    defer _ = mlx.mlx_array_free(ao);
+                    var slot_pending: ?HcPending = null;
+                    defer if (slot_pending) |*pd| pd.deinit();
+                    try qwen4_hc.hcWriteOrDefer(self, &h_i, ao, pre.inj, 1, seqs[i], lw.hc_mlp.?.inject_flat, &slot_pending);
+                    const pre2 = try qwen4_hc.hcReadPending(self, &h_i, &lw.hc_mlp.?, 1, seqs[i], &slot_pending);
+                    mlp_mix[i] = pre2.mixed;
+                    mlp_inj[i] = pre2.inj;
+                    h_parts[i] = h_i;
+                }
+            }
+            _ = mlx.mlx_array_free(h);
+            h = .{ .ctx = null };
+            const mix_all = try Trunk.concatAxis0(self.s, mlp_mix[0..rows.len]);
+            defer _ = mlx.mlx_array_free(mix_all);
+            const mo_all = switch (lw.mlp) {
+                .moe => |*mw| try qwen4_moe.mtpMoeRows(self, mix_all, mw),
+                .dense => |*dw| try self.denseMLP(mix_all, dw),
+            };
+            defer _ = mlx.mlx_array_free(mo_all);
+            const msh = mlx.getShape(mo_all);
+            for (0..rows.len) |i| {
+                const i_c: c_int = @intCast(i);
+                var mo_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mo_i);
+                try mlx.check(mlx.mlx_slice(&mo_i, mo_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, seqs[i], msh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                h_parts[i] = try qwen4_hc.hcWrite(self, h_parts[i], mo_i, mlp_inj[i], 1, seqs[i]);
+            }
         }
         for (rows, 0..) |r, i| {
             qwen4MtpAdvance(&r.st.cache, &r.st.seq_offset, seqs[i]);
@@ -894,33 +990,46 @@ pub fn qwen4MtpForwardBatched(
                 buf.built = i + 1;
             }
         } else {
-            var last_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-            for (last_parts[0..rows.len]) |*p| p.* = .{ .ctx = null };
-            defer for (last_parts[0..rows.len]) |p| {
-                if (p.ctx != null) _ = mlx.mlx_array_free(p);
-            };
-            for (0..rows.len) |i| {
-                var stream_i = h_parts[i];
-                h_parts[i] = .{ .ctx = null };
-                errdefer _ = mlx.mlx_array_free(stream_i);
-                const ssh = mlx.getShape(stream_i);
-                if ((project == .last_row or project == .mixed_last_row) and ssh[1] > 1) {
-                    var last = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(last);
-                    try mlx.check(mlx.mlx_slice(&last, stream_i, &[_]c_int{ 0, ssh[1] - 1, 0 }, 3, &[_]c_int{ 1, ssh[1], ssh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-                    _ = mlx.mlx_array_free(stream_i);
-                    stream_i = last;
-                }
-                last_parts[i] = stream_i;
-            }
-            const last_h = try Trunk.concatAxis0(self.s, last_parts[0..rows.len]);
-            defer _ = mlx.mlx_array_free(last_h);
-            for (last_parts[0..rows.len]) |*part| {
-                if (part.ctx != null) _ = mlx.mlx_array_free(part.*);
-                part.* = .{ .ctx = null };
-            }
             const n_rows: c_int = @intCast(rows.len);
-            const mix = try qwen4_hc.hcRead(self, last_h, &m.mixer, n_rows, 1);
+            var last_h: mlx.mlx_array = .{ .ctx = null };
+            defer if (last_h.ctx != null) {
+                _ = mlx.mlx_array_free(last_h);
+            };
+            var mix: qwen4_hc.HcRead = undefined;
+            if (fused_mix) |*fm| {
+                // Batched path already wrote + re-read the mixer stream for this
+                // step; take ownership so the outer defers don't double-free.
+                last_h = fused_mixer_h;
+                fused_mixer_h = .{ .ctx = null };
+                mix = fm.*;
+                fused_mix = null;
+            } else {
+                var last_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+                for (last_parts[0..rows.len]) |*p| p.* = .{ .ctx = null };
+                defer for (last_parts[0..rows.len]) |p| {
+                    if (p.ctx != null) _ = mlx.mlx_array_free(p);
+                };
+                for (0..rows.len) |i| {
+                    var stream_i = h_parts[i];
+                    h_parts[i] = .{ .ctx = null };
+                    errdefer _ = mlx.mlx_array_free(stream_i);
+                    const ssh = mlx.getShape(stream_i);
+                    if ((project == .last_row or project == .mixed_last_row) and ssh[1] > 1) {
+                        var last = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(last);
+                        try mlx.check(mlx.mlx_slice(&last, stream_i, &[_]c_int{ 0, ssh[1] - 1, 0 }, 3, &[_]c_int{ 1, ssh[1], ssh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                        _ = mlx.mlx_array_free(stream_i);
+                        stream_i = last;
+                    }
+                    last_parts[i] = stream_i;
+                }
+                last_h = try Trunk.concatAxis0(self.s, last_parts[0..rows.len]);
+                for (last_parts[0..rows.len]) |*part| {
+                    if (part.ctx != null) _ = mlx.mlx_array_free(part.*);
+                    part.* = .{ .ctx = null };
+                }
+                mix = try qwen4_hc.hcRead(self, last_h, &m.mixer, n_rows, 1);
+            }
             if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
             defer if (mix.mixed.ctx != null) {
                 _ = mlx.mlx_array_free(mix.mixed);
@@ -977,7 +1086,11 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         try qwen4_store.reserveMtpLive(self, live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(in_seq))));
     }
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
-    var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max);
+    const active_mrope_chunk = in_seq > 1 and if (mrope_ctx) |mc|
+        @as(usize, @intCast(@max(pos_offset, 0))) + @as(usize, @intCast(in_seq)) <= mc.total
+    else
+        false;
+    var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max or active_mrope_chunk);
     errdefer qwen4_plan.abortExec(&ex);
     const out: Qwen4MtpOut = blk: {
         qwen4_common.qwen4_mtp_head_graphs += 1;
@@ -1280,6 +1393,66 @@ pub fn qwen4DraftShortlistsBatched(
     if (ok) for (out) |*sl| try qwen4_plan.keepShortlist(self, sl);
     try qwen4_plan.endExec(&ex);
     return ok;
+}
+
+// `#1654`: the read-only-view clamp of the MTP head's pooled bank equals the previous
+// detach-then-truncate result at every width (rollback/adopt correctness), allocates its
+// output once, and keeps a full-length bank by detach alone.
+test "qwen4 MTP head: pooled-bank clamp slices once and matches truncatePooled" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const al = std.testing.allocator;
+
+    // A pooled bank: [1, blocks, dim] rows with recognizable content (block b is all (b+1)*7).
+    const ratio: c_int = 4;
+    const blocks: c_int = 16;
+    const dim: c_int = 8;
+    var host: [128]f32 = undefined;
+    const n_blocks: usize = @intCast(blocks);
+    const n_dim: usize = @intCast(dim);
+    for (0..n_blocks) |b| for (0..n_dim) |d| {
+        host[b * n_dim + d] = @floatFromInt((b + 1) * 7);
+    };
+    const shape = [_]c_int{ 1, blocks, dim };
+    const pooled = try mlx.newData(&host, &shape, .float32);
+    defer _ = mlx.mlx_array_free(pooled);
+
+    for ([_]c_int{ 0, 3, 4, 8, 15, 16, 64 }) |keep| {
+        const got = try prepareTruncatedPooled(pooled, keep, ratio, s);
+        defer if (got.ctx != null) {
+            _ = mlx.mlx_array_free(got);
+        };
+        const want_blocks = qwen4_qsa_state.keptPooledBlocks(keep, ratio);
+        if (want_blocks <= 0) {
+            try std.testing.expect(got.ctx == null);
+            continue;
+        }
+        const gsh = mlx.getShape(got);
+        try std.testing.expectEqual(@as(usize, 3), gsh.len);
+        try std.testing.expectEqual(want_blocks, gsh[1]);
+        // Bit-parity against the reference: detach copy + materializing truncatePooled.
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_set(&ref, pooled));
+        try truncatePooled(&ref, keep, ratio, s, true);
+        if (want_blocks >= blocks) {
+            // No block drops: a detach keeps the whole bank with exact value parity.
+            try std.testing.expectEqual(blocks, gsh[1]);
+        }
+        var diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(diff);
+        var abs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs);
+        var sum = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sum);
+        try mlx.check(mlx.mlx_subtract(&diff, got, ref, s));
+        try mlx.check(mlx.mlx_abs(&abs, diff, s));
+        try mlx.check(mlx.mlx_sum(&sum, abs, false, s));
+        const ts = @import("../test_support.zig");
+        const total = try ts.evalToF32(al, sum, 1, s);
+        defer al.free(total);
+        try std.testing.expectEqual(@as(f32, 0), total[0]);
+    }
 }
 
 pub fn qwen4DraftSelectBatched(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {

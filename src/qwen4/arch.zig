@@ -144,8 +144,28 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             std.fs.path.dirname(p) orelse ""
         else
             "";
-        if (try qwen4_loop_rt.loadForConfig(io, allocator, &xfm.config, model_dir, s)) |rt| {
+        const loop_layers: ?[]trunk.MoeLayerWeights = xfm.moe_layers;
+        var loop_owned = std.ArrayList(mlx.mlx_array).empty;
+        errdefer for (loop_owned.items) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        defer loop_owned.deinit(allocator);
+        if (try qwen4_loop_rt.loadForConfigLayers(io, allocator, &xfm.config, model_dir, s, loop_layers, &loop_owned)) |rt| {
             xfm.arch_state.qwen4.loop = rt;
+            if (loop_owned.items.len > 0) {
+                // Folded banks join the trunk's owned set so they outlive this scope and
+                // are freed with the trunk; `appendWeights` also re-appends them for Cooler.
+                if (xfm.moe_owned_bf16) |prev| {
+                    const merged = try allocator.alloc(mlx.mlx_array, prev.len + loop_owned.items.len);
+                    @memcpy(merged[0..prev.len], prev);
+                    @memcpy(merged[prev.len..], loop_owned.items);
+                    allocator.free(prev);
+                    xfm.moe_owned_bf16 = merged;
+                } else {
+                    xfm.moe_owned_bf16 = try allocator.dupe(mlx.mlx_array, loop_owned.items);
+                }
+                loop_owned.clearRetainingCapacity();
+            }
             var loop_line_buf: [256]u8 = undefined;
             if (flags.loopBootLine(&xfm.config, .{ .loop = xfm.config.loop.spec }, rt.meta, &loop_line_buf)) |ll| {
                 @import("../log.zig").info("{s}\n", .{ll});
@@ -246,23 +266,27 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
     d.add("qwen4 trunk warm", &scope);
-    d.addInt("kv scheme", @backingInt(kv.scheme));
-    d.addInt("kv bits", kv.bits);
-    d.addInt("kv group", kv.group_size);
+    @import("../arch/cooler_pipelines.zig").addKvQuantDigest(&d, kv);
     return d.hex();
 }
 
 pub fn warmup(xfm: Model) !void {
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const on_engine = @import("../cooler_side.zig").onEngine(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-    const marker: ?[16]u8 = if (on_engine) if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
-        @import("../log.zig").info("[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n", .{});
+    const marker: ?[16]u8 = if (on_engine) if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null else null;
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n")) return;
+    if (on_engine and mlx.engine.isStream(xfm.s) and try qwen4_plan.warmTrunkDry(xfm, kv)) {
+        cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
         return;
-    };
+    }
     try xfm.warmupTrunk();
     if (!mlx.engine.isStream(xfm.s)) try qwen4_forward.warmMlxProducerInt8Kernels(xfm);
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+    cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
+}
+
+pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
+    return qwen4_plan.makeWarmPipelines(xfm, chunk, beside);
 }
 
 const qwen4_plan = @import("qwen4_plan.zig");
@@ -289,13 +313,11 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         qwen4_plan.envelopeKeyFor(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null)
     else
         null;
-    if (env_key) |ek| {
-        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, ek)) |loaded_in| {
-            var loaded = loaded_in;
-            defer loaded.deinit(xfm.allocator);
-            qs.recorded = try qwen4_plan.restoreFromEnvelope(xfm, xfm.allocator, reach, kv, joined, masks, &loaded);
-            return;
-        }
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        qs.recorded = try qwen4_plan.restoreFromEnvelope(xfm, xfm.allocator, reach, kv, joined, masks, &loaded);
+        return;
     }
 
     const p = try qwen4_plan.record(xfm, xfm.allocator, reach, kv, joined);
@@ -535,6 +557,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .warm_packed_gather = warmPackedGather,
+    .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
     .plan_record = planRecord,
     .plan_arena = planArena,
@@ -861,6 +884,7 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     status_mod.total_mem_override = 128 * gib;
     var tbl = try qwen4_exp.NgramTable.openBf16(t.allocator, dir);
     defer tbl.close();
+    tbl.disablePageCache();
     const rc = tbl.row_cache orelse return error.TestUnexpectedResult;
     const alloc_bytes = engram_store.RowCache.bytesFor(rc.keys.len, rc.wl, rc.sl);
 

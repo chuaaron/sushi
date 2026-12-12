@@ -79,7 +79,7 @@ test "mcp_stdio: agent_spawn max_turns argument validation (0 and 257 rejected, 
     }
 }
 
-test "mcp_stdio: parseOptions supports space and equals flags and rejects removed --agent" {
+test "mcp_stdio: parseOptions supports space and equals flags and preserves the legacy --agent bridge" {
     const argv1 = [_][]const u8{ "--url", "http://127.0.0.1:9090", "--root", "/tmp", "--api-key", "secret" };
     const opts1 = try parseOptions(&argv1);
     try std.testing.expectEqualStrings("http://127.0.0.1:9090", opts1.url);
@@ -91,8 +91,13 @@ test "mcp_stdio: parseOptions supports space and equals flags and rejects remove
     try std.testing.expectEqualStrings("http://127.0.0.1:7777", opts2.url);
     try std.testing.expectEqualStrings("/var/tmp", opts2.root.?);
 
-    const argv_removed = [_][]const u8{ "--agent", "omp" };
-    try std.testing.expectError(error.InvalidArgument, parseOptions(&argv_removed));
+    const argv_agent = [_][]const u8{ "--agent", "omp" };
+    const opts_agent = try parseOptions(&argv_agent);
+    try std.testing.expectEqualStrings("omp", opts_agent.agent.?);
+
+    const argv_agent_eq = [_][]const u8{"--agent=pi"};
+    const opts_agent_eq = try parseOptions(&argv_agent_eq);
+    try std.testing.expectEqualStrings("pi", opts_agent_eq.agent.?);
 }
 
 test "mcp_stdio: unregisterCall by pointer isolates duplicate request ids and cancelCall cancels all matches" {

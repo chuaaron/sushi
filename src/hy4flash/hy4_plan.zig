@@ -667,15 +667,15 @@ pub fn coveringProbes(
 /// without executing GPU forwards or reading streamed SSD experts. Returns false when no plans exist or sealed.
 pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
     const p = m.plans orelse m.recorded orelse return false;
-    if (core.sealed) return false;
+    if (!plan.dryWarmEligibleNow(true, true, false)) return false;
+    if (m.plans) |pl| try pl.host.releaseAliasLease();
     const drafts = p.drafter != null;
     const keep_h = drafts or m.keep_hidden;
     const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
     defer gpa.free(specs);
 
-    const was_dry = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was_dry;
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
 
     const made0 = core.pipelines;
     const t0 = @import("../load_clock.zig").now();

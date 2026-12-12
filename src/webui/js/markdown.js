@@ -227,6 +227,20 @@ function webOutboundNeedsApproval(url, allowlist = OUTBOUND_HOST_ALLOWLIST) {
 }
 const imagePreviewCache = new Map();
 const IMAGE_PREVIEW_CACHE_MAX = 256;
+const IMAGE_PREVIEW_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+let imagePreviewCacheBytes = 0;
+function evictImagePreviewCache(keepKey = null) {
+  if (imagePreviewCache.size === 0) {
+    imagePreviewCacheBytes = 0;
+    return;
+  }
+  for (const [k, v] of imagePreviewCache) {
+    if (imagePreviewCache.size <= IMAGE_PREVIEW_CACHE_MAX && imagePreviewCacheBytes <= IMAGE_PREVIEW_CACHE_MAX_BYTES) break;
+    if (k === keepKey) continue;
+    imagePreviewCache.delete(k);
+    imagePreviewCacheBytes = Math.max(0, imagePreviewCacheBytes - (v?.bytes || 0));
+  }
+}
 function remoteImageNode(url, alt) {
   const host = el("span", "markdown-image");
   const anchor = el("a", "image-source", alt || "Image source");
@@ -247,7 +261,11 @@ function remoteImageNode(url, alt) {
         retryBtn.remove?.();
         retryBtn = null;
         anchor.textContent = alt || "Image source";
-        if (imagePreviewCache.get(url)?.failed) imagePreviewCache.delete(url);
+        const cur = imagePreviewCache.get(url);
+        if (cur?.failed) {
+          imagePreviewCacheBytes = Math.max(0, imagePreviewCacheBytes - (cur.bytes || 0));
+          imagePreviewCache.delete(url);
+        }
         loadPreview();
       };
       host.append(retryBtn);
@@ -255,6 +273,7 @@ function remoteImageNode(url, alt) {
   };
   // Fetch through the public-address-checked tool bridge, never a model-selected browser src.
   const loadPreview = () => {
+    if (imagePreviewCache.size === 0) imagePreviewCacheBytes = 0;
     let entry = imagePreviewCache.get(url);
     if (entry) {
       // Refresh LRU order on cache hit.
@@ -264,23 +283,40 @@ function remoteImageNode(url, alt) {
         showFailed();
         return;
       }
-    } else {
-      while (imagePreviewCache.size >= IMAGE_PREVIEW_CACHE_MAX) {
-        imagePreviewCache.delete(imagePreviewCache.keys().next().value);
+      if (typeof entry.data === "string") {
+        image.src = entry.data;
+        image.hidden = false;
+        return;
       }
-      const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
+    } else {
+      const inflight = { bytes: 0, promise: null };
+      inflight.promise = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
         .then((result) => {
           if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
-          return result.image;
+          const data = result.image;
+          if (imagePreviewCache.get(url) === inflight) {
+            imagePreviewCache.delete(url);
+            const size = data.length;
+            if (size <= IMAGE_PREVIEW_CACHE_MAX_BYTES) {
+              imagePreviewCache.set(url, { data, bytes: size });
+              imagePreviewCacheBytes += size;
+              evictImagePreviewCache(url);
+            }
+          }
+          return data;
         })
         .catch((error) => {
-          if (imagePreviewCache.get(url) === loading) imagePreviewCache.set(url, { failed: true });
+          if (imagePreviewCache.get(url) === inflight) {
+            imagePreviewCache.delete(url);
+            imagePreviewCache.set(url, { failed: true, bytes: 0 });
+          }
           throw error;
         });
-      entry = loading;
+      entry = inflight;
       imagePreviewCache.set(url, entry);
+      evictImagePreviewCache(url);
     }
-    entry.then((data) => {
+    entry.promise.then((data) => {
       image.src = data;
       image.hidden = false;
     }).catch(showFailed);
@@ -379,12 +415,13 @@ function codeBlockNode(lang, code) {
   head.appendChild(el("span", null, lang || "code"));
   const actions = el("span", "cb-actions");
   const pre = el("pre");
-  pre.appendChild(el("code", null, code));
+  const codeEl = el("code", null, code);
+  pre.appendChild(codeEl);
   const copy = el("button", "icon-btn");
   copy.setAttribute("aria-label", "Copy code");
   copy.title = "Copy";
   copy.appendChild(icon("copy", 13));
-  copy.onclick = () => copyText(code);
+  copy.onclick = () => copyText(codeEl.textContent);
   actions.appendChild(copy);
   let preview = null;
   if (/^(svg|xml)$/i.test(lang || "") || /^\s*<svg[\s>]/i.test(code)) {
@@ -396,7 +433,7 @@ function codeBlockNode(lang, code) {
         try {
           const img = el("img");
           img.alt = "Sanitized SVG preview";
-          img.src = sanitizedSvgSource(code);
+          img.src = sanitizedSvgSource(codeEl.textContent);
           preview.appendChild(img);
         } catch (error) {
           preview.appendChild(el("p", "msg-note", error.message));
@@ -438,6 +475,7 @@ function indentOf(line) {
   }
   return n;
 }
+const isDeep = (line) => line.startsWith("    ") || line[0] === "\t";
 const MAX_LIST_DEPTH = 32;
 // A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, up to MAX_LIST_DEPTH.
 function readList(lines, start, parentIndent, depth = 0, opts = null) {
@@ -464,7 +502,13 @@ function readList(lines, start, parentIndent, depth = 0, opts = null) {
     }
     item.appendChild(inlineNodes(task ? task[2] : itemMatch[3], opts));
     index += 1;
-    while (index < lines.length && indentOf(lines[index]) >= base + 2) {
+    // Blank lines stay inside the item only when a nested fence or list resumes after them; other indented text ends it.
+    for (;;) {
+      let at = index;
+      while (at < lines.length && !lines[at].trim()) at += 1;
+      if (at >= lines.length || indentOf(lines[at]) < base + 2) break;
+      if (at > index && !FENCE_OPEN.test(lines[at]) && !LIST_ITEM.test(lines[at])) break;
+      index = at;
       const next = lines[index];
       const fence = next.match(FENCE_OPEN);
       if (fence) {
@@ -500,6 +544,22 @@ function renderMarkdown(text, opts = null) {
       const block = readFence(lines, index, fence);
       host.appendChild(block.node);
       frame.index = block.next;
+      continue;
+    }
+    // Four spaces or a tab open an indented code block; it runs through blank lines until a less-indented line.
+    if (isDeep(line) && line.trim()) {
+      const code = [];
+      let end = index;
+      while (index < lines.length) {
+        const row = lines[index];
+        const deep = isDeep(row);
+        if (row.trim() && !deep) break;
+        code.push(deep ? row.slice(row[0] === "\t" ? 1 : 4) : "");
+        index += 1;
+        if (row.trim()) end = index;
+      }
+      host.appendChild(codeBlockNode("", code.slice(0, end - frame.index).join("\n")));
+      frame.index = index;
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
@@ -596,8 +656,9 @@ function renderMarkdown(text, opts = null) {
       !FENCE_OPEN.test(lines[index]) &&
       !/^#{1,6}\s/.test(lines[index]) &&
       !/^>\s?/.test(lines[index]) &&
-      !lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+/) &&
-      !(index + 1 < lines.length && lines[index].includes("|") && lines[index + 1].includes("|") && tableCells(lines[index]) && isTableSeparator(lines[index + 1]))
+      // Four-space indented lists and tables continue the paragraph instead of interrupting it.
+      (isDeep(lines[index]) || (!lines[index].match(/^(\s*)([-*+]|\d+[.)])\s+/) &&
+      !(index + 1 < lines.length && lines[index].includes("|") && lines[index + 1].includes("|") && tableCells(lines[index]) && isTableSeparator(lines[index + 1]))))
     ) {
       paragraph.push(lines[index]);
       index += 1;

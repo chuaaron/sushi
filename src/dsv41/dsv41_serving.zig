@@ -479,6 +479,45 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     if (stq) |st| try st.warmSplit(m, eff_width, true);
     const plans = try widePlans(m.gpa, eff_width, m.layers[0].top_k, m.cfg.ratios[0..m.cfg.layers]);
     defer m.gpa.free(plans);
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    if (plan_api.dryWarmEligibleNow(m.onEngine(), m.plans != null, tp.on())) {
+        const p = m.plans.?;
+        try p.releaseAliasLease();
+        {
+            const dry = plan_api.DryMakesGuard.begin();
+            defer dry.end();
+            var session = try dsv41_plan.DrySession.init(m, m.gpa, p.reach);
+            defer session.deinit();
+            const WideKey = struct { rows: usize, n: usize, ced_skip: bool };
+            var seen: std.AutoHashMapUnmanaged(WideKey, void) = .empty;
+            defer seen.deinit(m.gpa);
+            for (plans) |plan| {
+                const chunks = if (plan[1] == 0) plan[0..1] else plan[0..2];
+                if (!planFits(chunks, eff_width)) continue;
+                var pos: usize = 0;
+                for (chunks, 0..) |w, i| {
+                    const ahead_min = if (i + 1 < chunks.len) chunks[i + 1] else 0;
+                    const ced_skip = m.ced_split != null and tailUnread(m.cfg.window, w, ahead_min, false);
+                    const n_at = @min(pos, p.reach -| w);
+                    const key: WideKey = .{ .rows = w, .n = n_at, .ced_skip = ced_skip };
+                    const gop = try seen.getOrPut(m.gpa, key);
+                    if (!gop.found_existing) {
+                        try session.runProbe(.{
+                            .phase = .wide,
+                            .rows = w,
+                            .n = n_at,
+                            .want = .last,
+                            .ced_skip = ced_skip,
+                            .route_spec = m.route_spec,
+                        }, .spread);
+                    }
+                    pos += w;
+                }
+            }
+        }
+        try self.resetCache();
+        return;
+    }
     const ids = try m.gpa.alloc(i32, eff_width);
     defer m.gpa.free(ids);
     for (ids, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % m.cfg.vocab);
@@ -762,9 +801,9 @@ const ProjectionBudget = struct {
     }
 
     fn group(m: *const dsv41_model.Model, reqs: []const *dsv41_model.Request, widths: []const u32) !ProjectionBudget {
-        var rows: [16]u64 = undefined;
-        var ends: [16]u64 = undefined;
-        if (reqs.len > rows.len or reqs.len != widths.len) return error.Dsv41RowsWidth;
+        var rows: [dsv41_store.max_joined_slots]u64 = undefined;
+        var ends: [dsv41_store.max_joined_slots]u64 = undefined;
+        if (reqs.len > rows.len or reqs.len > dsv41_store.joinedSlotsCap() or reqs.len != widths.len) return error.Dsv41RowsWidth;
         var active = false;
         for (reqs, widths, 0..) |r, w, i| {
             if (r.ablation != null) {
@@ -779,9 +818,9 @@ const ProjectionBudget = struct {
     }
 
     fn segments(m: *const dsv41_model.Model, segs: []const dsv41_forward.Seg) !ProjectionBudget {
-        var reqs: [16]*dsv41_model.Request = undefined;
-        var widths: [16]u32 = undefined;
-        if (segs.len > reqs.len) return error.Dsv41RowsWidth;
+        var reqs: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+        var widths: [dsv41_store.max_joined_slots]u32 = undefined;
+        if (segs.len > reqs.len or segs.len > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
         for (segs, 0..) |seg, i| {
             reqs[i] = seg.request;
             widths[i] = @intCast(seg.ids.len);
@@ -1089,11 +1128,11 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: boo
     }
     m.s = self.s;
     // The ledger bills each request's own terms at its position (`Config.joinedCap` / `joinedGroupsCap`).
-    var seqs: [16]u64 = undefined;
-    var row_counts: [16]u64 = undefined;
+    var seqs: [dsv41_store.max_joined_slots]u64 = undefined;
+    var row_counts: [dsv41_store.max_joined_slots]u64 = undefined;
     var total_rows: usize = 0;
     var multi_row = false;
-    if (segs.len > seqs.len) return error.Dsv41RowsWidth;
+    if (segs.len > seqs.len or segs.len > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (segs, seqs[0..segs.len], row_counts[0..segs.len]) |sg, *seq, *rc| {
         seq.* = (sg.request.state orelse return error.Dsv41NoLiveState).n + sg.ids.len;
         rc.* = sg.ids.len;
@@ -1258,8 +1297,8 @@ pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
 pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     ProjectionBudget.trimIfPending(m);
-    var widths: [16]u32 = undefined;
-    if (accepteds.len > widths.len) return error.Dsv41RowsWidth;
+    var widths: [dsv41_store.max_joined_slots]u32 = undefined;
+    if (accepteds.len > widths.len or accepteds.len > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
     for (accepteds, 0..) |accepted, i| widths[i] = std.math.cast(u32, accepted +| 1) orelse return error.Dsv41RowsWidth;
     const budget = try ProjectionBudget.group(m, reqs, widths[0..accepteds.len]);
     defer budget.end();
@@ -1954,10 +1993,10 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .finish_group => {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
-                if (count > 16) return error.Dsv41RowsWidth;
+                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
                 if (payload.len < 1 + count * 3) return error.Dsv41InvalidTpPayload;
-                var reqs_buf: [16]*dsv41_model.Request = undefined;
-                var acc_buf: [16]usize = undefined;
+                var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+                var acc_buf: [dsv41_store.max_joined_slots]usize = undefined;
                 var at: usize = 1;
                 for (0..count) |i| {
                     const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
@@ -1974,10 +2013,10 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .forward_rows => {
                 if (payload.len < 3) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
-                if (count > 16) return error.Dsv41RowsWidth;
+                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
                 const lazy_head = payload[1] != 0;
                 const views_mode = payload[2] != 0;
-                var segs_buf: [16]dsv41_forward.Seg = undefined;
+                var segs_buf: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
                 var has_ablation = false;
                 var at: usize = 3;
                 for (0..count) |i| {
@@ -1990,7 +2029,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 }
                 if (at != payload.len) return error.Dsv41InvalidTpPayload;
                 if (views_mode) {
-                    var views: [16]mlx.mlx_array = undefined;
+                    var views: [dsv41_store.max_joined_slots]mlx.mlx_array = undefined;
                     try forwardRowsViews(self, segs_buf[0..count], lazy_head, views[0..count]);
                     defer for (views[0..count]) |v| {
                         _ = mlx.mlx_array_free(v);
@@ -2006,12 +2045,12 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
             .draft_batch => {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
-                if (count > 16) return error.Dsv41RowsWidth;
+                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
                 if (payload.len - 1 != count * draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
-                var reqs_buf: [16]*dsv41_model.Request = undefined;
-                var t1s_buf: [16]u32 = undefined;
-                var widths_buf: [16]u32 = undefined;
-                var drafts_buf: [16]dsv41_forward.Draft = undefined;
+                var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+                var t1s_buf: [dsv41_store.max_joined_slots]u32 = undefined;
+                var widths_buf: [dsv41_store.max_joined_slots]u32 = undefined;
+                var drafts_buf: [dsv41_store.max_joined_slots]dsv41_forward.Draft = undefined;
                 var has_ablation = false;
                 var at: usize = 1;
                 for (0..count) |i| {
@@ -2278,7 +2317,7 @@ test "dsv41 loop mode refuses directional ablation while allowing plain requests
     try t.expectError(error.Dsv41AblationUnsupportedLoop, ProjectionBudget.group(&m, &.{ &plain, &ablated }, &.{ 1, 1 }));
 }
 
-test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance, and TP earlyExitActive" {
+test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while keeping cache_bias enabled" {
     const t = std.testing;
     const dsv41_dspark = @import("dsv41_dspark.zig");
     const dsv41_scope = @import("dsv41_scope.zig");
@@ -2361,7 +2400,8 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
     tp.planned_size = prev_planned;
     lp.early_exit_cos = 0.0;
 
-    // 4. Streamed hook with pick_tolerance > 0 or has_penalty disables widthExact & copyArm.
+    // 4. Streamed hook with pick_tolerance > 0 disables widthExact & copyArm,
+    //    while lossy --expert-cache-bias (has_penalty) keeps adaptive widths & copyArm enabled.
     const MockHook = struct {
         resident: bool = false,
         penalty: bool = false,
@@ -2403,10 +2443,10 @@ test "dsv41 widthExact and copyArm gate early_exit_cos, streamed bias/tolerance,
     mock.resident = false;
     expert_plan.pick_tolerance = 0;
 
-    // Streamed cache_bias penalty disables widthExact & copyArm.
+    // Streamed --expert-cache-bias penalty keeps widthExact & copyArm enabled (both sampled and greedy).
     mock.penalty = true;
-    try t.expect(!m.widthExact());
-    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) == null);
+    try t.expect(m.widthExact());
+    try t.expect(dsv41_dspark.Hooks.copyArm(&xfm) != null);
     mock.penalty = false;
     try t.expect(m.widthExact());
 }

@@ -3,6 +3,7 @@ const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
+const script_ban = @import("text/script_ban.zig");
 const log = @import("log.zig");
 const mtp_mod = @import("mtp.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -86,14 +87,33 @@ pub fn argmaxOnlyRequest(sampling: SamplingParams) bool {
 /// nothing — a mask that suppressed the whole vocab is `-inf` everywhere,
 /// which argmaxes to id 0 (the all-false-mask class, from the other side).
 pub fn buildSuppressMask(ids: []const u32, defined_vocab: usize, vocab: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    return (try buildSuppressMaskWith(ids, &.{}, defined_vocab, vocab, s)).mask;
+}
+
+pub const FillSuppressResult = struct {
+    extra_applied: usize = 0,
+    rolled_back: bool = false,
+};
+
+pub fn buildSuppressMaskWith(
+    ids: []const u32,
+    extra_ids: []const u32,
+    defined_vocab: usize,
+    vocab: usize,
+    s: mlx.mlx_stream,
+) !struct { mask: mlx.mlx_array, extra_applied: usize, rolled_back: bool } {
     const host = mlx.engine.enter(s);
     defer host.end();
     const alloc = std.heap.page_allocator;
     const buf = try alloc.alloc(bool, vocab);
     defer alloc.free(buf);
-    fillSuppressMask(buf, ids, defined_vocab);
+    const fill = fillSuppressMaskWith(buf, ids, extra_ids, defined_vocab);
     const shape = [_]c_int{@intCast(vocab)};
-    return try mlx.newData(buf.ptr, &shape, .bool_);
+    return .{
+        .mask = try mlx.newData(buf.ptr, &shape, .bool_),
+        .extra_applied = fill.extra_applied,
+        .rolled_back = fill.rolled_back,
+    };
 }
 
 /// The host half of `buildSuppressMask`, pure so the row set is testable
@@ -108,6 +128,24 @@ pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) voi
     }
 }
 
+/// Like `fillSuppressMask`, also masking `extra_ids` (e.g. `--ban-script`). Returns how many
+/// newly masked rows were added and whether `extra_ids` was rolled back to avoid masking every row.
+pub fn fillSuppressMaskWith(buf: []bool, ids: []const u32, extra_ids: []const u32, defined_vocab: usize) FillSuppressResult {
+    fillSuppressMask(buf, ids, defined_vocab);
+    if (extra_ids.len == 0 or buf.len == 0) return .{};
+    var added: usize = 0;
+    for (extra_ids) |id| {
+        if (id < buf.len and !buf[id]) {
+            buf[id] = true;
+            added += 1;
+        }
+    }
+    if (added == 0) return .{};
+    for (buf) |b| if (!b) return .{ .extra_applied = added };
+    fillSuppressMask(buf, ids, defined_vocab);
+    return .{ .extra_applied = 0, .rolled_back = true };
+}
+
 /// Install the reserved-token suppression mask on a freshly-built Trunk (both
 /// the serve load path and the CLI run path call this), after
 /// `Tokenizer.bindTemplate` derived the id set: `special: true` added tokens
@@ -115,6 +153,22 @@ pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) voi
 /// load — a mask build error logs and leaves the mask null (suppression off),
 /// and engagement is one-shot-logged so a silent no-op is visible.
 pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer) void {
+    installSuppressMaskWith(xfm, tok, &.{}, .off, "default");
+}
+
+/// Like `installSuppressMask`, optionally merging output script-banned IDs (`ban_script`,
+/// exempting added/special tokens and `exempt_ids` such as EOS).
+pub fn installSuppressMaskWith(
+    xfm: *Trunk,
+    tok: *const Tokenizer,
+    exempt_ids: []const u32,
+    ban_script: script_ban.Script,
+    ban_source: []const u8,
+) void {
+    if (xfm.suppress_mask) |old| {
+        _ = mlx.mlx_array_free(old);
+        xfm.suppress_mask = null;
+    }
     const ids = tok.reserved_ids;
     const logits_dim: usize = xfm.config.vocab_size;
     // Padding rows past the tokenizer's last defined id.
@@ -123,13 +177,45 @@ pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer) void {
         logits_dim - defined_vocab
     else
         0;
-    if (ids.len == 0 and pad_rows == 0) return;
-    xfm.suppress_mask = buildSuppressMask(ids, defined_vocab, logits_dim, xfm.outStream()) catch |err| {
+    var script_ids: []u32 = &.{};
+    defer if (script_ids.len > 0) std.heap.page_allocator.free(script_ids);
+    if (ban_script.active()) {
+        script_ids = script_ban.collectIds(std.heap.page_allocator, tok, ban_script, exempt_ids) catch |err| blk: {
+            log.warn("[suppress] ban-script={s} scan failed ({s}); script suppression off\n", .{ ban_script.wireName(), @errorName(err) });
+            break :blk &.{};
+        };
+    }
+    if (ids.len == 0 and pad_rows == 0 and script_ids.len == 0) {
+        if (ban_script.active()) {
+            log.info("[suppress] ban-script={s} ({s}): 0 of {d} vocab ids masked\n", .{ ban_script.wireName(), ban_source, defined_vocab });
+        }
+        return;
+    }
+    const built = buildSuppressMaskWith(ids, script_ids, defined_vocab, logits_dim, xfm.outStream()) catch |err| {
         log.warn("[suppress] mask build failed ({s}); reserved-token suppression off\n", .{@errorName(err)});
         return;
     };
-    var line_buf: [320]u8 = undefined;
-    log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+    if (ids.len == 0 and pad_rows == 0 and built.extra_applied == 0) {
+        _ = mlx.mlx_array_free(built.mask);
+        if (built.rolled_back) {
+            log.warn("[suppress] ban-script={s} ({s}) skipped: would mask entire vocab\n", .{ ban_script.wireName(), ban_source });
+        } else if (ban_script.active()) {
+            log.info("[suppress] ban-script={s} ({s}): 0 of {d} vocab ids masked\n", .{ ban_script.wireName(), ban_source, defined_vocab });
+        }
+        return;
+    }
+    xfm.suppress_mask = built.mask;
+    if (ids.len > 0 or pad_rows > 0) {
+        var line_buf: [320]u8 = undefined;
+        log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+    }
+    if (ban_script.active()) {
+        if (built.rolled_back) {
+            log.warn("[suppress] ban-script={s} ({s}) skipped: would mask entire vocab\n", .{ ban_script.wireName(), ban_source });
+        } else {
+            log.info("[suppress] ban-script={s} ({s}): {d} of {d} vocab ids masked\n", .{ ban_script.wireName(), ban_source, built.extra_applied, defined_vocab });
+        }
+    }
 }
 
 /// The load's `[suppress]` line. The masked ids are the reserved flagged specials and the ids only the template or a
@@ -472,17 +558,21 @@ pub fn shortlistProposalRows(
     draws: []const SamplingParams,
     s: mlx.mlx_stream,
 ) !struct {
-    ids: [32]mlx.mlx_array,
-    qs: [32]mlx.mlx_array,
+    ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array,
+    qs: [trunk.MAX_BATCH_ROWS]mlx.mlx_array,
 } {
     const K = rows.len;
-    std.debug.assert(K > 0 and K <= 32);
+    if (K == 0 or K > trunk.MAX_BATCH_ROWS or draws.len != K) return error.BatchTooWide;
     const n = mlx.getShape(shortlists[rows[0]].exact)[mlx.getShape(shortlists[rows[0]].exact).len - 1];
 
     // [K, 32] f32, for the same reason as the single-row proposal.
     var block = mlx.mlx_array_new();
+    var block_owned = true;
+    errdefer if (block_owned) {
+        _ = mlx.mlx_array_free(block);
+    };
     {
-        var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+        var parts: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (parts[0..K]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -495,12 +585,12 @@ pub fn shortlistProposalRows(
         var cat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cat);
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
-        errdefer _ = mlx.mlx_array_free(block);
         try mlx.check(mlx.mlx_astype(&block, cat, .float32, s));
     }
     // The suppress mask already applied to the coarse readout.
     var draft = sampling;
     draft.suppress_mask = null;
+    block_owned = false; // `filteredProbsRows` takes ownership of `block`.
     const q_block = try filteredProbsRows(block, draft, s);
     defer _ = mlx.mlx_array_free(q_block);
 
@@ -514,8 +604,8 @@ pub fn shortlistProposalRows(
         picks = try drawRowsEach(logq, draws, s);
     }
 
-    var ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var qs: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var qs: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     var done: usize = 0;
     errdefer for (0..done) |j| {
         if (ids[j].ctx != null) _ = mlx.mlx_array_free(ids[j]);
@@ -713,6 +803,7 @@ pub const Step = struct {
     sampling: SamplingParams,
     generated: []const u32 = &.{},
     grammar: ?[]const bool = null,
+    counter: ?*seen_penalty.Counter = null,
 
     pub fn mix(st: Step) Mix {
         var m: Mix = .{ .entry = .step, .suppress = st.sampling.suppress_mask != null, .greedy = isGreedyTemperature(st.sampling.temperature), .grammar = st.grammar != null };
@@ -735,7 +826,7 @@ pub fn sampleStep(allocator: std.mem.Allocator, st: Step, s: mlx.mlx_stream) !ml
         try applyGrammarMask(allocator, &masked, logits, g, s);
         logits = masked;
     }
-    return penalizedSampleLazy(allocator, logits, st.sampling, st.generated, s);
+    return penalizedSampleLazyCounted(allocator, logits, st.sampling, st.generated, st.counter, s);
 }
 
 /// The mix of `sampleToken` over these arguments.
@@ -752,12 +843,29 @@ fn tokenOf(drawn: mlx.mlx_array, vocab: c_int) !u32 {
 
 /// `sampleTokenLazy` under the request's penalties over `generated_ids`.
 pub fn penalizedSampleLazy(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    return penalizedSampleLazyCounted(allocator, logits, sampling, generated_ids, null, s);
+}
+
+/// Like `penalizedSampleLazy`, reusing incremental `counter` when non-null to avoid per-token
+/// full-vocab allocation and O(N) recount.
+pub fn penalizedSampleLazyCounted(
+    allocator: std.mem.Allocator,
+    logits: mlx.mlx_array,
+    sampling: SamplingParams,
+    generated_ids: []const u32,
+    counter: ?*seen_penalty.Counter,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
     const host = mlx.engine.enter(s);
     defer host.end();
     if (penaltyActive(sampling) and generated_ids.len > 0) {
         var penalized = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(penalized);
-        try applyPenaltiesWithAllocator(allocator, &penalized, logits, generated_ids, penaltiesOf(sampling), s);
+        if (counter) |c| {
+            try applyPenaltiesCounted(&penalized, logits, generated_ids, c, penaltiesOf(sampling), s);
+        } else {
+            try applyPenaltiesWithAllocator(allocator, &penalized, logits, generated_ids, penaltiesOf(sampling), s);
+        }
         return try sampleTokenLazy(penalized, sampling, s);
     }
     return try sampleTokenLazy(logits, sampling, s);
@@ -1117,7 +1225,29 @@ fn rowKeys(params: []const SamplingParams, keys: *[sampler_draw.max_rows][2]u32)
 fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     if (mlx.engine.isStream(s)) {
         var keys: [sampler_draw.max_rows][2]u32 = undefined;
-        return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+        if (draws.len <= sampler_draw.max_rows) {
+            return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+        }
+        const sh = mlx.getShape(logp2d);
+        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(draws.len))) return error.SamplerDrawUnsupported;
+        const max_chunks = (trunk.MAX_BATCH_ROWS + sampler_draw.max_rows - 1) / sampler_draw.max_rows;
+        var chunks: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_chunks: usize = 0;
+        defer for (chunks[0..n_chunks]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var off: usize = 0;
+        while (off < draws.len) {
+            if (n_chunks >= chunks.len) return error.SamplerDrawUnsupported;
+            const len = @min(sampler_draw.max_rows, draws.len - off);
+            var slice = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(slice);
+            try mlx.check(mlx.mlx_slice(&slice, logp2d, &[_]c_int{ @intCast(off), 0 }, 2, &[_]c_int{ @intCast(off + len), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            chunks[n_chunks] = try sampler_draw.rows(slice, 1.0, 1.0, 0, 0, try rowKeys(draws[off..][0..len], &keys), s);
+            n_chunks += 1;
+            off += len;
+        }
+        return concatLogitRows(chunks[0..n_chunks], s);
     }
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
@@ -1145,6 +1275,12 @@ pub const SampleResult = struct {
 /// Sample a token from the last position's logits.
 /// temperature < 0.01 (`isGreedyTemperature`): greedy argmax. Otherwise: scale logits, apply top_p, and sample.
 pub fn sampleToken(logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, s: mlx.mlx_stream) !SampleResult {
+    return sampleTokenCounted(logits, sampling, generated_ids, null, s);
+}
+
+/// `sampleToken` whose penalty counts come from the request's `counter` (kept across its ticks, see
+/// `seen_penalty.Counter`) instead of a tally of `generated_ids` made anew; `counter` must follow `generated_ids`.
+pub fn sampleTokenCounted(logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, counter: ?*seen_penalty.Counter, s: mlx.mlx_stream) !SampleResult {
     const host = mlx.engine.enter(s);
     defer host.end();
     const shape = mlx.getShape(logits);
@@ -1195,7 +1331,7 @@ pub fn sampleToken(logits: mlx.mlx_array, sampling: SamplingParams, generated_id
     if (penaltyActive(sampling)) {
         if (generated_ids) |ids| {
             if (ids.len > 0) {
-                try applyPenalties(&penalized, current, ids, penaltiesOf(sampling), s);
+                try applyPenaltiesCounted(&penalized, current, ids, counter, penaltiesOf(sampling), s);
                 current = penalized;
                 penalized_owned = true;
             }
@@ -1258,12 +1394,15 @@ pub fn applyGrammarMask(allocator: std.mem.Allocator, res: *mlx.mlx_array, logit
     defer host.end();
     const shape = mlx.getShape(logits);
     const vocab_size: usize = @intCast(shape[shape.len - 1]);
-    const logit_mask = try maskForLogitVocab(allocator, mask, vocab_size);
-    defer logit_mask.deinit(allocator);
-
-    // Zig's `bool` is one byte and matches MLX's `.bool_` storage exactly.
     const arr_shape = [_]c_int{@intCast(vocab_size)};
-    const mask_arr = try mlx.newData(@ptrCast(logit_mask.slice.ptr), &arr_shape, .bool_);
+    const mask_arr = if (mask.len == vocab_size)
+        // Fast path: caller pre-sized mask_buf to logit vocab_size (zero alloc/memset/memcpy).
+        try mlx.newData(@ptrCast(mask.ptr), &arr_shape, .bool_)
+    else blk: {
+        const logit_mask = try maskForLogitVocab(allocator, mask, vocab_size);
+        defer logit_mask.deinit(allocator);
+        break :blk try mlx.newData(@ptrCast(logit_mask.slice.ptr), &arr_shape, .bool_);
+    };
     defer _ = mlx.mlx_array_free(mask_arr);
 
     const neg_inf = try mlx.newFloat(-std.math.inf(f32));
@@ -1623,6 +1762,15 @@ pub fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus
 /// the lazy graph stays intact.
 pub fn applyPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, pen: seen_penalty.Penalties, s: mlx.mlx_stream) !void {
     return applyPenaltiesWithAllocator(std.heap.page_allocator, res, logits, generated_ids, pen, s);
+}
+
+/// `applyPenalties` over the counts `counter` holds for `generated_ids` (a tally made anew when it is null).
+pub fn applyPenaltiesCounted(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, counter: ?*seen_penalty.Counter, pen: seen_penalty.Penalties, s: mlx.mlx_stream) !void {
+    const c = counter orelse return applyPenalties(res, logits, generated_ids, pen, s);
+    const shape = mlx.getShape(logits);
+    const counts = try c.array(generated_ids, @intCast(shape[shape.len - 1]));
+    defer _ = mlx.mlx_array_free(counts);
+    try seen_penalty.apply(res, logits, counts, pen, s);
 }
 
 fn applyPenaltiesWithAllocator(allocator: std.mem.Allocator, res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids: []const u32, pen: seen_penalty.Penalties, s: mlx.mlx_stream) !void {

@@ -18,8 +18,12 @@ function effortTemplateText(family, sends) {
 const effortUses = (family, word, target) => `${EFFORT_FAMILY_LABEL[family]} has no ${word} level, so ${word} uses ${target}`;
 // Whether a row's draft differs from the family's defaults.
 function effortRowChanged(row, d) {
-  const out = effortPostBody({ family: "", default: { builtin: "" }, rows: [row], sends: { kind: "word" } }, { [row.word]: d }, "").effort[""][row.word];
-  return out !== null;
+  if (row.builtin.fold_to) {
+    if (!d.offered || !effortIsFold(row, d)) return true;
+  } else if (d.offered !== row.builtin.offered) {
+    return true;
+  }
+  return row.word !== "off" && (d.sends !== "" || d.cap !== "");
 }
 // A row's draft: { offered: bool, own: bool, sends: text ("" = default), cap: text ("" = default, "none" = no cap) }.
 function effortDraftOf(row) {
@@ -32,7 +36,7 @@ function effortRowValue(row, d) {
   return { offered: d.offered, sends, cap };
 }
 // What is wrong with a row's draft, or null. `fam` is the family's GET entry.
-function effortRowProblem(fam, word, d, defaultWord) {
+function effortRowProblem(fam, word, d, defaultWord, rowObj = null) {
   if (word !== "off" && d.sends !== "") {
     if (fam.sends.kind === "scale") {
       const n = Number(d.sends);
@@ -45,7 +49,7 @@ function effortRowProblem(fam, word, d, defaultWord) {
   }
   if (word === "off" && d.offered && !fam.off_offerable) return "Offered: this template has no thinking-off switch.";
   // Under --think the word it serves must stay offered too, or the flag would stop binding.
-  if ((word === defaultWord || (fam.default.locked && word === fam.default.value)) && (!d.offered || effortIsFold(fam.rows.find((r) => r.word === word), d))) return "The default word must be offered as itself.";
+  if ((word === defaultWord || (fam.default.locked && word === fam.default.value)) && (!d.offered || effortIsFold(rowObj || fam.rows.find((r) => r.word === word), d))) return "The default word must be offered as itself.";
   return null;
 }
 // The preview of one row: what a request naming `word` gets. `drafts` maps every word to its draft.
@@ -177,14 +181,18 @@ function adminControlValue(spec, text, badInput) {
     if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
   } else if (!(spec.type === "int" ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)$/).test(text)) return { ok: false };
   const x = Number(text);
-  if (!Number.isFinite(x) || x < spec.min || x > spec.max) return { ok: false };
-  return { ok: true, value: x };
+  const belowMin = spec.min_exclusive
+    ? (x <= spec.min || Math.fround(x) <= Math.fround(spec.min))
+    : x < spec.min;
+  if (!Number.isFinite(x) || belowMin || x > spec.max) return { ok: false };
+  return { ok: true, value: x === 0 ? 0 : x };
 }
 // What is wrong with a typed value, or null.
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
   const ui = adminUiSpec(spec);
   if (ui.max_decimals === 1) return `Enter a number from ${ui.min} to ${ui.max} (at most 1 decimal digit)`;
+  if (ui.min_exclusive) return `Enter a number above ${ui.min} and at most ${ui.max}`;
   const noun = ui.type === "int" ? "a whole number" : "a number";
   return ui.max >= 4294967295 ? `Enter ${noun} of ${ui.min} or more` : `Enter ${noun} from ${ui.min} to ${ui.max}`;
 }
@@ -367,6 +375,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
+    temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",
+      "0 always picks the single most likely token (deterministic). Around 0.6–0.8 is a common creative default; 1.0 leaves the model's own distribution alone. Applies at once.", ""],
+    top_p: ["Top-p (nucleus sampling)", "The smallest set of most-likely tokens whose total probability reaches this share, when an app sets no top_p of its own. Must be above 0 and at most 1. An app's own value wins, then the --top-p launch flag.", "--top-p",
+      "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
+    top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
+      "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
     expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash, Step-5). Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Higher levels bias harder toward cached experts (faster, less exact), calibrated per model. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
@@ -447,6 +461,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (v == null) return "Default";
     if (spec.type === "bool") return `Default (${v ? "On" : "Off"})`;
     if (spec.type === "choice") return `Default (${choiceLabel(spec.name, String(v)).replace(/ \(.*\)$/, "")})`;
+    // Fractional sampling defaults (0.6, 0.95) read clean as-is; whole counts take grouping.
+    if (spec.type === "number") return `Default (${String(v)})`;
     return `Default (${Number(v).toLocaleString("en-US")})`;
   };
   // The RoPE and window a Context extension choice leaves the model with, from the config.json's own `rope` (native window first).
@@ -459,7 +475,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", workspace_root: "--mcp-root", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache", ban_script: "--ban-script" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -475,7 +491,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "", staleExpanded: false, staleLimit: 20,
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, domainOpen: {}, tuningOpen: {}, domainFilter: "all", saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
@@ -512,17 +528,60 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // /v1/models says which models exist and /v1/settings adds each one's saved settings: a model the settings still list
   // after the server dropped it is gone. Until /v1/models has answered, the settings stand in.
-  const rowsOf = () => {
-    const saved = new Map((A.settings?.models ?? []).map((m) => [m.id, m]));
-    const byId = modelStore.answered ? new Map() : saved;
-    for (const m of modelStore.list) byId.set(m.id, { ...saved.get(m.id), ...m });
-    return [...byId.values()].map((m) => ({ ...m, settings: m.settings ?? {}, state: m.state === "error_state" ? "error" : m.state === "evicting" ? "unloaded" : m.state }));
-  };
-  const info = (id) => rowsOf().find((m) => m.id === id);
+  const normPath = (p) => (typeof p === "string" && p ? p.replace(/\/+$/, "") : "");
+  const samePath = (a, b) => !!a && !!b && normPath(a) === normPath(b);
+  let rowsCache = null;
+  function rowsIndex() {
+    const mApp = modelStore.store?.applied;
+    const sApp = A.stores.settings.applied;
+    const mVal = modelStore.store?.value;
+    const mList = modelStore.list;
+    const mLen = mList.length;
+    const sVal = A.stores.settings.value;
+    const answered = modelStore.answered;
+    const rev = A.rowsRev;
+    if (rowsCache && rowsCache.mApp === mApp && rowsCache.sApp === sApp && rowsCache.mVal === mVal && rowsCache.mList === mList && rowsCache.mLen === mLen && rowsCache.sVal === sVal && rowsCache.answered === answered && rowsCache.rev === rev) {
+      return rowsCache;
+    }
+    const saved = new Map();
+    for (const m of A.settings?.models ?? []) saved.set(m.id, m);
+    const merged = answered ? new Map() : new Map(saved);
+    for (const m of mList) {
+      const sv = saved.get(m.id);
+      merged.set(m.id, sv ? { ...sv, ...m } : m);
+    }
+    const rows = [];
+    const byId = new Map();
+    const byPath = new Map();
+    for (const raw of merged.values()) {
+      const st = raw.state === "error_state" ? "error" : raw.state === "evicting" ? "unloaded" : raw.state;
+      const row = { ...raw, settings: raw.settings ?? {}, state: st };
+      rows.push(row);
+      byId.set(row.id, row);
+      const np = normPath(row.path);
+      if (np && !byPath.has(np)) byPath.set(np, row);
+    }
+    rowsCache = { mApp, sApp, mVal, mList, mLen, sVal, answered, rev, rows, byId, byPath };
+    return rowsCache;
+  }
+  const rowsOf = () => rowsIndex().rows;
+  const info = (id) => (id ? rowsIndex().byId.get(id) : undefined);
+  let packsPathCache = null;
+  function installedPacksByPath() {
+    const app = D.store.applied, val = D.store.value;
+    if (packsPathCache && packsPathCache.app === app && packsPathCache.val === val) return packsPathCache.byPath;
+    const byPath = new Map();
+    for (const p of val?.packs ?? []) {
+      if (!p.installed) continue;
+      const np = normPath(p.path);
+      if (np && !byPath.has(np)) byPath.set(np, p);
+    }
+    packsPathCache = { app, val, byPath };
+    return byPath;
+  }
   // A pack's two sizes: what loads into memory (the model row) and what the pack holds in full (the catalog row).
-  const samePath = (a, b) => !!a && !!b && a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
-  const fullSizeOf = (m) => m.bytes_total ?? D.data?.packs.find((p) => p.installed && samePath(p.path, m.path))?.size_bytes ?? null;
-  const inMemorySizeOf = (p) => (p.installed ? rowsOf().find((m) => samePath(m.path, p.path))?.bytes_on_disk ?? null : null);
+  const fullSizeOf = (m) => m.bytes_total ?? (m.path ? installedPacksByPath().get(normPath(m.path))?.size_bytes ?? null : null);
+  const inMemorySizeOf = (p) => (p.installed && p.path ? rowsIndex().byPath.get(normPath(p.path))?.bytes_on_disk ?? null : null);
   const isLoaded = (m) => m.state === "ready" || m.state === "loading" || modelStore.pending.has(m.id);
   const selLoaded = () => info(A.sel)?.state === "ready";
   const needCache = () => A.view === "settings" || selLoaded();
@@ -540,13 +599,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     A.wsample = { t: now, cur };
   }
   async function refreshPreviews() {
-    if (A.view !== "models" || A.previewBusy) return;
-    A.previewBusy = true;
+    if (A.view !== "models") return;
+    const mine = ++A.previewSeq;
     try {
       const r = await api("/v1/models/load-preview");
-      if (!r.ok) return;
+      if (!r.ok || mine < A.previewApplied) return;
       const body = await r.json();
-      if (!Array.isArray(body?.data)) return;
+      if (mine < A.previewApplied || !Array.isArray(body?.data)) return;
+      A.previewApplied = mine;
       const next = new Map(body.data.map((row) => [row.model, row]));
       const sig = JSON.stringify(body.data);
       A.previews = next;
@@ -554,32 +614,32 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         A.previewSig = sig;
         renderAll();
       }
-    } catch { /* non-fatal: falls back to coarse ready-list hint */ } finally {
-      A.previewBusy = false;
-    }
+    } catch { /* non-fatal: falls back to coarse ready-list hint */ }
   }
   async function refreshModelProps(id) {
-    if (A.view !== "models" || !id || A.propsBusy.has(id)) return;
+    if (A.view !== "models" || !id) return;
+    const mine = (A.propsSeq.get(id) ?? 0) + 1;
+    A.propsSeq.set(id, mine);
     const m = info(id);
     if (!m || m.state !== "ready") {
+      A.propsApplied.set(id, mine);
       if (A.props.delete(id) || A.propsSig.delete(id)) renderAll();
       return;
     }
-    A.propsBusy.add(id);
     try {
       const r = await api(`/props?model=${encodeURIComponent(id)}`);
-      if (!r.ok) return;
+      if (!r.ok || mine < (A.propsApplied.get(id) ?? 0)) return;
       const body = await r.json();
+      if (mine < (A.propsApplied.get(id) ?? 0)) return;
       if (!body || typeof body !== "object" || info(id)?.state !== "ready") return;
+      A.propsApplied.set(id, mine);
       const sig = JSON.stringify(body.settings?.loop ?? null);
       A.props.set(id, body);
       if (sig !== A.propsSig.get(id)) {
         A.propsSig.set(id, sig);
         renderAll();
       }
-    } catch { /* non-fatal: falls back to /v1/settings and /v1/models loop metadata */ } finally {
-      A.propsBusy.delete(id);
-    }
+    } catch { /* non-fatal: falls back to /v1/settings and /v1/models loop metadata */ }
   }
   async function refresh() {
     if (A.view !== "models" && A.view !== "settings" && A.view !== "downloads") return;
@@ -588,6 +648,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     // Each store applies its own answer: one failing read never costs the other its good one.
     const [settingsRead, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
     const settingsSeq = settingsRead && !settingsRead.stale && !settingsRead.error && !A.stores.settings.error && A.settings ? settingsRead.mine : 0;
+    if (settingsSeq > 0 && A.settings) window.sushiBoard?.syncSettings?.(A.settings);
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
     renderAll({ settingsSeq });
@@ -620,21 +681,25 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   // The unsaved values worth sending: valid, for a key that is not locked or switched off.
   const sendable = (m) => Object.fromEntries(Object.entries(per(m.id).texts).filter(([k]) => !per(m.id).errors[k] && !whyDisabled(m, k)));
-  function dirtyKeys(id) {
-    const m = info(id);
+  function dirtyKeys(idOrModel, specs = null) {
+    const m = typeof idOrModel === "string" ? info(idOrModel) : idOrModel;
     if (!m) return [];
-    const P = per(id);
-    return [...new Set([...Object.keys(adminChanges(specsOf(m), m.settings, sendable(m), P.badInput).set), ...invalidKeys(m)])];
+    const P = per(m.id);
+    return [...new Set([...Object.keys(adminChanges(specs || specsOf(m), m.settings, sendable(m), P.badInput).set), ...invalidKeys(m)])];
   }
   const invalidKeys = (m) => Object.keys(per(m.id).errors).filter((k) => per(m.id).errors[k] && !whyDisabled(m, k));
   const refusedKeys = (m) => Object.keys(per(m.id).refused).filter((k) => per(m.id).refused[k] && !whyDisabled(m, k));
-  const isDirty = (id) => !!id && dirtyKeys(id).length > 0;
+  const isDirty = (idOrModel, specs = null) => !!idOrModel && dirtyKeys(idOrModel, specs).length > 0;
   // True when the saved file differs from what the loaded model started with.
   // A file value the loader drops (a key the model lacks, a choice it cannot store) is never stamped on a load.
   const dropped = (m, key) => { const lim = m.limits?.[key], file = adminFileText(m.settings[key]?.file); return !!lim?.disabled || (!!lim?.choices && file !== "" && !lim.choices.includes(file)); };
-  const needsReload = (m) => m.state === "ready" && !!m.loaded_with && specsOf(m).some((spec) => spec.reaches_load !== false && !m.settings[spec.name]?.locked && !dropped(m, spec.name) && adminFileText(m.loaded_with[spec.name]) !== adminFileText(m.settings[spec.name]?.file));
+  const needsReload = (m, specs = null) => m.state === "ready" && !!m.loaded_with && (specs || specsOf(m)).some((spec) => spec.reaches_load !== false && !m.settings[spec.name]?.locked && !dropped(m, spec.name) && adminFileText(m.loaded_with[spec.name]) !== adminFileText(m.settings[spec.name]?.file));
   const rootsInUse = (d) => [...new Set([...d.boot_roots, ...(!d.locked && d.file ? [d.file] : [])])];
-  const savedCount = (m) => specsOf(m).filter((spec) => m.settings[spec.name]?.file != null).length;
+  const savedCount = (m, specs = null) => {
+    let n = 0;
+    for (const spec of specs || specsOf(m)) if (m.settings[spec.name]?.file != null) n += 1;
+    return n;
+  };
 
   const dotOf = (m) => modelStore.pending.has(m.id) || m.state === "loading" ? "busy" : { ready: "ok", error: "err" }[m.state] ?? "off";
   // `streaming` in /v1/models means the pack can stream; it does only when it must or an SSD budget is set.
@@ -642,9 +707,17 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // Why the last load failed: the server's own answer for a failed model, else this session's note of a refusal.
   const loadError = (m) => m.state === "error" ? loadFailureText(m.error ?? "") : modelStore.failed.get(m.id)?.message ?? "";
-  const evictNote = (m) => adminLoadPreviewNote(A.previews.get(m.id), modelStore.list.filter((x) => x.state === "ready" && x.id !== m.id).map((x) => x.id));
-  function metaOf(m) {
-    const failed = loadError(m), n = savedCount(m), ready = m.state === "ready" && !!m.bytes_resident, streams = streamsExperts(m);
+  const readyIdsOf = () => {
+    const ids = [];
+    for (const x of modelStore.list) if (x.state === "ready") ids.push(x.id);
+    return ids;
+  };
+  const evictNote = (m, readyIds = null) => {
+    const ids = readyIds ?? readyIdsOf();
+    return adminLoadPreviewNote(A.previews.get(m.id), ids.filter((id) => id !== m.id));
+  };
+  function metaOf(m, specs = null, savedN = null) {
+    const failed = loadError(m), n = savedN ?? savedCount(m, specs), ready = m.state === "ready" && !!m.bytes_resident, streams = streamsExperts(m);
     const phrase = modelStore.pending.has(m.id) || m.state === "loading" ? "Loading…" : m.state === "error" || (failed && m.state === "unloaded") ? `Load failed${failed && m.id !== A.sel ? ` · ${failed.split("\n")[0].slice(0, 60)}` : ""}` : !ready && streams ? "runs partly from SSD" : n ? `${n} saved` : "";
     return [adminSizeLine(ready ? m.bytes_resident : m.bytes_on_disk, fullSizeOf(m), !ready && streams), phrase].filter(Boolean).join(" · ");
   }
@@ -654,6 +727,23 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     onChange: (v) => { A.listFilter = v; renderModels(); },
   });
   if (modelsListFilterSeg && q("modelsListFilterHost")) q("modelsListFilterHost").replaceChildren(modelsListFilterSeg.el);
+
+  function syncRowEditDot(id, dirty) {
+    const list = q("modelsList");
+    if (!list || !id) return;
+    const row = list.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+    if (!row) return;
+    const dot = row.querySelector(".edit-dot");
+    if (Boolean(dot) === Boolean(dirty)) return;
+    if (dirty) {
+      const main = row.querySelector(".main");
+      const el = h("span", { class: "edit-dot", title: "Unsaved changes" });
+      if (main && main.nextSibling) row.insertBefore(el, main.nextSibling);
+      else row.appendChild(el);
+    } else {
+      dot.remove();
+    }
+  }
 
   function renderList(rows) {
     const list = q("modelsList");
@@ -672,27 +762,49 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const live = shown.filter(isLoaded);
     const recent = !rows.some(isLoaded) ? shown.find((m) => m.id === modelStore.lastLoaded()) ?? null : null;
     const top = live.length ? live : recent ? [recent] : [];
+    const topSet = new Set(top);
     const topLabel = live.length ? "Loaded" : "Last loaded";
     const both = top.length > 0 && top.length < shown.length;
-    const state = (m) => [m.id, dotOf(m), metaOf(m), m.id === A.sel, isDirty(m.id), needsReload(m), hasUpdate(m), savedCount(m), m.state, modelStore.pending.has(m.id), evictNote(m)];
+    const readyIds = readyIdsOf();
+    const rowData = new Map();
+    const stateList = [];
+    for (const m of shown) {
+      const sp = specsOf(m);
+      const dot = dotOf(m);
+      const saved = savedCount(m, sp);
+      const meta = metaOf(m, sp, saved);
+      const dirty = isDirty(m, sp);
+      const reload = needsReload(m, sp);
+      const update = hasUpdate(m);
+      const pending = modelStore.pending.has(m.id);
+      const evict = evictNote(m, readyIds);
+      rowData.set(m, { dot, meta, dirty, reload, update, saved, pending, evict });
+      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, saved, m.state, pending, evict]);
+    }
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
-      const canLoad = (m.state === "unloaded" || m.state === "error") && !modelStore.pending.has(m.id);
+      const d = rowData.get(m);
+      const canLoad = (m.state === "unloaded" || m.state === "error") && !d.pending;
       const open = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); trySelect(m.id); };
       const pills = [];
-      if (needsReload(m)) pills.push(UI.StatusPill.create({ label: "Reload", tone: "warn" }).el);
-      if (hasUpdate(m)) pills.push(UI.StatusPill.create({ label: "Update", tone: "accent" }).el);
+      if (d.reload) pills.push(UI.StatusPill.create({ label: "Reload", tone: "warn" }).el);
+      if (d.update) pills.push(UI.StatusPill.create({ label: "Update", tone: "accent" }).el);
       return h("div", { class: `row${m.id === A.sel ? " selected" : ""}`, role: "listitem", "data-id": m.id, onclick: (e) => { if (e.target === e.currentTarget) trySelect(m.id); } },
-        h("span", { class: `dot ${dotOf(m)}` }), h("a", { class: "main", href: `/models#${encodeURIComponent(m.id)}`, "aria-current": m.id === A.sel ? "true" : null, onclick: open, onkeydown: (e) => { if (e.key === " ") open(e); } }, h("div", { class: "name", text: m.id }), h("div", { class: `meta${m.state === "error" && !modelStore.pending.has(m.id) ? " err" : ""}`, text: metaOf(m) }), pills.length ? h("div", { class: "pills" }, ...pills) : null),
-        isDirty(m.id) ? h("span", { class: "edit-dot", title: "Unsaved changes" }) : null,
-        canLoad ? h("button", { class: "btn sm", type: "button", text: "Load", title: evictNote(m) || null, onclick: (e) => { e.stopPropagation(); modelStore.act(m.id, "load"); } }) : null);
+        h("span", { class: `dot ${d.dot}` }), h("a", { class: "main", href: `/models#${encodeURIComponent(m.id)}`, "aria-current": m.id === A.sel ? "true" : null, onclick: open, onkeydown: (e) => { if (e.key === " ") open(e); } }, h("div", { class: "name", text: m.id }), h("div", { class: `meta${m.state === "error" && !d.pending ? " err" : ""}`, text: d.meta }), pills.length ? h("div", { class: "pills" }, ...pills) : null),
+        d.dirty ? h("span", { class: "edit-dot", title: "Unsaved changes" }) : null,
+        canLoad ? h("button", { class: "btn sm", type: "button", text: "Load", title: d.evict || null, onclick: (e) => { e.stopPropagation(); modelStore.act(m.id, "load"); } }) : null);
     };
     const group = (t) => h("div", { class: "group-l", text: t });
     const at = document.activeElement, held = list.contains(at) ? { id: at.closest(".row")?.dataset.id, button: at.tagName === "BUTTON" } : null;
-    fill(list, JSON.stringify([shown.map(state), top.map((m) => m.id), topLabel, both, rows.length, roots, A.listFilter]), () => shown.length
-      ? [...(both ? [group(topLabel)] : []), ...top.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !top.includes(m)).map(item)]
+    const prevSig = list.dataset.sig;
+    const nextSig = JSON.stringify([stateList, top.map((m) => m.id), topLabel, both, rows.length, roots, A.listFilter]);
+    fill(list, nextSig, () => shown.length
+      ? [...(both ? [group(topLabel)] : []), ...top.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !topSet.has(m)).map(item)]
       : [h("div", { class: "empty" }, h("span", { text: rows.length ? "No model matches the filter." : `No models in ${roots}. Download a pack, or put a pack folder there.` }),
         ...(rows.length ? [] : [" ", h("button", { class: "btn sm primary", type: "button", text: "See available packs", onclick: () => q("modelsTabAvailable").click() }), " ", ...(A.settings?.server.models_dir.locked ? [] : [h("button", { class: "btn sm", type: "button", text: "Choose folder…", onclick: pickModelsDir })])]))]);
+    if (prevSig === nextSig) {
+      for (const m of shown) syncRowEditDot(m.id, rowData.get(m).dirty);
+    }
     if (held?.id && !list.contains(document.activeElement)) {
       const r = list.querySelector(`[data-id="${CSS.escape(held.id)}"]`);
       ((held.button ? r?.querySelector("button") : null) ?? r?.querySelector(".main"))?.focus();
@@ -714,6 +826,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (ok) {
       Object.assign(per(cur), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" });
       if (A.form?.id === cur) for (const S of A.form.sets.values()) S.control.node.removeAttribute?.("aria-invalid");
+      syncRowEditDot(cur, false);
     }
     return ok;
   }
@@ -804,7 +917,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   q("modelsDirChange").addEventListener("click", pickModelsDir);
   q("modelsHfCache").addEventListener("click", () => {
     const hf = A.settings?.server.hf_cache, btn = q("modelsHfCache");
-    if (!hf || hf.locked || btn.getAttribute("aria-busy") === "true") return;
+    if (!hf || hf.locked || A.savingServer.has("hf_cache") || btn.getAttribute("aria-busy") === "true") return;
     const on = !!(hf.file ?? hf.default);
     saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
   });
@@ -846,7 +959,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const filter = q("modelsFilter").value.trim().toLowerCase();
     const hasUpdate = (x) => Boolean(x.meta?.pack_update || loopMeta(x)?.update_available);
     const listShown = new Set(SM.filterInstalledModels(rows, { query: filter, filter: A.listFilter, isLoaded, hasUpdate }).map((x) => x.id));
-    const m = rows.find((x) => x.id === A.sel && (listShown.has(x.id) || isDirty(x.id)));
+    const selRow = info(A.sel);
+    const m = selRow && (listShown.has(selRow.id) || isDirty(selRow)) ? selRow : null;
     if (!m) {
       destroyForm(A.form);
       A.form = null;
@@ -859,18 +973,19 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
 
   // The server's sentence for when a setting takes effect, as one word.
-  const whenOf = (applies) => /at once/.test(applies) ? "Now" : /next start/.test(applies) ? "Next start" : "Next load";
+  const whenOf = (applies) => /at once/.test(applies) ? "Now" : /next[- ]start|until a start/.test(applies) ? "Next start" : "Next load";
   const BADGE_TIP = { "Set at launch": "Fixed by an option sushi was started with. Start sushi without that option to change it here.",
+    "Locked by --mcp-root": "Fixed by --mcp-root at launch. Start sushi without --mcp-root to change it here.",
     Saved: "A value of your own is saved here; without it the default applies.", Now: "Takes effect as soon as you save.",
     "Next load": "Takes effect the next time the model loads. If it is loaded now, Reload it.", "Next start": "Takes effect the next time sushi starts." };
-  const BADGE_TERM = { "Set at launch": "launch flag", Saved: "value saved in model-settings.json", Now: "applied live", "Next load": "applied at model load", "Next start": "applied at server start" };
+  const BADGE_TERM = { "Set at launch": "launch flag", "Locked by --mcp-root": "--mcp-root launch flag", Saved: "value saved in model-settings.json", Now: "applied live", "Next load": "applied at model load", "Next start": "applied at server start" };
   const badge = (cls, text, ...kids) => {
     const tone = cls === "flag" ? "warn" : cls === "saved" ? "info" : cls === "live" ? "ok" : "neutral";
     return h("span", { class: `badge ui-pill ${cls}`.trim(), tabindex: "0", "data-ui": "status-pill", "data-tone": tone, "data-tip": BADGE_TIP[text], "data-term": BADGE_TERM[text] }, ...kids, text);
   };
-  function badges(node, st, applies) {
-    const sig = `${st.locked}|${st.file != null}|${applies}`;
-    fill(node, sig, () => [...(st.locked ? [badge("flag", "Set at launch", icon("lock", 11))] : st.file != null ? [badge("saved", "Saved")] : []),
+  function badges(node, st, applies, flagLabel = "Set at launch") {
+    const sig = `${st.locked}|${st.file != null}|${applies}|${flagLabel}`;
+    fill(node, sig, () => [...(st.locked ? [badge("flag", flagLabel, icon("lock", 11))] : st.file != null ? [badge("saved", "Saved")] : []),
       ...(applies && !st.locked ? [badge(/at once/.test(applies) ? "live" : "", whenOf(applies))] : [])]);
   }
   function setRow(key, label, forId, tip, term) {
@@ -897,7 +1012,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
-  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1" };
+  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1", temperature: "0.05", top_p: "0.05" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
@@ -1137,11 +1252,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     q("modelsDetail").replaceChildren(hero, F.banners, F.toolbar, F.rows, F.savebar);
   }
 
-  function domainStateOf(F, m) {
+  function domainStateOf(F, m, pre = null) {
     const P = per(F.id);
-    const ns = m.state === "ready" ? (A.cache?.namespaces ?? []).find((x) => x.model === m.id) ?? null : null;
-    const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
-    return SM.partitionDomains(m, F.specs || specsOf(m), {
+    const ns = pre && "cacheNs" in pre ? pre.cacheNs : (m.state === "ready" ? (A.cache?.namespaces ?? []).find((x) => x.model === m.id) ?? null : null);
+    const think = pre && "effortInfo" in pre ? pre.effortInfo : effortSummary(modelStore.byId ? modelStore.byId(m.id) : modelStore.list.find((x) => x.id === m.id));
+    const specs = pre?.specs || F.specs || specsOf(m);
+    return SM.partitionDomains(m, specs, {
       loopVisible: loopVisible(m),
       loopMeta: loopMeta(m),
       streamsExperts: streamsExperts(m),
@@ -1149,9 +1265,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       serverSettings: A.settings?.server ?? null,
       effortInfo: think,
       draftTexts: P.texts,
-      dirtyKeys: dirtyKeys(F.id),
-      invalidKeys: invalidKeys(m),
-      refusedKeys: refusedKeys(m),
+      dirtyKeys: pre?.dirtyKeys ?? dirtyKeys(m, specs),
+      invalidKeys: pre?.invalidKeys ?? invalidKeys(m),
+      refusedKeys: pre?.refusedKeys ?? refusedKeys(m),
       advMode: modeNow() === "advanced",
     });
   }
@@ -1507,15 +1623,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(F.cacheEmpty, Boolean(m.state === "ready" && ns));
     if (m.state === "ready" && ns) {
       const savedDiskGb = Number(m.settings.prefix_cache_disk_gb?.file);
-      const capBytes = ns.tier?.cap_bytes || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || A.settings?.server?.prefix_cache_disk_gb?.effective_bytes || ns.bytes || 1;
+      const rawCap = Number(ns.tier?.cap_bytes) || (Number.isFinite(savedDiskGb) && savedDiskGb > 0 ? savedDiskGb * GiB : 0) || Number(A.settings?.server?.prefix_cache_disk_gb?.effective_bytes) || 0;
+      const hasCap = Number.isFinite(rawCap) && rawCap > 0;
       const agoStr = adminAgo(ns.newest_mtime, Date.now());
-      const cSig = `${ns.bytes}|${capBytes}|${ns.entries}|${agoStr}`;
+      const cSig = `${ns.bytes}|${hasCap ? rawCap : 0}|${ns.entries}|${agoStr}`;
       if (F.cacheMeterSig !== cSig) {
         F.cacheMeterSig = cSig;
         F.cacheMeter.update({
           value: ns.bytes,
-          max: Math.max(capBytes, 1),
-          captionLeft: `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(capBytes)}`,
+          max: hasCap ? rawCap : 0,
+          thresholds: hasCap ? { warn: 80, err: 95 } : null,
+          tone: "info",
+          captionLeft: hasCap ? `SSD cache used: ${adminBytes(ns.bytes)} / ${adminBytes(rawCap)}` : `SSD cache used: ${adminBytes(ns.bytes)} (uncapped)`,
           captionRight: `${ns.entries} ${ns.entries === 1 ? "entry" : "entries"} · last used ${agoStr}`,
         });
       }
@@ -1528,7 +1647,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
 
     // Patch domain headers, badges, filters, and CollapsiblePane open/closed persistence
-    const domains = domainStateOf(F, m);
+    const dirtyList = dirtyKeys(m, visSpecs);
+    const badList = invalidKeys(m);
+    const refusedList = refusedKeys(m);
+    const domains = domainStateOf(F, m, { specs: visSpecs, cacheNs: ns, effortInfo: think, dirtyKeys: dirtyList, invalidKeys: badList, refusedKeys: refusedList });
     const totalFiltered = domains.reduce((sum, d) => sum + d.filterMatchCount, 0);
     F.domainFilterSeg.updateOption("all", { label: `All domains (${domains.length})` });
     F.domainFilterSeg.updateOption("customized", { label: `Customized (${totalFiltered})` });
@@ -1536,10 +1658,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (F.domainFilterSeg.getValue() !== domFilter) F.domainFilterSeg.setValue(domFilter, { silent: true });
 
     const adv = modeNow() === "advanced";
-    const dirtySet = new Set(dirtyKeys(F.id));
-    const badList = invalidKeys(m);
+    const dirtySet = new Set(dirtyList);
     const badSet = new Set(badList);
-    const refusedSet = new Set(refusedKeys(m));
+    const refusedSet = new Set(refusedList);
     let visibleDomains = 0;
 
     for (const d of domains) {
@@ -1622,7 +1743,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.saveReload.disabled = badList.length > 0 || busySave;
     F.discard.disabled = busySave;
 
-    renderList(rowsOf());
+    syncRowEditDot(m.id, n > 0);
   }
   async function actOn(id, kind) {
     if ((kind === "unload" || kind === "reload") && chatAbort && $("modelSelect").value === id) {
@@ -1630,6 +1751,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (!(await confirmAction({ title: `${verb} ${id}?`, body: "The reply being written will stop.", confirm: verb }))) return false;
       chatAbort?.abort();
     }
+    const nextSeq = (A.propsSeq.get(id) ?? 0) + 1;
+    A.propsSeq.set(id, nextSeq);
+    A.propsApplied.set(id, nextSeq);
     A.props.delete(id);
     A.propsSig.delete(id);
     await modelStore.act(id, kind);
@@ -1638,11 +1762,16 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
   // The page's copy of the file follows a save at once, so the form is clean before the next poll.
   function noteSaved(F, set) {
-    const row = A.settings.models.find((x) => x.id === F.id);
+    let row = A.settings?.models?.find((x) => x.id === F.id);
+    if (!row && Array.isArray(A.settings?.models)) {
+      row = { id: F.id, settings: {} };
+      A.settings.models.push(row);
+    }
     for (const [k, v] of Object.entries(set)) {
       delete per(F.id).texts[k];
       if (row) row.settings[k] = { ...row.settings[k], file: v, source: v === null ? "default" : "file" };
     }
+    A.rowsRev += 1;
   }
   async function removeSaved(F, key, btnOverride = null) {
     let removed = false;
@@ -1670,10 +1799,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     let shown = null;
     adminSaveStarted(P);
     if (lowered && m.settings.ctx_size?.locked) {
-      adminSaveRefused(P, "max_kv_tokens", labelled(lowered));
-      shown = F.sets.get("max_kv_tokens").row;
+      const ctxRow = F.sets.get("max_kv_tokens")?.row;
+      adminSaveRefused(P, ctxRow ? "max_kv_tokens" : null, labelled(lowered));
+      shown = ctxRow ?? F.saveErr;
       await invalidate({ models: true, settings: true });
-      shown.scrollIntoView({ block: "nearest" });
+      shown?.scrollIntoView({ block: "nearest" });
       return;
     }
     const triggerBtn = reloadAfter ? F.saveReload : F.save;
@@ -1693,8 +1823,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         } catch (e) {
           // A refusal that names a setting belongs on that setting's row; either way it is shown there, not as a toast.
           const raw = adminErrorText(e), key = F.specs.find((sp) => new RegExp(`\\b${sp.name}\\b`).test(raw))?.name, text = labelled(raw);
-          adminSaveRefused(P, key, text);
-          shown = key ? F.sets.get(key).row : F.saveErr;
+          const keyRow = key ? F.sets.get(key)?.row : null;
+          adminSaveRefused(P, keyRow ? key : null, text);
+          shown = keyRow ?? F.saveErr;
         }
       });
     } finally {
@@ -1765,6 +1896,16 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   q("wiredSet").replaceWith(wiredRow.row);
   q("wiredCopy").append(icon("copy", 14));
   q("wiredCopy").addEventListener("click", () => copyText(q("wiredCmd").textContent));
+  const applyModeOf = (applies) => /at once/.test(applies || "") ? "now" : /next[- ]start|until a start/.test(applies || "") ? "next-start" : "next-load";
+  function syncFieldRowState(rowEl, { source = "default", applyMode = "next-load", dirty = false, invalid = false, locked = false } = {}) {
+    if (!rowEl) return;
+    UI?.patchData(rowEl, "source", source);
+    UI?.patchData(rowEl, "applyMode", applyMode);
+    UI?.patchData(rowEl, "dirty", String(Boolean(dirty)));
+    UI?.patchData(rowEl, "invalid", String(Boolean(invalid)));
+    UI?.patchData(rowEl, "locked", String(Boolean(locked)));
+  }
+
   function renderWired() {
     const def = wiredDefault();
     setHidden(q("secWired"), !def);
@@ -1783,6 +1924,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(wiredSave, text === "" ? "Use default" : "Save");
     setText(wiredRow.bad, text !== "" && !parsed.ok ? "Enter a whole number of MB." : "");
     wiredIn.setAttribute("aria-invalid", String(!!wiredRow.bad.textContent));
+    syncFieldRowState(wiredRow.row, { source: saved ? "file" : "default", applyMode: "next-start", dirty, invalid: !!wiredRow.bad.textContent, locked: false });
     setText(wiredDefaultNote, `Default ${def} (Mac memory ${Math.round(A.settings.gpu_limit.total_ram_bytes / 2 ** 30)} GB less 4)`);
     // The three wire limits as they read now, and whether sushi started under another one.
     const g = A.settings.gpu_limit, mbText = (n) => n ? adminBytes(n * 2 ** 20) : "macOS default";
@@ -1840,26 +1982,43 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const base = p?.suggested ?? 12346, srvPort = mcpServerPort();
     return base === srvPort ? (base === 65535 ? 12345 : base + 1) : base;
   };
-  const mcpPortRow = setRow("mcp_port", "Enable MCP Board", null, "Enable or disable the loopback HTTP MCP Board server (127.0.0.1). Off uses zero threads and 0% idle CPU. All agentic defaults live inside Board → Board Settings.", keyTerm("mcp_port", "MCP message board"));
+  const mcpPortRow = setRow("mcp_port", "Enable MCP Board", null, "Enable or disable the loopback HTTP MCP Board server (127.0.0.1). Enabling automatically uses ~/.sushi/workspace unless a custom absolute workspace path is set below. Off uses zero threads and 0% idle CPU.", keyTerm("mcp_port", "MCP message board"));
   const mcpStatusPill = UI?.StatusPill?.create({ label: "Off · 0% idle CPU", tone: "neutral", dot: "off", mono: true });
   if (mcpStatusPill && q("mcpCardBadgeHost")) q("mcpCardBadgeHost").replaceChildren(mcpStatusPill.el);
   function mcpBoardEnabledFile() {
     const raw = A.settings?.server?.board?.enabled;
     if (raw && typeof raw === "object") {
-      if (raw.locked && raw.flag != null) return Boolean(raw.flag);
+      if (raw.locked && raw.flag != null) {
+        if (typeof raw.flag === "boolean") return raw.flag;
+        const n = Number(raw.flag);
+        return Number.isFinite(n) ? n > 0 : !isOff(String(raw.flag));
+      }
       return typeof raw.file === "boolean" ? raw.file : null;
     }
     return typeof raw === "boolean" ? raw : null;
   }
   async function saveMcpToggle(nextVal, targetBtn) {
+    if (A.savingServer.has("mcp_port") || A.settings?.server?.mcp_port?.locked) return;
     const enabled = nextVal > 0;
     const msg = enabled ? `MCP Board enabled on port ${nextVal}.` : "MCP Board disabled.";
     if (!A.settings?.server?.board) {
       return saveServer("mcp_port", nextVal, msg, targetBtn, "Saving…");
     }
     adminAttempt(A.serr, "mcp_port");
+    A.savingServer.add("mcp_port");
+    if (mcpToggleSeg) {
+      mcpToggleSeg.setValue(enabled ? "on" : "off", { silent: true });
+      mcpToggleSeg.setLocked(true);
+    } else {
+      mcpPortToggle.disabled = true;
+    }
+    const wasText = targetBtn && !mcpToggleSeg ? targetBtn.textContent : null;
+    if (targetBtn) {
+      targetBtn.setAttribute("aria-busy", "true");
+      if (wasText !== null) targetBtn.textContent = "Saving…";
+    }
     let saved = false;
-    await withBusy(targetBtn, "Saving…", async () => {
+    try {
       try {
         const r = await postJson("/v1/settings", { server: { mcp_port: nextVal, board: { enabled } } });
         typed("mcp_port");
@@ -1870,8 +2029,15 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         A.serr.mcp_port = adminErrorText(e);
         if (A.view !== "settings") failToast("mcp_port", e);
       }
-    });
-    await invalidate({ models: true, settings: true, failures: saved });
+      await invalidate({ models: true, settings: true, failures: saved });
+    } finally {
+      A.savingServer.delete("mcp_port");
+      if (targetBtn) {
+        targetBtn.removeAttribute("aria-busy");
+        if (wasText !== null) targetBtn.textContent = wasText;
+      }
+      if (A.settings?.server?.mcp_port) renderMcpPort(A.settings.server.mcp_port);
+    }
   }
   const mcpToggleSeg = UI?.SegmentedControl?.create({
     id: "mcpPortToggle",
@@ -1902,6 +2068,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     variant: "ghost",
     size: "xs",
     onClick: () => {
+      if (A.settings) window.sushiBoard?.syncSettings?.(A.settings);
       q("navBoard")?.click();
       window.sushiBoard?.openSettings?.();
     },
@@ -1909,6 +2076,86 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const mcpActions = h("div", { class: "mcp-switch-actions" }, mcpPortToggle, ...(mcpBoardSettingsBtn ? [mcpBoardSettingsBtn.el] : []));
   mcpPortRow.ctl.append(mcpActions, mcpPortRow.bad);
   q("mcpPortSet").replaceWith(mcpPortRow.row);
+
+  function validateWorkspaceRoot(raw) {
+    const text = String(raw ?? "").trim();
+    if (text === "") return { ok: true, value: null, error: "" };
+    if (/[\x00-\x1f\x7f]/.test(text)) return { ok: false, value: null, error: "Path must not contain control characters." };
+    if (!(text.startsWith("/") || text === "~" || text.startsWith("~/"))) return { ok: false, value: null, error: "Enter an absolute path starting with /, ~, or ~/ (or leave blank for ~/.sushi/workspace)." };
+    if (text.split("/").includes("..")) return { ok: false, value: null, error: "Path must not contain '..' segments." };
+    return { ok: true, value: text, error: "" };
+  }
+  const mcpWorkspaceRow = setRow("workspace_root", "Default workspace directory", "mcpWorkspaceRoot", "Absolute path or ~/... directory where MCP Board workers run by default. Leave blank to use ~/.sushi/workspace. Applies at the next start.", keyTerm("workspace_root", "MCP workspace directory"));
+  const mcpWorkspaceIn = h("input", {
+    id: "mcpWorkspaceRoot",
+    class: "mono",
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "~/.sushi/workspace",
+    "aria-label": "Default workspace directory",
+    oninput: () => {
+      A.mcpWorkspaceText = mcpWorkspaceIn.value;
+      typed("workspace_root");
+      if (A.settings?.server?.board?.workspace_root) renderMcpWorkspaceRoot(A.settings.server.board.workspace_root, A.settings.server.board.mcp_root);
+    },
+    onkeydown: (e) => enterTo(mcpWorkspaceSave)(e),
+  });
+  const mcpWorkspaceSave = h("button", {
+    class: "btn sm primary",
+    id: "mcpWorkspaceSave",
+    type: "button",
+    text: "Save",
+    onclick: () => {
+      const v = validateWorkspaceRoot(mcpWorkspaceIn.value);
+      if (v.ok) saveMcpWorkspaceRoot(v.value, mcpWorkspaceSave);
+    },
+  });
+  const mcpWorkspaceReset = h("button", {
+    class: "btn sm",
+    id: "mcpWorkspaceReset",
+    type: "button",
+    text: "Reset",
+    title: "Reset to default (~/.sushi/workspace)",
+    onclick: () => saveMcpWorkspaceRoot(null, mcpWorkspaceReset),
+  });
+  mcpWorkspaceRow.ctl.append(h("div", { class: "row-in" }, mcpWorkspaceIn, mcpWorkspaceSave, mcpWorkspaceReset), mcpWorkspaceRow.hint, mcpWorkspaceRow.bad);
+  q("mcpWorkspaceRootSet").replaceWith(mcpWorkspaceRow.row);
+
+  async function saveMcpWorkspaceRoot(value, targetBtn) {
+    const ws = A.settings?.server?.board?.workspace_root;
+    if (A.savingServer.has("workspace_root") || ws?.locked) return;
+    adminAttempt(A.serr, "workspace_root");
+    A.savingServer.add("workspace_root");
+    mcpWorkspaceIn.disabled = true;
+    if (targetBtn !== mcpWorkspaceSave) mcpWorkspaceSave.disabled = true;
+    if (targetBtn !== mcpWorkspaceReset) mcpWorkspaceReset.disabled = true;
+    const label = value === null ? "Resetting…" : "Saving…";
+    const fallbackMsg = value === null
+      ? "Workspace directory reset to default (~/.sushi/workspace). Applies at the next start."
+      : "Workspace directory saved. Applies at the next start.";
+    let saved = false;
+    try {
+      await withBusy(targetBtn, label, async () => {
+        try {
+          const r = await postJson("/v1/settings", { server: { board: { workspace_root: value } } });
+          typed("workspace_root");
+          toast(typeof r.applied?.board === "string" && r.applied.board ? sentence(r.applied.board) : fallbackMsg);
+          A.mcpWorkspaceText = null;
+          saved = true;
+        } catch (e) {
+          A.serr.workspace_root = adminErrorText(e);
+          if (A.view !== "settings") failToast("workspace_root", e);
+        }
+      });
+      await invalidate({ models: true, settings: true, failures: saved });
+    } finally {
+      A.savingServer.delete("workspace_root");
+      if (A.settings?.server?.board?.workspace_root) {
+        renderMcpWorkspaceRoot(A.settings.server.board.workspace_root, A.settings.server.board.mcp_root);
+      }
+    }
+  }
 
   // The range is the server's, so the page never refuses a value the server takes or the reverse.
   const requestSpec = (p) => ({ type: "int", min: p.min, max: p.max });
@@ -1943,7 +2190,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const row = setRow(key, label, null, tip, keyTerm(key));
     const btns = [[null, "Default"], [true, "On"], [false, "Off"]].map(([value, text]) => h("button", { type: "button", "data-value": String(value), text, onclick: async (e) => {
       const button = e.currentTarget;
+      if (A.savingServer.has(key) || A.settings?.server?.[key]?.locked) return;
       if (key === "skip_mem_preflight" && value === true && !(await confirmAction({ title: "Skip the memory check?", body: "A model that does not fit can make the Mac run out of memory: sushi may crash or the whole system may stall.", confirm: "Skip the check", cancel: "Cancel" }))) return;
+      if (A.savingServer.has(key) || A.settings?.server?.[key]?.locked) return;
       saveServer(key, value, "Saved.", button, "Saving…");
     } }));
     const tri = h("div", { class: "tri", role: "group", "aria-label": label, "data-ui": "segmented-control" }, ...btns);
@@ -1951,9 +2200,32 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     q(slot).replaceWith(row.row);
     return { key, row, btns, tri, help };
   });
+  const TOGGLE_BY_KEY = new Map(TOGGLE_KEYS.map((t) => [t.key, t]));
+
+  const BAN_SCRIPT_CHOICES = [[null, "Default (Off)"], ["off", "Off"], ["cjk", "CJK"]];
+  const banScriptRow = setRow(
+    "ban_script",
+    "Ban script in output",
+    null,
+    "Suppresses output tokens of the selected writing script from sampling at model load while keeping prompt tokenization intact. Applies at each model's next load.",
+    keyTerm("ban_script", "output script suppression"),
+  );
+  const banScriptBtns = BAN_SCRIPT_CHOICES.map(([value, text]) => h("button", {
+    type: "button",
+    "data-value": String(value),
+    text,
+    onclick: (e) => {
+      const button = e.currentTarget;
+      if (A.savingServer.has("ban_script") || A.settings?.server?.ban_script?.locked) return;
+      saveServer("ban_script", value, "Saved.", button, "Saving…");
+    },
+  }));
+  const banScriptTri = h("div", { class: "tri", role: "group", "aria-label": "Ban script in output", "data-ui": "segmented-control" }, ...banScriptBtns);
+  banScriptRow.ctl.append(banScriptTri, banScriptRow.bad);
+  q("banScriptSet").replaceWith(banScriptRow.row);
 
   // The thinking-effort card: one tab per family, a row per effort word.
-  const E = { fam: null, drafts: {}, defaults: {}, sel: {}, errs: {}, serr: "", sig: {} };
+  const E = { fam: null, drafts: {}, defaults: {}, sel: {}, errs: {}, serr: "", sig: {}, saving: false };
   const effFam = () => A.settings?.effort?.families?.find((f) => f.family === E.fam);
   // The default a request gets now: the --think word while the flag locks it, else the draft (which is what a save writes).
   const effShownDefault = (fam) => fam.default.locked ? fam.default.value : E.defaults[fam.family];
@@ -1995,14 +2267,16 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const offeredBox = h("input", { type: "checkbox", role: "switch", id: `${id}-on`, "aria-label": `Accept ${word}`, checked: d.offered, disabled: off && !fam.off_offerable,
       "data-tip": off && !fam.off_offerable ? "This template has no thinking-off switch." : fold ? `${effortUses(fam.family, word, fold)}. Untick to refuse ${word}.` : `Default: ${row.builtin.offered ? "offered" : "not offered"}.`,
       onchange: (e) => effortEdit(word, { offered: e.currentTarget.checked, own: e.currentTarget.checked && d.own }) });
-    let sendsCell;
+    let sendsCell, sendsBox = null, presetBtns = [];
     if (off) sendsCell = h("span", { class: "muted", text: "thinking off" });
     else if (fam.sends.kind === "scale") {
       const box = h("input", { type: "text", inputmode: "numeric", autocomplete: "off", id: `${id}-sends`, "aria-label": `${word} sends`, placeholder: String(row.builtin.sends), value: d.sends,
         oninput: (e) => { E.drafts[fam.family][word].sends = e.currentTarget.value.trim(); E.sel[fam.family] = word; E.serr = ""; effortPatch(); } });
-      const chips = h("span", { class: "presets", role: "group", "aria-label": `${word} presets` }, ...Object.entries(fam.sends.presets).map(([name, n]) =>
+      sendsBox = box;
+      presetBtns = Object.entries(fam.sends.presets).map(([name, n]) =>
         h("button", { type: "button", text: String(n), "data-tip": `${name}: the encoder's own ${name} is ${n}.`, "aria-pressed": String(d.sends === String(n) || (d.sends === "" && row.builtin.sends === n)),
-          onclick: () => effortEdit(word, { sends: n === row.builtin.sends ? "" : String(n) }) })));
+          onclick: () => effortEdit(word, { sends: n === row.builtin.sends ? "" : String(n) }) }));
+      const chips = h("span", { class: "presets", role: "group", "aria-label": `${word} presets` }, ...presetBtns);
       sendsCell = h("span", { style: "display:inline-flex;align-items:center" }, box, chips);
     } else {
       const foldNow = effortIsFold(row, d) || (!!fold && !d.offered);
@@ -2011,15 +2285,19 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         onchange: (e) => effortEdit(word, { sends: e.currentTarget.value, offered: e.currentTarget.value !== "" || d.offered }) },
         h("option", { value: "", text: foldNow ? `same as ${fold}` : String(row.builtin.sends) }), ...fam.sends.choices.map((c) => h("option", { value: c, text: c })));
       sendsCell.value = d.sends;
+      sendsBox = sendsCell;
     }
-    const capCell = off ? h("span", { class: "muted", text: "-" }) : h("input", { type: "text", inputmode: "numeric", autocomplete: "off", id: `${id}-cap`, "aria-label": `${word} cap in tokens`,
+    const capBox = off ? null : h("input", { type: "text", inputmode: "numeric", autocomplete: "off", id: `${id}-cap`, "aria-label": `${word} cap in tokens`,
       placeholder: effortIsFold(row, d) ? `same as ${fold}` : row.builtin.cap != null ? String(row.builtin.cap) : "none", value: d.cap,
       oninput: (e) => { E.drafts[fam.family][word].cap = e.currentTarget.value.trim(); E.sel[fam.family] = word; E.serr = ""; effortPatch(); } });
+    const capCell = capBox || h("span", { class: "muted", text: "-" });
     const radio = h("input", { type: "radio", name: "effortDefault", id: `${id}-def`, "aria-label": `${word} is the default`, checked: effShownDefault(fam) === word, disabled: locked,
       onchange: () => { E.defaults[fam.family] = word; E.sel[fam.family] = word; E.serr = ""; renderEffort(A.settings.effort); } });
     const bad = h("span", { class: "bad", role: "alert", "data-bad": word });
+    const changedTag = h("span", { class: "tag", "data-changed": "", hidden: true, text: "changed" });
     const tr = h("tr", { "data-word": word, class: off ? "off-row" : "" },
-      h("th", { scope: "row", class: "word" }, h("span", { text: word }), h("span", { class: "tag", "data-changed": "", hidden: true, text: "changed" }), bad), h("td", {}, offeredBox), h("td", {}, sendsCell), h("td", {}, capCell), h("td", {}, radio));
+      h("th", { scope: "row", class: "word" }, h("span", { text: word }), changedTag, bad), h("td", {}, offeredBox), h("td", {}, sendsCell), h("td", {}, capCell), h("td", {}, radio));
+    tr._refs = { bad, changedTag, sendsBox, capBox, inputs: [sendsBox, capBox].filter(Boolean), presetBtns };
     tr.addEventListener("focusin", () => { if (E.sel[fam.family] !== word) { E.sel[fam.family] = word; effortPatch(); } });
     tr.addEventListener("click", () => { if (E.sel[fam.family] !== word) { E.sel[fam.family] = word; effortPatch(); } });
     return tr;
@@ -2029,32 +2307,49 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const ef = A.settings?.effort, fam = effFam();
     if (!fam) return;
     const drafts = E.drafts[fam.family], def = E.defaults[fam.family], sel = E.sel[fam.family] ?? effShownDefault(fam);
+    const rowByWord = new Map();
+    for (const r of fam.rows) rowByWord.set(r.word, r);
+    const serrHead = E.serr ? E.serr.split(":")[0] : "";
     let invalid = false;
-    for (const tr of q("effortRows").querySelectorAll("tr")) {
-      const word = tr.dataset.word, msg = effortRowProblem(fam, word, drafts[word], def) || (E.serr && new RegExp(`\\b${word}\\b`).test(E.serr.split(":")[0]) ? E.serr : "");
-      invalid ||= !!effortRowProblem(fam, word, drafts[word], def);
-      setText(tr.querySelector("[data-bad]"), msg);
-      for (const n of tr.querySelectorAll("input[type=text], select")) n.setAttribute("aria-invalid", String(!!msg && ((/^Sends/.test(msg) && /sends$/.test(n.id)) || (/^Cap/.test(msg) && /cap$/.test(n.id)))));
+    for (const tr of q("effortRows").children) {
+      const word = tr.dataset.word;
+      const row = rowByWord.get(word);
+      const draft = drafts[word];
+      if (!row || !draft) continue;
+      const refs = tr._refs;
+      const prob = effortRowProblem(fam, word, draft, def, row);
+      const msg = prob || (serrHead && new RegExp(`\\b${word}\\b`).test(serrHead) ? E.serr : "");
+      if (prob) invalid = true;
+      setText(refs ? refs.bad : tr.querySelector("[data-bad]"), msg);
+      const inputs = refs ? refs.inputs : tr.querySelectorAll("input[type=text], select");
+      for (const n of inputs) n.setAttribute("aria-invalid", String(!!msg && ((/^Sends/.test(msg) && /sends$/.test(n.id)) || (/^Cap/.test(msg) && /cap$/.test(n.id)))));
       tr.classList.toggle("sel", word === sel);
-      const box = tr.querySelector(`#eff-${word}-sends`), row = fam.rows.find((r) => r.word === word), fold = row.builtin.fold_to;
+      const box = refs ? refs.sendsBox : tr.querySelector(`#eff-${word}-sends`);
+      const fold = row.builtin.fold_to;
       if (box && box.tagName === "SELECT") {
         box.classList.toggle("builtin", box.value === "");
-        setText(box.options[0], fold && (effortIsFold(row, drafts[word]) || !drafts[word].offered) ? `same as ${fold}` : String(row.builtin.sends));
+        setText(box.options[0], fold && (effortIsFold(row, draft) || !draft.offered) ? `same as ${fold}` : String(row.builtin.sends));
       }
-      const capBox = tr.querySelector(`#eff-${word}-cap`), capHint = effortIsFold(row, drafts[word]) ? `same as ${fold}` : row.builtin.cap != null ? String(row.builtin.cap) : "none";
-      const changed = effortRowChanged(row, drafts[word]);
+      const capBox = refs ? refs.capBox : tr.querySelector(`#eff-${word}-cap`);
+      const capHint = effortIsFold(row, draft) ? `same as ${fold}` : row.builtin.cap != null ? String(row.builtin.cap) : "none";
+      const changed = effortRowChanged(row, draft);
       tr.classList.toggle("changed", changed);
-      setHidden(tr.querySelector("[data-changed]"), !changed);
+      setHidden(refs ? refs.changedTag : tr.querySelector("[data-changed]"), !changed);
       if (capBox && capBox.placeholder !== capHint) capBox.placeholder = capHint;
-      for (const b of tr.querySelectorAll(".presets button")) b.setAttribute("aria-pressed", String(drafts[word].sends === b.textContent || (drafts[word].sends === "" && String(fam.rows.find((r) => r.word === word).builtin.sends) === b.textContent)));
+      const presets = refs ? refs.presetBtns : tr.querySelectorAll(".presets button");
+      const builtinSends = String(row.builtin.sends);
+      for (const b of presets) b.setAttribute("aria-pressed", String(draft.sends === b.textContent || (draft.sends === "" && builtinSends === b.textContent)));
     }
     const p = effortPreview(fam, sel, drafts);
     fill(q("effortPreview"), JSON.stringify(p), () => [h("span", { text: p.head }), ...(p.text ? [h("span", { class: "mono", text: p.text })] : [])]);
     const dirty = effortDirty(fam), hasFile = fam.rows.some((r) => r.file) || fam.default.file != null;
+    const busy = Boolean(E.saving) || q("effortSave").getAttribute("aria-busy") === "true" || q("effortReset").getAttribute("aria-busy") === "true";
     setHidden(q("effortSave"), !dirty);
     setHidden(q("effortUndo"), !dirty);
-    q("effortSave").disabled = invalid || q("effortSave").getAttribute("aria-busy") === "true";
+    q("effortSave").disabled = invalid || busy;
+    q("effortUndo").disabled = busy;
     setHidden(q("effortReset"), !hasFile);
+    q("effortReset").disabled = busy;
     if (q("effortReset").getAttribute("aria-busy") !== "true") setText(q("effortReset"), `Reset ${EFFORT_FAMILY_LABEL[fam.family]} to defaults`);
     setText(q("effortErr"), E.serr && !/^(off|low|medium|high|xhigh|max|default)\b/.test(E.serr) ? E.serr : "");
     setHidden(q("effortErr"), !q("effortErr").textContent);
@@ -2078,27 +2373,48 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     effortPatch();
   }
   async function effortSave(body, btn, label, done) {
+    if (E.saving || btn.disabled) return;
     E.serr = "";
     const fam = E.fam;
+    const snapDraft = JSON.stringify(E.drafts[fam]);
+    const snapDef = E.defaults[fam];
     let saved = false;
-    await withBusy(btn, label, async () => {
-      try {
-        const r = await postJson("/v1/settings", body);
-        E.serr = "";
-        saved = true;
-        toast(typeof r.applied?.effort === "string" ? sentence(r.applied.effort) : done);
-      } catch (e) { E.serr = adminErrorText(e).replace(/^effort [a-z0-9_]+\./, ""); }
-    });
-    await invalidate({ models: true, settings: true });
-    // Drafts go only once the saved settings are in: a render before then would rebuild them from the old ones.
-    if (saved && !A.error) { delete E.drafts[fam]; renderEffort(A.settings.effort); }
-    effortPatch();
+    E.saving = true;
+    for (const id of ["effortSave", "effortUndo", "effortReset"]) {
+      const b = q(id);
+      if (b && b !== btn) b.disabled = true;
+    }
+    try {
+      await withBusy(btn, label, async () => {
+        try {
+          const r = await postJson("/v1/settings", body);
+          E.serr = "";
+          saved = true;
+          toast(typeof r.applied?.effort === "string" ? sentence(r.applied.effort) : done);
+        } catch (e) { E.serr = adminErrorText(e).replace(/^effort [a-z0-9_]+\./, ""); }
+      });
+      btn.disabled = true;
+      await invalidate({ models: true, settings: true });
+      // Drafts go only once the saved settings are in and only if the user did not edit while saving.
+      if (saved && !A.error) {
+        const unchanged = JSON.stringify(E.drafts[fam]) === snapDraft && E.defaults[fam] === snapDef;
+        if (unchanged) {
+          delete E.drafts[fam];
+          E.sig[fam] = "";
+        }
+        if (A.settings?.effort) renderEffort(A.settings.effort);
+      }
+    } finally {
+      E.saving = false;
+      effortPatch();
+    }
   }
-  q("effortSave").addEventListener("click", () => { const fam = effFam(); effortSave(effortPostBody(fam, E.drafts[fam.family], E.defaults[fam.family]), q("effortSave"), "Saving…", "Saved."); });
-  q("effortUndo").addEventListener("click", () => { const fam = effFam(); delete E.drafts[fam.family]; E.sig[fam.family] = ""; E.serr = ""; renderEffort(A.settings.effort); });
+  q("effortSave").addEventListener("click", () => { if (E.saving) return; const fam = effFam(); effortSave(effortPostBody(fam, E.drafts[fam.family], E.defaults[fam.family]), q("effortSave"), "Saving…", "Saved."); });
+  q("effortUndo").addEventListener("click", () => { if (E.saving) return; const fam = effFam(); delete E.drafts[fam.family]; E.sig[fam.family] = ""; E.serr = ""; renderEffort(A.settings.effort); });
   q("effortReset").addEventListener("click", async () => {
+    if (E.saving) return;
     const fam = effFam(), name = EFFORT_FAMILY_LABEL[fam.family];
-    if (!(await confirmAction({ title: `Reset ${name} to defaults?`, body: `Every ${name} effort word goes back to its default from the next request.`, confirm: "Reset" }))) return;
+    if (!(await confirmAction({ title: `Reset ${name} to defaults?`, body: `Every ${name} effort word goes back to its default from the next request.`, confirm: "Reset" })) || E.saving) return;
     effortSave({ effort: { [fam.family]: null } }, q("effortReset"), "Resetting…", `${name} is back to its defaults.`);
   });
   // The Models page's Edit link: Settings, on that family's tab.
@@ -2111,9 +2427,13 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The server's own words for when a server setting takes effect ("saved; applies at the next model load").
   const sentence = (note) => `${note[0].toUpperCase()}${note.slice(1)}.`;
   async function saveServer(key, value, text, btn, label) {
+    if (A.savingServer.has(key)) return;
     adminAttempt(A.serr, key);
+    A.savingServer.add(key);
     let saved = false;
-    await withBusy(btn, label, async () => {
+    const toggleEntry = TOGGLE_BY_KEY.get(key) || (key === "ban_script" ? { key: "ban_script", btns: banScriptBtns, tri: banScriptTri } : null);
+    const isMcp = key === "mcp_port";
+    const runPost = async () => {
       try {
         const r = await postJson("/v1/settings", { server: { [key]: value } });
         typed(key);
@@ -2124,8 +2444,66 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         A.serr[key] = adminErrorText(e);
         if (A.view !== "settings") failToast(key === "hf_cache" ? "Hugging Face cache" : key, e);
       }
-    });
-    await invalidate({ models: true, settings: true, cache: saved && key === "prefix_cache_disk_gb", failures: saved });
+    };
+    if (isMcp) {
+      if (mcpToggleSeg) {
+        mcpToggleSeg.setValue(Number(value) > 0 ? "on" : "off", { silent: true });
+        mcpToggleSeg.setLocked(true);
+      } else {
+        mcpPortToggle.disabled = true;
+      }
+      const wasText = btn && !mcpToggleSeg ? btn.textContent : null;
+      if (btn) {
+        btn.setAttribute("aria-busy", "true");
+        if (wasText !== null && label) btn.textContent = label;
+      }
+      try {
+        await runPost();
+        await invalidate({ models: true, settings: true, failures: saved });
+      } finally {
+        A.savingServer.delete(key);
+        if (btn) {
+          btn.removeAttribute("aria-busy");
+          if (wasText !== null) btn.textContent = wasText;
+        }
+        if (A.settings?.server?.mcp_port) renderMcpPort(A.settings.server.mcp_port);
+      }
+      return;
+    }
+    if (toggleEntry) {
+      const isToggleBtn = toggleEntry.btns.includes(btn);
+      const wasText = btn ? btn.textContent : null;
+      for (const b of toggleEntry.btns) b.disabled = true;
+      UI?.patchData(toggleEntry.tri, "locked", "true");
+      if (btn) {
+        btn.disabled = true;
+        btn.setAttribute("aria-busy", "true");
+        if (label) btn.textContent = label;
+      }
+      try {
+        await runPost();
+        await invalidate({ models: true, settings: true, failures: saved });
+      } finally {
+        A.savingServer.delete(key);
+        if (btn) {
+          btn.removeAttribute("aria-busy");
+          if (wasText !== null) btn.textContent = wasText;
+          if (!isToggleBtn) btn.disabled = false;
+        }
+        if (A.settings?.server) {
+          if (key === "ban_script" && A.settings.server.ban_script) renderBanScript(A.settings.server.ban_script);
+          else renderToggles(A.settings.server);
+        }
+        if (A.view === "models" && !isToggleBtn) renderModels();
+      }
+      return;
+    }
+    try {
+      await withBusy(btn, label, runPost);
+      await invalidate({ models: true, settings: true, cache: saved && key === "prefix_cache_disk_gb", failures: saved });
+    } finally {
+      A.savingServer.delete(key);
+    }
   }
   async function saveCache() {
     const v = adminControlValue(GB_SPEC, cacheIn.value);
@@ -2157,9 +2535,42 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (s.server.port) renderPort(s.server.port);
     setHidden(q("mcpCard"), !s.server.mcp_port);
     if (s.server.mcp_port) renderMcpPort(s.server.mcp_port);
+    const ws = s.server.board?.workspace_root;
+    setHidden(mcpWorkspaceRow.row, !s.server.mcp_port || !ws);
+    if (s.server.mcp_port && ws) renderMcpWorkspaceRoot(ws, s.server.board?.mcp_root);
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
+    const hasBanScript = !!s.server.ban_script;
+    setHidden(q("secAdvanced"), !hasBanScript);
+    setHidden(q("banScriptCard"), !hasBanScript);
+    if (hasBanScript) renderBanScript(s.server.ban_script);
     renderToggles(s.server);
+  }
+  function renderBanScript(st) {
+    const locked = !!st.locked, saving = A.savingServer.has("ban_script");
+    const shown = locked ? String(st.flag ?? "off") : String(st.file);
+    badges(banScriptRow.badge, st, st.applies);
+    if (!saving) UI?.patchData(banScriptTri, "value", shown);
+    UI?.patchData(banScriptTri, "locked", String(locked || saving));
+    for (const b of banScriptBtns) {
+      const sel = b.dataset.value === shown;
+      b.disabled = locked || saving;
+      if (!saving) {
+        b.setAttribute("aria-pressed", String(sel));
+        UI?.patchData(b, "selected", String(sel));
+      }
+    }
+    setText(banScriptRow.help, locked
+      ? flagHelp("ban_script", st.flag)
+      : "Suppresses output tokens of the selected writing script from sampling (CJK blocks ideographs, Kana, Bopomofo, and CJK/fullwidth punctuation) while keeping prompt tokenization intact. Applies at each model's next load.");
+    setText(banScriptRow.bad, A.serr.ban_script || "");
+    syncFieldRowState(banScriptRow.row, {
+      source: locked ? "flag" : st.file != null ? "file" : "default",
+      applyMode: applyModeOf(st.applies),
+      dirty: false,
+      invalid: !!banScriptRow.bad.textContent,
+      locked,
+    });
   }
   function renderCacheMem(mem) {
     const busy = (b) => b.getAttribute("aria-busy") === "true";
@@ -2178,6 +2589,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!busy(cacheMemSave)) setText(cacheMemSave, text === "" ? "Use default" : "Save");
     setText(cacheMemRow.bad, (dirty && text && !parsed.ok ? "Enter a number from 0 to 512 with at most 1 decimal digit (0 turns RAM caching off)." : "") || A.serr.prefix_cache_mem_gb || "");
     cacheMemIn.setAttribute("aria-invalid", String(!!cacheMemRow.bad.textContent));
+    syncFieldRowState(cacheMemRow.row, { source: locked ? "flag" : mem.file != null ? "file" : "default", applyMode: applyModeOf(mem.applies), dirty, invalid: !!cacheMemRow.bad.textContent, locked });
   }
   function renderCache(c, gb) {
     const cap = gb.effective_bytes, used = c.total_bytes, busy = (b) => b.getAttribute("aria-busy") === "true", clearing = A.busy.size > 0;
@@ -2214,11 +2626,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!busy(cacheSave)) setText(cacheSave, text === "" ? "Use default" : "Save");
     setText(cacheRow.bad, (dirty && text && !parsed.ok ? "Enter a whole number of GiB (0 turns the cache off)." : "") || A.serr.prefix_cache_disk_gb || "");
     cacheIn.setAttribute("aria-invalid", String(!!cacheRow.bad.textContent));
+    syncFieldRowState(cacheRow.row, { source: locked ? "flag" : gb.file != null ? "file" : "default", applyMode: applyModeOf(gb.file === 0 && !locked ? "at the next load" : gb.applies), dirty, invalid: !!cacheRow.bad.textContent, locked });
     const want = dirty && parsed.ok && parsed.value !== null ? parsed.value * GiB : cap, room = c.volume ? c.volume.free_bytes + used : Infinity;
     setText(cacheWarn, want > room ? `More than this disk has free (${adminBytes(room)}, counting this cache's own use).` : "");
     setHidden(cacheWarn, want <= room);
     // The table is rebuilt only when the answer or the loaded set changed.
-    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]);
+    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]) + A.staleExpanded + A.staleLimit;
     if (A.tbody !== sig) {
       A.tbody = sig;
       const now = Date.now(), td = (text, cls, extra) => h("td", { class: cls, text, ...extra });
@@ -2226,12 +2639,57 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const act = (n) => n.model ? clear(() => clearModel(n.model), reqModel(n.model)) : n.held_by_other_process ? h("span", { class: "muted", text: "kept: in use" })
         : clear(() => clearNamespace(n), { scope: "namespace", id: n.id });
       const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
-      q("cacheRows").replaceChildren(...(c.namespaces.length ? c.namespaces.map((n) => h("tr", {},
+      const nsRow = (n) => h("tr", {},
         h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
         td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
         td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
-        h("td", { class: "n" }, act(n))))
-        : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))]));
+        h("td", { class: "n" }, act(n)));
+      // Many unused namespaces would make the page grow without bound: collapse them behind one summary row.
+      const STALE_INLINE_LIMIT = 5;
+      const STALE_PAGE_SIZE = 20;
+      const active = c.namespaces.filter((n) => n.model || n.held_by_other_process);
+      const stale = c.namespaces.filter((n) => !n.model && !n.held_by_other_process);
+      let rows;
+      if (stale.length <= STALE_INLINE_LIMIT) {
+        A.staleExpanded = false;
+        A.staleLimit = STALE_PAGE_SIZE;
+        rows = c.namespaces.length ? c.namespaces.map(nsRow) : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))];
+      } else {
+        const totalStaleBytes = stale.reduce((a, n) => a + (Number(n.bytes) || 0), 0);
+        const totalStaleEntries = stale.reduce((a, n) => a + (Number(n.entries) || 0), 0);
+        const newestStaleMtime = stale.reduce((a, n) => Math.max(a, Number(n.newest_mtime) || 0), 0);
+        const mine = A.busy.has(JSON.stringify({ scope: "stale" }));
+        const toggleStale = () => {
+          if (A.staleExpanded) { A.staleExpanded = false; A.staleLimit = STALE_PAGE_SIZE; } else A.staleExpanded = true;
+          renderSettings();
+        };
+        const summary = h("tr", { class: "cache-stale-summary", "data-role": "stale-summary" },
+          h("td", { class: "wrap" },
+            h("span", { class: "dot off", style: "display:inline-block;margin-right:6px" }),
+            `${stale.length} unused caches`,
+            " ",
+            h("button", { class: "btn sm", type: "button", "data-action": "toggle-stale", text: A.staleExpanded ? "Hide list" : "Show list", onclick: toggleStale })),
+          td(adminBytes(totalStaleBytes), "n"),
+          td(adminAgo(newestStaleMtime, now)),
+          td(String(totalStaleEntries), "n adv"),
+          td("-", "adv"), td("-", "n adv"), td("-", "n adv"), td("-", "n adv"),
+          h("td", { class: "n" }, h("button", { class: "btn sm danger", type: "button", text: mine ? "Clearing…" : "Clear all…", disabled: clearing, "aria-busy": mine ? "true" : null, onclick: () => clearScope("stale") })));
+        rows = [...active.map(nsRow), summary];
+        if (A.staleExpanded) {
+          const shownStale = stale.slice(0, Math.min(stale.length, A.staleLimit));
+          rows.push(...shownStale.map(nsRow));
+          if (stale.length > A.staleLimit) {
+            const remaining = stale.length - A.staleLimit;
+            const show = Math.min(STALE_PAGE_SIZE, remaining);
+            rows.push(h("tr", { class: "cache-stale-more", "data-role": "stale-more" },
+              h("td", { colspan: 9 },
+                h("button", { class: "btn sm", type: "button", text: `Show ${show} more (${remaining} remaining)`, onclick: () => { A.staleLimit += STALE_PAGE_SIZE; renderSettings(); } }),
+                " ",
+                h("button", { class: "btn sm", type: "button", text: "Hide list", onclick: toggleStale }))));
+          }
+        }
+      }
+      q("cacheRows").replaceChildren(...rows);
     }
     setHidden(q("clearBox"), allBytes(c) === 0);
     setHidden(q("clearNote"), staleBytes(c) === 0);
@@ -2247,20 +2705,23 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     for (const { key, row, btns, tri, help } of TOGGLE_KEYS) {
       const st = srv[key];
       if (!st) continue;
-      const locked = !!st.locked, shown = locked ? String(!isOff(st.flag ?? "")) : String(st.file);
+      const locked = !!st.locked, saving = A.savingServer.has(key), shown = locked ? String(!isOff(st.flag ?? "")) : String(st.file);
       badges(row.badge, st, st.applies);
-      UI?.patchData(tri, "value", shown);
-      UI?.patchData(tri, "locked", String(locked));
+      if (!saving) UI?.patchData(tri, "value", shown);
+      UI?.patchData(tri, "locked", String(locked || saving));
       for (const b of btns) {
         const sel = b.dataset.value === shown;
-        b.disabled = locked;
-        b.setAttribute("aria-pressed", String(sel));
-        UI?.patchData(b, "selected", String(sel));
-        if (b.dataset.value === "null" && b.getAttribute("aria-busy") !== "true") setText(b, `Default (${st.default ? "On" : "Off"})`);
+        b.disabled = locked || saving;
+        if (!saving) {
+          b.setAttribute("aria-pressed", String(sel));
+          UI?.patchData(b, "selected", String(sel));
+        }
+        if (b.dataset.value === "null" && !saving && b.getAttribute("aria-busy") !== "true") setText(b, `Default (${st.default ? "On" : "Off"})`);
       }
       const baseHelp = key === "hf_cache" && st.path ? `${help} Folder: ${st.path}.` : help;
       setText(row.help, locked ? flagHelp(key, st.flag) : baseHelp);
       setText(row.bad, A.serr[key] || "");
+      syncFieldRowState(row.row, { source: locked ? "flag" : st.file != null ? "file" : "default", applyMode: applyModeOf(st.applies), dirty: false, invalid: !!row.bad.textContent, locked });
     }
   }
   function renderMargin(p) {
@@ -2278,6 +2739,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!busy) setText(marginSave, text === "" ? "Use default" : "Save");
     setText(marginRow.bad, (dirty && text && !parsed.ok ? `Enter a whole number from ${p.min} to ${p.max} GB.` : "") || A.serr.wired_margin_gib || "");
     marginIn.setAttribute("aria-invalid", String(!!marginRow.bad.textContent));
+    syncFieldRowState(marginRow.row, { source: locked ? "flag" : p.file != null ? "file" : "default", applyMode: applyModeOf(p.applies), dirty, invalid: !!marginRow.bad.textContent, locked });
   }
   function renderRequestLimit(p) {
     const file = adminFileText(p.file);
@@ -2292,6 +2754,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!busy) setText(requestSave, text === "" ? "Use default" : "Save");
     setText(requestRow.bad, (dirty && text && !parsed.ok ? `Enter a whole number from ${p.min} to ${p.max} MiB.` : "") || A.serr.max_request_mb || "");
     requestIn.setAttribute("aria-invalid", String(!!requestRow.bad.textContent));
+    syncFieldRowState(requestRow.row, { source: p.file != null ? "file" : "default", applyMode: applyModeOf(p.applies), dirty, invalid: !!requestRow.bad.textContent, locked: false });
   }
   function renderConcurrent(p) {
     const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
@@ -2308,6 +2771,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!busy) setText(concurrentSave, text === "" ? "Use default" : "Save");
     setText(concurrentRow.bad, (dirty && text && !parsed.ok ? `Enter a whole number from ${p.min} to ${p.max}.` : "") || A.serr.max_concurrent || "");
     concurrentIn.setAttribute("aria-invalid", String(!!concurrentRow.bad.textContent));
+    syncFieldRowState(concurrentRow.row, { source: locked ? "flag" : p.file != null ? "file" : "default", applyMode: applyModeOf(p.applies), dirty, invalid: !!concurrentRow.bad.textContent, locked });
   }
   function renderPort(p) {
     const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
@@ -2324,12 +2788,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!busy(portSave)) setText(portSave, text === "" ? "Use default" : "Save");
     setText(portRow.bad, (dirty && text && !parsed.ok ? "Enter a whole number from 1 to 65535." : "") || A.serr.port || "");
     portIn.setAttribute("aria-invalid", String(!!portRow.bad.textContent));
+    syncFieldRowState(portRow.row, { source: locked ? "flag" : p.file != null ? "file" : "default", applyMode: applyModeOf(p.applies), dirty, invalid: !!portRow.bad.textContent, locked });
     const low = dirty && parsed.ok && parsed.value !== null && parsed.value < 1024;
     setText(portWarn, low ? "Ports below 1024 need administrator rights; sushi cannot listen there when started normally." : "");
     setHidden(portWarn, !low);
   }
   function renderMcpPort(p) {
     const locked = !!p.locked;
+    const saving = A.savingServer.has("mcp_port");
     const suggested = mcpSuggestedPort(p);
     const boardEnabled = mcpBoardEnabledFile();
     let activePort = 0;
@@ -2351,20 +2817,63 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     badges(mcpPortRow.badge, badgeSpec, p.applies);
     setText(mcpPortRow.help, locked
       ? flagHelp("mcp_port", p.flag)
-      : `Single switch in Settings (127.0.0.1:${enabled ? activePort : suggested}). Off uses zero threads and 0% idle CPU. All fleet defaults live inside Board → Board Settings. Applies at the next start.`);
+      : `Single switch in Settings (127.0.0.1:${enabled ? activePort : suggested}). Enabling automatically uses ~/.sushi/workspace unless a custom absolute workspace path is set below. Off uses zero threads and 0% idle CPU. Applies at the next start.`);
     if (mcpStatusPill) {
       mcpStatusPill.update(enabled
         ? { label: `Enabled · 127.0.0.1:${activePort}`, tone: "ok", dot: "ok" }
         : { label: "Off · 0% idle CPU", tone: "neutral", dot: "off" });
     }
     if (mcpToggleSeg) {
-      mcpToggleSeg.setValue(enabled ? "on" : "off", { silent: true });
-      mcpToggleSeg.setLocked(locked);
+      if (!saving) mcpToggleSeg.setValue(enabled ? "on" : "off", { silent: true });
+      mcpToggleSeg.setLocked(locked || saving);
     } else {
-      mcpPortToggle.disabled = locked;
-      setText(mcpPortToggle, enabled ? "Disable" : `Enable (${suggested})`);
+      mcpPortToggle.disabled = locked || saving;
+      if (!saving) setText(mcpPortToggle, enabled ? "Disable" : `Enable (${suggested})`);
     }
     setText(mcpPortRow.bad, A.serr.mcp_port || "");
+    syncFieldRowState(mcpPortRow.row, { source: locked ? "flag" : (p.file != null || boardEnabled !== null) ? "file" : "default", applyMode: applyModeOf(p.applies), dirty: false, invalid: !!mcpPortRow.bad.textContent, locked });
+  }
+  function renderMcpWorkspaceRoot(ws, activeRoot) {
+    const locked = !!ws.locked;
+    const saving = A.savingServer.has("workspace_root");
+    const busy = (b) => b.getAttribute("aria-busy") === "true";
+    const file = adminFileText(ws.file);
+    const shown = locked ? adminFileText(ws.flag ?? ws.file) : file;
+    const defPath = (typeof ws.default === "string" && ws.default.trim()) ? ws.default.trim() : "~/.sushi/workspace";
+    const applies = ws.applies || "next start";
+    badges(mcpWorkspaceRow.badge, ws, applies, "Locked by --mcp-root");
+    if (A.mcpWorkspaceText === shown) A.mcpWorkspaceText = null;
+    if ((locked || A.mcpWorkspaceText === null) && mcpWorkspaceIn.value !== shown) mcpWorkspaceIn.value = shown;
+    if (mcpWorkspaceIn.placeholder !== defPath) mcpWorkspaceIn.placeholder = defPath;
+    setText(mcpWorkspaceRow.help, locked
+      ? (ws.flag ? flagHelp("workspace_root", ws.flag) : "Set by --mcp-root at launch. Start sushi without --mcp-root to change it here.")
+      : `Absolute path or ~/... directory where MCP Board workers run by default. Leave blank to use ${defPath}. Applies at the next start.`);
+    const text = mcpWorkspaceIn.value.trim();
+    const parsed = validateWorkspaceRoot(text);
+    const dirty = !locked && text !== file;
+    mcpWorkspaceIn.disabled = locked || saving;
+    setHidden(mcpWorkspaceSave, locked || !dirty);
+    mcpWorkspaceSave.disabled = locked || !dirty || !parsed.ok || saving || busy(mcpWorkspaceSave);
+    if (!busy(mcpWorkspaceSave)) setText(mcpWorkspaceSave, text === "" ? "Use default" : "Save");
+    const showReset = !locked && ws.file != null && text !== "";
+    setHidden(mcpWorkspaceReset, !showReset);
+    mcpWorkspaceReset.disabled = !showReset || saving || busy(mcpWorkspaceReset);
+    const active = typeof activeRoot === "string" && activeRoot.trim() ? activeRoot.trim() : "";
+    const effectiveNext = file || defPath;
+    setText(mcpWorkspaceRow.hint, !locked && active && effectiveNext !== active
+      ? `Active now: ${active} · ${file ? "saved" : "default"} path applies at next start.`
+      : "");
+    setText(mcpWorkspaceRow.bad, (dirty && text && !parsed.ok ? parsed.error : "") || A.serr.workspace_root || "");
+    mcpWorkspaceIn.setAttribute("aria-invalid", String(!!mcpWorkspaceRow.bad.textContent));
+    mcpWorkspaceRow.row.classList.toggle("dirty", dirty);
+    mcpWorkspaceRow.row.classList.toggle("locked", locked);
+    syncFieldRowState(mcpWorkspaceRow.row, {
+      source: locked ? "flag" : ws.file != null ? "file" : "default",
+      applyMode: applyModeOf(applies),
+      dirty,
+      invalid: !!mcpWorkspaceRow.bad.textContent,
+      locked,
+    });
   }
 
   function renderAll({ settingsSeq = 0 } = {}) {
@@ -2372,7 +2881,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard", "banScriptCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }
@@ -2419,7 +2928,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       seen = [...new Set([...(Array.isArray(seen) ? seen : []), ...keys])];
       try { localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); } catch {}
     }
-    const fresh = !viewing && !keys.every((k) => seen.includes(k));
+    const seenSet = new Set(seen);
+    const fresh = !viewing && !keys.every((k) => seenSet.has(k));
     setHidden(q("navModelsDot"), !fresh);
     setHidden(q("modelsTabDot"), !fresh);
     const name = fresh ? "Models, new packs" : "Models";
@@ -2463,10 +2973,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     refreshDownloads();
   }
   // A row is rebuilt only when what it shows changes; the live numbers of a running download are text writes.
-  function packRow(p) {
-    const j = jobOf(p.repo), live = isActive(j);
+  function packRow(p, j = jobOf(p.repo)) {
+    const live = isActive(j);
+    const memory = inMemorySizeOf(p);
     // A running download's folder grows: its size on disk is no part of the row while it runs.
-    const sig = JSON.stringify([{ ...p, partial_bytes: live ? null : p.partial_bytes }, j && [j.phase, j.message, j.stopping], inMemorySizeOf(p)]);
+    const sig = JSON.stringify([{ ...p, partial_bytes: live ? null : p.partial_bytes }, j && [j.phase, j.message, j.stopping], memory]);
     const old = D.rows.get(p.repo);
     if (old?.sig === sig) return old;
     const badges = [
@@ -2475,7 +2986,6 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       p.update ? h("span", { class: "badge flag", text: `Update ${p.update.latest}` }) : null,
       p.fits === false ? h("span", { class: "badge", tabindex: "0", "data-tip": tierText(p), "data-term": tierTerm(p), text: `Needs ${p.tier_gb} GB` }) : null,
     ];
-    const memory = inMemorySizeOf(p);
     const meta = [p.size_bytes != null ? `${adminBytes(p.size_bytes)} full weight size` : "size unknown", memory ? `${adminBytes(memory)} in-memory size` : "", p.partial_bytes ? `${adminBytes(p.partial_bytes)} on disk, not complete` : "", p.repo].filter(Boolean).join(" · ");
     const why = j?.phase === "failed" ? `Failed: ${j.message || "the download stopped"}. The downloaded part is kept; Resume tries again.` : j?.phase === "cancelled" ? "Stopped. The downloaded part is kept; Resume continues from it."
       : p.fits === false ? tierText(p) : "";
@@ -2525,14 +3035,18 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const visiblePacks = SM.filterCatalogPacks(d.packs, D.filter);
     setHidden(q("dlToolbar"), d.packs.length === 0);
     if (q("dlCountLabel")) setText(q("dlCountLabel"), `${visiblePacks.length} of ${d.packs.length} pack${d.packs.length === 1 ? "" : "s"}`);
-    const rows = visiblePacks.map(packRow);
-    for (const repo of [...D.rows.keys()]) if (!d.packs.some((p) => p.repo === repo)) D.rows.delete(repo);
+    const jobsByRepo = new Map();
+    for (const j of d.jobs) jobsByRepo.set(j.repo, j);
+    const liveRepos = new Set();
+    for (const p of d.packs) liveRepos.add(p.repo);
+    const rows = visiblePacks.map((p) => packRow(p, jobsByRepo.get(p.repo)));
+    for (const repo of [...D.rows.keys()]) if (!liveRepos.has(repo)) D.rows.delete(repo);
     const order = `${D.filter}|${visiblePacks.map((p) => D.rows.get(p.repo).sig).join("\n")}`;
     if (D.order !== order) {
       D.order = order;
       q("dlList").replaceChildren(...(rows.length ? rows.map((r) => r.el) : [h("div", { class: "card-b muted", text: d.packs.length ? "No packs match this filter." : "No packs are published yet." })]));
     }
-    for (const p of visiblePacks) progress(D.rows.get(p.repo), jobOf(p.repo));
+    for (const p of visiblePacks) progress(D.rows.get(p.repo), jobsByRepo.get(p.repo));
     // A pack the Models tab sent us here for is marked, and scrolled to once.
     for (const [repo, r] of D.rows) r.el.classList.toggle("pick", repo === D.pick);
     if (D.pick && !D.scrolled && D.rows.has(D.pick)) { D.scrolled = true; D.rows.get(D.pick).el.scrollIntoView({ block: "center" }); }
@@ -2541,7 +3055,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // each finished pack's model is listed (an Update's, until its row stops offering the update). A pack is found by its
   // folder, which settings list as `path`: a model's id may be `org/name`.
   const landing = new Set();
-  const modelAt = (dest) => rowsOf().find((m) => samePath(m.path, dest));
+  const modelAt = (dest) => (dest ? rowsIndex().byPath.get(normPath(dest)) : undefined);
   async function landed(jobs) {
     const dests = jobs.map((j) => j.dest).filter((dest) => dest && ![...landing].some((l) => samePath(l, dest)));
     dests.forEach((dest) => landing.add(dest));
@@ -2563,7 +3077,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (D.data && (read.changed || viewing)) markNew(D.data, viewing);
     }
     if (viewing) renderDownloads();
-    else if (A.view === "models" && A.sel) patchDetail(info(A.sel));
+    else if (A.view === "models") {
+      if (read.changed) renderList(rowsOf());
+      if (A.sel) patchDetail(info(A.sel));
+    }
     tabProgress();
     const loading = D.data?.refreshing || D.data?.catalog === "loading";
     // Under --no-update-check another tab asks nothing: Hugging Face is read only while this list is open.
@@ -2575,6 +3092,40 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   window.sushiAdmin = {
     refresh,
+    syncSettings(snapshot) {
+      if (!snapshot || typeof snapshot !== "object") return;
+      const st = A.stores.settings;
+      if (snapshot.server && typeof snapshot.server === "object") {
+        const mine = ++st.seq;
+        st.applied = mine;
+        st.value = snapshot;
+        try { st.text = JSON.stringify(snapshot); } catch { st.text = null; }
+        st.error = null;
+      } else if (snapshot.board_patch && typeof snapshot.board_patch === "object" && st.value?.server?.board) {
+        const bp = snapshot.board_patch;
+        const curBoard = st.value.server.board;
+        const nextBoard = { ...curBoard };
+        if ("workspace_root" in bp && curBoard.workspace_root && typeof curBoard.workspace_root === "object" && !curBoard.workspace_root.locked) {
+          const nextFile = typeof bp.workspace_root === "string" && bp.workspace_root ? bp.workspace_root : null;
+          nextBoard.workspace_root = {
+            ...curBoard.workspace_root,
+            file: nextFile,
+            source: nextFile != null ? "file" : "default",
+          };
+        }
+        const nextVal = { ...st.value, server: { ...st.value.server, board: nextBoard } };
+        const mine = ++st.seq;
+        st.applied = mine;
+        st.value = nextVal;
+        try { st.text = JSON.stringify(nextVal); } catch { st.text = null; }
+        st.error = null;
+      } else {
+        return;
+      }
+      if (A.view !== "settings") A.mcpWorkspaceText = null;
+      if (A.view === "settings") renderSettings();
+      else if (A.view === "models") renderModels();
+    },
     refreshDownloads: () => { if (A.view === "downloads") return refreshDownloads(); },
     shows: (id) => A.view === "models" && A.sel === id,
     show(view) {

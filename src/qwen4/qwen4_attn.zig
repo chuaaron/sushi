@@ -2,6 +2,7 @@
 //! projections, QSA dispatch, and joined decode/verify attention & GDN row projections.
 
 const std = @import("std");
+const testing = std.testing;
 const sushi_exl3 = @import("sushi_exl3");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -266,7 +267,8 @@ fn gatedFullAttnImpl(
         const p = Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &fa.q, &fa.k, &fa.v, &fa.idx_qk }, total_rows, @intCast(cfg.hidden_size), mlx.mlx_array_dtype(x));
         break :blk_fp if (p == .fp8_block_g128 or p == .mxfp8_g32) p else .none;
     } else .none;
-    const share_idx_qk = idx_qk_proj != null or (want_qsa and given == null and wide_rows and
+    const fused_decode_qkv_idx = given == null and !wide_rows and batch == 1 and seq_len == 1 and fa.qkv_idx != .absent and trunk_mod.linear_tap == null;
+    const share_idx_qk = idx_qk_proj != null or (want_qsa and fused_decode_qkv_idx and fa.idx_qk_rows > 0) or (want_qsa and given == null and wide_rows and
         nax_gate.verifyQmmNaxAvailable() and
         ((total_rows >= affine_int8.MIN_M and affine_int8.enabled() and fa.idx_qk == .affine and (fa.q == .affine or fa.k == .affine or fa.v == .affine)) or
             fp8_share_plan != .none));
@@ -331,6 +333,35 @@ fn gatedFullAttnImpl(
             k_proj = qkv[1];
             v_proj = qkv[2];
         }
+    } else if (fused_decode_qkv_idx) {
+        const all = try self.qmatmul(x, &fa.qkv_idx);
+        defer _ = mlx.mlx_array_free(all);
+        const q_end = fa.q_rows;
+        const k_end = q_end + fa.k_rows;
+        const v_end = k_end + fa.v_rows;
+        var qp = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(qp);
+        try mlx.check(mlx.mlx_slice(&qp, all, &.{ 0, 0, 0 }, 3, &.{ 1, 1, q_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        var kp = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(kp);
+        try mlx.check(mlx.mlx_slice(&kp, all, &.{ 0, 0, q_end }, 3, &.{ 1, 1, k_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        var vp = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(vp);
+        try mlx.check(mlx.mlx_slice(&vp, all, &.{ 0, 0, k_end }, 3, &.{ 1, 1, v_end }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        var ip: ?mlx.mlx_array = null;
+        errdefer if (ip) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        if (share_idx_qk and idx_qk_proj == null and fa.idx_qk_rows > 0) {
+            var tmp = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(tmp);
+            try mlx.check(mlx.mlx_slice(&tmp, all, &.{ 0, 0, v_end }, 3, &.{ 1, 1, v_end + fa.idx_qk_rows }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            ip = tmp;
+        }
+        q_proj = qp;
+        k_proj = kp;
+        v_proj = vp;
+        if (ip) |a| idx_qk_proj = a;
     } else {
         q_proj = try self.qmatmul(x, &fa.q);
         k_proj = try self.qmatmul(x, &fa.k);
@@ -607,6 +638,40 @@ fn gatedFullAttnImpl(
             if (try qwen4_qsa.qsaBatchedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |gathered| {
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = gathered;
+            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, mlx.engine.isStream(self.s), nax_gate.verifyQmmNaxAvailable())) {
+                // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
+                // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
+                // SDPA on each slot's exact KV slice and stack back to `[N, H, S, D]` while
+                // keeping Q/K/V projections, QK-norm/RoPE, KV append, gate, and `o` batched.
+                var out_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+                defer for (out_parts[0..slots.len]) |p| {
+                    if (p.ctx != null) _ = mlx.mlx_array_free(p);
+                };
+                const qsh = mlx.getShape(q_rope);
+                const none_mask = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(none_mask);
+                for (slots, 0..) |slot_ctx, i| {
+                    const i_c: c_int = @intCast(i);
+                    var q_i = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(q_i);
+                    try mlx.check(mlx.mlx_slice(&q_i, q_rope, &[_]c_int{ i_c, 0, 0, 0 }, 4, &[_]c_int{ i_c + 1, qsh[1], qsh[2], qsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, self.s));
+                    var dv = try slot_ctx.cache.denseView(layer, self.s);
+                    defer dv.deinit();
+                    if (seq_len > 1) {
+                        if (try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale)) |split_out| {
+                            out_parts[i] = split_out;
+                        } else {
+                            out_parts[i] = mlx.mlx_array_new();
+                            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.k, dv.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.k), self.s));
+                        }
+                    } else {
+                        out_parts[i] = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+                    }
+                }
+                const stacked_out = try Trunk.concatAxis0(self.s, out_parts[0..slots.len]);
+                _ = mlx.mlx_array_free(attn_out_b);
+                attn_out_b = stacked_out;
             } else {
                 const dense_views = try self.allocator.alloc(DenseKVView, slots.len);
                 defer {
@@ -1139,4 +1204,34 @@ pub fn gatedDeltaNet(
     is_prefill: bool,
 ) !mlx.mlx_array {
     return qwen4_gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+}
+
+/// Below 1024 KV tokens the stacked arm pads/stacks KV and builds a
+/// per-layer additive mask. On Cooler (`on_engine`), there is no fused
+/// array-mask SDPA kernel for `.vector` rows so per-slot SDPA always wins.
+/// On legacy MLX (`!on_engine`), NAX Macs at `head_dim == 256` (both
+/// `qwen4_exp` and `qwen4_moe` full-attention layers) also beat the stacked
+/// arm even below 1024 KV (mlx-serve #1666); non-NAX and non-256 keep the
+/// stacked arm. The caller keeps the QSA pad-waste cap intact by only taking
+/// this arm when no QSA mask is active.
+pub fn batchedAttnUsesPerSlot(cfg: *const trunk_mod.ModelConfig, on_engine: bool, nax: bool) bool {
+    if (on_engine) return true;
+    const is_qwen4 = std.mem.eql(u8, cfg.model_type, "qwen4_exp") or std.mem.eql(u8, cfg.model_type, "qwen4_moe") or std.mem.eql(u8, cfg.model_type, "qwen4_moe_text");
+    return is_qwen4 and nax and cfg.head_dim == 256;
+}
+
+test "batchedAttnUsesPerSlot: Cooler always uses per-slot; legacy MLX engages per-slot on NAX hd=256 only" {
+    var cfg256 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 256 };
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
+    cfg256.model_type = "qwen4_moe";
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
+    var cfg128 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 128 };
+    try testing.expect(batchedAttnUsesPerSlot(&cfg128, true, false));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg128, false, true));
+    var other = trunk_mod.ModelConfig{ .model_type = "llama", .head_dim = 256 };
+    try testing.expect(!batchedAttnUsesPerSlot(&other, false, true));
 }

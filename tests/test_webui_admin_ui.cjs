@@ -25,7 +25,11 @@ const KEYS = [
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
-  { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
+  { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
+  { name: 'temperature', type: 'number', min: 0, max: 2, reaches_load: false },
+  { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true, reaches_load: false },
+  { name: 'top_k', type: 'int', min: 0, max: 1000, reaches_load: false },
+  { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
   { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
@@ -68,6 +72,7 @@ function makeServer(opts = {}) {
       port: { file: null, flag: null, default: 12345, source: 'default', locked: false, applies: 'the next start; a running server keeps its port' },
       wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
       max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
+      ban_script: { file: null, flag: null, default: 'off', choices: ['off', 'cjk'], source: 'default', locked: false, applies: "applies at each model's next load" },
       max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once to new requests; uploads already in progress keep their limit' },
     },
     cache: {
@@ -1013,6 +1018,39 @@ async function main() {
       server.release();
       await settle(page, 1000);
       assert.equal(server.count('/v1/prefix-cache/clear'), 1);
+    });
+    await scenario('many unused caches collapse behind a summary row instead of growing the page without bound', { path: '/settings', setup: (s) => {
+      const nowSec = Date.now() / 1000;
+      s.state.cache.namespaces = [
+        { id: 'aaaaaaaa11111111', bytes: Math.round(41.2 * GiB), entries: 37, newest_mtime: nowSec - 2 * 86400, model: 'Qwen-A', stale: false, held_by_other_process: false, tier: { used_bytes: 41 * GiB, cap_bytes: 100 * GiB, entries: 37, written_bytes: 5 * GiB } },
+        ...Array.from({ length: 50 }, (_, i) => ({ id: `stale${String(i).padStart(4, '0')}xxxxxxxx`, bytes: Math.round(0.1 * GiB), entries: 1, newest_mtime: nowSec - (i + 1) * 86400, model: null, stale: true, held_by_other_process: false, tier: null })),
+      ];
+      s.state.cache.total_bytes = s.state.cache.namespaces.reduce((a, n) => a + n.bytes, 0);
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('#cacheRows tr[data-role="stale-summary"]');
+      assert.equal(await page.locator('#cacheRows tr').count(), 2, 'only the loaded model and the summary render, not 51 rows');
+      assert.match(await page.locator('#cacheRows tr.cache-stale-summary').textContent(), /50 unused caches/);
+      assert.equal(await page.locator('#cacheRows [data-action="toggle-stale"]:text-is("Show list")').count(), 1);
+      await page.locator('#cacheRows [data-action="toggle-stale"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 23);
+      assert.equal(await page.locator('#cacheRows tr').count(), 23, '1 active + 1 summary + 20 stale + 1 more row');
+      assert.match(await page.locator('#cacheRows tr.cache-stale-more').textContent(), /Show 20 more \(30 remaining\)/);
+      const box = await page.locator('.cache-tablewrap').boundingBox();
+      assert.ok(box && box.height <= 460, `the cache table stays bounded (height ${box?.height})`);
+      await page.locator('.cache-stale-more button').first().click();
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 43);
+      assert.equal(await page.locator('#cacheRows tr').count(), 43, '40 stale rows are now shown');
+      assert.match(await page.locator('#cacheRows tr.cache-stale-more').textContent(), /10 remaining/);
+      await page.locator('#cacheRows [data-action="toggle-stale"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 2);
+      assert.equal(await page.locator('#cacheRows tr').count(), 2, 'Hide list collapses back to the summary');
+      await page.locator('#cacheRows tr.cache-stale-summary button:text-is("Clear all…")').click();
+      await page.click('#confirmDialog button.danger-fill');
+      await page.waitForFunction(() => /Freed/.test(document.getElementById('toastHost').textContent));
+      assert.deepEqual(server.calls.find((c) => c.path === '/v1/prefix-cache/clear').body, { scope: 'stale' });
+      assert.equal(server.state.cache.namespaces.filter((n) => n.stale).length, 0, 'all 50 stale namespaces are cleared');
+      await page.waitForFunction(() => document.querySelectorAll('#cacheRows tr').length === 1);
+      assert.equal(await page.locator('#cacheRows tr[data-role="stale-summary"]').count(), 0, 'the summary goes once nothing is stale');
     });
     await scenario('the zero-size toast quotes the server', { path: '/settings' }, async ({ page }) => {
       await page.waitForSelector('#cacheGb');
@@ -2363,6 +2401,28 @@ async function main() {
       assert.equal(await page.inputValue(`${row('prefix_cache_disk_gb')} input`), 'off');
       assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
       assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
+    });
+    await scenario('Output script suppression lives under Settings Advanced, saves off/cjk/default, and locks under --ban-script', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#aboutCard:not([hidden])');
+      assert.equal(await page.isVisible('#banScriptCard'), false, 'hidden in Compact mode');
+      await page.click('#modeToggle button[data-mode="advanced"]');
+      await page.waitForSelector('#banScriptCard:visible');
+      assert.equal(await page.isVisible('#secAdvanced'), true);
+      assert.equal(await page.getAttribute('.set[data-key="ban_script"] button[data-value="null"]', 'aria-pressed'), 'true');
+      await page.click('.set[data-key="ban_script"] button[data-value="cjk"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ban_script"] button[data-value="cjk"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { ban_script: 'cjk' } });
+      await page.click('.set[data-key="ban_script"] button[data-value="null"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="ban_script"] button[data-value="null"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { ban_script: null } });
+    });
+    await scenario('--ban-script launch flag locks Output script suppression on Settings Advanced', { path: '/settings', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.server.ban_script = { file: null, flag: 'cjk', default: 'off', choices: ['off', 'cjk'], source: 'flag', locked: true, applies: 'set by --ban-script until a start without it' };
+    } }, async ({ page }) => {
+      await page.waitForSelector('#banScriptCard:visible');
+      assert.equal(await page.isDisabled('.set[data-key="ban_script"] button[data-value="cjk"]'), true);
+      assert.equal(await page.getAttribute('.set[data-key="ban_script"] button[data-value="cjk"]', 'aria-pressed'), 'true');
+      assert.match(await page.textContent('.set[data-key="ban_script"] .help'), /--ban-script cjk/);
     });
     await scenario('Looped reasoning section stays hidden for unsupported arches and shows inline download panel when supported without /loop', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
       s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };

@@ -35,14 +35,14 @@ pub fn advance(v: View, token: u32) Error!Advance {
         .reasoning => {
             const suffix = rp.observeProtocolToken(v.proto.?, v.pstate, token, bytes) orelse return .{};
             if (v.pstate.invalid) return error.InvalidProtocolTransition;
-            for (suffix) |b| if (!try v.grammar.acceptByte(b)) return error.InvalidProtocolPayload;
+            for (suffix) |b| if (!v.grammar.acceptByte(b)) return error.InvalidProtocolPayload;
             v.pstate.phase = .json_body;
             return .{ .crossed = true, .suffix = suffix };
         },
         .json_body => {
             if (v.grammar.dead) return .{};
             for (bytes orelse return .{}) |b| {
-                if (!try v.grammar.acceptByte(b)) {
+                if (!v.grammar.acceptByte(b)) {
                     log.warn("[grammar] token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
                     v.grammar.dead = true;
                     break;
@@ -57,19 +57,23 @@ pub fn advance(v: View, token: u32) Error!Advance {
 /// `open`: every token is legal and `out` was not written.
 pub const Mask = enum { open, masked };
 
-/// The tokens serial decode may sample next, written to `out` (`token_bytes.bytes.len` long) unless `open`.
+/// The tokens serial decode may sample next, written to `out[0..token_bytes.bytes.len]`
+/// (`out.len >= token_bytes.bytes.len`; any pre-zeroed padding tail past `token_bytes.bytes.len`
+/// is left untouched) unless `open`.
 pub fn maskFor(v: View, out: []bool) Error!Mask {
+    std.debug.assert(out.len >= v.token_bytes.bytes.len);
+    const active = out[0..v.token_bytes.bytes.len];
     switch (v.pstate.phase) {
         .reasoning => {
-            const excluded = try rp.applyReasoningMask(v.proto.?, v.pstate, v.grammar, v.token_bytes, out);
+            const excluded = try rp.applyReasoningMask(v.proto.?, v.pstate, v.grammar, v.token_bytes, active);
             return if (excluded == 0) .open else .masked;
         },
         .json_body => {
             if (v.grammar.dead) return .open;
-            var allowed = (try token_mask.buildMask(v.grammar, v.token_bytes, out)).allowed;
+            var allowed = token_mask.buildMask(v.grammar, v.token_bytes, active).allowed;
             if (v.grammar.isComplete()) for (v.eos_ids) |eos| {
-                if (eos < out.len and !out[eos]) {
-                    out[eos] = true;
+                if (eos < active.len and !active[eos]) {
+                    active[eos] = true;
                     allowed += 1;
                 }
             };
@@ -101,24 +105,37 @@ pub fn plan(v: View, t1: u32, drafts: []const u32, masks: []bool, stride: usize)
     defer v.grammar.discardSnapshot(snap);
     const saved = v.pstate.*;
     defer {
-        v.grammar.restoreFrom(snap) catch unreachable; // the stack's capacity only grew
+        v.grammar.restoreFrom(snap);
         v.pstate.* = saved;
     }
     _ = try advance(v, t1);
     var stop = false;
     var masked = false;
+    // A draft with no plain bytes in the JSON body leaves the grammar and protocol state exactly as
+    // they were, so the next row's mask is the previous row's mask: copy it instead of re-walking the
+    // vocabulary (`buildMask` probes the whole token table).
+    var unchanged = false;
+    var reuse_row: ?usize = null;
     var r: usize = 0;
     while (true) : (r += 1) {
         const row = masks[r * stride ..][0..stride];
-        switch (try maskFor(v, row[0..n])) {
-            .open => @memset(row[0..n], true),
-            .masked => masked = true,
+        if (unchanged) if (reuse_row) |src| {
+            @memcpy(row, masks[src * stride ..][0..stride]);
+        };
+        if (!(unchanged and reuse_row != null)) {
+            switch (try maskFor(v, row[0..n])) {
+                .open => @memset(row[0..n], true),
+                .masked => masked = true,
+            }
+            @memset(row[n..], false);
+            reuse_row = r;
         }
-        @memset(row[n..], false);
         if (stop or r == drafts.len) break;
         const d = drafts[r];
         if (d >= n or !row[d]) break;
         if (v.pstate.phase == .reasoning and (d == 0 or std.mem.indexOfScalar(u32, v.eos_ids, d) != null)) break;
+        const bytes = v.token_bytes.bytes[d];
+        unchanged = v.pstate.phase == .json_body and (bytes == null or bytes.?.len == 0);
         _ = try advance(v, d);
         stop = std.mem.indexOfScalar(u32, v.eos_ids, d) != null;
     }
@@ -190,7 +207,7 @@ test "plan: each row takes the mask serial decode builds after the drafts before
     try fx.init(.json_body);
     defer fx.deinit();
     var masks: [4 * Fixture.words.len]bool = undefined;
-    const depth = fx.grammar.stack.items.len;
+    const depth = fx.grammar.stack_len;
 
     const planned = try run(&fx, Fixture.open_brace, &.{ Fixture.quote, Fixture.key_a, Fixture.prose }, &masks);
     try testing.expectEqual(@as(usize, 3), planned.rows);
@@ -198,7 +215,7 @@ test "plan: each row takes the mask serial decode builds after the drafts before
     try testing.expect(rowOf(&masks, 0)[Fixture.quote] and !rowOf(&masks, 0)[Fixture.prose] and !rowOf(&masks, 0)[Fixture.yes]);
     try testing.expect(rowOf(&masks, 1)[Fixture.key_a] and !rowOf(&masks, 1)[Fixture.quote]);
     try testing.expect(rowOf(&masks, 2)[Fixture.quote] and !rowOf(&masks, 2)[Fixture.key_a]);
-    try testing.expectEqual(depth, fx.grammar.stack.items.len);
+    try testing.expectEqual(depth, fx.grammar.stack_len);
     try testing.expect((try maskFor(fx.view(), masks[0..Fixture.words.len])) == .masked);
     try testing.expect(masks[Fixture.open_brace] and !masks[Fixture.quote]);
 }
@@ -264,6 +281,34 @@ test "plan: past the close the rows take the JSON mask" {
     const closes = try run(&fx, Fixture.think_close_json, &.{ Fixture.quote, Fixture.key_a }, &masks);
     try testing.expectEqual(@as(usize, 3), closes.rows);
     try testing.expect(rowOf(&masks, 0)[Fixture.quote] and !rowOf(&masks, 0)[Fixture.prose]);
+}
+
+test "plan: rows behind a draft that cannot move the grammar reuse the previous row's mask" {
+    var fx: Fixture = undefined;
+    try fx.init(.json_body);
+    defer fx.deinit();
+    // A dead grammar masks nothing, so every row is open and every draft advances nothing: the
+    // rows are copies of the first one instead of a fresh full-vocab walk each.
+    fx.grammar.dead = true;
+    var masks: [5 * Fixture.words.len]bool = undefined;
+    const planned = try run(&fx, 0, &.{ 0, 0, 0 }, &masks);
+    try testing.expectEqual(@as(usize, 4), planned.rows);
+    try testing.expect(!planned.masked);
+    for (1..4) |r| try testing.expectEqualSlices(bool, rowOf(&masks, 0), rowOf(&masks, r));
+}
+
+test "plan: a complete grammar reuses the row after an EOS draft, which carries no bytes" {
+    var fx: Fixture = undefined;
+    try fx.init(.json_body);
+    defer fx.deinit();
+    // Everything but the closing brace is committed; the pending `}` completes the grammar before row 0.
+    for ("{\"a\":true") |b| try testing.expect(fx.grammar.acceptByte(b));
+    try testing.expect(!fx.grammar.isComplete());
+    var masks: [4 * Fixture.words.len]bool = undefined;
+    const planned = try run(&fx, Fixture.close_brace, &.{ Fixture.eos, Fixture.prose }, &masks);
+    try testing.expectEqual(@as(usize, 2), planned.rows);
+    try testing.expectEqualSlices(bool, rowOf(&masks, 0), rowOf(&masks, 1));
+    try testing.expect(rowOf(&masks, 0)[Fixture.eos]);
 }
 
 test "advance: the close reports the payload it carried and the state moves into the body" {
@@ -596,4 +641,30 @@ test "R5C-10: stringBodyRoom returns null after high surrogate so token_mask for
     _ = try advance(v, tok_close);
     try testing.expect(!grammar.dead);
     try testing.expect(grammar.isComplete());
+}
+
+test "row_grammar.maskFor: padded logit-vocab mask preserves false tail in both reasoning and json_body phases" {
+    const a = testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.init(.reasoning);
+    defer fx.deinit();
+
+    const padded_len = Fixture.words.len + 11;
+    const padded_mask = try a.alloc(bool, padded_len);
+    defer a.free(padded_mask);
+    @memset(padded_mask, false);
+
+    // In reasoning phase with an invalid close-crossing candidate (`think_close_bad`), maskFor must slice
+    // to `token_bytes.bytes.len` so `applyReasoningMask` neither asserts nor overwrites the false padding tail.
+    try testing.expectEqual(Mask.masked, try maskFor(fx.view(), padded_mask));
+    try testing.expect(!padded_mask[Fixture.think_close_bad]);
+    try testing.expect(padded_mask[Fixture.think_close_json]);
+    for (padded_mask[Fixture.words.len..]) |tail_bit| try testing.expect(!tail_bit);
+
+    // Transition to json_body and verify maskFor also preserves the false padding tail.
+    _ = try advance(fx.view(), Fixture.think_close_json);
+    try testing.expectEqual(rp.Phase.json_body, fx.pstate.phase);
+    try testing.expectEqual(Mask.masked, try maskFor(fx.view(), padded_mask));
+    try testing.expect(padded_mask[Fixture.quote]);
+    for (padded_mask[Fixture.words.len..]) |tail_bit| try testing.expect(!tail_bit);
 }

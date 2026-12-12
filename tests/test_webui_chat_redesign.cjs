@@ -476,15 +476,19 @@ function main() {
     );
     assert.equal(proseOk.dataset.toolStatus, 'ok', 'read_file prose starting with "Error " does not false-positive as error');
 
-    // Semantic #editBanner
+    // Semantic #editBanner (bound cleanly via SushiUI.Banner adopting #editText)
     ctx.beginEdit(0, null);
     assert.equal($('editBanner').hidden, false);
     assert.equal($('editBanner').dataset.ui, 'banner');
     assert.equal($('editBanner').dataset.tone, 'info');
     assert.equal($('editBanner').dataset.visible, 'true');
+    assert.equal($('editText').classList.contains('ui-banner-msg'), true, '#editText adopted as Banner msgEl');
+    assert.match($('editText').textContent, /Editing your message/);
+    assert.equal($('editBanner').querySelectorAll('.ui-banner-msg').length, 1, 'no duplicate .ui-banner-msg span created');
     ctx.endEdit(true);
     assert.equal($('editBanner').hidden, true);
     assert.equal($('editBanner').dataset.visible, 'false');
+    assert.equal($('editText').textContent, '');
 
     // Composer divider & semantic chip tones
     const rowChildren = [...document.querySelector('.composer-row').children];
@@ -738,6 +742,55 @@ function main() {
     assert.equal(tblHost.querySelectorAll('td').length, 4);
     assert.equal(tblHost.querySelectorAll('td')[3].textContent, '4');
 
+    // Indented code blocks: 4 spaces / tab, blank lines kept inside, trailing blanks trimmed, prefix stripped
+    const mdHost = (src) => { const h = sWin.el('div'); h.appendChild(sCtx.renderMarkdown(src)); return h; };
+    const indented = mdHost('Intro\n\n    const a = 1;\n\n      const b = 2;\n\n\nAfter');
+    assert.equal(indented.querySelectorAll('pre code').length, 1, '4-space indented lines render one code block');
+    assert.equal(indented.querySelector('pre code').textContent, 'const a = 1;\n\n  const b = 2;', 'prefix stripped, inner blanks kept, trailing blanks trimmed');
+    assert.equal(indented.querySelectorAll('p').length, 2, 'text before and after stays paragraphs');
+    assert.equal(mdHost('\tfoo()\n\t\tbar()').querySelector('pre code').textContent, 'foo()\n\tbar()', 'tab-indented lines render a code block');
+    assert.equal(mdHost('para\n    still para').querySelectorAll('pre').length, 0, 'indented line continuing a paragraph is not code');
+    assert.equal(mdHost('- a\n    - b').querySelectorAll('pre').length, 0, 'nested list item is not indented code');
+
+    // Fenced code nested in list items renders a real code block inside the <li>, keeping text before and after
+    for (const [tag, marker] of [['ul', '-'], ['ol', '1.']]) {
+      const pad = ' '.repeat(marker.length + 1);
+      const nested = mdHost(`${marker} Before text\n${pad}\`\`\`js\n${pad}let x = 1;\n${pad}\`\`\`\n${pad}After text\n${marker === '-' ? '-' : '2.'} Second`);
+      assert.equal(nested.querySelectorAll(tag).length, 1, `${tag}: one list`);
+      const items = nested.querySelectorAll('li');
+      assert.equal(items.length, 2, `${tag}: two items`);
+      assert.equal(items[0].querySelector('pre code').textContent, 'let x = 1;', `${tag}: fence is a code block inside the li`);
+      assert.ok(items[0].textContent.includes('Before text') && items[0].textContent.includes('After text'), `${tag}: text around the fence is preserved`);
+      assert.equal(items[1].querySelectorAll('pre').length, 0);
+    }
+    // A blank line before the nested fence keeps the item (and numbering) in one list
+    const gap = mdHost('1. First\n\n   ```\n   code\n\n   more\n   ```\n2. Second');
+    assert.equal(gap.querySelectorAll('ol').length, 1, 'blank line before nested fence does not split the list');
+    assert.equal(gap.querySelectorAll('li').length, 2);
+    assert.equal(gap.querySelectorAll('li')[0].querySelector('pre code').textContent, 'code\n\nmore');
+    // Unclosed nested fence at EOF terminates and renders what it has
+    const unclosed = mdHost('- item\n  ```py\n  print(1)\n\n  print(2)');
+    assert.equal(unclosed.querySelector('li pre code').textContent, 'print(1)\n\nprint(2)', 'unclosed nested fence runs to EOF');
+    assert.equal(mdHost('- item\n  ```').querySelectorAll('li pre').length, 1, 'fence opener as last line terminates');
+    // Blank-separated indented code or prose after a list item must not be flattened into the <li>
+    const afterList = mdHost('- a\n\n    function foo() {\n      return 42;\n    }');
+    assert.equal(afterList.querySelector('li').textContent, 'a', 'indented code after a list is not folded into the item');
+    assert.equal(afterList.querySelector('li pre'), null);
+    assert.equal(afterList.querySelector('pre code').textContent, 'function foo() {\n  return 42;\n}', 'it stays a separate code block with formatting intact');
+    const loose = mdHost('- p1\n\n  p2');
+    assert.equal(loose.querySelector('li').textContent, 'p1', 'blank-separated prose is not glued to the item');
+    assert.equal(loose.querySelectorAll('p').length, 1);
+    // A four-space indented list or table continues the paragraph rather than interrupting it
+    const lazyList = mdHost('para\n    - item');
+    assert.equal(lazyList.querySelectorAll('li').length + lazyList.querySelectorAll('pre').length, 0, 'indented list does not interrupt a paragraph');
+    assert.equal(lazyList.querySelectorAll('p').length, 1);
+    const lazyTable = mdHost('para\n    | A | B |\n    |---|---|');
+    assert.equal(lazyTable.querySelectorAll('table').length + lazyTable.querySelectorAll('pre').length, 0, 'indented table does not interrupt a paragraph');
+    assert.equal(lazyTable.querySelectorAll('p').length, 1);
+    assert.equal(mdHost('para\n  - item').querySelectorAll('li').length, 1, 'a list indented under four spaces still interrupts');
+    const manyBlank = mdHost('- a' + '\n'.repeat(20000) + 'tail');
+    assert.equal(manyBlank.querySelectorAll('li').length, 1, 'long blank runs after a list item stay linear');
+
     // Verify incremental createStreamingView: frozen blocks stay identical across frames, open fences never split
     const view = sCtx.createStreamingView();
     const flushRaf = () => { const q = rafQueue; rafQueue = []; for (const fn of q) fn(); };
@@ -760,6 +813,20 @@ function main() {
     assert.equal(firstP.textContent, 'First paragraph.');
     // Blank line inside open code fence must NOT split the code block!
     assert.equal(view.contentEl.querySelectorAll('.code-block').length, 1);
+    const liveCodeBlock = view.contentEl.querySelector('.code-block');
+    const liveCodeText = liveCodeBlock.querySelector('pre code').firstChild;
+    const liveCopyBtn = liveCodeBlock.querySelector('button[aria-label="Copy code"]');
+    const appendBeforeCodeDelta = appendDataCalls;
+
+    // Streaming more tokens inside the open fence appends in O(1) to the live Text node without rebuilding .code-block or Copy DOM
+    view.text += '\nconst c = 3;';
+    view.schedule();
+    flushRaf();
+    assert.strictEqual(view.contentEl.querySelector('.code-block'), liveCodeBlock, 'open fence keeps exact .code-block DOM node');
+    assert.strictEqual(liveCodeBlock.querySelector('pre code').firstChild, liveCodeText, 'open fence keeps exact <code> Text node');
+    assert.strictEqual(liveCodeBlock.querySelector('button[aria-label="Copy code"]'), liveCopyBtn, 'open fence preserves Copy button DOM mid-stream');
+    assert.equal(appendDataCalls, appendBeforeCodeDelta + 1, 'open fence delta uses Text.appendData');
+    assert.equal(liveCodeText.textContent, 'const a = 1;\n\nconst b = 2;\nconst c = 3;');
 
     // Close fence + add trailing paragraph -> firstP remains exact same frozen DOM node!
     view.text += '\n```\n\nTrailing para';
@@ -768,6 +835,7 @@ function main() {
     assert.equal(view.contentEl.children[0], firstP, 'frozen first paragraph node is preserved without DOM rebuild');
     const frozenCode = view.contentEl.children[1];
     assert.ok(frozenCode.classList.contains('code-block'), 'closed code block is frozen');
+    assert.equal(frozenCode.querySelector('pre code').textContent, 'const a = 1;\n\nconst b = 2;\nconst c = 3;');
     assert.equal(view.contentEl.children[2].textContent, 'Trailing para');
 
     // Verify chatTitle() WeakMap cache invalidates when chat.messages is replaced with a same-length array
@@ -793,7 +861,79 @@ function main() {
     view.schedule();
     flushRaf();
     assert.equal(view.contentEl.textContent, 'Short reset', 'streaming recovers cleanly after reset');
+
+    // Partial closing fence without trailing \n must neither leak ``` into live <code> nor corrupt ```extra\n
+    view.text = '```js\nconst a = 1;\n';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n');
+    // Case A: closing backticks arrive before \n
+    view.text += '```';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;', 'partial closing fence without \\n must not leak backticks into live <code>');
+    // Case B: turns out not to be a closer (```extra\n) — literal ``` line is preserved, not dropped
+    view.text += 'extra\n';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n```extra\n', 'non-closing ```extra\\n preserves literal backticks cleanly');
+    // Subsequent code line resumes O(1) appendData cleanly
+    const resumedCodeText = view.contentEl.querySelector('pre code').firstChild;
+    const appendBeforeResume = appendDataCalls;
+    view.text += 'const b = 2;\n';
+    view.schedule();
+    flushRaf();
+    assert.strictEqual(view.contentEl.querySelector('pre code').firstChild, resumedCodeText, 'O(1) openCodeTextNode resumes cleanly after non-closer line');
+    assert.equal(appendDataCalls, appendBeforeResume + 1);
+    assert.equal(resumedCodeText.textContent, 'const a = 1;\n```extra\nconst b = 2;\n');
+    // Final close
+    view.text += '```\n';
+    view.schedule();
+    flushRaf();
+    assert.equal(view.contentEl.querySelector('pre code').textContent, 'const a = 1;\n```extra\nconst b = 2;');
     view.finalize();
+
+    // Streaming commit scan vs indented code and blank-separated list content
+    const streamFlow = (steps) => {
+      const v = sCtx.createStreamingView();
+      const seen = [];
+      for (const chunk of steps) {
+        v.text += chunk;
+        v.schedule();
+        flushRaf();
+        seen.push([...v.contentEl.children]);
+      }
+      v.finalize();
+      return { v, seen };
+    };
+    // (a) a fence-like line inside indented code must not trap the scan: later paragraphs still freeze
+    const trap = streamFlow(['    # ex\n    ```js\n    x = 1\n\npara one\n\n', 'para two\n\n', 'para three\n\n']);
+    assert.equal(trap.seen[2].length, 4, 'code block + three paragraphs');
+    assert.equal(trap.seen[2][1], trap.seen[1][1], 'paragraph committed after indented code stays the same frozen node');
+    assert.equal(trap.seen[2][2], trap.seen[1][2], 'later paragraphs freeze too');
+    assert.equal(trap.seen[2][0].querySelector('pre code').textContent, '# ex\n```js\nx = 1');
+    // The same trap must not open when indented code follows a list gap, a heading, or a closed fence
+    for (const head of ['- a\n\n', '# H\n', '```js\na = 1\n```\n', '> q\n']) {
+      const flow = streamFlow([`${head}    # ex\n    \`\`\`js\n    x = 1\n\npara one\n\n`, 'para two\n\n', 'para three\n\n']);
+      const paras = (kids) => kids.filter((n) => n.tagName === 'P');
+      assert.equal(paras(flow.seen[2]).length, 3, `${JSON.stringify(head)}: all paragraphs render`);
+      assert.equal(paras(flow.seen[2])[0], paras(flow.seen[1])[0], `${JSON.stringify(head)}: paragraph after indented code freezes`);
+      assert.equal(paras(flow.seen[2])[1], paras(flow.seen[1])[1], `${JSON.stringify(head)}: later paragraph freezes`);
+      assert.ok(flow.seen[2].some((n) => n.querySelector && n.querySelector('pre code')?.textContent === '# ex\n```js\nx = 1'), `${JSON.stringify(head)}: indented block keeps its fence-like line as code`);
+    }
+    // (b) blank lines inside streamed indented code and list-nested fences do not split the block
+    const codeFlow = streamFlow(['    a\n\n', '    b\n\nafter\n\n']);
+    const codeKids = codeFlow.seen[1];
+    assert.equal(codeKids.filter((n) => n.classList.contains('code-block')).length, 1, 'indented code with a blank line stays one block while streaming');
+    assert.equal(codeKids[0].querySelector('pre code').textContent, 'a\n\nb');
+    const listFlow = streamFlow(['1. First\n\n', '   ```js\n   x\n   ```\n2. Second\n\nTail\n\n']);
+    const listKids = listFlow.seen[1];
+    assert.equal(listKids.filter((n) => n.tagName === 'OL').length, 1, 'list with a blank-separated nested fence stays one <ol> while streaming');
+    assert.equal(listKids[0].querySelector('li pre code').textContent, 'x');
+    assert.equal(listKids[0].querySelectorAll('li').length, 2);
+    // Plain paragraphs still freeze at each blank line
+    const plain = streamFlow(['one\n\n', 'two\n\n']);
+    assert.equal(plain.seen[1][0], plain.seen[0][0], 'ordinary paragraph freezes at its blank line');
 
     // Verify runResearchTurn appends assistant & tool nodes incrementally (zero full transcript rebuilds)
     const loopStart = mainScript.indexOf('const WEB_FILE_TOOLS =');
@@ -832,7 +972,7 @@ function main() {
     const rCtx = vm.createContext(rWin);
     vm.runInContext(mainScript.slice(outStart, outEnd), rCtx);
     vm.runInContext(mainScript.slice(loopStart, loopEnd), rCtx);
-    return rCtx.runResearchTurn('m', turnChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false).then(() => {
+    return rCtx.runResearchTurn('m', turnChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false).then(async () => {
       assert.equal(fullRebuilds, 0, 'runResearchTurn must not rebuild full transcript per tool call');
       assert.equal(appended.length, 2, 'assistant + tool nodes appended incrementally');
       assert.equal(appended[0].role, 'assistant');
@@ -840,6 +980,69 @@ function main() {
       assert.equal(appended[1].role, 'tool');
       assert.equal(appended[1].node.dataset.mi, '2', 'tool node.dataset.mi matches index 2');
       assert.equal(appended[1].toolCall?.id, 'tc1');
+
+      // .msg.last must never go stale: assistant -> tool -> assistant -> tool leaves it only on the newest assistant, and none after a tool
+      const lastChat = { id: 't2', messages: [{ role: 'user', content: 'hi' }] };
+      const lastHost = streamDoc.getElementById('chatMessages');
+      lastHost.replaceChildren();
+      const lastCounts = [];
+      const lWin = {
+        ...rWin,
+        currentChat: lastChat,
+        appendMessageNode: (msg, opts) => {
+          const node = sWin.el('div', `msg ${msg.role}${opts?.last ? ' last' : ''}`);
+          lastHost.appendChild(node);
+          lastCounts.push({ role: msg.role, last: lastHost.querySelectorAll('.msg.last').length, onNew: node.classList.contains('last') });
+          return node;
+        },
+        streamReply: (() => {
+          let round = 0;
+          return async () => {
+            round += 1;
+            if (round <= 2) return { text: `Step ${round}`, reasoning: '', meta: null, tool_calls: [{ id: `tc${round}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }] };
+            return { text: 'Done', reasoning: '', meta: null, tool_calls: [] };
+          };
+        })(),
+      };
+      lWin.window = lWin;
+      const lCtx = vm.createContext(lWin);
+      vm.runInContext(mainScript.slice(outStart, outEnd), lCtx);
+      vm.runInContext(mainScript.slice(loopStart, loopEnd), lCtx);
+      await lCtx.runResearchTurn('m', lastChat.messages, { aborted: false }, [{ type: 'function', function: { name: 'read_file' } }], false, '/tmp', false);
+      assert.deepEqual(lastCounts.map((c) => c.role), ['assistant', 'tool', 'assistant', 'tool']);
+      assert.deepEqual(lastCounts.map((c) => c.last), [1, 0, 1, 0], 'at most one .msg.last, never left on an intermediate assistant after a tool message');
+      assert.deepEqual(lastCounts.map((c) => c.onNew), [true, false, true, false], 'only assistant nodes are created as last');
+      assert.equal(lastHost.querySelectorAll('.msg.last').length, 0, 'no stale .msg.last after a tool round');
+
+      // 7. Verify imagePreviewCache 24 MiB byte-capped LRU & promise-ref drop on settle
+      const imgStart = mainScript.indexOf('const imagePreviewCache =');
+      const imgEnd = mainScript.indexOf('function sanitizedSvgSource(', imgStart);
+      assert.ok(imgStart > 0 && imgEnd > imgStart);
+      const big10M = 'data:image/png;base64,' + 'A'.repeat(10 * 1024 * 1024);
+      const imgCtx = vm.createContext({
+        el: (tag, cls, text) => ({ tag, className: cls || '', textContent: text ?? '', hidden: false, src: '', alt: '', href: '', target: '', rel: '', children: [], append(...k) { this.children.push(...k); }, remove() {} }),
+        callResearchTools: async () => ({ image: big10M }),
+      });
+      vm.runInContext(mainScript.slice(imgStart, imgEnd) + '\nthis.imagePreviewCache = imagePreviewCache; this.IMAGE_PREVIEW_CACHE_MAX_BYTES = IMAGE_PREVIEW_CACHE_MAX_BYTES;', imgCtx);
+      assert.equal(imgCtx.IMAGE_PREVIEW_CACHE_MAX_BYTES, 24 * 1024 * 1024, 'imagePreviewCache byte cap is 24 MiB');
+
+      imgCtx.remoteImageNode('https://example.test/big1.png', 'b1');
+      await new Promise((r) => setImmediate(r));
+      const e1 = imgCtx.imagePreviewCache.get('https://example.test/big1.png');
+      assert.ok(e1 && typeof e1.data === 'string' && !('promise' in e1), 'settled entry stores data string and drops loading promise ref');
+
+      imgCtx.remoteImageNode('https://example.test/big2.png', 'b2');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(imgCtx.imagePreviewCache.size, 2, '20 MiB fits within 24 MiB byte cap');
+
+      // Touch big1 so big2 becomes LRU, then load big3 (10 MiB) -> big2 must be evicted to stay <= 24 MiB
+      imgCtx.remoteImageNode('https://example.test/big1.png', 'b1');
+      imgCtx.remoteImageNode('https://example.test/big3.png', 'b3');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(imgCtx.imagePreviewCache.size, 2, '30 MiB evicts LRU down to <= 24 MiB');
+      assert.equal(imgCtx.imagePreviewCache.has('https://example.test/big1.png'), true, 'recently touched 10 MiB entry survives byte-cap eviction');
+      assert.equal(imgCtx.imagePreviewCache.has('https://example.test/big2.png'), false, 'LRU 10 MiB entry evicted under 24 MiB byte cap');
+      assert.equal(imgCtx.imagePreviewCache.has('https://example.test/big3.png'), true, 'newest 10 MiB entry cached');
     });
   }
 }

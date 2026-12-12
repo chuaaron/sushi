@@ -461,11 +461,14 @@ pub const QSA_TILE_UNION_KERNEL_SOURCE =
 /// sushi_attn_qsa256_tiled[_packed]: 4q x gqa exact QSA prefill gather over tile-union blocks.
 /// Each threadgroup owns 4 consecutive queries x gqa heads (NSG = ceil(4*gqa/8) simdgroups, 0%
 /// MMA row padding at gqa = 8/12/16). Unique K/V blocks are staged (and for packed caches,
-/// dequantized once) into a shared row-major 16.9 KiB TG tile with 4-way unrolled QK MMA
-/// (`dd` outer, 4 independent `Sfrag[0..3]` accumulators, `vec<T,2> Qfrag` to avoid register spill).
+/// dequantized once) into a shared row-major 16 KiB TG tile (`LDV == BD`, 8-element XOR
+/// swizzle `c8 ^ (row & 7)` on `uint4` staging + swizzled QK scalar / PV `vec<T,2>` reads, so
+/// exactly 16,384 B static TG memory lands on the 2-TG/core side of Apple 32 KiB cores) with
+/// 4-way unrolled QK MMA (`dd` outer, 4 independent `Sfrag[0..3]` accumulators, `vec<T,2> Qfrag`
+/// to avoid register spill). Per-block ids/masks are read straight from device memory
+/// (`ublk`/`umask[u0 + b]`, `b < nb_step` guarded) instead of a `tg_blk`/`tg_mask` TG copy.
 pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\constexpr int BD = 256;
-    \\constexpr int LDV = BD + 8;
     \\const int NT = 32 * NSG;
     \\constexpr int KT = BK / 8;
     \\static_assert(KT == 4, "sushi_attn_qsa256_tiled assumes BK == 32 (KT == 4)");
@@ -503,15 +506,12 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\const device T* Vp = v + (long)bb * v_strides[0] + (long)hk * v_strides[1];
     \\#endif
     \\
-    \\threadgroup T KVs[BK * LDV];
-    \\threadgroup int tg_blk[BK];
-    \\threadgroup uint8_t tg_mask[BK];
+    \\alignas(16) threadgroup T KVs[BK * BD];
     \\
     \\const short2 sc = sushi_coord(lane);
     \\const short sn = sc.x;
     \\const short sm = sc.y;
     \\const short tm = 8 * short(warp);
-    \\const int Vs_off = sm * LDV + sn;
     \\const int row = tm + sm;
     \\const int local_q = row / gqa;
     \\const int local_h = row - local_q * gqa;
@@ -540,10 +540,6 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\  const int rows_k = nb_step * RATIO;
     \\
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (tix < SB) {
-    \\    tg_blk[tix] = (tix < nb_step) ? ublk[u0 + tix] : 0;
-    \\    tg_mask[tix] = (tix < nb_step) ? umask[u0 + tix] : uint8_t(0);
-    \\  }
     \\  for (int i = tix; i < BK * (BD / 8); i += NT) {
     \\    const int r = i >> 5;
     \\    const int c8 = i & 31;
@@ -559,7 +555,7 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\#endif
     \\      }
     \\    }
-    \\    *((threadgroup uint4*)(KVs + r * LDV) + c8) = w;
+    \\    *((threadgroup uint4*)(KVs + r * BD) + (c8 ^ (r & 7))) = w;
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\
@@ -569,7 +565,7 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    const int b_hi = (kt * 8 + 7) / RATIO;
     \\    uint8_t m_kt = 0;
     \\    for (int bi = b_lo; bi <= b_hi; ++bi) {
-    \\      if (bi < nb_step) m_kt |= tg_mask[bi];
+    \\      if (bi < nb_step) m_kt |= umask[u0 + bi];
     \\    }
     \\    if (metal::simd_any((m_kt & q_bit) != 0)) kt_active |= (1u << kt);
     \\  }
@@ -580,36 +576,42 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    Sfrag[1] = float2(0.0f);
     \\    Sfrag[2] = float2(0.0f);
     \\    Sfrag[3] = float2(0.0f);
-    \\    const threadgroup T* k0 = KVs + sn * LDV + sm;
-    \\    const threadgroup T* k1 = KVs + (sn + 1) * LDV + sm;
+    \\    const threadgroup T* k0 = KVs + sn * BD + sm;
+    \\    const threadgroup T* k1 = KVs + (sn + 1) * BD + sm;
+    \\    const int kswz0 = sn & 7;
+    \\    const int kswz1 = (sn + 1) & 7;
     \\    for (int dd = 0; dd < BD / 8; ++dd) {
     \\      const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
-    \\      const int d8 = dd * 8;
-    \\      sushi_mma(Sfrag[0], qf, float2(float(k0[d8]),            float(k1[d8])));
-    \\      sushi_mma(Sfrag[1], qf, float2(float(k0[8 * LDV + d8]),  float(k1[8 * LDV + d8])));
-    \\      sushi_mma(Sfrag[2], qf, float2(float(k0[16 * LDV + d8]), float(k1[16 * LDV + d8])));
-    \\      sushi_mma(Sfrag[3], qf, float2(float(k0[24 * LDV + d8]), float(k1[24 * LDV + d8])));
+    \\      const int d0 = (dd ^ kswz0) << 3;
+    \\      const int d1 = (dd ^ kswz1) << 3;
+    \\      sushi_mma(Sfrag[0], qf, float2(float(k0[d0]),            float(k1[d1])));
+    \\      sushi_mma(Sfrag[1], qf, float2(float(k0[8 * BD + d0]),  float(k1[8 * BD + d1])));
+    \\      sushi_mma(Sfrag[2], qf, float2(float(k0[16 * BD + d0]), float(k1[16 * BD + d1])));
+    \\      sushi_mma(Sfrag[3], qf, float2(float(k0[24 * BD + d0]), float(k1[24 * BD + d1])));
     \\    }
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      const int col0 = kt * 8 + sn;
     \\      const int col1 = col0 + 1;
     \\      const int bi0 = col0 / RATIO;
     \\      const int bi1 = col1 / RATIO;
-    \\      const bool ok0 = (col0 < rows_k) && ((tg_mask[bi0] & q_bit) != 0) && ((tg_blk[bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
-    \\      const bool ok1 = (col1 < rows_k) && ((tg_mask[bi1] & q_bit) != 0) && ((tg_blk[bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
+    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
+    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
     \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
     \\    }
     \\  } else if (kt_active != 0u) {
     \\    for (int kt = 0; kt < KT; ++kt) Sfrag[kt] = float2(0.0f);
-    \\    const threadgroup T* k0 = KVs + sn * LDV + sm;
-    \\    const threadgroup T* k1 = KVs + (sn + 1) * LDV + sm;
+    \\    const threadgroup T* k0 = KVs + sn * BD + sm;
+    \\    const threadgroup T* k1 = KVs + (sn + 1) * BD + sm;
+    \\    const int kswz0 = sn & 7;
+    \\    const int kswz1 = (sn + 1) & 7;
     \\    for (int dd = 0; dd < BD / 8; ++dd) {
     \\      const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
-    \\      const int d8 = dd * 8;
-    \\      if (kt_active & 1u) sushi_mma(Sfrag[0], qf, float2(float(k0[d8]),            float(k1[d8])));
-    \\      if (kt_active & 2u) sushi_mma(Sfrag[1], qf, float2(float(k0[8 * LDV + d8]),  float(k1[8 * LDV + d8])));
-    \\      if (kt_active & 4u) sushi_mma(Sfrag[2], qf, float2(float(k0[16 * LDV + d8]), float(k1[16 * LDV + d8])));
-    \\      if (kt_active & 8u) sushi_mma(Sfrag[3], qf, float2(float(k0[24 * LDV + d8]), float(k1[24 * LDV + d8])));
+    \\      const int d0 = (dd ^ kswz0) << 3;
+    \\      const int d1 = (dd ^ kswz1) << 3;
+    \\      if (kt_active & 1u) sushi_mma(Sfrag[0], qf, float2(float(k0[d0]),            float(k1[d1])));
+    \\      if (kt_active & 2u) sushi_mma(Sfrag[1], qf, float2(float(k0[8 * BD + d0]),  float(k1[8 * BD + d1])));
+    \\      if (kt_active & 4u) sushi_mma(Sfrag[2], qf, float2(float(k0[16 * BD + d0]), float(k1[16 * BD + d1])));
+    \\      if (kt_active & 8u) sushi_mma(Sfrag[3], qf, float2(float(k0[24 * BD + d0]), float(k1[24 * BD + d1])));
     \\    }
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      if ((kt_active & (1u << kt)) == 0u) {
@@ -620,8 +622,8 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\      const int col1 = col0 + 1;
     \\      const int bi0 = col0 / RATIO;
     \\      const int bi1 = col1 / RATIO;
-    \\      const bool ok0 = (col0 < rows_k) && ((tg_mask[bi0] & q_bit) != 0) && ((tg_blk[bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
-    \\      const bool ok1 = (col1 < rows_k) && ((tg_mask[bi1] & q_bit) != 0) && ((tg_blk[bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
+    \\      const bool ok0 = (col0 < rows_k) && (bi0 < nb_step) && ((umask[u0 + bi0] & q_bit) != 0) && ((ublk[u0 + bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
+    \\      const bool ok1 = (col1 < rows_k) && (bi1 < nb_step) && ((umask[u0 + bi1] & q_bit) != 0) && ((ublk[u0 + bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
     \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
     \\    }
     \\  }
@@ -633,7 +635,7 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    uint4 w = uint4(0);
     \\    if (r < rows_k) {
     \\      const int bi = r / RATIO;
-    \\      const int pos = tg_blk[bi] * RATIO + (r - bi * RATIO);
+    \\      const int pos = ublk[u0 + bi] * RATIO + (r - bi * RATIO);
     \\      if ((uint)pos < (uint)kL) {
     \\#if QSA_PACKED
     \\        w = sushi_qsa_unpack8<T>(Vp + (long)pos * v_strides[2], Vscp + (long)pos * vsc_strides[2], Vbip + (long)pos * vbi_strides[2], c8, BITS, GS);
@@ -642,7 +644,7 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\#endif
     \\      }
     \\    }
-    \\    *((threadgroup uint4*)(KVs + r * LDV) + c8) = w;
+    \\    *((threadgroup uint4*)(KVs + r * BD) + (c8 ^ (r & 7))) = w;
     \\  }
     \\
     \\  if (kt_active == 0xFu) {
@@ -682,9 +684,10 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\  if (kt_active == 0xFu) {
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      const float2 sf = Sfrag[kt];
-    \\      const threadgroup T* vr = KVs + kt * 8 * LDV + Vs_off;
+    \\      const threadgroup T* vr = KVs + kt * 8 * BD + int(sm) * BD + int(sn);
+    \\      const int vr_swz = int(sm) & 7;
     \\      for (int id = 0; id < BD / 8; ++id) {
-    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + id * 8));
+    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + ((id ^ vr_swz) << 3)));
     \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
     \\      }
     \\    }
@@ -692,9 +695,10 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      if ((kt_active & (1u << kt)) == 0u) continue;
     \\      const float2 sf = Sfrag[kt];
-    \\      const threadgroup T* vr = KVs + kt * 8 * LDV + Vs_off;
+    \\      const threadgroup T* vr = KVs + kt * 8 * BD + int(sm) * BD + int(sn);
+    \\      const int vr_swz = int(sm) & 7;
     \\      for (int id = 0; id < BD / 8; ++id) {
-    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + id * 8));
+    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + ((id ^ vr_swz) << 3)));
     \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
     \\      }
     \\    }
@@ -916,6 +920,7 @@ pub var qsa_nax_probe_flip_override: bool = false;
 pub var qsa_nax_probe_flip_packed_bits: ?u8 = null;
 var qsa_nax_kernel_builds: usize = 0;
 pub var qsa_gather_used_nax: bool = false;
+pub var qsa_gather_used_pair: bool = false;
 pub var qsa_gather_engaged_stock: u32 = 0;
 pub var qsa_gather_engaged_nax: u32 = 0;
 
@@ -953,6 +958,30 @@ pub fn qsaNaxArm(s: mlx.mlx_stream) !void {
 
 const QSA_NAX_PROBE_FLOOR: f32 = 4.9e-4;
 
+/// A paired NAX tile holds two queries' 8 heads in its 16 rows (GQA 8): its block union is capped
+/// by the kernel's `UNI_CAP`.
+pub const QSA_NAX_PAIR_UNI_CAP: c_int = 512;
+
+/// Whether the NAX gather pairs two adjacent queries per tile at this geometry: only GQA 8 leaves
+/// rows 8..15 of the 16-row tile idle, the union of the pair's block picks must fit the cap, and
+/// the packed variant (its own tile walk, one query a threadgroup) stays unpaired.
+pub fn qsaNaxPaired(gqa: c_int, kb: c_int, is_packed: bool) bool {
+    return !is_packed and gqa == 8 and kb <= QSA_NAX_PAIR_UNI_CAP;
+}
+
+/// Threadgroups along the query axis: one a query, or one a query pair.
+pub fn qsaGatherGroups(q_len: c_int, paired: bool) c_int {
+    return if (paired) @divTrunc(q_len + 1, 2) else q_len;
+}
+
+/// Threadgroup memory of the NAX gather: PAIR=0 stages both exchange halves (4,096 B),
+/// while PAIR=1 keeps one exchange half (2,048 B) plus the union buffers to stay under 8,192 B.
+pub fn qsaNaxTgBytes(paired: bool) usize {
+    const xchg_one: usize = 2 * 8 * 32 * 4;
+    if (!paired) return 2 * xchg_one;
+    return xchg_one + @sizeOf(u32) * (2 * QSA_NAX_PAIR_UNI_CAP + 2) + @sizeOf(u16) * (QSA_NAX_PAIR_UNI_CAP + 2) + 2 * @sizeOf(i32);
+}
+
 fn qsaGatherProbeDispatch(
     s: mlx.mlx_stream,
     q: mlx.mlx_array,
@@ -971,6 +1000,7 @@ fn qsaGatherProbeDispatch(
     const gqa: c_int = @divTrunc(qs[1], ks[1]);
     const nsg: c_int = if (nax) 2 else @divTrunc(gqa + 7, 8);
     const bk: c_int = QSA_GATHER_BK;
+    const paired = nax and qsaNaxPaired(gqa, mlx.getShape(blocks)[2], packed_kv != null);
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
     const scl = mlx.newData(&scl_data, &one, .float32) catch return null;
@@ -979,12 +1009,15 @@ fn qsaGatherProbeDispatch(
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const o_shape = [_]c_int{ qs[0], qs[1], qs[2], 256 };
     if (mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16) != 0) return null;
-    if (mlx.mlx_fast_metal_kernel_config_set_grid(config, qs[2] * 32, ks[1] * nsg, qs[0]) != 0) return null;
+    if (mlx.mlx_fast_metal_kernel_config_set_grid(config, qsaGatherGroups(qs[2], paired) * 32, ks[1] * nsg, qs[0]) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsg, 1) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio) != 0) return null;
+    if (nax and packed_kv == null) {
+        if (mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "PAIR", paired) != 0) return null;
+    }
     var inputs_arr = [_]mlx.mlx_array{ q, k, v, scl, blocks, .{}, .{}, .{}, .{} };
     var n_inputs: usize = 5;
     if (packed_kv) |p| {
@@ -1014,7 +1047,13 @@ fn qsaGatherProbeDispatch(
 fn qsaNaxRunProbe(s: mlx.mlx_stream) bool {
     if (mlx.noGpuBackend()) return false;
     if (!mlx.streamIsGpu(s)) return false;
-    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, 24, 16, 256 }, 0x9A7E016) orelse return false;
+    return qsaNaxProbeHeads(s, 24) and qsaNaxProbeHeads(s, 16);
+}
+
+/// One probe per grouped-head geometry the kernel serves: Flash Next's 24 query heads (GQA 12) and
+/// Qwen4's 16 (GQA 8, which a tile pairs two queries of).
+fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
+    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, hq, 16, 256 }, 0x9A7E016) orelse return false;
     defer _ = mlx.mlx_array_free(q);
     const k = qsaProbeLcgBf16(s, &[_]c_int{ 1, 2, 16, 256 }, 0x51A2002) orelse return false;
     defer _ = mlx.mlx_array_free(k);
@@ -1170,6 +1209,10 @@ const QsaGatherCfgKey = struct {
     ratio: c_int,
     nax: bool,
     tiled: bool = false,
+    /// The NAX tile holds two queries (GQA 8): the grid is half the queries.
+    pair: bool = false,
+    /// Block picks a row (`blocks_shape[2]`): the pair gate's union cap reads it.
+    k_blocks: c_int = 0,
     dtype: mlx.mlx_dtype,
     /// 0 = dense bf16 K/V.
     packed_bits: u8 = 0,
@@ -1296,13 +1339,15 @@ fn gatherQsa256Impl(
     };
     qsa_gather_used_nax = use_nax;
     qsa_gather_used_tiled = use_tiled;
+    qsa_gather_used_pair = use_nax and qsaNaxPaired(gqa, bs[2], is_packed);
+    const paired = qsa_gather_used_pair;
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
     const scl = try mlx.newData(&scl_data, &one, .float32);
     defer _ = mlx.mlx_array_free(scl);
     const nsg: c_int = if (use_nax) 2 else if (use_tiled) @divTrunc(4 * gqa + 7, 8) else @divTrunc(gqa + 7, 8);
     const bk: c_int = QSA_GATHER_BK;
-    const grid_x_tiles: c_int = if (use_tiled) @divTrunc(qs[2] + 3, 4) else qs[2];
+    const grid_x_tiles: c_int = if (use_tiled) @divTrunc(qs[2] + 3, 4) else qsaGatherGroups(qs[2], paired);
     const key = QsaGatherCfgKey{
         .q_shape = ShapeKey.from(qs),
         .h_kv = ks[1],
@@ -1311,6 +1356,8 @@ fn gatherQsa256Impl(
         .ratio = ratio,
         .nax = use_nax,
         .tiled = use_tiled,
+        .pair = paired,
+        .k_blocks = bs[2],
         .dtype = .bfloat16,
         .packed_bits = if (is_packed) view.bits else 0,
         .packed_gs = if (is_packed) view.group_size else 0,
@@ -1326,6 +1373,7 @@ fn gatherQsa256Impl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
+        if (use_nax and !is_packed) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "PAIR", paired));
         if (is_packed) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(view.bits)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(view.group_size)));
@@ -1371,14 +1419,14 @@ fn gatherQsa256Impl(
     const engaged_bit: u5 = qsaEngagedBit(.prefill_gather, qs[2]) + @as(u5, if (use_nax) 16 else 0);
     if (qwen4_qsa_state.qsa_engaged_bits.take(engaged_bit)) {
         const tgmem: usize = if (use_nax)
-            2 * 8 * 32 * 4
+            qsaNaxTgBytes(paired)
         else if (use_tiled)
             @as(usize, @intCast(bk)) * (256 + 8) * 2 + @as(usize, @intCast(bk)) * 5
         else
             @as(usize, @intCast(bk + 8)) * 256 * 2;
         if (use_nax) {
             qsa_gather_engaged_nax += 1;
-            log.info("[qsa-gather] engaged: sushi_qsa_nax_precise S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ qs[2], ks[2], bs[2], bk, tgmem });
+            log.info("[qsa-gather] engaged: sushi_qsa_nax_precise{s} S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ if (paired) " (paired)" else "", qs[2], ks[2], bs[2], bk, tgmem });
         } else {
             qsa_gather_engaged_stock += 1;
             const kname = if (use_tiled) "sushi_attn_qsa256_tiled" else "sushi_attn_qsa256";
@@ -1864,7 +1912,51 @@ test "gatherQsa256 NAX: max error vs f32 gather-softmax is no worse than stock" 
     try qsaNaxAssertNoWorseThanStock(s, q, k, v, scale, fx.blocks, 4, 4.9e-4);
 }
 
+test "qsaNaxPaired/qsaGatherGroups/qsaNaxTgBytes: a tile pairs two queries only at GQA 8 under the union cap" {
+    try std.testing.expect(qsaNaxPaired(8, 512, false));
+    try std.testing.expect(!qsaNaxPaired(8, 512, true));
+    try std.testing.expect(!qsaNaxPaired(12, 512, false));
+    try std.testing.expect(!qsaNaxPaired(16, 512, false));
+    try std.testing.expect(!qsaNaxPaired(8, QSA_NAX_PAIR_UNI_CAP + 1, false));
+    try std.testing.expectEqual(@as(c_int, 21), qsaGatherGroups(41, true));
+    try std.testing.expectEqual(@as(c_int, 20), qsaGatherGroups(40, true));
+    try std.testing.expectEqual(@as(c_int, 41), qsaGatherGroups(41, false));
+    try std.testing.expectEqual(@as(usize, 2 * 2 * 8 * 32 * 4), qsaNaxTgBytes(false));
+    try std.testing.expect(qsaNaxTgBytes(true) > qsaNaxTgBytes(false));
+    try std.testing.expect(qsaNaxTgBytes(true) < 32 * 1024);
+}
+
+test "gatherQsa256 NAX: Qwen4's 16 heads pair two tokens a tile, odd counts and deep picks no worse than stock" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable() or !qsaNaxOsOk()) return error.SkipZigTest;
+    const saved_nax = qsa_nax_override;
+    qsa_nax_override = true;
+    defer qsa_nax_override = saved_nax;
+    if (!qsaNaxEnabled()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    qsa_gather_override = true;
+    defer qsa_gather_override = null;
+    var prng = std.Random.DefaultPrng.init(0x9a1e);
+    const rnd = prng.random();
+    // An odd query count (its last tile holds one query), a 16-row chunk, and 8k keys.
+    for ([_][2]c_int{ .{ 41, 101 }, .{ 16, 2153 }, .{ 17, 8192 } }) |dims| {
+        const qL = dims[0];
+        const kL = dims[1];
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var fx = try QsaBlockFixture.build(rnd, qL, kL, 512, 4);
+        defer fx.deinit();
+        try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, fx.blocks, 4, 4.9e-4);
+        try std.testing.expect(qsa_gather_used_pair);
+    }
+}
+
 test "gatherQsa256 NAX: top-512 selection and partial causal tail vs f32 gather-softmax" {
+
     try mlx.requireGpu();
     if (!verifyQmmNaxAvailable() or !qsaNaxOsOk()) return error.SkipZigTest;
     const saved_nax = qsa_nax_override;

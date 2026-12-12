@@ -717,6 +717,12 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     core.release(owner);
     try t.expectError(error.PlanEscape, ops.settle(owed));
     core.release(owed);
+    // A write owed INTO an escaped destination store is likewise refused by settle instead of panicking in bindOut.
+    const fresh_src = try core.fromHost(std.mem.sliceAsBytes(&zeros), .float32, &.{8});
+    const owed_dst = try ops.sliceUpdate(kept.?, fresh_src, &.{0}, &.{8});
+    core.release(fresh_src);
+    try t.expectError(error.PlanEscape, ops.settle(owed_dst));
+    core.release(owed_dst);
     // The arena does not go while the escaped store is alive.
     try t.expectError(error.TensorUnsupported, core.arenaRelease());
     core.release(kept.?);
@@ -2677,7 +2683,7 @@ test "discardOpenPass drains retired mapped aliases, clears stale intra-pass lev
     var rel: ReleaseState = .{};
     defer if (!rel.released) core.sync() catch {};
 
-    const m = try core.wrapMapped(mapped.ptr, .float32, &.{@intCast(page / 4)}, &rel, ReleaseState.cb);
+    const m = try core.wrapMappedFillable(mapped.ptr, .float32, &.{@intCast(page / 4)}, &rel, ReleaseState.cb);
     var m_released = false;
     defer if (!m_released) core.release(m);
 
@@ -2995,7 +3001,7 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
         fn cb(_: ?*anyopaque) callconv(.c) void {}
     };
     var rel: Rel = .{};
-    const mt = try core.wrapMapped(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
+    const mt = try core.wrapMappedFillable(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
     defer core.release(mt);
 
     const p3 = try ops.binary(.add, mt, a);
@@ -3294,7 +3300,7 @@ test "discardOpenPass advances RDMA fences and restores gpu_waited_rdma after fl
         fn cb(_: ?*anyopaque) callconv(.c) void {}
     };
     var rel: Rel = .{};
-    const mt = try core.wrapMapped(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
+    const mt = try core.wrapMappedFillable(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
     defer core.release(mt);
 
     const p2 = try ops.binary(.add, mt, a);
@@ -3535,4 +3541,700 @@ test "Pool.poisonHandOut commits open RDMA pass before wait_fn under rdma_cb_str
     try t.expect(ctx.pass_closed_when_waited);
     try t.expectEqual(@as(u64, 0), skipped);
     try t.expect(std.mem.allEqual(u8, src.store.ptr[0..class_bytes], 0x5a));
+}
+
+test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fences slot reuse" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try core.sync();
+    const dev = try metal.device();
+    const prev_stride = core.rdma_cb_stride;
+    defer core.rdma_cb_stride = prev_stride;
+
+    const slots: u32 = 2;
+    const slot_bytes: usize = 32 * 1024;
+    const gbuf = try dev.alloc(64);
+    // LIFO: runs after the buffers below are released.
+    defer metal.commitResident();
+    defer gbuf.release();
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    const sbuf = try dev.alloc(slots * slot_bytes);
+    defer sbuf.release();
+    @memset(gbuf.bytes(), 0);
+    @memset(rbuf.bytes(), 0);
+    @memset(sbuf.bytes(), 0xEE);
+
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    var done_seq: std.atomic.Value(u64) = .init(0);
+    const Ctx = struct {
+        rdma_ptr: *std.atomic.Value(u32),
+        done_seq: *std.atomic.Value(u64),
+        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.rdma_ptr.store(@truncate(seq), .release);
+            c.done_seq.store(seq, .release);
+        }
+    };
+    var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
+    const rs: core.RdmaSync = .{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("sushi_rdma_fence_update"),
+        .stage_copy = try stock.kernel("sushi_rdma_stage_copy"),
+        .stage_buf = sbuf,
+        .stage_ptr = sbuf.bytes().ptr,
+        .stage_slots = slots,
+        .stage_slot_bytes = slot_bytes,
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    };
+    core.rdma_cb_stride = 1;
+    core.setRdmaSync(rs);
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(null);
+    }
+    // Runs first: releases any GPU `fence_wait` spin so `sync` can retire the passes before the buffers are freed.
+    defer {
+        rdma_ptr.store(10, .release);
+        done_seq.store(10, .release);
+    }
+
+    // 1. Aligned 30,720-byte tensor (matching DS-V4.1 3-row bf16 hidden state) staged into slot 1.
+    const n_u32: usize = 30720 / 4;
+    const host_in = try t.allocator.alloc(u32, n_u32);
+    defer t.allocator.free(host_in);
+    for (host_in, 0..) |*v, i| v.* = @intCast(0x1000_0000 + i);
+    const a1 = try core.fromHost(std.mem.sliceAsBytes(host_in), .uint32, &.{@intCast(n_u32)});
+    defer core.release(a1);
+    const x1 = try ops.binary(.add, a1, a1);
+    defer core.release(x1);
+    const y1 = try core.freshHost(.uint32, &.{@intCast(n_u32)});
+    defer core.release(y1);
+
+    try core.submitForRdma(x1, y1, 1);
+    while (gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+
+    const p1 = core.rdmaStagePtr(x1, 1).?;
+    const got1 = @as([*]const u32, @ptrCast(@alignCast(p1)))[0..n_u32];
+    for (got1, 0..) |v, i| {
+        const want: u32 = @intCast((0x1000_0000 + i) * 2);
+        try t.expectEqual(want, v);
+    }
+
+    // 2. Odd non-multiple-of-4 byte length (31 u8 bytes) staged into slot 0 without touching byte 31.
+    var odd_in: [31]u8 = undefined;
+    for (&odd_in, 0..) |*b, i| b.* = @intCast(i + 1);
+    const a2 = try core.fromHost(&odd_in, .uint8, &.{31});
+    defer core.release(a2);
+    const x2 = try ops.binary(.add, a2, a2);
+    defer core.release(x2);
+    const y2 = try core.freshHost(.uint8, &.{31});
+    defer core.release(y2);
+
+    try core.submitForRdma(x2, y2, 2);
+    while (gpu_ptr.load(.acquire) < 2) std.atomic.spinLoopHint();
+    const p2 = core.rdmaStagePtr(x2, 2).?;
+    for (0..31) |i| try t.expectEqual(@as(u8, @intCast((i + 1) * 2)), p2[i]);
+    try t.expectEqual(@as(u8, 0xEE), p2[31]);
+
+    // 3. Slot wrap-around (seq 3 reuses slot 1 from seq 1): GPU must block in fence_wait(1)
+    //    so slot 1 keeps seq 1's payload until RDMA signals rdma_done_buf = 1.
+    const a3 = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 7, 8, 9, 10 }), .uint32, &.{4});
+    defer core.release(a3);
+    const x3 = try ops.binary(.add, a3, a3);
+    defer core.release(x3);
+    const y3 = try core.freshHost(.uint32, &.{4});
+    defer core.release(y3);
+
+    try core.submitForRdma(x3, y3, 3);
+    const s = try core.test_hooks.getState();
+    try t.expectEqual(@as(u64, 1), s.sched.rdma.gpu_waited_rdma);
+    // Slot 1 still holds seq 1's data while rdma_done_buf == 0.
+    try t.expectEqual(@as(u32, 0x2000_0000), got1[0]);
+    try t.expectEqual(@as(u32, 2), gpu_ptr.load(.acquire));
+
+    // Advance RDMA completion past seq 1..3 so seq 3 proceeds and writes [14, 16, 18, 20] to slot 1.
+    rdma_ptr.store(3, .release);
+    done_seq.store(3, .release);
+    while (gpu_ptr.load(.acquire) < 3) std.atomic.spinLoopHint();
+    const p3 = core.rdmaStagePtr(x3, 3).?;
+    const got3 = @as([*]const u32, @ptrCast(@alignCast(p3)))[0..4];
+    try t.expectEqualSlices(u32, &[_]u32{ 14, 16, 18, 20 }, got3);
+}
+
+test "RDMA staged submit of a chained collective source fences the prior RDMA write and tracks the GPU read" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try core.sync();
+    const dev = try metal.device();
+    const prev_stride = core.rdma_cb_stride;
+    defer core.rdma_cb_stride = prev_stride;
+
+    const slots: u32 = 2;
+    const slot_bytes: usize = 4 * 1024;
+    const gbuf = try dev.alloc(64);
+    // LIFO: runs after the buffers below are released.
+    defer metal.commitResident();
+    defer gbuf.release();
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    const sbuf = try dev.alloc(slots * slot_bytes);
+    defer sbuf.release();
+    @memset(gbuf.bytes(), 0);
+    @memset(rbuf.bytes(), 0);
+    @memset(sbuf.bytes(), 0xEE);
+
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    var done_seq: std.atomic.Value(u64) = .init(0);
+    const Ctx = struct {
+        rdma_ptr: *std.atomic.Value(u32),
+        done_seq: *std.atomic.Value(u64),
+        fn waitFn(ptr: *anyopaque, seq: u64) core.Error!void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.rdma_ptr.store(@truncate(seq), .release);
+            c.done_seq.store(seq, .release);
+        }
+    };
+    var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
+    core.rdma_cb_stride = 1;
+    core.setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("sushi_rdma_fence_update"),
+        .stage_copy = try stock.kernel("sushi_rdma_stage_copy"),
+        .stage_buf = sbuf,
+        .stage_ptr = sbuf.bytes().ptr,
+        .stage_slots = slots,
+        .stage_slot_bytes = slot_bytes,
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    });
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(null);
+    }
+    // Runs first: releases any GPU `fence_wait` spin so `sync` can retire the passes before the buffers are freed.
+    defer {
+        rdma_ptr.store(10, .release);
+        done_seq.store(10, .release);
+    }
+
+    const n: usize = 64;
+    const host_in: [64]u32 = @splat(1);
+    const a = try core.fromHost(std.mem.sliceAsBytes(&host_in), .uint32, &.{@intCast(n)});
+    defer core.release(a);
+    const x = try ops.binary(.add, a, a);
+    defer core.release(x);
+    // `y` is the RDMA destination of job 1 and the source of job 2, with no GPU op in between (`y = sum(x); z = gather(y)`).
+    const y = try core.freshHost(.uint32, &.{@intCast(n)});
+    defer core.release(y);
+    const z = try core.freshHost(.uint32, &.{@intCast(n)});
+    defer core.release(z);
+
+    try core.submitForRdma(x, y, 1);
+    while (gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+    const s = try core.test_hooks.getState();
+    try t.expectEqual(@as(u64, 1), y.store.rdma.get().write_seq);
+    try t.expectEqual(@as(u64, 0), s.sched.rdma.gpu_waited_rdma);
+
+    // Job 2 stages `y` on the GPU: the pass must `fence_wait` for job 1's RDMA write before `stage_copy` reads it.
+    try core.submitForRdma(y, z, 2);
+    try t.expectEqual(@as(u64, 1), s.sched.rdma.gpu_waited_rdma);
+    // The staged GPU read is tracked as a bind of the pass it ran in, like any dispatch operand.
+    try t.expectEqual(s.sched.seq - 1, y.store.seq);
+    try t.expectEqual(s.sched.seq - 1, y.store.bind_seq);
+
+    // RDMA job 1 has not finished: the GPU spins in `fence_wait(1)` and has not staged or signaled job 2.
+    const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&nap, null);
+    try t.expectEqual(@as(u32, 1), gpu_ptr.load(.acquire));
+
+    // The RDMA worker writes `y`, then completes job 1: job 2 must stage these bytes, not the stale zeros.
+    const y_bytes = y.store.ptr[0 .. n * 4];
+    for (y_bytes, 0..) |*b, i| b.* = @intCast(0x40 + (i & 0x3f));
+    rdma_ptr.store(1, .release);
+    done_seq.store(1, .release);
+    while (gpu_ptr.load(.acquire) < 2) std.atomic.spinLoopHint();
+
+    const p2 = core.rdmaStagePtr(y, 2).?;
+    for (0..n * 4) |i| try t.expectEqual(@as(u8, @intCast(0x40 + (i & 0x3f))), p2[i]);
+}
+
+test "core: Store.fillable gates pass_mapped tracking on static weights vs PageSlab mappings and refuseFillingReads" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    const expert_io = @import("../expert_io.zig");
+    try core.sync();
+
+    const page: usize = std.heap.pageSize();
+    const static_map = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(static_map);
+    @memset(static_map, 0);
+
+    const fillable_map = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(fillable_map);
+    @memset(fillable_map, 0);
+
+    const Noop = struct {
+        fn cb(_: ?*anyopaque) callconv(.c) void {}
+    };
+
+    const s = try core.test_hooks.getState();
+
+    // 1. Static weight (`wrapMapped`): `fillable == false`, binding it must NOT populate `pass_mapped`.
+    const static_t = try core.wrapMapped(static_map.ptr, .float32, &.{16}, null, Noop.cb);
+    defer core.release(static_t);
+    try t.expect(!static_t.store.fillable);
+    const out_static = try ops.unary(.negative, static_t);
+    defer core.release(out_static);
+    try t.expectEqual(@as(usize, 0), s.sched.pass_mapped.items.len);
+    try core.sync();
+
+    // 2. Fillable mapping (`wrapMappedFillable`): `fillable == true`, populates `pass_mapped` and trips `ReadsFillingSlab`.
+    const fill_t = try core.wrapMappedFillable(fillable_map.ptr, .float32, &.{16}, null, Noop.cb);
+    defer core.release(fill_t);
+    try t.expect(fill_t.store.fillable);
+    const out_fill = try ops.unary(.negative, fill_t);
+    defer core.release(out_fill);
+    try t.expectEqual(@as(usize, 1), s.sched.pass_mapped.items.len);
+    fill_marks.add(@intFromPtr(fillable_map.ptr), page);
+    defer fill_marks.remove(@intFromPtr(fillable_map.ptr));
+    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try core.sync();
+
+    // 3. Real `expert_io.importSlab` on Cooler sets `Store.fillable = true`.
+    const slab = try expert_io.PageSlab.create(t.allocator, page);
+    defer slab.destroy();
+    var payload: expert_io.ImportPayload = .{};
+    const imported = try expert_io.importSlab(slab, &.{16}, .float32, &payload, .{ .engine = true });
+    defer {
+        _ = mlx.mlx_array_free(imported.array);
+        core.sync() catch {};
+    }
+    const slab_t = core.of(imported.array);
+    try t.expect(slab_t.store.fillable);
+    const out_slab = try ops.unary(.negative, slab_t);
+    defer core.release(out_slab);
+    try t.expectEqual(@as(usize, 1), s.sched.pass_mapped.items.len);
+    fill_marks.add(@intFromPtr(slab.bytes.ptr), slab.bytes.len);
+    defer fill_marks.remove(@intFromPtr(slab.bytes.ptr));
+    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try core.sync();
+}
+
+test "core: Tensor.row_contiguous cached flag matches computeRowContiguous across views, transposes, slices, broadcasts, and adopt" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try core.sync();
+
+    var data: [24]f32 = undefined;
+    for (&data, 0..) |*v, i| v.* = @floatFromInt(i);
+    const base = try core.fromHost(std.mem.sliceAsBytes(&data), .float32, &.{ 2, 3, 4 });
+    defer core.release(base);
+    try t.expect(base.row_contiguous);
+    try t.expectEqual(base.computeRowContiguous(), base.rowContiguous());
+
+    // Transpose swaps non-singleton axes -> non-contiguous.
+    const tr = try ops.transpose(base, &.{ 0, 2, 1 });
+    defer core.release(tr);
+    try t.expect(!tr.row_contiguous);
+    try t.expectEqual(tr.computeRowContiguous(), tr.rowContiguous());
+
+    // Double transpose restores row-contiguous layout.
+    const tr2 = try ops.transpose(tr, &.{ 0, 2, 1 });
+    defer core.release(tr2);
+    try t.expect(tr2.row_contiguous);
+    try t.expectEqual(tr2.computeRowContiguous(), tr2.rowContiguous());
+
+    // Stepped slice is non-contiguous; contiguous prefix slice along axis 0 stays contiguous.
+    const step_sl = try ops.slice(base, &.{ 0, 0, 0 }, &.{ 2, 3, 4 }, &.{ 1, 1, 2 });
+    defer core.release(step_sl);
+    try t.expect(!step_sl.row_contiguous);
+    try t.expectEqual(step_sl.computeRowContiguous(), step_sl.rowContiguous());
+
+    const row_sl = try ops.slice(base, &.{ 1, 0, 0 }, &.{ 2, 3, 4 }, &.{ 1, 1, 1 });
+    defer core.release(row_sl);
+    try t.expect(row_sl.row_contiguous);
+    try t.expectEqual(row_sl.computeRowContiguous(), row_sl.rowContiguous());
+
+    // Squeeze / expandDims preserve contiguity accurately on both contiguous and non-contiguous inputs.
+    const sq = try ops.squeeze(row_sl, &.{0});
+    defer core.release(sq);
+    try t.expect(sq.row_contiguous);
+    try t.expectEqual(sq.computeRowContiguous(), sq.rowContiguous());
+
+    const ex_nc = try ops.expandDims(tr, 1);
+    defer core.release(ex_nc);
+    try t.expect(!ex_nc.row_contiguous);
+    try t.expectEqual(ex_nc.computeRowContiguous(), ex_nc.rowContiguous());
+
+    // Broadcast to >1 along a stride-0 axis -> non-contiguous.
+    const one_row = try ops.slice(base, &.{ 0, 0, 0 }, &.{ 1, 1, 4 }, &.{ 1, 1, 1 });
+    defer core.release(one_row);
+    try t.expect(one_row.row_contiguous);
+    const bc = try ops.broadcastTo(one_row, &.{ 2, 3, 4 });
+    defer core.release(bc);
+    try t.expect(!bc.row_contiguous);
+    try t.expectEqual(bc.computeRowContiguous(), bc.rowContiguous());
+
+    // Reshape of non-contiguous view (viewStrides path and copy path) + reinterpret + astype.
+    const rsh_tr = try ops.reshape(tr, &.{ 2, 4, 3, 1 });
+    defer core.release(rsh_tr);
+    try t.expectEqual(rsh_tr.computeRowContiguous(), rsh_tr.rowContiguous());
+
+    const rsh_flat = try ops.reshape(tr, &.{24});
+    defer core.release(rsh_flat);
+    try t.expect(rsh_flat.row_contiguous);
+    try t.expectEqual(rsh_flat.computeRowContiguous(), rsh_flat.rowContiguous());
+
+    const ri = try ops.reinterpret(tr, .uint32);
+    defer core.release(ri);
+    try t.expect(ri.row_contiguous);
+    try t.expectEqual(ri.computeRowContiguous(), ri.rowContiguous());
+
+    const as_view = try ops.astype(tr, .float32);
+    defer core.release(as_view);
+    try t.expect(!as_view.row_contiguous);
+    try t.expectEqual(as_view.computeRowContiguous(), as_view.rowContiguous());
+
+    // `adopt` transfers `row_contiguous` from donor to receiver.
+    const holder = try ops.transpose(base, &.{ 0, 2, 1 });
+    defer core.release(holder);
+    try t.expect(!holder.row_contiguous);
+    const donor = try ops.contiguousCopy(holder);
+    try t.expect(donor.row_contiguous);
+    core.adopt(holder, donor);
+    try t.expect(holder.row_contiguous);
+    try t.expectEqual(holder.computeRowContiguous(), holder.rowContiguous());
+}
+
+test "SideCache.put refuses arena-active modes so D97 arena stores never escape into process caches" {
+    const t = std.testing;
+    const exl3 = @import("sushi_exl3");
+    var cache: exl3.side_cache.SideCache(u32, 2) = .{};
+    defer cache.deinit();
+
+    const prev = plan.session;
+    defer plan.session = prev;
+
+    try t.expect(!core.planActive());
+    try t.expect(!core.arenaActive());
+
+    for ([_]plan.Mode{ .dry, .narrow, .wide }) |m| {
+        plan.session = .{ .mode = m };
+        try t.expect(core.planActive());
+        try t.expectEqual(m != .dry, core.arenaActive());
+        try t.expectError(error.CacheFillDry, cache.put(0, 7, mlx.mlx_array_new_int(7)));
+    }
+    plan.session = .{ .mode = .real };
+    try t.expect(core.planActive());
+    try t.expect(!core.arenaActive());
+
+    plan.session = .{ .mode = .off };
+    const kept = try cache.put(0, 7, mlx.mlx_array_new_int(7));
+    try t.expect(kept.ctx != null);
+    try t.expectEqual(kept.ctx, cache.get(0, 7).?.ctx);
+}
+
+test "exl3 linear.gemmInputs refuses arena-active cache miss without GemmScope and allows GemmScope inside wide arena" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const exl3 = @import("sushi_exl3");
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer {
+        exl3.linear.dropGemmInputs(1);
+        mlx.engine.enabled = was;
+    }
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    exl3.linear.dropGemmInputs(1);
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        try t.expect(core.arenaActive());
+        try t.expectError(error.CacheFillDry, exl3.linear.gemmInputs(2, 919, 32));
+        // With an open GemmScope, arena-backed inputs are freed on scope.end() before endWide() so zero stores escape.
+        {
+            const gs = try exl3.linear.GemmScope.begin();
+            defer gs.end();
+            const made = try exl3.linear.gemmInputs(2, 919, 32);
+            try t.expect(mlx.engine.isOurs(made.slots));
+        }
+        try core.endWide();
+    }
+}
+
+test "core: wrapMappedAliasedFillable borrows bound arena tail MTLBuffer without duplicate Metal allocation or UAF" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    if (core.arenaLayout() != null) return error.SkipZigTest;
+    try core.sync();
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const keep_bytes: u64 = page;
+    const part0_len: usize = 2 * page;
+    const part1_len: usize = 2 * page;
+    const tail_bytes: u64 = part0_len + part1_len;
+    const tail_off: usize = @intCast(2 * page + keep_bytes);
+
+    try core.arenaFor(.{ .g = keep_bytes + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = keep_bytes });
+    var arena_released = false;
+    defer if (!arena_released) {
+        core.close();
+        core.arenaRelease() catch {};
+    };
+    const tail = try core.arenaBindTail();
+    var tail_bound = true;
+    defer if (tail_bound) core.arenaUnbindTail();
+
+    const metal_before = metal.allocatedBytes();
+    const aliased_before = core.aliasedMappedTotal();
+    const ar = &(core.test_hooks.arenaMgrPtr().arena.?);
+
+    const Rel = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn cb(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+    var rel0: Rel = .{};
+    var rel1: Rel = .{};
+
+    // Write distinct float patterns into two disjoint sub-slices of the arena tail.
+    const f0: [*]f32 = @ptrCast(@alignCast(tail.ptr));
+    const f1: [*]f32 = @ptrCast(@alignCast(tail.ptr + part0_len));
+    for (0..16) |i| {
+        f0[i] = @floatFromInt(i + 1);
+        f1[i] = @floatFromInt((i + 1) * 10);
+    }
+
+    const t0 = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel0, Rel.cb);
+    var t0_live = true;
+    defer if (t0_live) core.release(t0);
+    const t1 = try core.wrapMappedAliasedFillable(tail.ptr + part0_len, .float32, &.{16}, &rel1, Rel.cb);
+    var t1_live = true;
+    defer if (t1_live) core.release(t1);
+
+    // 1. Both stores borrow the arena's single MTLBuffer at their exact byte offsets with zero Metal growth.
+    try t.expectEqual(ar.buffer.raw, t0.store.buffer.raw);
+    try t.expectEqual(ar.buffer.raw, t1.store.buffer.raw);
+    try t.expectEqual(tail_off, t0.store.at);
+    try t.expectEqual(tail_off + part0_len, t1.store.at);
+    try t.expect(t0.store.origin.mapped.tail_owner != null);
+    try t.expect(t1.store.origin.mapped.tail_owner != null);
+    try t.expectEqual(@as(u32, 2), ar.tail_borrows);
+    try t.expectEqual(metal_before, metal.allocatedBytes());
+    try t.expectEqual(aliased_before, core.aliasedMappedTotal());
+
+    // 2. GPU reads both borrowed tensors at their non-zero offsets and produces exact results.
+    const neg0 = try ops.unary(.negative, t0);
+    defer core.release(neg0);
+    const neg1 = try ops.unary(.negative, t1);
+    defer core.release(neg1);
+    const out0 = std.mem.bytesAsSlice(f32, try core.hostRead(neg0));
+    const out1 = std.mem.bytesAsSlice(f32, try core.hostRead(neg1));
+    for (0..16) |i| {
+        try t.expectEqual(-@as(f32, @floatFromInt(i + 1)), out0[i]);
+        try t.expectEqual(-@as(f32, @floatFromInt((i + 1) * 10)), out1[i]);
+    }
+
+    // 3. Releasing `t1` while an open pass still binds it retires it; unbinding early keeps the arena undroppable
+    //    until `core.sync()` drains `retired` and drops `tail_borrows` to 0.
+    const keep_pass = try ops.unary(.negative, t1);
+    defer core.release(keep_pass);
+    const metal_before_release = metal.allocatedBytes();
+    core.release(t1);
+    t1_live = false;
+    try t.expectEqual(@as(u32, 0), rel1.count.load(.acquire));
+    try t.expectEqual(@as(u32, 2), ar.tail_borrows);
+
+    core.release(t0);
+    t0_live = false;
+    try t.expectEqual(@as(u32, 1), rel0.count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+
+    core.arenaUnbindTail();
+    tail_bound = false;
+    // Arena must refuse drop and re-bind while the retired borrowed store is still pending GPU completion.
+    try t.expectError(error.TensorUnsupported, core.arenaRelease());
+    try t.expectError(error.TensorUnsupported, core.arenaBindTail());
+
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel1.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    // Dropping borrowed stores must NOT release the arena's MTLBuffer.
+    try t.expectEqual(metal_before_release, metal.allocatedBytes());
+    try t.expectEqual(@as(?u64, null), core.arenaLayout().?.keep);
+
+    try core.arenaRelease();
+    arena_released = true;
+    try t.expectEqual(@as(?plan.region.Layout, null), core.arenaLayout());
+
+    // 4. Standalone non-arena `wrapMappedAliased` still wraps via `dev.wrap` and tracks `aliasedMappedTotal`.
+    const ext = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(ext);
+    @memset(ext, 0);
+    var rel_ext: Rel = .{};
+    const ext_t = try core.wrapMappedAliased(ext.ptr, .uint8, &.{@intCast(page)}, &rel_ext, Rel.cb);
+    try t.expect(ext_t.store.origin.mapped.tail_owner == null);
+    try t.expect(ext_t.store.origin.mapped.aliased_metal != null);
+    try t.expectEqual(aliased_before + page, core.aliasedMappedTotal());
+    core.release(ext_t);
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel_ext.count.load(.acquire));
+    try t.expectEqual(aliased_before, core.aliasedMappedTotal());
+}
+
+test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned ptr rejection, discardOpenPass, touch, and unbind-before-return-lease" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    if (core.arenaLayout() != null) return error.SkipZigTest;
+    try core.sync();
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const keep_bytes: u64 = page;
+    const tail_bytes: u64 = 2 * page;
+
+    try core.arenaFor(.{ .g = keep_bytes + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = keep_bytes });
+    var arena_released = false;
+    defer if (!arena_released) {
+        core.close();
+        core.arenaReturnLease() catch {};
+        core.arenaUnbindTail();
+        core.arenaRelease() catch {};
+    };
+    const tail = try core.arenaBindTail();
+    const ar = &(core.test_hooks.arenaMgrPtr().arena.?);
+
+    const Rel = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn cb(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+
+    // 1. Misaligned pointer inside the bound tail must NOT borrow the arena buffer (guaranteed page-aligned `Store.at`).
+    var rel_bad: Rel = .{};
+    if (core.wrapMappedAliasedFillable(tail.ptr + 1, .uint8, &.{64}, &rel_bad, Rel.cb)) |t_bad| {
+        defer {
+            core.release(t_bad);
+            core.sync() catch {};
+        }
+        try t.expect(t_bad.store.origin.mapped.tail_owner == null);
+        try t.expectEqual(@as(usize, 0), t_bad.store.at);
+        try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    } else |err| {
+        try t.expectEqual(error.MetalBuffer, err);
+        try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    }
+
+    // 2. MLX lend -> twinGone -> lend_queue -> core.release -> idle core.sync() must drain lend_queue & release tail_borrows.
+    const f0: [*]f32 = @ptrCast(@alignCast(tail.ptr));
+    for (0..16) |i| f0[i] = @floatFromInt(i + 1);
+    var rel_lend: Rel = .{};
+    const t_lend = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel_lend, Rel.cb);
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+
+    // 2a. core.touch() must keep the arena's .mapped residency set live even when mapped_bytes == 0.
+    if (core.stats().mapped_bytes == 0 and core.stats().aliased_mapped_bytes == 0) {
+        const touches0 = metal.touchesCount();
+        core.touch();
+        try t.expectEqual(touches0 + 1, metal.touchesCount());
+    }
+
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    {
+        const lent_arr = try core.lend(t_lend);
+        defer _ = mlx.raw.mlx_array_free(lent_arr);
+        var out = mlx.raw.mlx_array_new();
+        defer _ = mlx.raw.mlx_array_free(out);
+        try mlx.check(mlx.mlx_add(&out, lent_arr, lent_arr, gpu));
+        try mlx.check(mlx.mlx_array_eval(out));
+        _ = mlx.mlx_synchronize(gpu);
+    }
+    _ = mlx.mlx_synchronize(gpu);
+    // Cooler is idle (`upto <= done`): releasing `t_lend` leaves refs==1 until lend_queue drains.
+    core.release(t_lend);
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel_lend.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+
+    // 3. discardOpenPass (ReadsFillingSlab) on a retired tail-borrowed store cleanly rolls back seq and releases borrow on sync.
+    var rel_fill: Rel = .{};
+    const t_fill = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel_fill, Rel.cb);
+    const read_fill = try ops.unary(.negative, t_fill);
+    defer core.release(read_fill);
+    core.release(t_fill);
+    try t.expectEqual(@as(u32, 0), rel_fill.count.load(.acquire));
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+    fill_marks.add(@intFromPtr(tail.ptr), page);
+    const sub_res = core.submit();
+    fill_marks.remove(@intFromPtr(tail.ptr));
+    try t.expectError(error.ReadsFillingSlab, sub_res);
+    try core.sync();
+    try t.expectEqual(@as(u32, 1), rel_fill.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+
+    // 4. arenaTakeLease + arenaUnbindTail while a retired tail-borrow is still pending -> arenaReturnLease drains retired
+    //    and clears Layout.keep once both tail_leased and tail_borrows reach 0.
+    var rel_lease: Rel = .{};
+    const t_lease = try core.wrapMappedAliasedFillable(tail.ptr, .float32, &.{16}, &rel_lease, Rel.cb);
+    const keep_op = try ops.unary(.negative, t_lease);
+    defer core.release(keep_op);
+    core.release(t_lease);
+    try t.expectEqual(@as(u32, 1), ar.tail_borrows);
+    try core.arenaTakeLease();
+    try core.beginWide();
+    const w0 = try core.fresh(.uint8, &.{page});
+    const w1 = try core.fresh(.uint8, &.{page});
+    const p_wide = try core.pass();
+    core.bind(p_wide, w1, 0);
+    core.release(w1);
+    core.release(w0);
+    try core.endWide();
+
+    core.arenaUnbindTail();
+    // Keep must stay non-null while tail_leased is true.
+    try t.expect(core.arenaLayout().?.keep != null);
+    try core.arenaReturnLease();
+    try t.expect(!core.arenaLeaseHeld());
+    try t.expectEqual(@as(u32, 1), rel_lease.count.load(.acquire));
+    try t.expectEqual(@as(u32, 0), ar.tail_borrows);
+    try t.expectEqual(@as(?u64, null), core.arenaLayout().?.keep);
+
+    try core.arenaRelease();
+    arena_released = true;
+    try t.expectEqual(@as(?plan.region.Layout, null), core.arenaLayout());
 }

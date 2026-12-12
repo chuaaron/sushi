@@ -256,9 +256,16 @@ pub fn archWarmMarker(
 ) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
-    d.add("dsv41 arch warm", &scope);
+    @import("../arch/cooler_pipelines.zig").addCommonWarmScope(
+        &d,
+        "dsv41 arch warm",
+        scope,
+        if (m.serves_rows) m.servedJoinedRows() else 1,
+        null,
+        engine,
+        config,
+    );
     d.addInt("width", width);
-    d.addInt("joined", if (m.serves_rows) m.servedJoinedRows() else 1);
     d.addInt("act", @as(u32, @bitCast(@backingInt(m.act))));
     d.addInt("embed affine", @intFromBool(m.embed.scales.ctx != null));
     d.addInt("embed bits", @intCast(@max(m.embed.bits, 0)));
@@ -291,10 +298,7 @@ pub fn archWarmMarker(
             }
         }
     }
-    d.addInt("vision", @intFromBool(config.keeps_tower));
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
-    d.addInt("engine resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
-    d.addInt("engine drop_n", if (engine) |e| e.geometry.drop_n else config.drop_expert);
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
@@ -328,22 +332,20 @@ pub fn warmup(xfm: Model) !void {
     const m = ds.model orelse return xfm.warmupTrunk();
     const load_clock = @import("../load_clock.zig");
     const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const marker: ?[16]u8 = if (!tp.on())
-        (if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+        (if (cooler_pipelines.settledScope()) |scope|
             archWarmMarker(scope, &xfm.config, m, xfm.expert_stream, ds.stq_experts, w)
         else
             null)
     else
         null;
-    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
-        log.info("[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n", .{});
-        return;
-    };
+    if (cooler_pipelines.takeWarmMarker(marker, "[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n")) return;
     const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
     try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
     try arch_host.warmupHost(xfm);
-    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
+    cooler_pipelines.recordWarmMarker("dsv41 arch warm", marker);
     const made = mlx.engine.pipelinesMade();
     load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
     mlx.engine.trim();
@@ -378,13 +380,11 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
     else
         null;
-    if (env_key) |ek| {
-        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, ek)) |loaded_in| {
-            var loaded = loaded_in;
-            defer loaded.deinit(xfm.allocator);
-            m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
-            return;
-        }
+    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
+        var loaded = loaded_in;
+        defer loaded.deinit(xfm.allocator);
+        m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+        return;
     }
 
     const p = try dsv41_plan.record(m, xfm.allocator, reach, 0, joined);
@@ -447,6 +447,12 @@ pub const forwardIds = SampleHost.forwardIds;
 
 /// Output logit dtypes emitted by forward passes, preserving sample-arena sizing contracts during warm.
 pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
+
+/// Dry-discovers served Metal pipelines for `cooler_warm` across narrow, wide, beside, and deep-context shapes.
+pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
+}
 
 /// Tensor-parallel follower loop (`arch/serve.zig` `followLoop`), dispatching incoming TP commands on rank > 0.
 pub fn followLoop(xfm: Model) !void {
@@ -610,6 +616,8 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
     if (!m.serves_rows) return n <= 1;
     const max_rows = m.servedJoinedRows();
     if (max_rows > 0 and n > max_rows) return false;
+    if (m.plans) |p| if (p.joined > 0 and n > p.joined) return false;
+    if (m.pass_fixed) |pf| if (n > pf.slot_cap) return false;
     dsv41_model.setSeats(m, n) catch return false;
     return true;
 }
@@ -726,6 +734,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .follow_loop = followLoop,
+    .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
     .plan_record = planRecord,
     .plan_arena = planArena,
@@ -802,3 +811,60 @@ pub const spec_round_traits: traits.SpecRoundTraits = traits.make(traits.SpecRou
     .next_drafter_round = spec_rounds.nextDrafterRound,
     .drafter_resume_after_forced = spec_rounds.drafterResumeAfterForced,
 });
+
+test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap bounds and makePassFixed OOM leaves pass_fixed null" {
+    const t = std.testing;
+    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_store = @import("dsv41_store.zig");
+    const test_support = @import("../test_support.zig");
+
+    var xfm = test_support.testTrunk("deepseek_v41");
+    const m = try t.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = t.allocator,
+        .s = xfm.s,
+        .cfg = try config_file.parseText(config_file.release_config),
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+    xfm.arch_state.dsv41.model = m;
+    defer xfm.arch_state.dsv41.model = null;
+
+    var plans: dsv41_plan.Plans = .{ .gpa = t.allocator, .reach = 64, .joined = 12 };
+    defer plans.deinit();
+    var pf: dsv41_store.PassFixed = .{ .slot_cap = 8 };
+    m.plans = &plans;
+    defer m.plans = null;
+    m.pass_fixed = &pf;
+    defer m.pass_fixed = null;
+
+    // Refuses growth past PassFixed.slot_cap (8), allows <= 8.
+    try t.expect(reconfigSeats(&xfm, 4));
+    try t.expectEqual(@as(usize, 4), m.seats.len);
+    try t.expect(reconfigSeats(&xfm, 8));
+    try t.expectEqual(@as(usize, 8), m.seats.len);
+    try t.expect(!reconfigSeats(&xfm, 9));
+    try t.expectEqual(@as(usize, 8), m.seats.len);
+
+    // Without PassFixed, still refuses growth past plans.joined (12).
+    m.pass_fixed = null;
+    try t.expect(reconfigSeats(&xfm, 12));
+    try t.expectEqual(@as(usize, 12), m.seats.len);
+    try t.expect(!reconfigSeats(&xfm, 13));
+    try t.expectEqual(@as(usize, 12), m.seats.len);
+
+    // makePassFixed OOM leaves m.pass_fixed == null (no dangling pointer / UAF).
+    m.gpa = t.failing_allocator;
+    defer m.gpa = t.allocator;
+    try t.expectError(error.OutOfMemory, m.makePassFixed(64));
+    try t.expect(m.pass_fixed == null);
+}

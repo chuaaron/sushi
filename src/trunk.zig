@@ -206,6 +206,7 @@ const model_weights = @import("model_weights.zig");
 pub const log = @import("log.zig");
 const round_cost_mod = @import("round_cost.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
+const group_planner_mod = @import("mtp_group_planner.zig");
 
 pub const ModelConfig = model_mod.ModelConfig;
 pub const Weights = model_weights.Weights;
@@ -429,6 +430,10 @@ pub const SpecState = struct {
     /// spans only its own max_tokens. Inference thread only.
     round_cost: round_cost_mod.Table = .{},
     mtp_group_cost: group_cost_mod.Table = .{},
+    /// Plain group-size ticks (`mtp_group_cost.SizeTable`): the row-count-only plain price an unpriced
+    /// burst prices its group-size calibration probe from (#1662). Lives on the model like the shape table.
+    group_size_cost: group_cost_mod.SizeTable = .{},
+    mtp_pooled_acceptance: group_planner_mod.PooledAcceptance = .{},
     cost_trace: CostTrace = .{},
     verify_laps: Trunk.VerifyLaps = .{},
     /// The joined `[1, Σ(1+m_i), V]` logits of the last row-axis verify whose

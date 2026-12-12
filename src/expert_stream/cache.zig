@@ -49,6 +49,14 @@ pub const RouteScratch = struct {
         buf.* = fresh;
     }
 
+    fn ensureSliceFilled(comptime T: type, allocator: std.mem.Allocator, buf: *[]T, need: usize, comptime fill: T) !void {
+        if (buf.*.len >= need) return;
+        const fresh = try allocator.alloc(T, need);
+        @memset(fresh, fill);
+        if (buf.*.len != 0) allocator.free(buf.*);
+        buf.* = fresh;
+    }
+
     /// Resets scratch cursors and reserves worst-case capacities so `resolveInto` never resizes or fails mid-route.
     pub fn begin(self: *RouteScratch, allocator: std.mem.Allocator, picks: usize, max_experts: usize) !void {
         std.debug.assert(!self.in_route);
@@ -58,8 +66,8 @@ pub const RouteScratch = struct {
         self.bindings.clearRetainingCapacity();
         self.remapped.clearRetainingCapacity();
 
-        try ensureSlice(usize, allocator, &self.last, max_experts);
-        try ensureSlice(u32, allocator, &self.counts, max_experts);
+        try ensureSliceFilled(usize, allocator, &self.last, max_experts, std.math.maxInt(usize));
+        try ensureSliceFilled(u32, allocator, &self.counts, max_experts, 0);
         try ensureSlice(u16, allocator, &self.union_slots, max_experts);
         try ensureSlice(i32, allocator, &self.position, max_experts);
         try ensureSlice(u16, allocator, &self.to_slot, max_experts);
@@ -94,24 +102,12 @@ pub const RouteScratch = struct {
 };
 
 pub const GroupCache = struct {
-    /// Bit 63 of `ages[slot]` marks a slot in the SLRU protected tier (hit >= 2 times).
-    /// Keeping this bit inside `ages[slot]` preserves zero-allocation `CacheUndo.touched` rollback
-    /// and lets `victim` distinguish probationary vs protected slots with zero extra arrays.
-    pub const PROTECTED_BIT: u64 = @as(u64, 1) << 63;
-    pub const AGE_MASK: u64 = ~PROTECTED_BIT;
-    /// Saturating 4-bit TinyLFU counter cap per expert.
-    const FREQ_MAX: u8 = 15;
-
     allocator: std.mem.Allocator,
     expert_to_slot: []i32,
     slot_to_expert: []u16,
     ages: []u64,
     ready: []bool,
     swap_starved: []u8,
-    /// Per-expert 4-bit saturating TinyLFU frequency sketch (halved every `freq_window` accesses).
-    freq: []u8,
-    freq_ops: u32 = 0,
-    freq_window: u32 = 256,
     tick: u64 = 0,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
@@ -122,7 +118,6 @@ pub const GroupCache = struct {
             .ages = &.{},
             .ready = &.{},
             .swap_starved = &.{},
-            .freq = &.{},
         };
     }
 
@@ -137,15 +132,11 @@ pub const GroupCache = struct {
         const ready = try allocator.alloc(bool, capacity);
         errdefer allocator.free(ready);
         const swap_starved = try allocator.alloc(u8, expert_count);
-        errdefer allocator.free(swap_starved);
-        const freq = try allocator.alloc(u8, expert_count);
         @memset(swap_starved, 0);
-        @memset(freq, 0);
         @memset(expert_to_slot, -1);
         @memset(slot_to_expert, std.math.maxInt(u16));
         @memset(ages, 0);
         @memset(ready, false);
-        const window: u32 = @max(@as(u32, 256), @as(u32, expert_count) * 8);
         return .{
             .allocator = allocator,
             .expert_to_slot = expert_to_slot,
@@ -153,8 +144,6 @@ pub const GroupCache = struct {
             .ages = ages,
             .ready = ready,
             .swap_starved = swap_starved,
-            .freq = freq,
-            .freq_window = window,
         };
     }
 
@@ -164,19 +153,16 @@ pub const GroupCache = struct {
         self.allocator.free(self.ages);
         self.allocator.free(self.ready);
         self.allocator.free(self.swap_starved);
-        self.allocator.free(self.freq);
         self.* = undefined;
     }
 
     pub fn reset(self: *GroupCache) void {
         self.tick = 0;
-        self.freq_ops = 0;
         @memset(self.expert_to_slot, -1);
         @memset(self.slot_to_expert, std.math.maxInt(u16));
         @memset(self.ages, 0);
         @memset(self.ready, false);
         @memset(self.swap_starved, 0);
-        @memset(self.freq, 0);
     }
 
     pub fn cachedMask(self: *const GroupCache, out: []bool) void {
@@ -215,35 +201,16 @@ pub const GroupCache = struct {
         self.ages[slot] = 0;
     }
 
-    inline fn bumpFreq(self: *GroupCache, expert: u16, delta: u8) void {
-        if (expert >= self.freq.len) return;
-        const cur = self.freq[expert];
-        const next: u16 = @as(u16, cur) + delta;
-        self.freq[expert] = @intCast(@min(next, FREQ_MAX));
-        self.freq_ops +|= delta;
-        if (self.freq_ops >= self.freq_window) {
-            self.freq_ops = 0;
-            for (self.freq) |*f| f.* >>= 1;
-        }
-    }
-
     inline fn nextTick(self: *GroupCache) u64 {
-        self.tick = (self.tick +% 1) & AGE_MASK;
+        self.tick +%= 1;
         if (self.tick == 0) self.tick = 1;
         return self.tick;
     }
 
-    fn touchProbationary(self: *GroupCache, slot: u16) void {
-        self.ages[slot] = self.nextTick();
-    }
-
-    /// Hot-path hit update: promotes slot to the SLRU protected tier (bit 63) and increments TinyLFU sketch.
-    /// Mutates only `ages[slot]`, `tick`, and `freq[expert]` so `CacheUndo.touched` remains zero-allocation and exact.
+    /// Hot-path hit update: pure LRU recency bump.
+    /// Mutates only `ages[slot]` and `tick` so `CacheUndo.touched` remains zero-allocation and exact.
     pub fn touchHit(self: *GroupCache, slot: u16) void {
-        const t = self.nextTick();
-        self.ages[slot] = PROTECTED_BIT | t;
-        const expert = self.slot_to_expert[slot];
-        if (expert != std.math.maxInt(u16)) self.bumpFreq(expert, 1);
+        self.ages[slot] = self.nextTick();
     }
 
     inline fn findEmptySlot(slot_to_expert: []const u16) ?u16 {
@@ -262,85 +229,31 @@ pub const GroupCache = struct {
         return null;
     }
 
-    inline fn protectedCap(n: usize) usize {
-        return if (n <= 1) 0 else @max(@as(usize, 1), (n * 4) / 5);
-    }
-
     inline fn isPinned(self: *const GroupCache, slot: usize, pinned_last: []const usize) bool {
         const e = self.slot_to_expert[slot];
         return e != std.math.maxInt(u16) and pinned_last[e] != std.math.maxInt(usize);
     }
 
-    /// Demotes lowest-frequency (tie-broken by oldest) unpinned protected slots to probationary until the
-    /// protected tier fits within `protectedCap(n)` (or all remaining protected slots are pinned in this step).
-    fn rebalanceProtected(self: *GroupCache, pinned_last: []const usize) void {
+    /// Picks the oldest unpinned slot (optionally skipping `!ready` slots for speculative prefetch).
+    fn pickLruVictim(self: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?u16 {
         const n = self.slot_to_expert.len;
-        const cap = protectedCap(n);
-        var n_prot: usize = 0;
-        for (self.ages) |a| {
-            if ((a & PROTECTED_BIT) != 0) n_prot += 1;
-        }
-        while (n_prot > cap) : (n_prot -= 1) {
-            var victim_slot: ?usize = null;
-            var victim_freq: u8 = std.math.maxInt(u8);
-            var victim_age: u64 = std.math.maxInt(u64);
-            for (self.ages, 0..) |a, i| {
-                if ((a & PROTECTED_BIT) == 0) continue;
-                if (self.isPinned(i, pinned_last)) continue;
-                const e = self.slot_to_expert[i];
-                const f: u8 = if (e < self.freq.len) self.freq[e] else 0;
-                const raw = a & AGE_MASK;
-                if (victim_slot == null or f < victim_freq or (f == victim_freq and raw < victim_age)) {
-                    victim_freq = f;
-                    victim_age = raw;
-                    victim_slot = i;
-                }
-            }
-            const vs = victim_slot orelse break;
-            self.ages[vs] &= AGE_MASK;
-        }
-    }
-
-    /// Picks the lowest-`(freq, age)` unpinned probationary victim (falling back to unpinned protected only if
-    /// `n == 1` or no unpinned probationary slot exists). Never returns a slot pinned by the current batch
-    /// (`pinned_last`); when `skip_unready` is true, also skips any pre-existing `!ready` slot.
-    fn pickProbationaryVictim(self: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?struct { slot: u16, protected: bool, freq: u8 } {
-        const n = self.slot_to_expert.len;
-        var best_prob: ?u16 = null;
-        var best_prob_freq: u8 = std.math.maxInt(u8);
-        var best_prob_age: u64 = std.math.maxInt(u64);
-        var best_prot: ?u16 = null;
-        var best_prot_freq: u8 = std.math.maxInt(u8);
-        var best_prot_age: u64 = std.math.maxInt(u64);
+        var best: ?u16 = null;
+        var best_age: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
             if (self.isPinned(i, pinned_last)) continue;
             if (skip_unready and !self.ready[i]) continue;
-            const e = self.slot_to_expert[i];
-            const f: u8 = if (e < self.freq.len) self.freq[e] else 0;
-            const raw = self.ages[i] & AGE_MASK;
-            if ((self.ages[i] & PROTECTED_BIT) == 0) {
-                if (best_prob == null or f < best_prob_freq or (f == best_prob_freq and raw < best_prob_age)) {
-                    best_prob = @intCast(i);
-                    best_prob_freq = f;
-                    best_prob_age = raw;
-                }
-            } else {
-                if (best_prot == null or f < best_prot_freq or (f == best_prot_freq and raw < best_prot_age)) {
-                    best_prot = @intCast(i);
-                    best_prot_freq = f;
-                    best_prot_age = raw;
-                }
+            const a = self.ages[i];
+            if (best == null or a < best_age) {
+                best = @intCast(i);
+                best_age = a;
             }
         }
-        if (best_prob) |s| return .{ .slot = s, .protected = false, .freq = best_prob_freq };
-        if (best_prot) |s| return .{ .slot = s, .protected = true, .freq = best_prot_freq };
-        return null;
+        return best;
     }
 
-    fn victim(self: *GroupCache, pinned_last: []const usize) u16 {
+    fn victim(self: *const GroupCache, pinned_last: []const usize) u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| return empty_slot;
-        self.rebalanceProtected(pinned_last);
-        return self.pickProbationaryVictim(pinned_last, false).?.slot;
+        return self.pickLruVictim(pinned_last, false) orelse victimSlot(self.slot_to_expert, self.ages);
     }
 
     fn victimSlot(slot_to_expert: []const u16, ages: []const u64) u16 {
@@ -397,10 +310,10 @@ pub const GroupCache = struct {
         self.expert_to_slot[expert] = slot;
         self.ready[slot] = false;
         if (lru_tail) {
-            // Speculative prefetches enter at the probationary LRU tail so unused mispredictions are evicted first.
+            // Speculative prefetches enter at the LRU tail so unused mispredictions are evicted first.
             self.ages[slot] = 1;
         } else {
-            self.touchProbationary(slot);
+            self.ages[slot] = self.nextTick();
         }
         return slot;
     }
@@ -410,25 +323,14 @@ pub const GroupCache = struct {
         return self.installSlot(slot, expert, false);
     }
 
-    /// Admission for workspace (prefill-burst) and speculative prefetch paths:
-    /// - Always fills empty slots first, never evicts current-step pinned slots, and never evicts protected hot experts.
-    /// - For prefill bursts (`lru_tail == false`): TinyLFU-gates probationary eviction (`incoming_freq >= cand.freq`)
-    ///   so 1-shot prefill scans never displace recurring decode experts.
-    /// - For speculative prefetch (`lru_tail == true`): skips `!ready` slots and admits into the coldest unpinned
-    ///   probationary slot at the LRU tail so accurate prefetches hit on the next step while mispredictions are
-    ///   evicted immediately without disturbing the protected tier.
-    fn admitFiltered(self: *GroupCache, expert: u16, lru_tail: bool, pinned_last: []const usize) ?u16 {
+    /// Speculative prefetch admission: fills empty slots first, skips current-batch pinned slots and
+    /// pre-existing `!ready` slots, and installs at the LRU tail so mispredictions evict before warm demand hits.
+    fn admitPrefetch(self: *GroupCache, expert: u16, pinned_last: []const usize) ?u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| {
-            return self.installSlot(empty_slot, expert, lru_tail);
+            return self.installSlot(empty_slot, expert, true);
         }
-        self.rebalanceProtected(pinned_last);
-        const cand = self.pickProbationaryVictim(pinned_last, lru_tail) orelse return null;
-        if (cand.protected) return null;
-        if (!lru_tail) {
-            const incoming_freq: u8 = if (expert < self.freq.len) self.freq[expert] else 0;
-            if (incoming_freq < cand.freq) return null;
-        }
-        return self.installSlot(cand.slot, expert, lru_tail);
+        const slot = self.pickLruVictim(pinned_last, true) orelse return null;
+        return self.installSlot(slot, expert, true);
     }
 
     const RemapMode = enum { none, workspace_only, always };
@@ -448,12 +350,18 @@ pub const GroupCache = struct {
         std.debug.assert(scratch.bindings.capacity - scratch.bindings.items.len >= occurrences.len);
         std.debug.assert(scratch.order.capacity >= occurrences.len);
 
+        // `scratch.last` and `scratch.counts` are persistently maintained clean (`maxInt` / `0`)
+        // via sparse-clear of only `union_ids` on exit, eliminating full-`expert_count` `@memset`.
         const last = scratch.last[0..expert_count];
-        @memset(last, std.math.maxInt(usize));
         const counts = scratch.counts[0..expert_count];
-        @memset(counts, 0);
         for (occurrences, 0..) |expert, i| {
-            if (expert >= expert_count) return error.ExpertOutOfRange;
+            if (expert >= expert_count) {
+                for (occurrences[0..i]) |prev| {
+                    last[prev] = std.math.maxInt(usize);
+                    counts[prev] = 0;
+                }
+                return error.ExpertOutOfRange;
+            }
             last[expert] = i;
             counts[expert] += 1;
         }
@@ -463,6 +371,10 @@ pub const GroupCache = struct {
             if (last[expert] == i) scratch.union_ids.appendAssumeCapacity(expert);
         }
         const union_ids = scratch.union_ids.items[union_start..];
+        defer for (union_ids) |expert| {
+            last[expert] = std.math.maxInt(usize);
+            counts[expert] = 0;
+        };
 
         const workspace = union_ids.len > self.slot_to_expert.len;
         const bindings_start = scratch.bindings.items.len;
@@ -477,12 +389,6 @@ pub const GroupCache = struct {
                 hits += 1;
             } else {
                 if (raw_slot >= 0) self.evict(@intCast(raw_slot));
-                // Record frequency sighting for decode misses; avoid letting wide prefill scans flood `freq_ops`
-                // and prematurely age out decode frequency history.
-                if (!workspace) {
-                    const occ_delta: u8 = @intCast(@min(counts[expert], @as(u32, FREQ_MAX)));
-                    self.bumpFreq(expert, @max(@as(u8, 1), occ_delta));
-                }
                 scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = null, .hit = false });
                 misses += 1;
             }
@@ -516,10 +422,8 @@ pub const GroupCache = struct {
             while (taken > 0) {
                 taken -= 1;
                 const i = order[taken];
-                if (self.admitFiltered(bindings[i].expert, false, last)) |slot| {
-                    bindings[i].slot = slot;
-                    admitted += 1;
-                }
+                bindings[i].slot = self.admit(bindings[i].expert, last);
+                admitted += 1;
             }
         } else {
             for (order[0..admit_count]) |i| {
@@ -555,9 +459,9 @@ pub const GroupCache = struct {
         };
     }
 
-    /// Speculative prefetch resolution: never promotes unconfirmed predictions, never evicts protected
-    /// hot experts, gates probationary evictions on TinyLFU frequency, and inserts prefetched experts at
-    /// the probationary LRU tail so unused mispredictions are evicted before warm demand experts.
+    /// Speculative prefetch resolution: never promotes unconfirmed predictions, never evicts current-batch
+    /// pinned or `!ready` slots, and inserts prefetched experts at the LRU tail so unused mispredictions are
+    /// evicted before warm demand experts.
     pub fn resolvePrefetch(self: *GroupCache, allocator: std.mem.Allocator, occurrences: []const u16) !GroupResolution {
         var scratch: RouteScratch = .{};
         defer scratch.deinit(allocator);
@@ -566,7 +470,6 @@ pub const GroupCache = struct {
 
         const expert_count = self.expert_to_slot.len;
         const last = scratch.last[0..expert_count];
-        @memset(last, std.math.maxInt(usize));
         for (occurrences, 0..) |expert, i| {
             if (expert >= expert_count) return error.ExpertOutOfRange;
             last[expert] = i;
@@ -603,10 +506,10 @@ pub const GroupCache = struct {
                 misses += 1;
             }
         }
-        // Pass 2: admit misses into unpinned probationary slots only (never evicting hits or earlier batch admissions).
+        // Pass 2: admit misses into oldest unpinned ready slots at the LRU tail.
         for (scratch.bindings.items) |*b| {
             if (b.hit) continue;
-            if (self.admitFiltered(b.expert, true, last)) |slot| {
+            if (self.admitPrefetch(b.expert, last)) |slot| {
                 b.slot = slot;
                 admitted += 1;
             }
@@ -655,8 +558,6 @@ pub const CacheSnapshot = struct {
     slot_to_expert: []u16,
     ages: []u64,
     ready: []bool,
-    freq: []u8,
-    freq_ops: u32,
     tick: u64,
 
     pub fn take(allocator: std.mem.Allocator, cache: *const GroupCache) !CacheSnapshot {
@@ -667,15 +568,11 @@ pub const CacheSnapshot = struct {
         const ages = try allocator.dupe(u64, cache.ages);
         errdefer allocator.free(ages);
         const ready = try allocator.dupe(bool, cache.ready);
-        errdefer allocator.free(ready);
-        const freq = try allocator.dupe(u8, cache.freq);
         return .{
             .expert_to_slot = expert_to_slot,
             .slot_to_expert = slot_to_expert,
             .ages = ages,
             .ready = ready,
-            .freq = freq,
-            .freq_ops = cache.freq_ops,
             .tick = cache.tick,
         };
     }
@@ -685,8 +582,6 @@ pub const CacheSnapshot = struct {
         @memcpy(cache.slot_to_expert, self.slot_to_expert);
         @memcpy(cache.ages, self.ages);
         @memcpy(cache.ready, self.ready);
-        @memcpy(cache.freq, self.freq);
-        cache.freq_ops = self.freq_ops;
         cache.tick = self.tick;
     }
 
@@ -695,7 +590,6 @@ pub const CacheSnapshot = struct {
         allocator.free(self.slot_to_expert);
         allocator.free(self.ages);
         allocator.free(self.ready);
-        allocator.free(self.freq);
         self.* = undefined;
     }
 };
@@ -947,7 +841,6 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
         tick: u64,
     };
     const max_u16 = std.math.maxInt(u16);
-    const P = GroupCache.PROTECTED_BIT;
     const cases = [_]Case{
         .{
             .occurrences = &.{},
@@ -996,53 +889,52 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = false,
             .expert_to_slot = .{ -1, 1, -1, 0, -1 },
             .slot_to_expert = .{ 3, 1 },
-            .ages = .{ P | 4, P | 3 },
+            .ages = .{ 4, 3 },
             .ready = .{ true, true },
             .tick = 4,
         },
         .{
-            // Expert 1 has higher TinyLFU frequency (3 vs 2 for expert 3), so SLRU+TinyLFU keeps expert 1
-            // in protected slot 1 and demotes/evicts lower-frequency expert 3 in slot 0.
+            // Pure LRU evicts oldest slot 1 (age 3 < age 4).
             .occurrences = &.{2},
             .union_ids = &.{2},
             .remapped = &.{0},
             .bindings = &.{
-                .{ .expert = 2, .slot = 0, .hit = false },
+                .{ .expert = 2, .slot = 1, .hit = false },
             },
             .hits = 0,
             .misses = 1,
             .declined = 0,
             .workspace = false,
-            .expert_to_slot = .{ -1, 1, 0, -1, -1 },
-            .slot_to_expert = .{ 2, 1 },
-            .ages = .{ 5, P | 3 },
+            .expert_to_slot = .{ -1, -1, 1, 0, -1 },
+            .slot_to_expert = .{ 3, 2 },
+            .ages = .{ 4, 5 },
             .ready = .{ true, true },
             .tick = 5,
         },
         .{
-            // Workspace burst: expert 1 hits (slot 1, protected); cold prefill misses (freq 0 < freq[2]=1) are declined
-            // by TinyLFU rather than polluting the cache!
+            // Workspace burst: expert 3 hits (slot 0); highest-count miss expert 4 (count=3) is admitted
+            // into oldest unpinned slot 1, while lower-count misses (0, 1) spill to workspace (`declined = 2`).
             .occurrences = &.{ 0, 3, 4, 0, 4, 1, 4 },
             .union_ids = &.{ 3, 0, 1, 4 },
             .remapped = &.{ 1, 0, 3, 1, 3, 2, 3 },
             .bindings = &.{
-                .{ .expert = 3, .slot = null, .hit = false },
+                .{ .expert = 3, .slot = 0, .hit = true },
                 .{ .expert = 0, .slot = null, .hit = false },
-                .{ .expert = 1, .slot = 1, .hit = true },
-                .{ .expert = 4, .slot = null, .hit = false },
+                .{ .expert = 1, .slot = null, .hit = false },
+                .{ .expert = 4, .slot = 1, .hit = false },
             },
             .hits = 1,
             .misses = 3,
-            .declined = 3,
+            .declined = 2,
             .workspace = true,
-            .expert_to_slot = .{ -1, 1, 0, -1, -1 },
-            .slot_to_expert = .{ 2, 1 },
-            .ages = .{ 5, P | 6 },
+            .expert_to_slot = .{ -1, -1, -1, 0, 1 },
+            .slot_to_expert = .{ 3, 4 },
+            .ages = .{ 6, 7 },
             .ready = .{ true, true },
-            .tick = 6,
+            .tick = 7,
         },
         .{
-            // Demand miss on expert 0: SLRU protects hot expert 1 (slot 1, protected) and evicts probationary slot 0.
+            // Demand miss on expert 0 evicts oldest slot 0 (age 6 < age 7).
             .occurrences = &.{0},
             .mark_ready = false,
             .union_ids = &.{0},
@@ -1054,11 +946,11 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .misses = 1,
             .declined = 0,
             .workspace = false,
-            .expert_to_slot = .{ 0, 1, -1, -1, -1 },
-            .slot_to_expert = .{ 0, 1 },
-            .ages = .{ 7, P | 6 },
+            .expert_to_slot = .{ 0, -1, -1, -1, 1 },
+            .slot_to_expert = .{ 0, 4 },
+            .ages = .{ 8, 7 },
             .ready = .{ false, true },
-            .tick = 7,
+            .tick = 8,
         },
         .{
             // Unready slot 0 is evicted first -> re-admitted into empty slot 0.
@@ -1072,11 +964,11 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .misses = 1,
             .declined = 0,
             .workspace = false,
-            .expert_to_slot = .{ 0, 1, -1, -1, -1 },
-            .slot_to_expert = .{ 0, 1 },
-            .ages = .{ 8, P | 6 },
+            .expert_to_slot = .{ 0, -1, -1, -1, 1 },
+            .slot_to_expert = .{ 0, 4 },
+            .ages = .{ 9, 7 },
             .ready = .{ true, true },
-            .tick = 8,
+            .tick = 9,
         },
     };
 
@@ -1246,8 +1138,9 @@ pub fn visitWeightsFromSchedule(out: []u32, visit_layers: ?[]const u16) bool {
 ///      when no profile exists (`counts == null`), keeping every layer in `[min(floor[i], full[i]), full[i]]` and
 ///      total bytes `<= total`.
 ///   2. Atomically promotes hot loop layers (`visits[i] > min_v`) to `full[i]` (unlocking per-layer GPU resident
-///      dispatch with zero CPU `idswait` syncs) whenever slack plus cooler-layer bytes above a safe reserve
-///      (`max(floor[j], uniform / 2)`) covers the remaining gap.
+///      dispatch with zero CPU `idswait` syncs) only when unspent slack plus cooler layers' bytes above a
+///      high-residency safety reserve (`max(floor[j], uniform / 2, full[j] / 2)`) cover the gap AND (when profiled)
+///      the net extra expected misses stay within `promote_max_extra_miss_frac` (3%) of a layer's profiled accesses.
 pub fn visitWeightedAllot(
     out: []u64,
     counts: ?[]const []const u64,
@@ -1284,8 +1177,8 @@ pub fn visitWeightedAllot(
                 if (o >= cap or m == 0 or row.len < 2) continue;
                 const step = @min(m, cap - o);
                 if (spent_u +| step > total or step > total - spent_u) continue;
-                const slot: usize = @intCast(o / m);
-                const hits = row[@min(slot, row.len - 2)];
+                const slot: usize = @intCast(@min(o / m, @as(u64, row.len - 2)));
+                const hits = row[slot];
                 const gain = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(step));
                 if (gain > best_gain) {
                     best = i;
@@ -1315,8 +1208,8 @@ pub fn visitWeightedAllot(
                 if (o >= cap or m == 0 or row.len < 2) continue;
                 const step = @min(m, cap - o);
                 if (step > total - spent) continue;
-                const slot: usize = @intCast(o / m);
-                const hits = row[@min(slot, row.len - 2)];
+                const slot: usize = @intCast(@min(o / m, @as(u64, row.len - 2)));
+                const hits = row[slot];
                 const gain = (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(@max(v, 1)))) / @as(f64, @floatFromInt(step));
                 if (gain > best_gain) {
                     best = i;
@@ -1352,8 +1245,56 @@ pub fn visitWeightedAllot(
         }
     }
 
-    // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` when
-    //    unspent slack + cooler layers' bytes above a safe reserve (`max(floor[j], uniform / 2)`) cover the gap.
+    // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` only when
+    //    unspent slack + cooler layers' bytes above a high-residency reserve (`max(floor[j], uniform / 2, full[j] / 2)`)
+    //    cover the gap AND (when profiled) the net miss-rate increase stays bounded. Never starving donors below 50%
+    //    residency prevents tight streamed `--loop` budgets (e.g. 96 GB + 2.7bpw ~117/384 slots) from collapsing
+    //    prelude/coda rate-group pools into union spills and 4x SSD miss storms, while high-headroom loads (250–300/384)
+    //    still pin all core layers on GPU.
+    const donorReserve = struct {
+        fn of(f: u64, unif: u64, cap: u64) u64 {
+            return @min(@max(f, @max(unif / 2, cap / 2)), cap);
+        }
+    }.of;
+    const byteRangeHits = struct {
+        fn of(row: []const u64, m: u64, lo: u64, hi: u64) f64 {
+            if (row.len < 2 or m == 0 or lo >= hi) return 0;
+            const max_slot: usize = row.len - 2;
+            const tracked_bytes: u64 = @as(u64, row.len - 1) *| m;
+            const tracked_hi = @min(hi, tracked_bytes);
+            var sum: f64 = 0;
+            var pos = lo;
+            while (pos < tracked_hi) {
+                const slot: usize = @intCast(pos / m);
+                const rem = m - (pos % m);
+                const step = @min(tracked_hi - pos, rem);
+                sum += (@as(f64, @floatFromInt(row[slot])) * @as(f64, @floatFromInt(step))) / @as(f64, @floatFromInt(m));
+                pos += step;
+            }
+            if (hi > tracked_hi) {
+                const tail = hi - @max(lo, tracked_hi);
+                sum += (@as(f64, @floatFromInt(row[max_slot])) * @as(f64, @floatFromInt(tail))) / @as(f64, @floatFromInt(m));
+            }
+            return sum;
+        }
+    }.of;
+    const promote_max_extra_miss_frac: f64 = 0.03;
+    const trial_cap = 512;
+    var trial_buf: [trial_cap]u64 = undefined;
+    var rejected_buf: [trial_cap]bool = @splat(false);
+    const avg_layer_hits: f64 = if (counts) |rows| blk: {
+        var total_hits: f64 = 0;
+        var valid_rows: usize = 0;
+        for (rows) |row| {
+            if (row.len < 2) continue;
+            var s: u128 = 0;
+            for (row[0 .. row.len - 1]) |h| s += h;
+            total_hits += @floatFromInt(s);
+            valid_rows += 1;
+        }
+        break :blk if (valid_rows > 0) total_hits / @as(f64, @floatFromInt(valid_rows)) else 0;
+    } else 0;
+
     while (true) {
         const slack = total - spent;
         var cand: ?usize = null;
@@ -1362,12 +1303,13 @@ pub fn visitWeightedAllot(
         for (out, visits, full, 0..) |o, v, cap, i| {
             const w = @max(v, 1);
             if (w <= min_v or o >= cap) continue;
+            if (i < trial_cap and rejected_buf[i]) continue;
             const gap = cap - o;
             if (cand != null and (gap > cand_gap or (gap == cand_gap and w <= cand_v))) continue;
             var avail: u64 = 0;
             for (out, visits, floor, full) |do, dv, df, dcap| {
                 if (@max(dv, 1) >= w) continue;
-                const reserve = @min(@max(df, uniform / 2), dcap);
+                const reserve = donorReserve(df, uniform, dcap);
                 avail +|= do -| reserve;
             }
             if (slack +| avail < gap) continue;
@@ -1379,27 +1321,34 @@ pub fn visitWeightedAllot(
         const target_v = @max(visits[ci], 1);
         var need = full[ci] - out[ci];
 
+        const can_trial = counts != null and avg_layer_hits > 0 and n <= trial_cap;
+        const work = if (can_trial) blk: {
+            @memcpy(trial_buf[0..n], out);
+            break :blk trial_buf[0..n];
+        } else out;
+
         const from_slack = @min(need, slack);
-        spent += from_slack;
+        const next_spent = spent + from_slack;
         need -= from_slack;
 
+        var donor_loss_hits: f64 = 0;
         while (need > 0) {
             var donor: ?usize = null;
             var donor_metric: f64 = 0;
             var donor_spare: u64 = 0;
-            for (out, visits, mean, floor, full, 0..) |o, v, m, f, cap, j| {
+            for (work, visits, mean, floor, full, 0..) |o, v, m, f, cap, j| {
                 const w = @max(v, 1);
                 if (w >= target_v) continue;
-                const reserve = @min(@max(f, uniform / 2), cap);
+                const reserve = donorReserve(f, uniform, cap);
                 if (o <= reserve) continue;
                 const spare = o - reserve;
                 if (counts) |rows| {
                     const row = rows[j];
-                    const loss: f64 = if (row.len >= 2 and m > 0) blk: {
-                        const top_slot: usize = @intCast((o -| 1) / m);
-                        const hits = row[@min(top_slot, row.len - 2)];
-                        break :blk (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(w))) / @as(f64, @floatFromInt(m));
-                    } else 0;
+                    const step_take = @min(need, @min(@max(m, 1), spare));
+                    const loss: f64 = if (row.len >= 2 and m > 0)
+                        (byteRangeHits(row, m, o - step_take, o) * @as(f64, @floatFromInt(w))) / @as(f64, @floatFromInt(step_take))
+                    else
+                        0;
                     if (donor == null or loss < donor_metric or (loss == donor_metric and spare > donor_spare)) {
                         donor = j;
                         donor_metric = loss;
@@ -1416,12 +1365,26 @@ pub fn visitWeightedAllot(
                 }
             }
             const dj = donor orelse break;
-            const reserve = @min(@max(floor[dj], uniform / 2), full[dj]);
-            const take = @min(need, @min(@max(mean[dj], 1), out[dj] - reserve));
-            out[dj] -= take;
+            const reserve = donorReserve(floor[dj], uniform, full[dj]);
+            const take = @min(need, @min(@max(mean[dj], 1), work[dj] - reserve));
+            if (can_trial) {
+                donor_loss_hits += byteRangeHits(counts.?[dj], mean[dj], work[dj] - take, work[dj]) * @as(f64, @floatFromInt(@max(visits[dj], 1)));
+            }
+            work[dj] -= take;
             need -= take;
         }
         if (need != 0) break;
+
+        if (can_trial) {
+            const cand_gain_hits = byteRangeHits(counts.?[ci], mean[ci], out[ci], full[ci]) * @as(f64, @floatFromInt(target_v));
+            const net_extra = @max(0.0, donor_loss_hits - cand_gain_hits);
+            if (net_extra > avg_layer_hits * promote_max_extra_miss_frac) {
+                rejected_buf[ci] = true;
+                continue;
+            }
+            @memcpy(out, work);
+        }
+        spent = next_spent;
         out[ci] = full[ci];
     }
 
@@ -1622,17 +1585,206 @@ test "expert_stream profile visitWeightedAllot: unpromotable middle tier does no
     const t = std.testing;
     const visits = [_]u32{ 1, 2, 3 };
     const mean = [_]u64{ 10, 10, 10 };
-    const full = [_]u64{ 80, 70, 95 };
+    const full = [_]u64{ 80, 70, 105 };
     const floor = [_]u64{ 10, 10, 10 };
     var out: [3]u64 = undefined;
 
-    // After Phase 1 (`total = 140`, `uniform = 40` -> reserve = 20): out = {20, 50, 70}.
-    // Tier-2 layer 1 has smaller gap (20) than tier-3 layer 2 (25), but tier-1 layer 0 has 0 spare above
-    // reserve so layer 1 cannot promote; tier-3 layer 2 CAN borrow 25 from layer 1 (spare 30) and reach full 95.
-    try t.expect(visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 140));
-    try t.expectEqual(@as(u64, 95), out[2]);
-    try t.expectEqual(@as(u64, 25), out[1]);
-    try t.expectEqual(@as(u64, 20), out[0]);
+    // After Phase 1 (`total = 180`, `uniform = 60`): out = {30, 60, 90}.
+    // Reserves are `max(floor, uniform/2, full/2)` = {40, 35, 52}.
+    // Tier-2 layer 1 has smaller gap (10) than tier-3 layer 2 (15), but tier-1 layer 0 (30 <= 40) has 0 spare
+    // above its 50%-of-full reserve so layer 1 cannot promote; tier-3 layer 2 CAN borrow 15 from layer 1
+    // (spare 60 - 35 = 25) and reach full 105 while keeping layer 1 at 45 >= 35.
+    try t.expect(visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 60, 180));
+    try t.expectEqual(@as(u64, 105), out[2]);
+    try t.expectEqual(@as(u64, 45), out[1]);
+    try t.expectEqual(@as(u64, 30), out[0]);
+}
+
+test "expert_stream profile visitWeightedAllot: tight streamed loop (117/384) refuses donor starvation below 50% full" {
+    const t = std.testing;
+    const layers = 40;
+    const experts = 384;
+    const expert_bytes: u64 = 1000;
+    const pad_bytes: u64 = 64;
+    const core_start = 24;
+    const core_end = 36;
+    const uniform_117: u64 = 117 * expert_bytes;
+    const budget_117: u64 = uniform_117 * layers;
+
+    var visits: [layers]u32 = @splat(1);
+    for (core_start..core_end) |li| visits[li] = 2;
+    var mean: [layers]u64 = @splat(expert_bytes);
+    var full: [layers]u64 = @splat(experts * expert_bytes + pad_bytes);
+    var floor: [layers]u64 = @splat(@max(expert_bytes + pad_bytes, uniform_117 / 4));
+
+    // Realistic heavy-tailed Zipf profile across all 384 experts (no zero tail).
+    var prof_rows: [layers][experts + 1]u64 = undefined;
+    var prof_slices: [layers][]const u64 = undefined;
+    for (0..layers) |li| {
+        for (0..experts) |s| {
+            prof_rows[li][s] = @as(u64, 100_000) / @as(u64, @intCast(s + 4));
+        }
+        prof_rows[li][experts] = 0;
+        prof_slices[li] = &prof_rows[li];
+    }
+
+    // 1. Plain non-loop baseline (`depth = 1`) vs visit-weighted loop (`depth = 2`) at 117/384.
+    var visits_plain: [layers]u32 = @splat(1);
+    var out_plain: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_plain, &prof_slices, &visits_plain, &mean, &full, &floor, uniform_117, budget_117));
+
+    var out_loop: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_loop, &prof_slices, &visits, &mean, &full, &floor, uniform_117, budget_117));
+
+    // Phase 2 must NOT raid prelude/coda layers down to uniform/2 (58 slots) to force partial core layers to 384.
+    var hits_plain: u128 = 0;
+    var hits_loop: u128 = 0;
+    for (0..layers) |li| {
+        if (li < core_start or li >= core_end) {
+            try t.expect(out_loop[li] >= 75 * expert_bytes);
+        } else {
+            try t.expect(out_loop[li] > uniform_117);
+            try t.expect(out_loop[li] < full[li]);
+        }
+        const sp: usize = @intCast(@min(out_plain[li] / expert_bytes, experts));
+        const sl: usize = @intCast(@min(out_loop[li] / expert_bytes, experts));
+        for (0..sp) |s| hits_plain += @as(u128, prof_rows[li][s]) * visits[li];
+        for (0..sl) |s| hits_loop += @as(u128, prof_rows[li][s]) * visits[li];
+    }
+    // Visit-weighted loop allotment must strictly improve (not regress!) expected hits vs plain depth=1 allotment.
+    try t.expect(hits_loop > hits_plain);
+
+    // 2. Even when a donor is above 50% of full, a profiled promotion whose net extra donor misses exceed 3%
+    //    of a layer's profiled accesses is rejected without mutating `out`.
+    const v2 = [_]u32{ 1, 2 };
+    const m2 = [_]u64{ 10, 10 };
+    const full2 = [_]u64{ 100, 100 };
+    const floor2 = [_]u64{ 10, 10 };
+    // Layer 0 has uniform high hits across slots 0..9 (1000 each = 10000 total); layer 1 has 1000 on 0..5 and 0 on 6..9.
+    // Total budget = 140 (uniform 70): Phase 1 allocates layer 1 = 60, layer 0 = 80 (above full/2 = 50 -> spare 30,
+    // plus slack 0; gap for layer 1 is 40 > 30 so let total = 150 -> Phase 1 allocates layer 1 = 60, layer 0 = 90,
+    // spare above 50 is 40 == gap 40!). Raiding 40 bytes (4 slots * 1000 = 4000 hits, 50% of avg layer hits 8000!)
+    // to buy 4 zero-hit slots in layer 1 MUST be rejected by the net-miss cost gate.
+    const row_hi = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0 };
+    const row_tail0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 0 };
+    const c2 = [_][]const u64{ &row_hi, &row_tail0 };
+    var out2: [2]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out2, &c2, &v2, &m2, &full2, &floor2, 75, 150));
+    try t.expectEqualSlices(u64, &.{ 90, 60 }, &out2);
+}
+
+test "expert_stream profile visitWeightedAllot: Phase-2 slot-boundary straddling, full-cap gain bound, and multi-candidate skip" {
+    const t = std.testing;
+
+    // 1. Donor straddling a slot boundary (e.g. `pad_bytes = 64`, `work[0] = 6064 -> 5064` with `row0[5] = 1000` and
+    //    `row0[6] = 0`) loses 936/1000 of slot 5 (12.5% of avg_layer_hits 7500 >> 3%) and MUST be rejected rather than
+    //    mis-priced at `top_slot = 6` (`0` hits).
+    {
+        const v = [_]u32{ 1, 2 };
+        const m = [_]u64{ 1000, 1000 };
+        const full = [_]u64{ 10064, 10064 };
+        const floor = [_]u64{ 1064, 1064 };
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 0 };
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0 };
+        const counts = [_][]const u64{ &row0, &row1 };
+        var out: [2]u64 = undefined;
+        // Phase 1 spends 2128 (floor) + 8000 (layer 1 -> 9064) + 5000 (layer 0 -> 6064) = 15128.
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 7564, 15128));
+        try t.expectEqualSlices(u64, &.{ 6064, 9064 }, &out);
+    }
+
+    // 2. Donor selection must price the full `step_take` interval, choosing donor 1 (`8000 -> 7000`, losing 50 hits)
+    //    instead of donor 0 (`6064 -> 5064`, whose top byte is in 0-hit slot 6 but 936 bytes sit in 1000-hit slot 5).
+    {
+        const v = [_]u32{ 1, 1, 2 };
+        const m = [_]u64{ 1000, 1000, 1000 };
+        const full = [_]u64{ 10064, 10064, 10064 };
+        const floor = [_]u64{ 1064, 1064, 1064 };
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0, 0, 0 };
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 50, 50, 0, 0, 0 };
+        const row2 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0 };
+        const counts = [_][]const u64{ &row0, &row1, &row2 };
+        var out: [3]u64 = undefined;
+        // Phase 1: floor 3192 + layer 2 (8000 -> 9064) + layer 0 (5000 -> 6064) + layer 1 (7000 -> 8064) = 23192.
+        // Phase 2 promotes layer 2 (+1000 -> 10064) by taking 1000 from donor 1 (loss = 46.8 hits <= 3% of ~7033),
+        // leaving donor 0 completely untouched at 6064.
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 7730, 23192));
+        try t.expectEqualSlices(u64, &.{ 6064, 7064, 10064 }, &out);
+    }
+
+    // 3. `cand_gain_hits` must stop at `full[ci]` when `full[ci] < (row.len - 1) * m` (e.g. dropped experts) so hits
+    //    in unallocated slots beyond `full[ci]` cannot disguise an expensive raid.
+    {
+        const v = [_]u32{ 1, 2 };
+        const m = [_]u64{ 10, 10 };
+        const full = [_]u64{ 100, 60 };
+        const floor = [_]u64{ 10, 10 };
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0 };
+        // Layer 1 has full = 60 (slots 0..5), with 0 hits on slots 4..5 and huge hits on unreachable slots 6..9.
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 0, 0, 9000, 9000, 9000, 9000, 0 };
+        const counts = [_][]const u64{ &row0, &row1 };
+        var out: [2]u64 = undefined;
+        // Phase 1: floor 20 + layer 1 (30 -> 40) + layer 0 (80 -> 90) = 130.
+        // Phase 2 gap for layer 1 is 20 (slots 4..5, 0 hits); raiding 20 from donor 0 loses 2000 hits (> 3% of 25000 = 750).
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 65, 130));
+        try t.expectEqualSlices(u64, &.{ 90, 40 }, &out);
+    }
+
+    // 4. Rejecting one hot candidate (`rejected_buf[ci] = true`) must NOT block another promotable core candidate.
+    {
+        const v = [_]u32{ 1, 2, 2 };
+        const m = [_]u64{ 10, 10, 10 };
+        const full = [_]u64{ 100, 100, 100 };
+        const floor = [_]u64{ 10, 10, 10 };
+        // Phase 1 (total 240, uniform 80): donor 0 -> 90 (900 > 420*2=840 on slots 6..8), core 1 -> 80 (gap 20), core 2 -> 70 (gap 30).
+        // Phase 2 tries core 1 first (smaller gap 20): donor loss 1800, gain 0 -> rejected (1800 > 3% of ~8620 = 258.6).
+        // Phase 2 then tries core 2 (gap 30): donor loss 2700, gain 3*420*2 = 2520 -> net_extra 180 <= 258.6 -> promoted!
+        const row0 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 900, 900, 900, 900, 0 };
+        const row1 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 0, 0 };
+        const row2 = [_]u64{ 1000, 1000, 1000, 1000, 1000, 1000, 1000, 420, 420, 420, 0 };
+        const counts = [_][]const u64{ &row0, &row1, &row2 };
+        var out: [3]u64 = undefined;
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 80, 240));
+        try t.expectEqualSlices(u64, &.{ 60, 80, 100 }, &out);
+    }
+
+    // 5. Boundary safety: near-maxInt(u64) hit counts, `floor > full` / `full == 0` / `uniform/2 > full`, and
+    //    `n > trial_cap` fallback (`520` layers) must never overflow, panic, or violate reserve/budget invariants.
+    {
+        const v = [_]u32{ 1, 2, 1 };
+        const m = [_]u64{ 10, 10, 10 };
+        const full = [_]u64{ 50, 100, 0 };
+        const floor = [_]u64{ 80, 10, 10 };
+        const hi = std.math.maxInt(u64);
+        const row_max = [_]u64{ hi, hi, hi, hi, hi, hi, hi, hi, hi, hi, 0 };
+        const row_zero = [_]u64{ hi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const counts = [_][]const u64{ &row_max, &row_zero, &row_max };
+        var out: [3]u64 = undefined;
+        try t.expect(visitWeightedAllot(&out, &counts, &v, &m, &full, &floor, 120, 110));
+        try t.expectEqualSlices(u64, &.{ 50, 60, 0 }, &out);
+
+        const big_n = 520;
+        var v_big: [big_n]u32 = @splat(1);
+        v_big[big_n - 1] = 2;
+        var m_big: [big_n]u64 = @splat(10);
+        var full_big: [big_n]u64 = @splat(100);
+        var floor_big: [big_n]u64 = @splat(10);
+        const row_donor = [_]u64{ 1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 0 };
+        const row_core = [_]u64{ 1000, 900, 800, 700, 600, 500, 400, 300, 0, 0, 0 };
+        var counts_big: [big_n][]const u64 = @splat(&row_donor);
+        counts_big[big_n - 1] = &row_core;
+        var out_big: [big_n]u64 = undefined;
+        const uniform_big: u64 = 60;
+        const total_big: u64 = uniform_big * big_n;
+        try t.expect(visitWeightedAllot(&out_big, &counts_big, &v_big, &m_big, &full_big, &floor_big, uniform_big, total_big));
+        var sum_big: u64 = 0;
+        for (out_big, 0..) |o, idx| {
+            try t.expect(o <= full_big[idx]);
+            if (idx + 1 < big_n) try t.expect(o >= 50) else try t.expectEqual(@as(u64, 100), o);
+            sum_big += o;
+        }
+        try t.expect(sum_big <= total_big);
+    }
 }
 
 test "expert_stream GroupCache.victimSlot: SIMD matches scalar across empty, sub-vector, tails, lanes, and tie-breaks" {
@@ -1694,126 +1846,72 @@ test "expert_stream GroupCache.victimSlot: SIMD matches scalar across empty, sub
     }
 }
 
-test "C4: GroupCache SLRU+TinyLFU beats plain LRU on Zipf decode + prefill bursts + mispredicted prefetch" {
+test "GroupCache: prefill workspace chunks admit hot prompt experts and LRU-tail prefetch evicts mispredictions first" {
     const t = std.testing;
-    const E: u16 = 256;
-    const cap: u16 = 64;
-    const top_k: usize = 8;
-
-    // Build Zipf(alpha=1.0) CDF over 256 experts.
-    var cdf: [E]f64 = undefined;
-    var sum: f64 = 0;
-    for (0..E) |i| {
-        sum += 1.0 / @as(f64, @floatFromInt(i + 1));
-        cdf[i] = sum;
-    }
-    for (&cdf) |*v| v.* /= sum;
-
-    const sampleZipf = struct {
-        fn run(rng: std.Random, table: *const [E]f64) u16 {
-            const u = rng.float(f64);
-            var lo: usize = 0;
-            var hi: usize = E - 1;
-            while (lo < hi) {
-                const mid = (lo + hi) / 2;
-                if (table[mid] < u) lo = mid + 1 else hi = mid;
-            }
-            return @intCast(lo);
-        }
-    }.run;
-
-    // Plain LRU reference simulator for direct head-to-head comparison on the exact same trace.
-    const PlainLru = struct {
-        e2s: [E]i32 = @splat(-1),
-        s2e: [cap]u16 = @splat(std.math.maxInt(u16)),
-        ages: [cap]u64 = @splat(0),
-        tick: u64 = 0,
-        fn access(self: *@This(), e: u16, count_hit: bool) bool {
-            if (self.e2s[e] >= 0) {
-                self.tick += 1;
-                self.ages[@intCast(self.e2s[e])] = self.tick;
-                return count_hit;
-            }
-            var victim_i: usize = 0;
-            for (0..cap) |i| {
-                if (self.s2e[i] == std.math.maxInt(u16)) {
-                    victim_i = i;
-                    break;
-                }
-                if (self.ages[i] < self.ages[victim_i]) victim_i = i;
-            }
-            if (self.s2e[victim_i] != std.math.maxInt(u16)) self.e2s[self.s2e[victim_i]] = -1;
-            self.s2e[victim_i] = e;
-            self.e2s[e] = @intCast(victim_i);
-            self.tick += 1;
-            self.ages[victim_i] = self.tick;
-            return false;
-        }
-    };
-
+    const E: u16 = 64;
+    const cap: u16 = 32;
     var cache = try GroupCache.init(t.allocator, cap, E);
     defer cache.deinit();
     var scratch: RouteScratch = .{};
     defer scratch.deinit(t.allocator);
-    var lru: PlainLru = .{};
 
-    var prng = std.Random.DefaultPrng.init(0xC4_5107_2026);
-    const rng = prng.random();
-    var slru_hits: usize = 0;
-    var lru_hits: usize = 0;
-    var total_lookups: usize = 0;
+    // Preload warm-cache experts 0..31.
+    var init_ids: [cap]u16 = undefined;
+    for (&init_ids, 0..) |*id, i| id.* = @intCast(i);
+    try scratch.begin(t.allocator, cap, E);
+    const warm = try cache.resolveInto(&scratch, &init_ids, false);
+    for (warm.bindings) |b| cache.markReady(b.slot.?);
+    scratch.end();
 
-    var picks: [top_k]u16 = undefined;
-    var pf_picks: [4]u16 = undefined;
-    var prefill_burst: [96]u16 = undefined;
-
-    for (0..800) |step| {
-        // Periodic prefill scan burst (workspace > cap) every 40 decode steps.
-        if (step > 0 and step % 40 == 0) {
-            for (&prefill_burst) |*p| p.* = rng.uintLessThan(u16, E);
-            try scratch.begin(t.allocator, prefill_burst.len, E);
-            const res = try cache.resolveInto(&scratch, &prefill_burst, false);
-            for (res.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
-            scratch.end();
-            for (prefill_burst) |e| _ = lru.access(e, false);
-        }
-
-        // Speculative prefetch with 40% mispredictions before decode step.
-        for (&picks) |*p| p.* = sampleZipf(rng, &cdf);
-        for (&pf_picks, 0..) |*pf, i| {
-            pf.* = if (rng.uintLessThan(u8, 10) < 4) rng.uintLessThan(u16, E) else picks[i];
-        }
-        var pf_res = try cache.resolvePrefetch(t.allocator, &pf_picks);
-        for (pf_res.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
-        pf_res.deinit(t.allocator);
-        for (pf_picks) |e| _ = lru.access(e, false);
-
-        // Actual decode step (measure hits after 100-step warmup).
-        try scratch.begin(t.allocator, picks.len, E);
-        const res = try cache.resolveInto(&scratch, &picks, false);
-        for (res.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
-        const step_slru_hits = res.hits;
-        const step_distinct = res.union_ids.len;
-        scratch.end();
-
-        // Count unique hits on plain LRU reference for identical distinct set.
-        var seen: [E]bool = @splat(false);
-        var step_lru_hits: usize = 0;
-        for (picks) |e| {
-            if (seen[e]) continue;
-            seen[e] = true;
-            if (lru.access(e, true)) step_lru_hits += 1;
-        }
-        if (step >= 100) {
-            slru_hits += step_slru_hits;
-            lru_hits += step_lru_hits;
-            total_lookups += step_distinct;
+    // Prompt working set uses experts 32..55 heavily (5x each) plus 8 warm experts (1x each) + 8 cold tail (1x each).
+    var chunk: [5 * 24 + 8 + 8]u16 = undefined;
+    var pos: usize = 0;
+    for (32..56) |e| {
+        for (0..5) |_| {
+            chunk[pos] = @intCast(e);
+            pos += 1;
         }
     }
+    for (0..8) |e| {
+        chunk[pos] = @intCast(e);
+        pos += 1;
+    }
+    for (56..64) |e| {
+        chunk[pos] = @intCast(e);
+        pos += 1;
+    }
 
-    // SLRU+TinyLFU + probationary prefetch must decisively outperform plain LRU (probe #63: +6pp..+8.7pp).
-    try t.expect(total_lookups > 0);
-    try t.expect(slru_hits * 100 >= lru_hits * 100 + total_lookups * 4);
+    // Chunk 1 hits only the 8 warm experts and must admit all 24 hot prompt experts (32..55) into cache.
+    try scratch.begin(t.allocator, chunk.len, E);
+    const c1 = try cache.resolveInto(&scratch, &chunk, false);
+    try t.expect(c1.workspace);
+    try t.expectEqual(@as(usize, 8), c1.hits);
+    try t.expectEqual(@as(usize, 8), c1.declined); // 32 misses, 24 slots free after 8 hits -> 24 admitted, 8 declined
+    for (c1.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+    scratch.end();
+
+    // Chunk 2 on the same prompt working set must hit all 32 active experts (8 warm + 24 hot prompt experts).
+    try scratch.begin(t.allocator, chunk.len, E);
+    const c2 = try cache.resolveInto(&scratch, &chunk, false);
+    try t.expectEqual(@as(usize, 32), c2.hits);
+    for (c2.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+    scratch.end();
+
+    // Speculative prefetch inserts mispredicted expert 63 at the LRU tail (age = 1), so the very next
+    // demand miss evicts expert 63 before any warm demand resident.
+    var pf = try cache.resolvePrefetch(t.allocator, &.{63});
+    defer pf.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), pf.declined);
+    const pf_slot = pf.bindings[0].slot.?;
+    try t.expectEqual(@as(u64, 1), cache.ages[pf_slot]);
+    cache.markReady(pf_slot);
+
+    try scratch.begin(t.allocator, 1, E);
+    const dm = try cache.resolveInto(&scratch, &.{62}, false);
+    try t.expectEqual(pf_slot, dm.bindings[0].slot.?);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[63]);
+    cache.markReady(dm.bindings[0].slot.?);
+    scratch.end();
 }
 
 fn assertBindingInvariants(cache: *const GroupCache, bindings: []const Binding) !void {
@@ -1849,16 +1947,14 @@ fn assertBindingInvariants(cache: *const GroupCache, bindings: []const Binding) 
 test "C4 regression: GroupCache never evicts or aliases current-step hits or admissions across !workspace, workspace, and resolvePrefetch" {
     const t = std.testing;
 
-    // 1. Concrete cap=3 counterexample: slot 0 holds low-freq hit `e0`, slots 1 & 2 hold high-freq protected `e3`, `e4`.
-    //    Resolving `{e0, e1, e2}` (!workspace) must keep `e0` pinned in slot 0 and assign distinct slots to `e1`, `e2`.
+    // 1. Concrete cap=3 counterexamples: hits and earlier admissions in the same step stay pinned.
     {
         var cache = try GroupCache.init(t.allocator, 3, 8);
         defer cache.deinit();
         var scratch: RouteScratch = .{};
         defer scratch.deinit(t.allocator);
 
-        // Warm e3, e4 to high frequency (protected), and e0 to low frequency (protected via single hit).
-        for (0..6) |_| {
+        for (0..4) |_| {
             try scratch.begin(t.allocator, 2, 8);
             const r = try cache.resolveInto(&scratch, &.{ 3, 4 }, false);
             for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
@@ -1869,7 +1965,7 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
         cache.markReady(r0.bindings[0].slot.?);
         scratch.end();
 
-        // Now resolve {0, 1, 2}: 0 hits (promoted with freq=1 < freq(3)=freq(4)=6), 1 & 2 miss.
+        // Resolving {0, 1, 2} (!workspace) keeps 0 pinned and assigns distinct slots to 1 & 2.
         try scratch.begin(t.allocator, 3, 8);
         const r = try cache.resolveInto(&scratch, &.{ 0, 1, 2 }, false);
         try assertBindingInvariants(&cache, r.bindings);
@@ -1879,35 +1975,32 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
         for (r.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
         scratch.end();
 
-        // Workspace counterexample on cap=3: {0, 1, 2, 5, 6} where 0 hits with lower freq than other slots.
-        cache.freq[0] = 1;
-        cache.freq[1] = 10;
-        cache.freq[2] = 10;
-        cache.ages[@intCast(cache.expert_to_slot[1])] |= GroupCache.PROTECTED_BIT;
-        cache.ages[@intCast(cache.expert_to_slot[2])] |= GroupCache.PROTECTED_BIT;
+        // Workspace burst {0, 5, 6, 7, 3}: 0 hits and stays pinned while top misses fill remaining slots.
         try scratch.begin(t.allocator, 5, 8);
         const rw = try cache.resolveInto(&scratch, &.{ 0, 5, 6, 7, 3 }, false);
         try assertBindingInvariants(&cache, rw.bindings);
         for (rw.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
         scratch.end();
 
-        // resolvePrefetch counterexample: hit in probationary slot must NOT be evicted by same-batch prefetch miss.
+        // resolvePrefetch counterexample: oldest slot holding current-batch hit 0 must NOT be evicted by miss 5.
         var pf_cache = try GroupCache.init(t.allocator, 3, 8);
         defer pf_cache.deinit();
         try scratch.begin(t.allocator, 3, 8);
         const init_r = try pf_cache.resolveInto(&scratch, &.{ 0, 1, 2 }, false);
         for (init_r.bindings) |b| pf_cache.markReady(b.slot.?);
         scratch.end();
-        // Make slot holding 0 oldest probationary, slots 1 & 2 protected.
         pf_cache.ages[@intCast(pf_cache.expert_to_slot[0])] = 1;
-        pf_cache.ages[@intCast(pf_cache.expert_to_slot[1])] = GroupCache.PROTECTED_BIT | 100;
-        pf_cache.ages[@intCast(pf_cache.expert_to_slot[2])] = GroupCache.PROTECTED_BIT | 100;
-        // Prefetch {5, 0}: 5 misses BEFORE 0 is visited; 0 is a current-batch hit so 5 must NOT evict 0!
+        pf_cache.ages[@intCast(pf_cache.expert_to_slot[1])] = 100;
+        pf_cache.ages[@intCast(pf_cache.expert_to_slot[2])] = 200;
+        const slot0 = pf_cache.expert_to_slot[0];
         var pfr = try pf_cache.resolvePrefetch(t.allocator, &.{ 5, 0 });
         defer pfr.deinit(t.allocator);
         try assertBindingInvariants(&pf_cache, pfr.bindings);
         try t.expectEqual(@as(usize, 1), pfr.hits);
-        try t.expectEqual(@as(usize, 1), pfr.declined);
+        try t.expectEqual(@as(usize, 0), pfr.declined);
+        try t.expectEqual(slot0, pf_cache.expert_to_slot[0]);
+        // Slot holding 1 (age 100) was evicted for 5, not slot holding current-batch hit 0 (age 1).
+        try t.expectEqual(@as(i32, -1), pf_cache.expert_to_slot[1]);
     }
 
     // 2. Randomized invariant fuzz across capacities 1..8, !workspace, workspace, and resolvePrefetch.
@@ -1946,5 +2039,80 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
                 scratch.end();
             }
         }
+    }
+}
+
+test "GroupCache.resolveInto sparse-clear: scratch.last and scratch.counts stay clean across hits, misses, and ExpertOutOfRange" {
+    const t = std.testing;
+    const E: u16 = 64;
+    var cache = try GroupCache.init(t.allocator, 4, E);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+
+    // Trigger an out-of-range error mid-slice and verify all prior touched entries are cleaned.
+    try scratch.begin(t.allocator, 8, E);
+    try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 3, 17, 3, E, 5 }, false));
+    for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
+    for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
+    scratch.end();
+
+    // Repeated valid resolves (including workspace spill and duplicates) always restore clean invariant.
+    for ([_][]const u16{
+        &.{ 1, 5, 1, 9 },
+        &.{ 0, 1, 2, 3, 4, 5, 6 },
+        &.{},
+        &.{ 63, 63, 0 },
+    }) |occ| {
+        try scratch.begin(t.allocator, occ.len, E);
+        const r = try cache.resolveInto(&scratch, occ, true);
+        for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+        for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
+        for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
+        scratch.end();
+    }
+}
+
+test "GroupCache.resolveInto sparse-clear stress across random expert sets, spills, empties, and errors" {
+    const t = std.testing;
+    const E: u16 = 256;
+    var cache = try GroupCache.init(t.allocator, 16, E);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+
+    var rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    var occ_buf: [64]u16 = undefined;
+    for (0..200) |round| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const len: usize = @intCast(rng % 40);
+        for (0..len) |j| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            occ_buf[j] = @intCast(rng % E);
+        }
+        try scratch.begin(t.allocator, len, E);
+        if (round % 17 == 0 and len > 0) {
+            // Inject ExpertOutOfRange at first, middle, or last index.
+            const bad_pos = (round / 17) % len;
+            occ_buf[bad_pos] = E + @as(u16, @intCast(round % 5));
+            const res_err = if ((round & 1) == 0)
+                cache.resolveInto(&scratch, occ_buf[0..len], true)
+            else
+                cache.resolveInto(&scratch, occ_buf[0..len], false);
+            try t.expectError(error.ExpertOutOfRange, res_err);
+        } else {
+            const res = if ((round & 1) == 0)
+                try cache.resolveInto(&scratch, occ_buf[0..len], true)
+            else
+                try cache.resolveInto(&scratch, occ_buf[0..len], false);
+            for (res.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+        }
+        for (scratch.last[0..E]) |v| try t.expectEqual(std.math.maxInt(usize), v);
+        for (scratch.counts[0..E]) |c| try t.expectEqual(@as(u32, 0), c);
+        scratch.end();
     }
 }

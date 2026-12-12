@@ -356,8 +356,31 @@ function createStreamingView() {
   let scanPos = 0;
   let fenceChar = "";
   let fenceLen = 0;
+  let fenceIndent = 0;
+  let fenceEpoch = 0;
+  // Block context for the commit scan: a blank line only freezes text when the block above cannot resume after it.
+  const blk = { pending: -1, inList: false, inCode: false, inPara: false, prevBlank: true };
+  const resetBlk = () => { blk.pending = -1; blk.inList = false; blk.inCode = false; blk.inPara = false; blk.prevBlank = true; };
+  const NOT_PARA = /^(?:#{1,6}\s|>|\s*([-*_])\s*\1\s*\1[\s\-*_]*$)/;
+  let openCodeTextNode = null;
+  let openFenceAppendedPos = 0;
   let renderedTextLen = 0;
   let tailNodes = [];
+  const isFenceCloserLine = (rawLine, ch, len) => {
+    if (!ch) return false;
+    let p = 0;
+    while (p < rawLine.length && (rawLine.charCodeAt(p) === 32 || rawLine.charCodeAt(p) === 9)) p += 1;
+    let run = 0;
+    const fc = ch.charCodeAt(0);
+    while (p + run < rawLine.length && rawLine.charCodeAt(p + run) === fc) run += 1;
+    let q = p + run;
+    while (q < rawLine.length && (rawLine.charCodeAt(q) === 32 || rawLine.charCodeAt(q) === 9)) q += 1;
+    return run >= len && q === rawLine.length;
+  };
+  const trailingPartialLine = (text) => {
+    const end = text.length > scanPos && text.charCodeAt(text.length - 1) === 13 ? text.length - 1 : text.length;
+    return text.slice(scanPos, end);
+  };
   const advanceMarkdownCommit = (text) => {
     let commitEnd = committedPos;
     let nl;
@@ -365,25 +388,54 @@ function createStreamingView() {
       const rawLine = nl > scanPos && text.charCodeAt(nl - 1) === 13 ? text.slice(scanPos, nl - 1) : text.slice(scanPos, nl);
       scanPos = nl + 1;
       if (fenceChar) {
-        let p = 0;
-        while (p < rawLine.length && (rawLine.charCodeAt(p) === 32 || rawLine.charCodeAt(p) === 9)) p += 1;
-        let run = 0;
-        const fc = fenceChar.charCodeAt(0);
-        while (p + run < rawLine.length && rawLine.charCodeAt(p + run) === fc) run += 1;
-        let q = p + run;
-        while (q < rawLine.length && (rawLine.charCodeAt(q) === 32 || rawLine.charCodeAt(q) === 9)) q += 1;
-        if (run >= fenceLen && q === rawLine.length) {
+        if (isFenceCloserLine(rawLine, fenceChar, fenceLen)) {
           fenceChar = "";
           fenceLen = 0;
+          fenceIndent = 0;
+          fenceEpoch += 1;
+        }
+      } else if (!rawLine.trim()) {
+        blk.prevBlank = true;
+        blk.inPara = false;
+        if (!rawLine) {
+          if (blk.inList || blk.inCode) blk.pending = scanPos;
+          else commitEnd = scanPos;
         }
       } else {
+        const indent = indentOf(rawLine);
+        const deep = isDeep(rawLine);
         const open = rawLine.match(FENCE_OPEN);
-        if (open) {
-          fenceChar = open[2][0];
-          fenceLen = open[2].length;
-        } else if (rawLine.length === 0) {
-          commitEnd = scanPos;
+        const isList = LIST_ITEM.test(rawLine);
+        // Mirrors readList: after a gap only a nested fence or list resumes the item.
+        const listCont = blk.inList && indent >= 2 && (!blk.prevBlank || Boolean(open) || isList);
+        if (blk.pending >= 0) {
+          if (!(listCont || (blk.inCode && deep))) commitEnd = blk.pending;
+          blk.pending = -1;
         }
+        if (deep && !listCont && (!open || blk.inCode)) {
+          // Indented code opens outside a paragraph; a fence-like line inside it is plain code.
+          blk.inList = false;
+          blk.inCode = blk.inCode || !blk.inPara;
+        } else {
+          blk.inCode = false;
+          if (open) {
+            fenceChar = open[2][0];
+            fenceLen = open[2].length;
+            fenceIndent = open[1].length;
+            fenceEpoch += 1;
+            if (!listCont) blk.inList = false;
+            blk.inPara = false;
+          } else if (isList && (listCont || !deep)) {
+            blk.inList = true;
+            blk.inPara = false;
+          } else if (listCont) {
+            blk.inPara = false;
+          } else {
+            blk.inList = false;
+            blk.inPara = !NOT_PARA.test(rawLine);
+          }
+        }
+        blk.prevBlank = false;
       }
     }
     return commitEnd;
@@ -433,6 +485,11 @@ function createStreamingView() {
         scanPos = 0;
         fenceChar = "";
         fenceLen = 0;
+        fenceIndent = 0;
+        fenceEpoch += 1;
+        resetBlk();
+        openCodeTextNode = null;
+        openFenceAppendedPos = 0;
         tailNodes = [];
         if (state.contentEl) state.contentEl.textContent = "";
         renderedTextLen = 0;
@@ -446,28 +503,63 @@ function createStreamingView() {
           scanPos = 0;
           fenceChar = "";
           fenceLen = 0;
+          fenceIndent = 0;
+          fenceEpoch += 1;
+          resetBlk();
+          openCodeTextNode = null;
+          openFenceAppendedPos = 0;
           tailNodes = [];
           state.contentEl.textContent = "";
         }
         try {
+          const prevEpoch = fenceEpoch;
           const commitEnd = advanceMarkdownCommit(text);
-          for (const oldNode of tailNodes) oldNode.remove();
-          tailNodes = [];
-          if (commitEnd > committedPos) {
-            state.contentEl.appendChild(renderMarkdown(text.slice(committedPos, commitEnd)));
-            committedPos = commitEnd;
-          }
-          const tailText = text.slice(committedPos);
-          if (tailText) {
-            const frag = renderMarkdown(tailText);
-            tailNodes = [...frag.childNodes];
-            state.contentEl.appendChild(frag);
+          const partialCloser = fenceChar ? isFenceCloserLine(trailingPartialLine(text), fenceChar, fenceLen) : false;
+          if (openCodeTextNode && fenceChar && !partialCloser && fenceEpoch === prevEpoch && commitEnd === committedPos && text.length >= openFenceAppendedPos) {
+            const delta = text.slice(openFenceAppendedPos);
+            if (delta) openCodeTextNode.appendData(delta);
+            openFenceAppendedPos = text.length;
+          } else {
+            openCodeTextNode = null;
+            openFenceAppendedPos = 0;
+            for (const oldNode of tailNodes) oldNode.remove();
+            tailNodes = [];
+            if (commitEnd > committedPos) {
+              state.contentEl.appendChild(renderMarkdown(text.slice(committedPos, commitEnd)));
+              committedPos = commitEnd;
+            }
+            const tailText = text.slice(committedPos);
+            if (tailText) {
+              const frag = renderMarkdown(tailText);
+              tailNodes = [...frag.childNodes];
+              state.contentEl.appendChild(frag);
+              if (fenceChar && !partialCloser && fenceIndent === 0 && tailNodes.length) {
+                const lastTail = tailNodes[tailNodes.length - 1];
+                if (lastTail?.classList?.contains("code-block")) {
+                  const codeEl = lastTail.querySelector("pre code");
+                  if (codeEl) {
+                    if (codeEl.firstChild && codeEl.firstChild.nodeType === 3) {
+                      openCodeTextNode = codeEl.firstChild;
+                    } else {
+                      openCodeTextNode = document.createTextNode(codeEl.textContent || "");
+                      codeEl.replaceChildren(openCodeTextNode);
+                    }
+                    openFenceAppendedPos = text.length;
+                  }
+                }
+              }
+            }
           }
         } catch {
           committedPos = 0;
           scanPos = 0;
           fenceChar = "";
           fenceLen = 0;
+          fenceIndent = 0;
+          fenceEpoch += 1;
+          resetBlk();
+          openCodeTextNode = null;
+          openFenceAppendedPos = 0;
           tailNodes = [];
           state.contentEl.textContent = String(text ?? "");
         }
@@ -565,7 +657,7 @@ function refusalText(status, detail) {
   const next = { 404: "Pick another model in Chat settings.", 409: "Wait a moment, then Retry.", 429: "Wait a moment, then Retry." }[status] ?? (status >= 500 ? "Retry; if it happens again, check the server log." : `The server answered with error ${status}.`);
   return [sentence, next].filter(Boolean).join(" ");
 }
-// A reply that breaks off keeps what already reached the screen, so the turn can save it.
+/* keep */ // A reply that breaks off keeps what already reached the screen, so the turn can save it.
 function interrupted(error, view) {
   if (view.text || view.reasoning) error.partial = { text: view.text, reasoning: view.reasoning };
   return error;
@@ -770,7 +862,7 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
     const keepTop = scroll ? scroll.scrollTop : scroller.scrollTop;
     const toBottom = scroll ? scroll.atBottom : isChatAtBottom(scroller);
     try {
-      if (message.role === "assistant") $("chatMessages").querySelector(".msg.last")?.classList.remove("last");
+      $("chatMessages").querySelector(".msg.last")?.classList.remove("last");
       const node = appendMessageNode(message, { last: message.role === "assistant", toolCall });
       if (node) node.dataset.mi = String(index);
     } catch {

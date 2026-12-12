@@ -217,7 +217,8 @@ pub const SoloCost = struct {
             return;
         }
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
-        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, 0.3)), 0.3, 40);
+        const min_step: f32 = if (self.prior >= 5.0) 1.0 else 0.3;
+        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, min_step)), min_step, 40);
     }
 
     /// Any tick: the step moves back toward its prior.
@@ -301,7 +302,7 @@ pub const GroupCost = struct {
     /// Learned steady plain-tick SSD fill latency per concurrency `n` (streamed loads only).
     plain_fill_ms: [max_rows + 1]f64 = @splat(0),
     /// Bit `n` is set once `plain_fill_ms[n]` has observed a finite fill measurement (including `0.0` on warm cache hits).
-    plain_fill_seen: u64 = 0,
+    plain_fill_seen: u128 = 0,
     /// Learned fixed latency step when `n <= cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
     cliff_ms: f64 = 0,
     /// Learned marginal slope in the wide regime `total_rows > cliff_rows`.
@@ -393,13 +394,13 @@ pub const GroupCost = struct {
     }
 
     pub fn plainFillSeen(self: *const GroupCost, n: usize) bool {
-        comptime std.debug.assert(max_rows < 64);
-        return n > 0 and n <= max_rows and (self.plain_fill_seen & (@as(u64, 1) << @intCast(n))) != 0;
+        comptime std.debug.assert(max_rows < 128);
+        return n > 0 and n <= max_rows and (self.plain_fill_seen & (@as(u128, 1) << @intCast(n))) != 0;
     }
 
     fn markPlainFillSeen(self: *GroupCost, n: usize) void {
-        comptime std.debug.assert(max_rows < 64);
-        if (n > 0 and n <= max_rows) self.plain_fill_seen |= @as(u64, 1) << @intCast(n);
+        comptime std.debug.assert(max_rows < 128);
+        if (n > 0 and n <= max_rows) self.plain_fill_seen |= @as(u128, 1) << @intCast(n);
     }
 
     fn stripExcessFill(self: *GroupCost, n: usize, verify_only_ms: f64, total_rows: usize, fill_ms: ?f64) f64 {

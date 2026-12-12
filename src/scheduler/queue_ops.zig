@@ -415,14 +415,40 @@ pub fn gaugeState(self: *Scheduler) GaugeState {
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);
     var prefilling: u64 = 0;
-    // A slot is appended to `decoding` before its prefill pass lets go of it.
+    // A slot is appended to `decoding` before its prefill pass lets go of it, so the two lists overlap: a prefilling
+    // slot already decoding is not counted twice. `decoding` is hashed once into a stack set (it is never longer than
+    // half the buckets here, so the open-addressed probe always meets an empty slot; past that the scan is used) so the membership test is O(1) instead of a scan of `decoding`
+    // for every prefilling slot.
+    const decoded: ?[]const *Slot = if (self.decoding.items.len <= decoding_buckets / 2) self.decoding.items else null;
+    var buckets: [decoding_buckets]?*Slot = @splat(null);
+    if (decoded) |list| for (list) |slot| {
+        var idx = decodingBucket(slot);
+        while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
+            if (occupant == slot) break;
+        } else buckets[idx] = slot;
+    };
     for (self.prefilling.items) |slot| {
-        if (std.mem.indexOfScalar(*Slot, self.decoding.items, slot) == null) prefilling += 1;
+        const also_decoding = if (decoded != null) blk: {
+            var idx = decodingBucket(slot);
+            while (buckets[idx]) |occupant| : (idx = (idx + 1) & (decoding_buckets - 1)) {
+                if (occupant == slot) break :blk true;
+            }
+            break :blk false;
+        } else std.mem.indexOfScalar(*Slot, self.decoding.items, slot) != null;
+        if (!also_decoding) prefilling += 1;
     }
     return .{
         .phases = .{ .pending = self.pending.items.len, .prefilling = prefilling, .decoding = self.decoding.items.len },
         .busy = !self.parked or self.in_flight > 0 or hasWorkPendingLocked(self),
     };
+}
+
+/// Buckets of the stack set `gaugeState` hashes `decoding` into: at most half this many decoding slots are hashed (load
+/// factor <= 50%), so a probe for an absent slot always terminates.
+pub const decoding_buckets = 64;
+
+pub fn decodingBucket(slot: *Slot) usize {
+    return (@intFromPtr(slot) >> 4) & (decoding_buckets - 1);
 }
 
 /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).
@@ -599,6 +625,9 @@ fn admitPendingLockedInner(sch: *Scheduler, do_respell: bool) usize {
     }
     var queue_line: [192]u8 = undefined;
     for (sch.pending.items) |held| {
+        // Only a slot not yet logged as waiting has a line to print (and `queueLogLine` marks it): the format and the
+        // wait read are skipped for every other held slot, which is all of them on a steady pass.
+        if (held.isQueueLogged()) continue;
         if (slot_admission.queueLogLine(sch, &queue_line, held)) |line| log.info("{s} req={d}\n", .{ line, held.request_id });
     }
     return n_prefill;
@@ -791,7 +820,10 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
         }
     };
     dropSsmGroupsBeforeDeinit(sch, slots);
-    deinitSlotsReturningPool(slots);
+    // Company still decoding (or prefilling) re-allocates the pool on its next tick: only the last finisher returns it.
+    // Carry deferred return flags on `sch` so if a later finisher does not itself set `returns_pool` (multi-model,
+    // cancelled/errored, or abandoned), the deferred return still runs when live work drains to zero.
+    deinitSlotsReturningPoolDeferred(slots, liveWorkCount(sch) > 0, &sch.deferred_mlx_pool_return, &sch.deferred_engine_pool_trim);
     for (models[0..n]) |c| arch_handle.rest(c);
     for (extra.items) |c| arch_handle.rest(c);
     if (overflow_rest_cfg) |c| arch_handle.rest(c);
@@ -869,9 +901,27 @@ fn dropSsmGroupsBeforeDeinit(sch: *Scheduler, slots: []const *Slot) void {
 /// Free finished slots on the inference thread. The request-end clear ran before this, so a
 /// slot that reserved its whole KV up front parked it in MLX's pool, sized to its own prompt
 /// (reused by no later request, and the admission bill never counts it back): return it.
+///
+/// The pool is returned only when nobody else decodes: a finish with company still decoding
+/// cleared MLX's buffer cache and the next tick re-allocated it (the x8 regression).
 pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
-    var returns_pool = false;
-    var returns_engine_pool = false;
+    deinitSlotsReturningPoolWith(slots, false);
+}
+
+pub fn deinitSlotsReturningPoolWith(slots: []const *Slot, has_live_work: bool) void {
+    var pending_mlx = false;
+    var pending_engine = false;
+    deinitSlotsReturningPoolDeferred(slots, has_live_work, &pending_mlx, &pending_engine);
+}
+
+pub fn deinitSlotsReturningPoolDeferred(
+    slots: []const *Slot,
+    has_live_work: bool,
+    pending_mlx: *bool,
+    pending_engine: *bool,
+) void {
+    var returns_pool = pending_mlx.*;
+    var returns_engine_pool = pending_engine.*;
     for (slots) |s| {
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
         defer turn.end();
@@ -883,11 +933,49 @@ pub fn deinitSlotsReturningPool(slots: []const *Slot) void {
         }
         s.deinit();
     }
+    if (has_live_work) {
+        pending_mlx.* = returns_pool;
+        pending_engine.* = returns_engine_pool;
+        return;
+    }
+    pending_mlx.* = false;
+    pending_engine.* = false;
     if (returns_engine_pool) mlx.engine.trim();
     if (!returns_pool) return;
     const turn = mlx.engine.turnTo(false);
     defer turn.end();
     _ = mlx.mlx_clear_cache();
+}
+
+/// Flushes any pool return deferred while other slots were live once live work reaches zero (e.g. after
+/// an abandoned slot is destroyed or before parking idle). Inference thread only.
+pub fn flushDeferredPoolReturn(sch: *Scheduler) void {
+    if (!sch.deferred_mlx_pool_return and !sch.deferred_engine_pool_trim) return;
+    if (liveWorkCount(sch) > 0) return;
+    const trim_engine = sch.deferred_engine_pool_trim;
+    const clear_mlx = sch.deferred_mlx_pool_return;
+    sch.deferred_engine_pool_trim = false;
+    sch.deferred_mlx_pool_return = false;
+    if (trim_engine) mlx.engine.trim();
+    if (!clear_mlx) return;
+    const turn = mlx.engine.turnTo(false);
+    defer turn.end();
+    _ = mlx.mlx_clear_cache();
+}
+
+/// Slots still working on this scheduler: decoding (cancelled/finished/errored ones excluded, as the
+/// tick does) or prefilling (a cancelled prefill still holds buffers until its pass ends).
+pub fn liveWorkCount(sch: *Scheduler) usize {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    var n: usize = 0;
+    for (sch.decoding.items) |s| {
+        if (s.joinsTick()) n += 1;
+    }
+    for (sch.prefilling.items) |p| {
+        if (!p.cancelled.load(.acquire)) n += 1;
+    }
+    return n;
 }
 
 /// Caller holds `queue_mu`; inference thread only (it owns the slots' arrays).

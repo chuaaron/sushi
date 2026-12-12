@@ -73,7 +73,6 @@ fn gdnStepSeqFcFilter(targs: []const custom.RuntimeTarg) bool {
     return gdnStepFcFilter(targs);
 }
 
-
 fn gdnDecodeRecurFilter(targs: []const custom.RuntimeTarg) bool {
     const hk = findIntTarg(targs, "HK") orelse return false;
     const hv = findIntTarg(targs, "HV") orelse return false;
@@ -104,9 +103,11 @@ fn qsaSelectFcFilter(targs: []const custom.RuntimeTarg) bool {
     return tgs >= 32 and tgs <= 1024 and @rem(tgs, 32) == 0 and k >= 1;
 }
 
-fn qsaScoreFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const nsg = findIntTarg(targs, "NSGVAL") orelse return false;
-    const useh4 = findIntTarg(targs, "USEH4VAL") orelse return false;
+/// Compile-time filter for `sushi_qsa_score`: base layout uses 4 simdgroups, h4 uses 8.
+fn qsaScoreFilter(vals: []const custom.CtVal) bool {
+    // vals: [NSGVAL, USEH4VAL, KDIMVAL, SLABVAL]
+    const nsg = vals[0].int;
+    const useh4 = vals[1].int;
     return (nsg == 4 and useh4 == 0) or (nsg == 8 and useh4 == 1);
 }
 
@@ -682,13 +683,14 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "OUT", .ty = fix(.float32) }},
         .params = &.{
-            .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
-            .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            // Compile-time: NSG sizes the cooperative matmul2d's simdgroup count and USEH4 its
+            // row tile, both of which are constexpr in the kernel.
+            .{ .name = "NSGVAL", .kind = .ct_int, .ints = &.{ 4, 8 } },
+            .{ .name = "USEH4VAL", .kind = .ct_int, .ints = &.{ 0, 1 } },
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
             .{ .name = "SLABVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_SLAB_BLOCKS} },
-            .{ .name = "TSTRIDEVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_TILE_STRIDE} },
         },
-        .fc_filter = qsaScoreFcFilter,
+        .filter = qsaScoreFilter,
     },
     .{
         .name = "sushi_qsa_score_simd",
@@ -862,6 +864,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NSG", .kind = .ignored },
             .{ .name = "BK", .kind = .ignored },
             .{ .name = "RATIO", .kind = .ignored },
+            // The 16-row tile holds two queries of 8 heads (GQA 8) instead of leaving rows 8..15 idle.
+            .{ .name = "PAIR", .kind = .ct_bool, .bools = &.{ false, true } },
         },
     },
     .{
@@ -947,7 +951,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = idxQNormRopeFcFilter,
     },
 
-    // ── qwen4_hc.zig (7 SIMD kernels) ──
+    // ── qwen4_hc.zig (8 SIMD kernels) ──
     .{
         .name = "sushi_hc_read_n",
         .source = qhc.HC_FUSED_N_SOURCE,
@@ -1030,6 +1034,32 @@ pub const specs: []const KernelSpec = &.{
         .name = "sushi_hc_read_d8",
         .header = qhc.HC_FUSED8_HEADER,
         .source = qhc.HC_FUSED8_D_SOURCE,
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "ROWS", .kind = .fc_int },
+            .{ .name = "NROWS", .kind = .fc_int },
+        },
+        .fc_filter = hcReadD8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_d8_nu",
+        .header = qhc.HC_FUSED8_HEADER,
+        .source = qhc.HC_FUSED8_D_NOUNROLL_SOURCE,
         .inputs = &.{
             .{ .name = "xn_in", .ty = par("T") },
             .{ .name = "dw_q", .ty = fix(.uint32) },

@@ -39,6 +39,7 @@ test {
     _ = @import("mcp/stdio_test.zig");
     _ = @import("mcp/pi_bridge.zig");
     _ = @import("mcp/worker_log.zig");
+    _ = @import("mcp/external_workers.zig");
     _ = @import("gemini.zig");
     _ = @import("request_arm.zig");
     _ = @import("request_model.zig");
@@ -100,4 +101,7 @@ test {
     _ = @import("tp/jaccl_test.zig");
     _ = @import("tp/slice_plan.zig");
     _ = @import("tp/rpc.zig");
+    _ = @import("litegpu/canary.zig");
+    _ = @import("litegpu/math.zig");
+    _ = @import("litegpu/cli.zig");
 }

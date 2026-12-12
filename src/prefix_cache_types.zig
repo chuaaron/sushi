@@ -263,8 +263,29 @@ pub const Checkout = struct {
     };
 };
 
+/// Tokens of an entry's head the lookup compares inline, before it walks the rest of the prefix.
+pub const HEAD_PREFILTER_TOKENS = 8;
+
+/// `Entry.head_len` of an entry whose head was never stamped (a literal in a test): the lookup reads its head fresh.
+pub const HEAD_UNSET: u8 = std.math.maxInt(u8);
+
+pub const EntryHead = struct { ids: [HEAD_PREFILTER_TOKENS]u32, len: u8 };
+
+/// The compact head of `tokens`: the first `HEAD_PREFILTER_TOKENS` ids.
+pub fn entryHead(tokens: []const u32) EntryHead {
+    var head: EntryHead = .{ .ids = @splat(0), .len = 0 };
+    const n = @min(tokens.len, HEAD_PREFILTER_TOKENS);
+    head.len = @intCast(n);
+    @memcpy(head.ids[0..n], tokens[0..n]);
+    return head;
+}
+
 pub const Entry = struct {
     tokens: []u32,
+    /// The first `head_len` ids of `tokens`, kept inline so the lookup's head compare never chases `tokens.ptr`.
+    /// Every writer of `tokens` restamps it (`stampHead`); `HEAD_UNSET` means never stamped.
+    head: [HEAD_PREFILTER_TOKENS]u32 = @splat(0),
+    head_len: u8 = HEAD_UNSET,
     tokens_hash: u64 = 0,
     has_tools: bool,
     vision_key: u64 = 0,
@@ -274,8 +295,12 @@ pub const Entry = struct {
     snapshot_gen: u64 = 0,
     snapshot: KVCacheSnapshot,
     last_used: u64,
-    /// Number of successful RAM hits / in-place session extensions; `> 0` promotes the entry into SLRU protected tier.
+    /// Number of successful RAM hits / in-place session extensions.
     hit_count: u32 = 0,
+    /// SLRU protected segment: a reused prefix a one-shot scan's probationary victims cannot displace.
+    /// Demoted (cleared) when the segment exceeds half the byte budget, so an entry that grows past the
+    /// share returns to probationary instead of monopolizing it.
+    protected: bool = false,
     quant_config: kv_quant.KVQuantConfig,
     spill_durable: bool = false,
     /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).
@@ -297,6 +322,13 @@ pub const Entry = struct {
     rows_bytes: u64 = 0,
     ring_cps: ?[]KVCacheSnapshot = null,
     checkout: ?Checkout = null,
+
+    /// Re-read `head` from `tokens`: call after every write of `tokens`.
+    pub fn stampHead(self: *Entry) void {
+        const h = entryHead(self.tokens);
+        self.head = h.ids;
+        self.head_len = h.len;
+    }
 };
 
 /// Where a hybrid restore puts its recurrent state: the slot's SSM entries, or the state an arch owns.
