@@ -77,12 +77,18 @@ pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
     return c.keeps_tower and c.image_token_id != 0;
 }
 
+/// The checkpoint stride `warmServed`'s longest request and `warmMarker` use: the load's resolved launch stride,
+/// 0 when both RAM and disk prefix-cache tiers are off so `warmServed` never captures unbilled SSM checkpoints.
+pub fn warmCheckpointStride(c: *const @import("model.zig").ModelConfig) u32 {
+    return bills_policy.launchCheckpointStride(c);
+}
+
 /// What the served warm's requests are made of, as the key of its manifest marker: the manifest's scope (the pack, and
 /// what selects its kernels), the widths, the KV scheme, the drafter and the MTP settings its rounds read (lookup, the
-/// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config) and what the pool
-/// and the checkpoints hold around it. A load that differs in any of them makes or measures what these requests would
-/// not, so it warms in full.
-pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig) [16]u8 {
+/// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config), whether a logit
+/// suppression mask is active, and what the pool and the checkpoints hold around it. A load that differs in any of them
+/// makes or measures what these requests would not, so it warms in full.
+pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig, has_suppress: bool) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("scope", &scope);
     d.addInt("rung", top);
@@ -102,7 +108,7 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
         d.addInt("mtp max depth", depth.max);
     }
     d.addInt("bill", bills.warmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null));
-    d.addInt("checkpoint stride", @import("server_state.zig").ssm_checkpoint_stride);
+    d.addInt("checkpoint stride", warmCheckpointStride(c));
     d.addInt("indexer budget", c.indexer_budget);
     d.addInt("vocab", c.vocab_size);
     d.addInt("image", @intFromBool(warmImageNeeded(c)));
@@ -110,6 +116,7 @@ pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, dra
     d.addInt("joined warm", @intFromBool(warmJoinedNeeded(c)));
     d.addInt("streaming", @intFromBool(c.expert_streaming));
     d.addInt("resident", @intFromBool(c.expert_resident));
+    d.addInt("suppress mask", @intFromBool(has_suppress));
     return d.hex();
 }
 
@@ -240,7 +247,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     const drafts = if (drafter) |d| d.kind().label() else "no drafter";
     // A manifest that holds the marker of a warm that ran whole under this shape has every pipeline these requests
     // make, already made from it: they are skipped, the fit above still holds. A load with no manifest has no marker.
-    const marker: ?[16]u8 = if (@import("arch/cooler_pipelines.zig").settledScope()) |scope| warmMarker(scope, c, drafter, chunk, top, longest, kv) else null;
+    const marker: ?[16]u8 = if (@import("arch/cooler_pipelines.zig").settledScope()) |scope| warmMarker(scope, c, drafter, chunk, top, longest, kv, xfm.suppress_mask != null) else null;
     if (marker) |m| if (mlx.engine.pipeline_registry.takeMarker(&m)) {
         log.info("[warm] served requests skipped: the manifest holds a complete served warm of {d}-row chunks to {d} tokens with {s}, and made every pipeline it makes\n", .{ chunk, longest, drafts });
         return;
@@ -303,7 +310,11 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         const held0 = mlx.engine.poolTotal();
         const refusals0 = mlx.engine.poolRefusals();
         mlx.engine.resetPoolPeak(.process);
-        const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, bills_policy.WARM_REPLY_TOKENS, @import("server_state.zig").ssm_checkpoint_stride);
+        // When `dry_covered` already discovered every decode/verify/draft pipeline and no head-based `mtp_policy.warm_plans`
+        // sweep needs 96 reply tokens, keep the full `longest`-token billed prefill (preserving `WarmOverBill` peak
+        // working-set measurement and checkpoints) with 8 reply tokens instead of `WARM_REPLY_TOKENS` (96).
+        const longest_reply: u32 = if (dry_covered and spec.drafter == null) 8 else bills_policy.WARM_REPLY_TOKENS;
+        const ran = request(io, a, xfm, ids[0..longest], spec, .{ .temperature = 0 }, longest_reply, warmCheckpointStride(c));
         mlx.engine.close();
         const asked = mlx.engine.poolPeak(.process) -| in_use0;
         const held = mlx.engine.poolHeldPeak(.process) -| held0;
@@ -337,14 +348,14 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     // A context that crosses the indexer's budget: attention stays dense to there, and over 1024 keys and more it takes
     // two passes, which no other warm request reaches. Prompt lookup is off for it: a model that continues the repeated
     // span drafts by lookup alone, and the head's own chains past the budget then never run.
-    if (c.indexer_budget > narrow_max) {
+    if (!dry_covered and c.indexer_budget > narrow_max) {
         const lookup_was = generate.mtp_lookup_disabled;
         generate.mtp_lookup_disabled = true;
         defer generate.mtp_lookup_disabled = lookup_was;
         try request(io, a, xfm, ids[0 .. c.indexer_budget - 8], spec, .{ .temperature = 0 }, 48, 0);
         stages.record("indexer");
     }
-    if (warmJoinedNeeded(c)) {
+    if (!dry_covered and warmJoinedNeeded(c)) {
         if (spec.drafter) |d| {
             for ([_]sampler.SamplingParams{ .{ .temperature = 0 }, sampled[3] }) |sp| {
                 for (2..4) |rows| {
@@ -357,7 +368,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         try joinedRows(io, a, xfm, ids);
         stages.record("joined_rows");
     }
-    if (warmImageNeeded(c)) try imageRequest(io, a, xfm, spec.drafter, .{ .temperature = 0 }, 40, 16, 16);
+    if (!dry_covered and warmImageNeeded(c)) try imageRequest(io, a, xfm, spec.drafter, .{ .temperature = 0 }, 40, 16, 16);
     const added_ms = added.read() / std.time.ns_per_ms;
     if (warmSpliceNeeded(c)) try spliceAhead(xfm);
     stages.record("image");
@@ -897,20 +908,41 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
             defer wp.end();
             const host = mlx.engine.enter(s);
             defer host.end();
-            const row_logits = [_]mlx.mlx_array{ logits_1, logits_1 };
-            var drawn: [2]i32 = undefined;
-            for ([_]?u64{ 1, null }) |seed| {
-                var row_sp = [_]sampler.SamplingParams{
-                    .{ .temperature = 0.7, .min_p = 0.05, .seed = seed, .suppress_mask = xfm.suppress_mask, .draw_root = 1 },
-                    .{ .temperature = 0.7, .min_p = 0.05, .seed = seed, .suppress_mask = xfm.suppress_mask, .draw_root = 2 },
-                };
-                try sampler.sampleRows(&drawn, &row_logits, &row_sp, s);
+            const most = @min(arch_sched.coolerRows(&xfm.config).rows, trunk_mod.MAX_BATCH_ROWS);
+            const conc_lim = @min(@as(usize, xfm.config.max_concurrent), trunk_mod.MAX_BATCH_ROWS);
+            const row_lim: usize = if (warmJoinedNeeded(&xfm.config)) @max(@max(most, conc_lim), 2) else 2;
+            var row_logits: [trunk_mod.MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            @memset(row_logits[0..row_lim], logits_1);
+            var drawn: [trunk_mod.MAX_BATCH_ROWS]i32 = undefined;
+            var row_sp: [trunk_mod.MAX_BATCH_ROWS]sampler.SamplingParams = undefined;
+            const joined_sps = [_]sampler.SamplingParams{
+                .{ .temperature = 0 },
+                sampled[3],
+                .{ .temperature = 0.7, .top_p = 0.9, .top_k = 40 },
+            };
+            for (2..row_lim + 1) |n| {
+                for (joined_sps) |base_sp| {
+                    for (row_sp[0..n], 0..) |*dst, i| {
+                        dst.* = base_sp;
+                        dst.suppress_mask = xfm.suppress_mask;
+                        dst.draw_root = i + 1;
+                    }
+                    try sampler.sampleRows(drawn[0..n], row_logits[0..n], row_sp[0..n], s);
+                }
+                if (n == 2 or n == @min(row_lim, sampler_draw.max_rows)) {
+                    for ([_]?u64{ 1, null }) |seed| {
+                        for (row_sp[0..n], 0..) |*dst, i| {
+                            dst.* = .{ .temperature = 0.7, .min_p = 0.05, .seed = seed, .suppress_mask = xfm.suppress_mask, .draw_root = i + 1 };
+                        }
+                        try sampler.sampleRows(drawn[0..n], row_logits[0..n], row_sp[0..n], s);
+                    }
+                }
             }
         }
 
         if (!has_draft) continue;
-        // Exercise `probsAtLastPos` (`seq_len == 1`) and `logitsStepProposal` across `mtpDraftSamplingFor`
-        // (including penalized targets) and `min_p`/`temp=1.0`.
+        // Exercise `probsAtLastPos` (`seq_len == 1`), `logitsStepProposal`, `argmaxStepProposal`, and
+        // 1-row plain-rider `verifyDraws(..., 0, ...)` across `mtpDraftSamplingFor` and `min_p`/`temp=1.0`.
         {
             const arch_cooler = @import("arch/handle.zig");
             const draft_temp = mtp_policy.mtpDraftTempFor(&xfm.config);
@@ -936,6 +968,41 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
                     try glue.keep(&probs);
                     try glue.end();
                     try mlx.check(mlx.mlx_array_eval(probs));
+                }
+            }
+            if (!spec.drafter_on) {
+                if (mlx.engine.isStream(s)) {
+                    const glue = try arch_cooler.beginGlue(xfm);
+                    errdefer glue.abort();
+                    var rider_sp = sampled[3];
+                    rider_sp.suppress_mask = xfm.suppress_mask;
+                    rider_sp.draw_root = 1;
+                    var draws1 = try sampler.verifyDraws(logits_1, 0, rider_sp, s);
+                    defer _ = mlx.mlx_array_free(draws1);
+                    try glue.keep(&draws1);
+                    try glue.end();
+                    try mlx.check(mlx.mlx_array_eval(draws1));
+                }
+                {
+                    const glue = try arch_cooler.beginGlue(xfm);
+                    errdefer glue.abort();
+                    var amax_in = mlx.mlx_array_new();
+                    var amax_owned = true;
+                    errdefer if (amax_owned) {
+                        _ = mlx.mlx_array_free(amax_in);
+                    };
+                    try mlx.check(mlx.mlx_zeros(&amax_in, &[_]c_int{ 1, 1 }, 2, .uint32, s));
+                    amax_owned = false; // `argmaxStepProposal` consumes `amax_in`.
+                    var prop = try sampler.argmaxStepProposal(amax_in, vocab_c, s);
+                    defer {
+                        _ = mlx.mlx_array_free(prop.id);
+                        _ = mlx.mlx_array_free(prop.q);
+                    }
+                    try glue.keep(&prop.id);
+                    try glue.keep(&prop.q);
+                    try glue.end();
+                    try mlx.check(mlx.mlx_array_eval(prop.id));
+                    try mlx.check(mlx.mlx_array_eval(prop.q));
                 }
             }
         }
@@ -1242,24 +1309,86 @@ test "cooler warm: warmMarker ignores expert cache/SSD budgets and gates joined/
     try t.expect(!warmImageNeeded(&base));
     try t.expect(!warmSpliceNeeded(&base));
 
-    const m0 = warmMarker(scope, &base, null, 2048, 2048, 2048, kv);
+    const m0 = warmMarker(scope, &base, null, 2048, 2048, 2048, kv, false);
 
     // Changing expert cache / SSD budget must NOT invalidate `warmMarker`.
     var diff_budget = base;
     diff_budget.expert_cache_bytes = 12 << 30;
     diff_budget.expert_ssd_budget_bytes = 32 << 30;
-    try t.expectEqualSlices(u8, &m0, &warmMarker(scope, &diff_budget, null, 2048, 2048, 2048, kv));
+    try t.expectEqualSlices(u8, &m0, &warmMarker(scope, &diff_budget, null, 2048, 2048, 2048, kv, false));
+
+    // Enabling a suppression mask (`--ban-script` / reserved specials) compiles extra where-mask PSOs
+    // and must distinguish `warmMarker` so a prior unmasked warm never skips `warmServed`.
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &base, null, 2048, 2048, 2048, kv, true)));
 
     // Enabling concurrency (>1) enables joined warm stages and distinguishes the marker.
     var conc = base;
     conc.max_concurrent = 4;
     try t.expect(warmJoinedNeeded(&conc));
-    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &conc, null, 2048, 2048, 2048, kv)));
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &conc, null, 2048, 2048, 2048, kv, false)));
 
     // Enabling vision tower (`keeps_tower = true`) enables image/splice stages and distinguishes the marker.
     var vis = base;
     vis.keeps_tower = true;
     try t.expect(warmImageNeeded(&vis));
     try t.expect(warmSpliceNeeded(&vis));
-    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &vis, null, 2048, 2048, 2048, kv)));
+    try t.expect(!std.mem.eql(u8, &m0, &warmMarker(scope, &vis, null, 2048, 2048, 2048, kv, false)));
+}
+
+test "cooler warm: warmCheckpointStride and warmMarker follow launchCheckpointStride when prefix caches are off" {
+    const t = std.testing;
+    const server_state = @import("server_state.zig");
+    const saved_stride = server_state.ssm_checkpoint_stride;
+    defer server_state.ssm_checkpoint_stride = saved_stride;
+    server_state.ssm_checkpoint_stride = 8192;
+
+    const kv = trunk_mod.KVQuantConfig.dense;
+    const scope: [16]u8 = @splat('9');
+
+    var base: @import("model.zig").ModelConfig = .{
+        .model_type = "qwen4_moe",
+        .vocab_size = 248320,
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .gdn_state_f32 = true,
+        .prefix_cache = .{
+            .stamped = true,
+            .plan = .{
+                .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+                .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
+            },
+        },
+    };
+
+    // Both tiers off: warm must pass stride 0 even when raw `server_state.ssm_checkpoint_stride > 0`.
+    try t.expectEqual(@as(u32, 0), warmCheckpointStride(&base));
+    const m_off = warmMarker(scope, &base, null, 4096, 4096, 4097, kv, false);
+
+    // Changing raw `ssm_checkpoint_stride` while both tiers are off must not move the stride or marker.
+    server_state.ssm_checkpoint_stride = 4096;
+    try t.expectEqual(@as(u32, 0), warmCheckpointStride(&base));
+    try t.expectEqualSlices(u8, &m_off, &warmMarker(scope, &base, null, 4096, 4096, 4097, kv, false));
+    server_state.ssm_checkpoint_stride = 8192;
+
+    // Disk declined with RAM off also resolves to stride 0.
+    var declined = base;
+    declined.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    declined.prefix_cache.disk_declined = true;
+    try t.expectEqual(@as(u32, 0), warmCheckpointStride(&declined));
+
+    // Enabling RAM or disk tier restores the launch checkpoint stride and distinguishes `warmMarker`.
+    var ram_on = base;
+    ram_on.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 2 << 30, .source = .flag };
+    try t.expectEqual(@as(u32, 8192), warmCheckpointStride(&ram_on));
+    try t.expect(!std.mem.eql(u8, &m_off, &warmMarker(scope, &ram_on, null, 4096, 4096, 4097, kv, false)));
+
+    var disk_on = base;
+    disk_on.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    try t.expectEqual(@as(u32, 8192), warmCheckpointStride(&disk_on));
+    try t.expect(!std.mem.eql(u8, &m_off, &warmMarker(scope, &disk_on, null, 4096, 4096, 4097, kv, false)));
 }

@@ -52,6 +52,8 @@ pub const RouteId = enum {
     board_workers_delete,
     board_workers_max_turns,
     board_worker_log,
+    board_workers_external_register,
+    board_workers_external_item,
     tools,
     update,
 };
@@ -165,6 +167,7 @@ pub const table = [_]Spec{
     .{ .id = .board_workers_abort_all, .pattern = "/api/board/workers/abort-all", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers_delete, .pattern = "/api/board/workers/delete", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .board_workers_max_turns, .pattern = "/api/board/workers/max-turns", .allow = "POST", .admin = true, .cross_origin = .always },
+    .{ .id = .board_workers_external_register, .pattern = "/api/board/workers/external/register", .allow = "POST", .admin = true, .cross_origin = .always },
     .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST", .admin = true },
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST", .admin = true },
 
@@ -172,6 +175,9 @@ pub const table = [_]Spec{
     .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .admin_delete = true, .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
     .{ .id = .gemini_models, .pattern = "/v1beta/models/", .match = .prefix, .allow = "POST", .text_gen_post = true },
+    // More specific external-item prefix first, or an external worker with id
+    // "log" (`/api/board/workers/external/log`) would be claimed by the log route.
+    .{ .id = .board_workers_external_item, .pattern = "/api/board/workers/external/", .match = .prefix, .allow = "POST, DELETE", .admin = true, .cross_origin = .always },
     .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .admin = true, .cross_origin = .always },
 };
 
@@ -184,6 +190,28 @@ pub fn boardWorkerLogId(path: []const u8) ?[]const u8 {
     if (path.len <= prefix.len + suffix.len) return null;
     const id = path[prefix.len .. path.len - suffix.len];
     if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
+    // `external` heads the external-worker namespace, never a log worker id.
+    if (std.mem.eql(u8, id, "external")) return null;
+    return id;
+}
+
+/// Extracts `<id>` from `/api/board/workers/external/<id>` (DELETE form).
+pub fn boardWorkerExternalId(path: []const u8) ?[]const u8 {
+    const prefix = "/api/board/workers/external/";
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    const id = path[prefix.len..];
+    if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return null;
+    return id;
+}
+
+/// Extracts `<id>` from `/api/board/workers/external/<id>/heartbeat`.
+pub fn boardWorkerExternalHeartbeatId(path: []const u8) ?[]const u8 {
+    const prefix = "/api/board/workers/external/";
+    const suffix = "/heartbeat";
+    if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return null;
+    if (path.len <= prefix.len + suffix.len) return null;
+    const id = path[prefix.len .. path.len - suffix.len];
+    if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return null;
     return id;
 }
 
@@ -226,6 +254,10 @@ pub fn find(path: []const u8) ?Spec {
     if (exact_route_index.get(path)) |idx| return table[idx];
     for (prefix_routes) |r| {
         if (std.mem.startsWith(u8, path, r.pattern)) {
+            if (r.id == .board_workers_external_item) {
+                if (boardWorkerExternalId(path) != null or boardWorkerExternalHeartbeatId(path) != null) return r;
+                continue;
+            }
             if (r.id == .board_worker_log) {
                 if (boardWorkerLogId(path) != null) return r;
                 continue;
@@ -301,6 +333,23 @@ test "usage history is a read-only authenticated route" {
     try testing.expect(methodAllowed(route.allow, "GET"));
     try testing.expect(methodAllowed(route.allow, "HEAD"));
     try testing.expect(!methodAllowed(route.allow, "POST"));
+}
+
+test "http_routes: external worker register/heartbeat/delete routes resolve without shadowing log route" {
+    try testing.expectEqual(RouteId.board_workers_external_register, find("/api/board/workers/external/register").?.id);
+    try testing.expectEqual(RouteId.board_workers_external_item, find("/api/board/workers/external/ext-1/heartbeat").?.id);
+    try testing.expectEqual(RouteId.board_workers_external_item, find("/api/board/workers/external/ext-1").?.id);
+    try testing.expectEqualStrings("ext-1", boardWorkerExternalId("/api/board/workers/external/ext-1").?);
+    try testing.expectEqualStrings("ext-1", boardWorkerExternalHeartbeatId("/api/board/workers/external/ext-1/heartbeat").?);
+    try testing.expect(boardWorkerExternalHeartbeatId("/api/board/workers/external/register") == null);
+    try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/ext-1/log").?.id);
+    try testing.expectEqual("POST", allowedMethods("/api/board/workers/external/register").?);
+    try testing.expect(methodAllowed(allowedMethods("/api/board/workers/external/ext-1").?, "DELETE"));
+    try testing.expect(methodAllowed(allowedMethods("/api/board/workers/external/ext-1/heartbeat").?, "POST"));
+    try testing.expect(!methodAllowed(allowedMethods("/api/board/workers/external/ext-1").?, "GET"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers/external/ext-1/heartbeat"));
+    try testing.expect(restrictsCorsPath("/api/board/workers/external/ext-1"));
+    try testing.expect(isAdminRoute("/api/board/workers/external/register"));
 }
 
 test "http_routes: table covers every RouteId, has unique patterns, and orders exact before prefix" {
@@ -506,6 +555,9 @@ test "http_routes: isAdminRoute separates admin/mutating/download/board routes f
         "/api/board/workers/abort-all",
         "/api/board/workers/delete",
         "/api/board/workers/max-turns",
+        "/api/board/workers/external/register",
+        "/api/board/workers/external/ext-1",
+        "/api/board/workers/external/ext-1/heartbeat",
         "/api/board/workers/w1/log",
         "/v1/tools",
         "/v1/update",
@@ -573,4 +625,26 @@ test "http_routes: 1.10 fleet endpoints enforce admin=true, CrossOriginGuard.alw
     }
     // Prefix `/api/board/workers/<id>/log` still works alongside the new exact worker endpoints.
     try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/honey-bee-2/log").?.id);
+}
+
+test "hunt repro: external worker id 'log' is shadowed by board_worker_log prefix route" {
+    const spec = find("/api/board/workers/external/log") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, spec.id);
+    try testing.expect(methodAllowed(spec.allow, "DELETE"));
+    try testing.expectEqualStrings("log", boardWorkerExternalId("/api/board/workers/external/log").?);
+    try testing.expect(boardWorkerLogId("/api/board/workers/external/log") == null);
+
+    const hb = find("/api/board/workers/external/log/heartbeat") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, hb.id);
+    try testing.expectEqualStrings("log", boardWorkerExternalHeartbeatId("/api/board/workers/external/log/heartbeat").?);
+
+    const hb_item = find("/api/board/workers/external/heartbeat") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RouteId.board_workers_external_item, hb_item.id);
+    try testing.expectEqualStrings("heartbeat", boardWorkerExternalId("/api/board/workers/external/heartbeat").?);
+    try testing.expect(boardWorkerExternalHeartbeatId("/api/board/workers/external/heartbeat") == null);
+
+    try testing.expectEqual(RouteId.board_workers_external_register, find("/api/board/workers/external/register").?.id);
+    try testing.expect(find("/api/board/workers/external/ext-1/log") == null);
+    try testing.expect(find("/api/board/workers/external/") == null);
+    try testing.expect(find("/api/board/workers/external") == null);
 }

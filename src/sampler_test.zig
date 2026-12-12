@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
+const script_ban = @import("text/script_ban.zig");
 const mtp_mod = @import("mtp.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const seen_penalty = @import("seen_penalty.zig");
@@ -20,8 +21,10 @@ const applyTopP = sut.applyTopP;
 const argmax = sut.argmax;
 const argmaxOnlyRequest = sut.argmaxOnlyRequest;
 const buildSuppressMask = sut.buildSuppressMask;
+const buildSuppressMaskWith = sut.buildSuppressMaskWith;
 const engineDraws = sut.engineDraws;
 const fillSuppressMask = sut.fillSuppressMask;
+const fillSuppressMaskWith = sut.fillSuppressMaskWith;
 const filterTopKTopP = sut.filterTopKTopP;
 const groupProbsBlock = sut.groupProbsBlock;
 const groupProbsRow = sut.groupProbsRow;
@@ -1140,6 +1143,110 @@ test "suppress_mask: a suppressed id is unreachable from both samplers, everythi
     try testing.expect(try probAt(probs, 5, s) > 0.99);
 }
 
+test "suppress_mask: fillSuppressMaskWith merges script-banned ids, separates no-op from rollback, and installs cleanly on repeat calls" {
+    var buf: [6]bool = undefined;
+    const added = fillSuppressMaskWith(&buf, &.{1}, &.{ 1, 3, 4, 4, 99 }, 5);
+    try testing.expectEqual(@as(usize, 2), added.extra_applied);
+    try testing.expect(!added.rolled_back);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, true, true, true }, &buf);
+
+    // Extra IDs that are already masked or out of range produce extra_applied=0 WITHOUT rollback.
+    const noop = fillSuppressMaskWith(&buf, &.{1}, &.{ 1, 5, 99 }, 5);
+    try testing.expectEqual(@as(usize, 0), noop.extra_applied);
+    try testing.expect(!noop.rolled_back);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, false, false, true }, &buf);
+
+    // Every unmasked row covered -> must roll back extra_ids, flag rolled_back, and preserve base mask.
+    const rolled = fillSuppressMaskWith(&buf, &.{1}, &.{ 0, 2, 3, 4 }, 5);
+    try testing.expectEqual(@as(usize, 0), rolled.extra_applied);
+    try testing.expect(rolled.rolled_back);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, false, false, true }, &buf);
+}
+
+test "suppress_mask: ban-script cjk blocks CJK and split-BPE tokens while keeping non-CJK, EOS, and input tokenization intact" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    // Real byte-level BPE tokenizer:
+    //   0: "hello" (ASCII)
+    //   1: "äºº" (UTF-8 0xE4 0xBA 0xBA = "人", CJK)
+    //   2: "æ¸"  (UTF-8 0xE6 0xB8 = split-BPE CJK prefix)
+    //   3: "ï¼"  (UTF-8 0xEF 0xBC = split-BPE fullwidth prefix)
+    //   4: "Â«"  (UTF-8 0xC2 0xAB = "«", non-CJK)
+    //   5: "<|endoftext|>" (added EOS token)
+    const raw_tok =
+        \\{
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "ignore_merges": true,
+        \\    "vocab": {
+        \\      "hello": 0,
+        \\      "\u00e4\u00ba\u00ba": 1,
+        \\      "\u00e6\u00b8": 2,
+        \\      "\u00ef\u00bc": 3,
+        \\      "\u00c2\u00ab": 4
+        \\    },
+        \\    "merges": []
+        \\  },
+        \\  "added_tokens": [
+        \\    {"id": 5, "content": "<|endoftext|>", "special": true}
+        \\  ]
+        \\}
+    ;
+    var tok = try tokenizer_mod.parseTokenizerContent(testing.io, a, raw_tok);
+    defer tok.deinit();
+
+    const banned = try script_ban.collectIds(a, &tok, .cjk, &.{5});
+    defer a.free(banned);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, banned);
+
+    // Input tokenization stays completely unchanged: CJK text still encodes to id 1.
+    const encoded = try tok.encode(a, "\u{4EBA}");
+    defer a.free(encoded);
+    try testing.expectEqualSlices(u32, &.{1}, encoded);
+
+    const built = try buildSuppressMaskWith(&.{}, banned, tok.definedVocabSize(), 6, s);
+    defer _ = mlx.mlx_array_free(built.mask);
+    try testing.expectEqual(@as(usize, 3), built.extra_applied);
+
+    // CJK tokens (1, 2, 3) dominate raw logits; non-CJK id 4 ("«") is next highest.
+    var data = [_]f32{ -1000, 100, 90, 80, 50, -1000 };
+    const shape3 = [_]c_int{ 1, 1, 6 };
+    const logits3 = mlx.mlx_array_new_data(&data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits3);
+
+    try testing.expectEqual(@as(u32, 1), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0 }, s)));
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0, .suppress_mask = built.mask }, s)));
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 1.0, .suppress_mask = built.mask }, s)));
+    try testing.expectEqual(@as(u32, 4), (try sampleToken(logits3, .{ .temperature = 0.0, .suppress_mask = built.mask }, null, s)).token_id);
+
+    // EOS id 5 stays unmasked and reachable.
+    var eos_data = [_]f32{ -1000, 100, -1000, -1000, -1000, 60 };
+    const eos_logits = mlx.mlx_array_new_data(&eos_data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(eos_logits);
+    try testing.expectEqual(@as(u32, 5), try evalLazyToken(try sampleTokenLazy(eos_logits, .{ .temperature = 0.0, .suppress_mask = built.mask }, s)));
+
+    // Repeat calls to installSuppressMaskWith free any pre-existing xfm.suppress_mask cleanly.
+    var xfm = @import("test_support.zig").testTrunk("qwen4_exp");
+    xfm.config.vocab_size = 6;
+    xfm.s = s;
+    xfm.suppress_mask = null;
+    defer if (xfm.suppress_mask) |m| {
+        _ = mlx.mlx_array_free(m);
+    };
+
+    sut.installSuppressMaskWith(&xfm, &tok, &.{5}, .cjk, "--ban-script");
+    try testing.expect(xfm.suppress_mask != null);
+    try testing.expectEqual(@as(u32, 4), try evalLazyToken(try sampleTokenLazy(logits3, .{ .temperature = 0.0, .suppress_mask = xfm.suppress_mask }, s)));
+
+    // Re-installing replaces and frees the prior mask; turning off frees and clears to null.
+    sut.installSuppressMaskWith(&xfm, &tok, &.{5}, .cjk, "--ban-script");
+    try testing.expect(xfm.suppress_mask != null);
+    sut.installSuppressMaskWith(&xfm, &tok, &.{5}, .off, "default");
+    try testing.expect(xfm.suppress_mask == null);
+}
+
 /// Deterministic Gaussian logits (Box-Muller over an xorshift stream): diffuse
 /// enough that the nucleus for top_p 0.95 spans thousands of tokens, which is
 /// where a narrow cumulative accumulator loses the tail.
@@ -1737,5 +1844,343 @@ test "sampler: MLX errors in probsAllPositions, probsAtLastPos, sampleTokenLazy,
             const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
             try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);
         }
+    }
+}
+
+test "seen_penalty: Counter follows growing ids and starts over when they are not the ones it tallied" {
+    var c: seen_penalty.Counter = .{};
+    defer c.deinit();
+    const v = 8;
+    try c.sync(&.{ 1, 2, 2 }, v);
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 0, 0, 0, 0, 0 }, c.counts);
+    try c.sync(&.{ 1, 2, 2, 7, 2, 99 }, v); // grown: only the tail is tallied; 99 is outside the vocab
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 3, 0, 0, 0, 0, 1 }, c.counts);
+    try testing.expectEqual(@as(usize, 6), c.synced);
+    try c.sync(&.{ 1, 2, 2, 7, 2, 99 }, v); // unchanged
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 3, 0, 0, 0, 0, 1 }, c.counts);
+    try c.sync(&.{ 1, 2 }, v); // shorter: a new request on the same buffer
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 1, 0, 0, 0, 0, 0 }, c.counts);
+    try c.sync(&.{ 4, 2, 5 }, v); // longer but another first id
+    try testing.expectEqualSlices(i32, &.{ 0, 0, 1, 0, 1, 1, 0, 0 }, c.counts);
+    try c.sync(&.{ 4, 2, 5, 6 }, 16); // another vocab
+    try testing.expectEqual(@as(usize, 16), c.counts.len);
+    try testing.expectEqual(@as(i32, 1), c.counts[6]);
+    c.reset();
+    try c.sync(&.{}, 16);
+    for (c.counts) |n| try testing.expectEqual(@as(i32, 0), n);
+}
+
+test "seen_penalty: Counter's array is buildCounts' array" {
+    const a = testing.allocator;
+    var c: seen_penalty.Counter = .{};
+    defer c.deinit();
+    const ids = [_]u32{ 5, 3, 5, 9, 63, 64 };
+    for (1..ids.len + 1) |n| {
+        const got = try c.array(ids[0..n], 64);
+        defer _ = mlx.mlx_array_free(got);
+        const want = try seen_penalty.buildCounts(a, ids[0..n], 64);
+        defer _ = mlx.mlx_array_free(want);
+        try mlx.check(mlx.mlx_array_eval(got));
+        try mlx.check(mlx.mlx_array_eval(want));
+        try testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..64], mlx.mlx_array_data_int32(got).?[0..64]);
+    }
+}
+
+test "seen_penalty: shiftRows by the block of drafted columns equals the dense count tensor, duplicate and out-of-range ids included" {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const v: usize = 40;
+    const Case = struct { committed: []const u32, ids: []const i32 };
+    const cases = [_]Case{
+        .{ .committed = &.{ 3, 7, 7, 12 }, .ids = &.{ 7, 5, 5, 31, 3, 7 } },
+        .{ .committed = &.{}, .ids = &.{ 9, 9, 9, 2 } },
+        .{ .committed = &.{ 0, 39 }, .ids = &.{20} },
+        .{ .committed = &.{1}, .ids = &.{ 39, 0, 39, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 } },
+        // Stray ids clamp onto columns 0 and 39: they must count for nothing there, valid ids of those columns still do.
+        .{ .committed = &.{ 0, 39, 39 }, .ids = &.{ -1, 0, 40, 39, 45, -7, 39, 0 } },
+        .{ .committed = &.{ 0, 39 }, .ids = &.{ -1, 40, 45 } },
+        .{ .committed = &.{5}, .ids = &.{ 0, -1, 39, 40, 0, 39 } },
+    };
+    const pens = [_]seen_penalty.Penalties{
+        .{ .repeat = 1.3 },
+        .{ .presence = 1.5 },
+        .{ .repeat = 0.8, .presence = 0.25 },
+        .{ .frequency = 0.6 },
+        .{ .repeat = 1.2, .presence = 0.3, .frequency = 0.45 },
+    };
+    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
+        for (cases) |c| {
+            const rows = c.ids.len;
+            var host: [17 * v]f32 = undefined;
+            for (host[0 .. rows * v], 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 37) % 23)) * 0.375 - 4.0;
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(v) };
+            const raw = try mlx.newData(&host, &shape, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var block = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(block);
+            try mlx.check(mlx.mlx_astype(&block, raw, dtype, s));
+            const id_shape = [_]c_int{ 1, @intCast(rows) };
+            const ids = try mlx.newData(c.ids.ptr, &id_shape, .int32);
+            defer _ = mlx.mlx_array_free(ids);
+            const committed = try seen_penalty.buildCounts(a, c.committed, v);
+            defer _ = mlx.mlx_array_free(committed);
+            for (pens) |p| {
+                var fast = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(fast);
+                try seen_penalty.shiftRows(&fast, block, ids, committed, p, s);
+                var dense = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(dense);
+                try seen_penalty.shiftRowsDense(&dense, block, ids, committed, p, s);
+                try testing.expectEqual(mlx.mlx_array_dtype(dense), mlx.mlx_array_dtype(fast));
+                const got = try readFlat(a, fast, rows * v, s);
+                defer a.free(got);
+                const want = try readFlat(a, dense, rows * v, s);
+                defer a.free(want);
+                try testing.expectEqualSlices(f32, want, got);
+            }
+        }
+    }
+}
+
+fn readFlat(allocator: std.mem.Allocator, arr: mlx.mlx_array, n: usize, s: mlx.mlx_stream) ![]f32 {
+    var as_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(as_f32);
+    try mlx.check(mlx.mlx_astype(&as_f32, arr, .float32, s));
+    var dense = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dense);
+    try mlx.check(mlx.mlx_contiguous(&dense, as_f32, false, s));
+    try mlx.check(mlx.mlx_array_eval(dense));
+    const out = try allocator.alloc(f32, n);
+    @memcpy(out, mlx.mlx_array_data_float32(dense).?[0..n]);
+    return out;
+}
+
+test "sampleStep: counted penalties and pre-sized padded grammar mask match uncounted/unpadded with zero per-token alloc" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const defined_vocab: usize = 24;
+    const logits_vocab: usize = 32;
+    var host_logits: [logits_vocab]f32 = undefined;
+    for (&host_logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 2.0;
+    host_logits[10] = 6.0;
+    host_logits[11] = 5.6;
+    host_logits[28] = 99.0; // padding slot past defined_vocab; must stay masked out
+
+    const shape = [_]c_int{ 1, 1, @intCast(logits_vocab) };
+    const logits = try mlx.newData(&host_logits, &shape, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    var short_mask: [defined_vocab]bool = @splat(false);
+    short_mask[10] = true;
+    short_mask[11] = true;
+    short_mask[12] = true;
+
+    var padded_mask: [logits_vocab]bool = @splat(false);
+    @memcpy(padded_mask[0..defined_vocab], &short_mask);
+
+    const generated = [_]u32{ 10, 10, 10, 12 };
+    const sp: SamplingParams = .{
+        .temperature = 0.0,
+        .repeat_penalty = 1.5,
+        .presence_penalty = 0.4,
+        .frequency_penalty = 0.5,
+    };
+
+    const ref_lazy = try sut.sampleStep(a, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated,
+        .grammar = &short_mask,
+    }, s);
+    defer _ = mlx.mlx_array_free(ref_lazy);
+    try mlx.check(mlx.mlx_array_eval(ref_lazy));
+    var ref_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&ref_tok, ref_lazy));
+
+    var counter: seen_penalty.Counter = .{};
+    defer counter.deinit();
+    // With pre-sized padded_mask + incremental counter, sampleStep must not touch `allocator` at all!
+    const fast_lazy = try sut.sampleStep(testing.failing_allocator, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated,
+        .grammar = &padded_mask,
+        .counter = &counter,
+    }, s);
+    defer _ = mlx.mlx_array_free(fast_lazy);
+    try mlx.check(mlx.mlx_array_eval(fast_lazy));
+    var fast_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&fast_tok, fast_lazy));
+
+    try testing.expectEqual(ref_tok, fast_tok);
+    try testing.expectEqual(@as(i32, 11), fast_tok); // token 10 heavily penalized, padding 28 masked out
+
+    // Second step with one more generated id reuses counter incrementally with zero allocator calls.
+    const generated2 = [_]u32{ 10, 10, 10, 12, 11, 11, 11 };
+    const ref2 = try sut.sampleStep(a, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated2,
+        .grammar = &short_mask,
+    }, s);
+    defer _ = mlx.mlx_array_free(ref2);
+    try mlx.check(mlx.mlx_array_eval(ref2));
+    var ref2_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&ref2_tok, ref2));
+
+    const fast2 = try sut.sampleStep(testing.failing_allocator, .{
+        .logits = logits,
+        .sampling = sp,
+        .generated = &generated2,
+        .grammar = &padded_mask,
+        .counter = &counter,
+    }, s);
+    defer _ = mlx.mlx_array_free(fast2);
+    try mlx.check(mlx.mlx_array_eval(fast2));
+    var fast2_tok: i32 = -1;
+    try mlx.check(mlx.mlx_array_item_int32(&fast2_tok, fast2));
+    try testing.expectEqual(ref2_tok, fast2_tok);
+}
+
+test "sampleStep: counted penalties under rollback/truncation/rewind/vocab-change and short/equal/long grammar masks" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var counter: seen_penalty.Counter = .{};
+    defer counter.deinit();
+
+    const sp: SamplingParams = .{
+        .temperature = 0.0,
+        .repeat_penalty = 1.6,
+        .presence_penalty = 0.5,
+        .frequency_penalty = 0.7,
+    };
+
+    const sequences = [_][]const u32{
+        &.{ 3, 3, 3, 5 }, // initial grow
+        &.{ 3, 3, 3, 5, 4, 4 }, // append
+        &.{ 3, 3 }, // rollback / truncation!
+        &.{ 2, 3, 5 }, // different first id (slot reuse)!
+        &.{ 2, 3, 6 }, // same length, different last id!
+        &.{}, // empty after non-empty
+        &.{ 4, 4, 4, 4, 4, 3, 3 }, // regrow
+    };
+
+    for ([_]usize{ 16, 24, 16 }) |vocab| {
+        const host_logits = try a.alloc(f32, vocab);
+        defer a.free(host_logits);
+        for (host_logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.1 - 1.0;
+        host_logits[3] = 5.0;
+        host_logits[4] = 4.9;
+        host_logits[5] = 4.8;
+        host_logits[vocab - 1] = 100.0; // must be masked out when outside mask
+
+        const shape = [_]c_int{ 1, 1, @intCast(vocab) };
+        const logits = try mlx.newData(host_logits.ptr, &shape, .float32);
+        defer _ = mlx.mlx_array_free(logits);
+
+        // Test short (< vocab), equal (== vocab), and longer (> vocab) grammar masks!
+        const m_short = try a.alloc(bool, vocab - 4);
+        defer a.free(m_short);
+        @memset(m_short, false);
+        m_short[3] = true;
+        m_short[4] = true;
+        m_short[5] = true;
+
+        const m_eq = try a.alloc(bool, vocab);
+        defer a.free(m_eq);
+        @memset(m_eq, false);
+        @memcpy(m_eq[0..m_short.len], m_short);
+
+        const m_long = try a.alloc(bool, vocab + 7);
+        defer a.free(m_long);
+        @memset(m_long, true); // even with true in tail > vocab, maskForLogitVocab truncates to vocab!
+        @memcpy(m_long[0..vocab], m_eq);
+
+        for (sequences) |seq| {
+            for ([_][]const bool{ m_short, m_eq, m_long }) |mask| {
+                const ref_lazy = try sut.sampleStep(a, .{
+                    .logits = logits,
+                    .sampling = sp,
+                    .generated = seq,
+                    .grammar = mask,
+                }, s);
+                defer _ = mlx.mlx_array_free(ref_lazy);
+                try mlx.check(mlx.mlx_array_eval(ref_lazy));
+                var ref_tok: i32 = -1;
+                try mlx.check(mlx.mlx_array_item_int32(&ref_tok, ref_lazy));
+
+                const fast_lazy = try sut.sampleStep(a, .{
+                    .logits = logits,
+                    .sampling = sp,
+                    .generated = seq,
+                    .grammar = mask,
+                    .counter = &counter,
+                }, s);
+                defer _ = mlx.mlx_array_free(fast_lazy);
+                try mlx.check(mlx.mlx_array_eval(fast_lazy));
+                var fast_tok: i32 = -1;
+                try mlx.check(mlx.mlx_array_item_int32(&fast_tok, fast_lazy));
+
+                try testing.expectEqual(ref_tok, fast_tok);
+            }
+        }
+    }
+}
+
+test "shortlistProposalRows: supports MAX_BATCH_ROWS rows on MLX and Cooler and rejects empty or wider batches" {
+    try mlx.requireGpu();
+    const N: usize = @import("trunk.zig").MAX_BATCH_ROWS;
+    const M: usize = 32;
+    const V: c_int = 256;
+
+    const sampling = SamplingParams{ .temperature = 0.7, .top_p = 0.95, .top_k = 16, .draw_root = 1 };
+    var too_many_rows: [N + 1]usize = @splat(0);
+    var too_many_draws: [N + 1]SamplingParams = @splat(sampling);
+    try testing.expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &.{}, sampling, &.{}, mlx.gpuStream()));
+    try testing.expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &too_many_rows, sampling, &too_many_draws, mlx.gpuStream()));
+
+    var cands_host: [M]u32 = undefined;
+    var exact_host: [M]f32 = undefined;
+    for (0..M) |i| {
+        cands_host[i] = @intCast(i * 4 + 1);
+        exact_host[i] = if (i == 5) 4.0 else 0.1;
+    }
+    const id_shape = [_]c_int{@intCast(M)};
+    const ex_shape = [_]c_int{ 1, 1, @intCast(M) };
+    const rows: [N]usize = @splat(0);
+    var draws: [N]SamplingParams = @splat(sampling);
+    for (&draws, 0..) |*d, j| {
+        d.draw_root = 100 + j;
+        d.draw = j;
+    }
+
+    for ([_]bool{ false, true }) |use_engine| {
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = use_engine;
+        defer @import("test_support.zig").restoreEngine(was_enabled);
+        const s = if (use_engine) mlx.engine.stream() else mlx.gpuStream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+
+        var sl0: mtp_mod.Shortlist = .{
+            .cands = mlx.mlx_array_new_data(&cands_host, &id_shape, 1, .uint32),
+            .exact = mlx.mlx_array_new_data(&exact_host, &ex_shape, 3, .float32),
+            .rows = V,
+        };
+        defer sl0.deinit();
+
+        const sls = [_]mtp_mod.Shortlist{sl0};
+        const out = try shortlistProposalRows(&sls, &rows, sampling, &draws, s);
+        defer for (0..N) |j| {
+            _ = mlx.mlx_array_free(out.ids[j]);
+            _ = mlx.mlx_array_free(out.qs[j]);
+        };
+        try testing.expect(out.ids[N - 1].ctx != null);
+        try testing.expect(out.qs[N - 1].ctx != null);
+        try mlx.check(mlx.mlx_array_eval(out.ids[N - 1]));
     }
 }

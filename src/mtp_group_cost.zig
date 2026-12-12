@@ -16,6 +16,10 @@ pub const Cell = struct {
     ms: f32 = 0,
     tok: f32 = 0,
     n: u32 = 0,
+    /// EMA variance of the folded samples (0 on a reseed or a sibling extrapolation).
+    variance: f32 = 0,
+    /// Sum of squared sample weights (`1/n` during the running-mean window, EMA thereafter) for SEM bounds.
+    mean_weight_sq: f32 = 1,
     /// Observations folded since cold start or the last stale reseed past `RESEED_GAP`.
     fresh: u32 = 0,
     /// `Table.shape_seq` at the last fold — the reseed clock.
@@ -83,13 +87,95 @@ pub const GroupShape = struct {
     }
 };
 
+/// Row masks of the planner's pooled cohorts: the plain cohort pools rows across their own KV bucket
+/// (`part(.., 24)`), the recurring cohort across KV bucket, head KV bucket and head history.
+pub const PLAIN_ROW_MASK: u64 = ~(@as(u64, 0xff) << 24);
+pub const RECURRING_ROW_MASK: u64 = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
+
+/// The canonical summaries a planner price compares a query key against, computed once when a
+/// `ShapeCell` is populated so a 256-slot scan is scalar compares and `std.mem.eql` alone.
+pub const ShapeMeta = struct {
+    /// `shape.n`: the row count the sorted summaries cover.
+    n: u8 = 0,
+    /// Rows masked with `PLAIN_ROW_MASK`, sorted, zero-padded past `shape.n`.
+    plain_rows: [MAX_GROUP_ROWS]u64 = @splat(0),
+    /// Rows masked with `RECURRING_ROW_MASK`, sorted, zero-padded past `shape.n`.
+    recurring_rows: [MAX_GROUP_ROWS]u64 = @splat(0),
+    max_part24: u8 = 0,
+    max_part32: u8 = 0,
+    /// `GroupShape.width()`: the widest row's drafts.
+    width: u8 = 0,
+    /// Sum of the rows' drafts.
+    sum_drafts: u16 = 0,
+    /// The sampling mode every speculative row shares, `null` when none or several do.
+    spec_mode: ?u8 = null,
+    /// Any speculative row carrying a cold head history (`part(code, 40) < 2`).
+    has_cold_spec: bool = false,
+
+    pub fn of(shape: *const GroupShape) ShapeMeta {
+        var meta = ShapeMeta{};
+        var plain: [MAX_GROUP_ROWS]u64 = @splat(0);
+        var recurring: [MAX_GROUP_ROWS]u64 = @splat(0);
+        const n: usize = @min(shape.n, MAX_GROUP_ROWS);
+        meta.n = @intCast(n);
+        var mode: ?u8 = null;
+        var mode_mixed = false;
+        for (shape.rows[0..n], 0..) |code, i| {
+            const drafts = GroupShape.part(code, 0);
+            meta.max_part24 = @max(meta.max_part24, GroupShape.part(code, 24));
+            meta.max_part32 = @max(meta.max_part32, GroupShape.part(code, 32));
+            meta.width = @max(meta.width, drafts);
+            meta.sum_drafts +|= drafts;
+            plain[i] = code & PLAIN_ROW_MASK;
+            recurring[i] = code & RECURRING_ROW_MASK;
+            if (drafts == 0) continue;
+            if (GroupShape.part(code, 40) < 2) meta.has_cold_spec = true;
+            const row_mode = GroupShape.part(code, 48);
+            if (mode) |prev| {
+                if (prev != row_mode) mode_mixed = true;
+            } else mode = row_mode;
+        }
+        std.sort.pdq(u64, plain[0..n], {}, std.sort.asc(u64));
+        std.sort.pdq(u64, recurring[0..n], {}, std.sort.asc(u64));
+        meta.plain_rows = plain;
+        meta.recurring_rows = recurring;
+        meta.spec_mode = if (mode_mixed) null else mode;
+        return meta;
+    }
+};
+
+/// The row order `input.canonical()` sorts the shape into, so a round's per-row emitted counts can be
+/// recorded against its canonical rows.
+fn canonicalOrder(shape: *const GroupShape) [MAX_GROUP_ROWS]usize {
+    var order: [MAX_GROUP_ROWS]usize = undefined;
+    for (0..shape.n) |i| order[i] = i;
+    std.sort.insertion(usize, order[0..shape.n], shape, struct {
+        fn less(input: *const GroupShape, a: usize, b: usize) bool {
+            return input.rows[a] < input.rows[b];
+        }
+    }.less);
+    return order;
+}
+
 pub const ShapeCell = struct {
     shape: GroupShape = .{},
+    /// `ShapeMeta.of(&shape)`, memoized when `observeShape` populates the slot. Cells written whole by
+    /// a test keep `meta_set == false` and summarize on their first read.
+    meta: ShapeMeta = .{},
+    meta_set: bool = false,
     cell: Cell = .{},
     variance: f32 = 0,
     // A restored estimate starts conservatively as one observation.
     mean_weight_sq: f32 = 1,
     emitted: [MAX_GROUP_ROWS]u32 = @splat(0),
+
+    pub fn metaFor(self: *ShapeCell) ShapeMeta {
+        if (!self.meta_set) {
+            self.meta = ShapeMeta.of(&self.shape);
+            self.meta_set = true;
+        }
+        return self.meta;
+    }
 };
 
 pub const TABLE_SLOTS: usize = 256;
@@ -158,7 +244,10 @@ pub const Table = struct {
             break :blk oldest_spec orelse first_empty orelse oldest_plain orelse 0;
         };
         var entry = &self.shapes[victim];
-        if (entry.cell.n == 0 or !GroupShape.same(&entry.shape, &key)) entry.* = .{ .shape = key };
+        if (entry.cell.n == 0 or !GroupShape.same(&entry.shape, &key)) {
+            // A new shape starts a clean slot: the fold, variance and emitted order below all begin cold.
+            entry.* = .{ .shape = key, .meta = ShapeMeta.of(&key), .meta_set = true };
+        }
         if (entry.cell.n > 0 and entry.cell.wall != wall) return .wall_mismatch;
         self.shape_seq +%= 1;
         const old = entry.cell;
@@ -173,13 +262,7 @@ pub const Table = struct {
             entry.variance = (1 - beta) * (entry.variance + beta * delta * delta);
             entry.mean_weight_sq = (1 - beta) * (1 - beta) * entry.mean_weight_sq + beta * beta;
         }
-        var order: [MAX_GROUP_ROWS]usize = undefined;
-        for (0..input.n) |i| order[i] = i;
-        std.sort.insertion(usize, order[0..input.n], input, struct {
-            fn less(shape: GroupShape, a: usize, b: usize) bool {
-                return shape.rows[a] < shape.rows[b];
-            }
-        }.less);
+        const order = canonicalOrder(&input);
         for (order[0..input.n], 0..) |row_index, i| entry.emitted[i] = emitted[row_index];
         return result;
     }
@@ -212,6 +295,95 @@ pub const Table = struct {
         return .folded;
     }
 };
+
+/// Plain (`width() == 0`) group-size cells: one per admitted row count a load actually ran, `n` in
+/// 1..=MAX_GROUP_ROWS. `Table` keys a cell on the whole shape (KV bucket, head history, sampling mode),
+/// so a burst that admits a row count the load never ran holds no cell at all and the planner has no
+/// plain tick to price a probe against (#1662). These cells key on the row count alone, which is what an
+/// unpriced burst can stand on.
+pub const SIZE_SLOTS: usize = MAX_GROUP_ROWS;
+
+pub const SizeCell = struct {
+    n: u8 = 0,
+    ms: f32 = 0,
+    variance: f32 = 0,
+    mean_weight_sq: f32 = 1,
+    samples: u32 = 0,
+    /// `Table.shape_seq` at the last fold — the reseed clock.
+    last_seen: u32 = 0,
+};
+
+pub const SizeTable = struct {
+    cells: [SIZE_SLOTS]SizeCell = @splat(.{}),
+
+    fn cellFor(self: *SizeTable, n: usize) ?*SizeCell {
+        if (n == 0 or n > SIZE_SLOTS) return null;
+        return &self.cells[n - 1];
+    }
+
+    /// The row counts this table priced (with at least `MIN_SAMPLES` samples).
+    pub fn measured(self: *const SizeTable, out: []usize) usize {
+        var count: usize = 0;
+        for (self.cells, 0..) |cell, i| {
+            if (cell.n == 0 or cell.samples < MIN_SAMPLES or count >= out.len) continue;
+            out[count] = i + 1;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Folds one plain tick of `n` rows: the first MIN_SAMPLES are a running mean, the EMA takes over after.
+    pub fn observe(self: *SizeTable, n: usize, ms: f32, clock: u32) Verdict {
+        if (!std.math.isFinite(ms) or ms <= 0) return .bad_sample;
+        const cell = self.cellFor(n) orelse return .out_of_range;
+        if (cell.n == 0 or clock -% cell.last_seen > RESEED_GAP) {
+            cell.* = .{ .n = @intCast(n), .ms = ms, .variance = 0, .mean_weight_sq = 1, .samples = 1, .last_seen = clock };
+            return .reseeded;
+        }
+        const beta: f32 = if (cell.samples < MIN_SAMPLES) 1.0 / @as(f32, @floatFromInt(cell.samples + 1)) else BETA;
+        const delta = ms - cell.ms;
+        cell.variance = (1 - beta) * (cell.variance + beta * delta * delta);
+        cell.mean_weight_sq = (1 - beta) * (1 - beta) * cell.mean_weight_sq + beta * beta;
+        cell.ms += beta * delta;
+        cell.samples +|= 1;
+        cell.last_seen = clock;
+        return .folded;
+    }
+
+    /// The `n`-row plain tick, if this table holds `MIN_SAMPLES` of it.
+    pub fn tick(self: *const SizeTable, n: usize) ?Cell {
+        if (n == 0 or n > SIZE_SLOTS) return null;
+        const cell = &self.cells[n - 1];
+        if (cell.n == 0 or cell.samples < MIN_SAMPLES) return null;
+        return .{ .ms = cell.ms, .tok = @floatFromInt(n), .n = cell.samples, .variance = cell.variance, .mean_weight_sq = cell.mean_weight_sq, .fresh = cell.samples, .last_seen = cell.last_seen };
+    }
+
+    /// The plain tick an unpriced `n`-row burst prices its probe from: this row count's own, else the
+    /// nearest measured one scaled by the row ratio (a burst of `n` rows reads the trunk `n` times where
+    /// the sibling read it `m` times), never below the sibling's own measured tick.
+    pub fn priceFor(self: *const SizeTable, n: usize, priced: []const usize) ?Cell {
+        if (self.tick(n)) |own| return own;
+        const m = prefill_rows.siblingRows(n, priced) orelse return null;
+        var sibling = self.tick(m) orelse return null;
+        if (m == 0 or n == 0) return null;
+        const ratio = @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(m));
+        sibling.ms *= @max(ratio, 1.0);
+        sibling.tok = @floatFromInt(n);
+        sibling.variance = 0;
+        sibling.mean_weight_sq = 1;
+        sibling.fresh = 1;
+        return sibling;
+    }
+
+    /// A row count this table has no trusted tick of, whose nearest sibling it does: the probe a burst
+    /// must run instead of staying plain.
+    pub fn needsProbe(self: *const SizeTable, n: usize, priced: []const usize) bool {
+        if (self.tick(n) != null) return false;
+        return prefill_rows.siblingRows(n, priced) != null;
+    }
+};
+
+const prefill_rows = @import("prefill_rows.zig");
 
 test "group cost geometry separates equal-max-width vectors and execution arms" {
     var table: Table = .{};
@@ -320,6 +492,72 @@ test "plain baseline cells are protected from LRU eviction by speculative shapes
     try testing.expect(table.shapeCell(newest) != null);
 }
 
+test "a round's emitted counts follow the canonical row order" {
+    var table: Table = .{};
+    var shape = GroupShape{ .n = 3 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 3, 0, 2, 1);
+    shape.rows[1] = GroupShape.row(1, 1, 1, 3, 0, 2, 1);
+    shape.rows[2] = GroupShape.row(3, 3, 3, 3, 0, 2, 1);
+    // Per-row emitted counts (at most width + 1 each); the verdict must accept the round for them to be recorded.
+    try testing.expect(table.observeShape(shape, 40, &.{ 3, 2, 4 }, .round) != .bad_sample);
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, table.shapes[0].emitted[0..3]);
+}
+
+test "shape meta matches the canonical summaries the planner scans for" {
+    var shape = GroupShape{ .n = 3, .kv_format = 8, .head_format = 8 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 5, 2, 3, 1);
+    shape.rows[1] = GroupShape.row(4, 4, 4, 2, 1, 1, 1);
+    shape.rows[2] = GroupShape.row(2, 2, 2, 5, 2, 2, 1);
+    const meta = ShapeMeta.of(&shape);
+    try testing.expectEqual(@as(u8, 4), meta.width);
+    try testing.expectEqual(@as(u16, 8), meta.sum_drafts);
+    try testing.expectEqual(@as(u8, 5), meta.max_part24);
+    try testing.expectEqual(@as(u8, 2), meta.max_part32);
+    try testing.expect(meta.has_cold_spec);
+    try testing.expectEqual(@as(?u8, 1), meta.spec_mode);
+
+    // Masked, sorted, zero-padded rows equal the planner's own sort of the masked rows.
+    var plain: [MAX_GROUP_ROWS]u64 = @splat(0);
+    var recurring: [MAX_GROUP_ROWS]u64 = @splat(0);
+    for (shape.rows[0..shape.n], 0..) |code, i| {
+        plain[i] = code & PLAIN_ROW_MASK;
+        recurring[i] = code & RECURRING_ROW_MASK;
+    }
+    std.sort.pdq(u64, plain[0..shape.n], {}, std.sort.asc(u64));
+    std.sort.pdq(u64, recurring[0..shape.n], {}, std.sort.asc(u64));
+    try testing.expectEqualSlices(u64, &plain, &meta.plain_rows);
+    try testing.expectEqualSlices(u64, &recurring, &meta.recurring_rows);
+
+    // Plain shapes carry no speculative row, and mixed modes have no single mode.
+    var plain_shape = GroupShape{ .n = 2 };
+    plain_shape.rows[0] = GroupShape.row(0, 0, 0, 3, 0, 0, 8);
+    plain_shape.rows[1] = GroupShape.row(0, 0, 0, 4, 0, 0, 0);
+    const plain_meta = ShapeMeta.of(&plain_shape);
+    try testing.expectEqual(@as(u8, 0), plain_meta.width);
+    try testing.expect(!plain_meta.has_cold_spec);
+    try testing.expectEqual(@as(?u8, null), plain_meta.spec_mode);
+    var mixed = shape;
+    mixed.rows[1] = GroupShape.row(4, 4, 4, 2, 1, 1, 9);
+    try testing.expectEqual(@as(?u8, null), ShapeMeta.of(&mixed).spec_mode);
+}
+
+test "a table slot carries the memoized meta of the shape it holds" {
+    var table: Table = .{};
+    var shape = GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    shape.rows[0] = GroupShape.row(2, 2, 2, 5, 2, 3, 1);
+    shape.rows[1] = GroupShape.row(0, 0, 0, 4, 0, 0, 0);
+    _ = table.observeShape(shape, 42, &.{ 2, 1 }, .round);
+    const entry = &table.shapes[0];
+    try testing.expect(entry.meta_set);
+    try testing.expectEqual(ShapeMeta.of(&shape), entry.metaFor());
+    try testing.expectEqual(@as(u8, 2), entry.metaFor().width);
+    // A cell a test writes whole keeps `meta_set == false` and still summarizes on read.
+    table.shapes[1] = .{ .shape = shape, .cell = .{ .ms = 10, .n = 1 } };
+    try testing.expect(!table.shapes[1].meta_set);
+    try testing.expectEqual(@as(u8, 2), table.shapes[1].metaFor().width);
+    try testing.expect(table.shapes[1].meta_set);
+}
+
 test "full-attention KV buckets 9 and 10 are valid shapes and fold without OOB" {
     var table: Table = .{};
     var shape = GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
@@ -334,4 +572,86 @@ test "full-attention KV buckets 9 and 10 are valid shapes and fold without OOB" 
     past.rows[0] = GroupShape.row(2, 2, 2, 11, 10, 10, 1);
     try testing.expect(!past.valid());
     try testing.expectEqual(Verdict.out_of_range, table.observeShape(past, 42, &.{ 2, 1 }, .round));
+}
+
+test "group-size table: a burst's row count folds, reseeds on a stale gap, and refuses a bad sample" {
+    var table: SizeTable = .{};
+    try testing.expectEqual(Verdict.reseeded, table.observe(8, 120, 1));
+    try testing.expect(table.tick(8) == null);
+    for (2..4) |clock| try testing.expectEqual(Verdict.folded, table.observe(8, 120, @intCast(clock)));
+    const tick = table.tick(8).?;
+    try testing.expectEqual(@as(f32, 120), tick.ms);
+    try testing.expectEqual(@as(u32, 3), tick.n);
+    try testing.expectEqual(Verdict.bad_sample, table.observe(8, 0, 5));
+    try testing.expectEqual(Verdict.out_of_range, table.observe(0, 5, 5));
+    try testing.expectEqual(Verdict.out_of_range, table.observe(SIZE_SLOTS + 1, 5, 5));
+    // A gap past RESEED_GAP begins a fresh regime: the old mean does not carry over.
+    try testing.expectEqual(Verdict.reseeded, table.observe(8, 200, 5 + RESEED_GAP + 1));
+    try testing.expect(table.tick(8) == null);
+    for (2..4) |k| try testing.expectEqual(Verdict.folded, table.observe(8, 200, 5 + RESEED_GAP + @as(u32, @intCast(k))));
+    try testing.expectEqual(@as(f32, 200), table.tick(8).?.ms);
+}
+
+test "group-size price: an unpriced row count prices from its nearest measured sibling, scaled by rows" {
+    var table: SizeTable = .{};
+    for (0..3) |clock| _ = table.observe(4, 40, @intCast(clock));
+    var measured: [SIZE_SLOTS]usize = undefined;
+    const n_measured = table.measured(&measured);
+    try testing.expectEqual(@as(usize, 1), n_measured);
+    try testing.expectEqual(@as(usize, 4), measured[0]);
+    // The x8 burst: no cell of its own, so it stands on the 4-row tick at twice the rows.
+    try testing.expect(table.tick(8) == null);
+    const priced = table.priceFor(8, measured[0..n_measured]).?;
+    try testing.expectEqual(@as(f32, 80), priced.ms);
+    try testing.expectEqual(@as(f32, 8), priced.tok);
+    // Its own tick wins once measured.
+    for (3..6) |clock| _ = table.observe(8, 70, @intCast(clock));
+    try testing.expectEqual(@as(f32, 70), table.priceFor(8, measured[0..n_measured]).?.ms);
+    // A row count narrower than its sibling never prices below the sibling's own tick.
+    try testing.expectEqual(@as(f32, 40), table.priceFor(2, measured[0..n_measured]).?.ms);
+    // Nothing measured: no price at all, and no probe to run.
+    var cold: SizeTable = .{};
+    try testing.expect(cold.priceFor(8, &.{}) == null);
+    try testing.expect(!cold.needsProbe(8, &.{}));
+}
+
+test "group-size probe: a burst row count with no trusted tick of its own is probed" {
+    var table: SizeTable = .{};
+    var measured: [SIZE_SLOTS]usize = undefined;
+    for (1..4) |clock| _ = table.observe(2, 30, @intCast(clock));
+    const n_measured = table.measured(&measured);
+    try testing.expectEqual(@as(usize, 1), n_measured);
+    // Two rows are priced; eight are not and must probe on the two-row prior.
+    try testing.expect(!table.needsProbe(2, measured[0..n_measured]));
+    try testing.expect(table.needsProbe(8, measured[0..n_measured]));
+    try testing.expectEqual(@as(f32, 120), table.priceFor(8, measured[0..n_measured]).?.ms);
+    for (4..7) |clock| _ = table.observe(8, 100, @intCast(clock));
+    try testing.expect(!table.needsProbe(8, measured[0..n_measured]));
+}
+
+test "group-size variance: tick propagates own variance while sibling extrapolation zeros variance" {
+    var table: SizeTable = .{};
+    _ = table.observe(4, 36.0, 1);
+    _ = table.observe(4, 40.0, 2);
+    _ = table.observe(4, 44.0, 3);
+    const own4 = table.tick(4).?;
+    try testing.expect(own4.variance > 0);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), own4.mean_weight_sq, 1e-5);
+
+    var measured: [SIZE_SLOTS]usize = undefined;
+    const n_measured = table.measured(&measured);
+    const sib8 = table.priceFor(8, measured[0..n_measured]).?;
+    try testing.expectEqual(@as(f32, 0), sib8.variance);
+    try testing.expectEqual(@as(f32, 1), sib8.mean_weight_sq);
+    try testing.expectEqual(@as(f32, own4.ms * 2.0), sib8.ms);
+
+    _ = table.observe(8, 55.0, 4);
+    _ = table.observe(8, 60.0, 5);
+    _ = table.observe(8, 65.0, 6);
+    const own8 = table.tick(8).?;
+    try testing.expect(own8.variance > 0);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), own8.mean_weight_sq, 1e-5);
+    try testing.expectEqual(own8.variance, table.priceFor(8, measured[0..n_measured]).?.variance);
+    _ = table.observe(8, 60.0, 7);
+    try testing.expect(table.tick(8).?.mean_weight_sq < own8.mean_weight_sq);
 }

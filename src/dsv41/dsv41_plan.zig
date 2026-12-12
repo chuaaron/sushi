@@ -147,11 +147,10 @@ fn dryPend(m: *const Model, st: *store_mod.State, n: usize) !void {
     }
 }
 
-/// Seeds `m`'s live state at token position `n` reserved to `reach` tokens without executing prior forwards.
-/// Must be called inside a `.dry` recorder scope so fixed Cooler owners live on the dry recorder, never the pool.
-pub fn dryState(m: *Model, n: usize, reach: usize) !void {
-    const st = try dsv41_model.ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, dsv41_model.stateStream(m));
+/// Reseeds an already-reserved dry `State` to token position `n` without reallocating its fixed buffers.
+fn reseedDryState(m: *const Model, st: *store_mod.State, n: usize) !void {
+    st.dropVerify();
+    st.main_lazy = false;
     st.n = n;
     try dryPend(m, st, n);
     if (m.hash) |hs| {
@@ -159,6 +158,14 @@ pub fn dryState(m: *Model, n: usize, reach: usize) !void {
         try st.hist.resize(m.gpa, keep);
         @memset(st.hist.items, 0);
     }
+}
+
+/// Seeds `m`'s live state at token position `n` reserved to `reach` tokens without executing prior forwards.
+/// Must be called inside a `.dry` recorder scope so fixed Cooler owners live on the dry recorder, never the pool.
+pub fn dryState(m: *Model, n: usize, reach: usize) !void {
+    const st = try dsv41_model.ensureState(m);
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, dsv41_model.stateStream(m));
+    try reseedDryState(m, st, n);
 }
 
 /// Seeds `st` and its open `st.verify` snapshot directly from dry fixed owners after `rows` verify tokens starting
@@ -202,7 +209,7 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
     try dryPend(m, st, end);
 }
 
-fn ensureSpecFixed(m: *Model) !void {
+pub fn ensureSpecFixed(m: *Model) !void {
     const s = dsv41_model.stateStream(m);
     if (m.cfg.trunk_dec) |dec| {
         try exl3.kernels.prepareGemmNax(dec, .pack, s);
@@ -286,7 +293,8 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         m.pass_fixed = held_pf;
     }
 
-    var reqs: [16]dsv41_model.Request = undefined;
+    const reqs: []dsv41_model.Request = if (probe.groups.len > 0) try gpa.alloc(dsv41_model.Request, probe.groups.len) else &.{};
+    defer if (reqs.len > 0) gpa.free(reqs);
     var req_made: usize = 0;
     defer for (reqs[0..req_made]) |*r| {
         // Dry probe requests must never trim or park their dry stores onto `m` on teardown.
@@ -294,11 +302,11 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         r.deinit();
     };
 
-    var seg_ids: [16][cfg_mod.ring_slack]u32 = undefined;
-    var segs: [16]dsv41_forward.Seg = undefined;
-    var rptrs: [16]*dsv41_model.Request = undefined;
-    var t1s: [16]u32 = undefined;
-    var accepteds_buf: [16]usize = undefined;
+    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
+    var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
+    var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
+    var t1s: [store_mod.max_joined_slots]u32 = undefined;
+    var accepteds_buf: [store_mod.max_joined_slots]usize = undefined;
 
     const ids_buf = try gpa.alloc(u32, @max(probe.rows, 1));
     defer gpa.free(ids_buf);
@@ -437,7 +445,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
             },
             .draft_batch => {
                 const n = probe.groups.len;
-                var drafts: [16]dsv41_forward.Draft = undefined;
+                var drafts: [store_mod.max_joined_slots]dsv41_forward.Draft = undefined;
                 try dsv41_forward.draftBatch(m, rptrs[0..n], t1s[0..n], probe.groups[0..n], probe.draft_heads, drafts[0..n]);
                 for (drafts[0..n]) |*d| d.deinit();
             },
@@ -530,7 +538,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
     };
     errdefer p.deinit();
 
@@ -764,10 +772,10 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 if (m.dspark != null and nrows >= 3) {
                     const v_w: u32 = @intCast(@min(@as(usize, m.cfg.dspark.block) + 1, nrows));
                     if (v_w >= 2) {
-                        var vgroups: [16]u32 = @splat(1);
+                        var vgroups: [store_mod.max_joined_slots]u32 = @splat(1);
                         vgroups[0] = v_w;
                         const slots = nrows - v_w + 1;
-                        var vns: [16]usize = @splat(reach -| v_w);
+                        var vns: [store_mod.max_joined_slots]usize = @splat(reach -| v_w);
                         try measureProbe(m, p, .{
                             .phase = .joined,
                             .rows = nrows,
@@ -1777,7 +1785,7 @@ pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const
     const p = region.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     var total_b: usize = 0;
     for (widths) |w| total_b += w;
-    if (p.joined <= 1 or widths.len == 0 or widths.len > 16 or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
+    if (p.joined <= 1 or widths.len == 0 or widths.len > store_mod.max_joined_slots or widths.len > store_mod.joinedSlotsCap() or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -1794,7 +1802,7 @@ pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, acce
     const region = try ForwardRegion.begin(m, groupForwardPlans(m, reqs));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
-    if (p.joined <= 1 or reqs.len == 0 or reqs.len > 16 or reqs.len > p.joined) return error.Dsv41RowsWidth;
+    if (p.joined <= 1 or reqs.len == 0 or reqs.len > store_mod.max_joined_slots or reqs.len > store_mod.joinedSlotsCap() or reqs.len > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -1814,11 +1822,335 @@ const Measure = struct {
     }
 };
 
+/// Reusable dry-mode PSO-discovery session: allocates dry state, fixed logit/id blocks, and up to 16 dry
+/// `Request` states ONCE across an entire sweep (`makeGroupPipelines`, `makeWarmPipelines`, dry `warmWide`),
+/// drives every `plan.choose` branch via `plan.DryStage`, and skips `rec.end()` trace validation/copies.
+pub const DrySession = struct {
+    m: *Model,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    own: mlx.mlx_stream,
+    lent: dsv41_model.Lent,
+    spec_was: bool,
+    serves_was: bool,
+    held_logits: [2]?mlx.mlx_array,
+    held_turn: u1,
+    held_pick: [2]?mlx.mlx_array,
+    held_pick_turn: u1,
+    held_ids: ?mlx.mlx_array,
+    held_pf: ?*store_mod.PassFixed,
+    reqs: []dsv41_model.Request = &.{},
+    req_made: usize = 0,
+    own_seeded: bool = false,
+    ids_buf: []u32 = &.{},
+    probe_suppress: ?mlx.mlx_array = null,
+    settled_sampled: bool = false,
+    prep_stage: plan.DryStage,
+    run_stage: plan.DryStage,
+
+    pub fn init(m: *Model, gpa: std.mem.Allocator, reach: usize) !DrySession {
+        try ensureSpecFixed(m);
+        const own = dsv41_model.ownBegin(m);
+        const lent = dsv41_model.lendOwn(m);
+
+        var self: DrySession = .{
+            .m = m,
+            .gpa = gpa,
+            .reach = reach,
+            .own = own,
+            .lent = lent,
+            .spec_was = m.route_spec,
+            .serves_was = m.serves_rows,
+            .held_logits = m.logits_fixed,
+            .held_turn = m.logits_turn,
+            .held_pick = m.pick_fixed,
+            .held_pick_turn = m.pick_turn,
+            .held_ids = m.ids_fixed,
+            .held_pf = m.pass_fixed,
+            .prep_stage = plan.DryStage.init(gpa),
+            .run_stage = plan.DryStage.init(gpa),
+        };
+        m.logits_fixed = .{ null, null };
+        m.pick_fixed = .{ null, null };
+        m.ids_fixed = null;
+        m.pass_fixed = null;
+        dsv41_model.resetState(m);
+        errdefer self.deinit();
+        self.reqs = try gpa.alloc(dsv41_model.Request, store_mod.max_joined_slots);
+
+        var prep_driver: plan.Driver = .{ .gpa = gpa };
+        defer prep_driver.deinit();
+        try self.prep_stage.recordOne(&prep_driver, .zeros, m, struct {
+            fn f(mdl: *Model) !void {
+                try mdl.makeLogitsBlocks();
+                try mdl.makeIdsBlock();
+            }
+        }.f);
+        return self;
+    }
+
+    pub fn deinit(self: *DrySession) void {
+        const m = self.m;
+        for (self.reqs[0..self.req_made]) |*r| {
+            r.model = null;
+            r.deinit();
+        }
+        self.req_made = 0;
+        if (self.reqs.len > 0) {
+            self.gpa.free(self.reqs);
+            self.reqs = &.{};
+        }
+        dsv41_model.resetState(m);
+        if (self.probe_suppress) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.probe_suppress = null;
+        }
+        if (self.ids_buf.len > 0) {
+            self.gpa.free(self.ids_buf);
+            self.ids_buf = &.{};
+        }
+        m.freeLogitsBlocks();
+        if (m.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+        m.freePassFixed();
+        m.logits_fixed = self.held_logits;
+        m.logits_turn = self.held_turn;
+        m.pick_fixed = self.held_pick;
+        m.pick_turn = self.held_pick_turn;
+        m.ids_fixed = self.held_ids;
+        m.pass_fixed = self.held_pf;
+        m.serves_rows = self.serves_was;
+        m.route_spec = self.spec_was;
+        self.lent.end();
+        dsv41_model.ownEnd(m, self.own);
+        self.run_stage.deinit();
+        self.prep_stage.deinit();
+    }
+
+    pub fn run(self: *DrySession, _: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
+        try self.runProbe(probe, .zeros);
+    }
+
+    pub fn runProbe(self: *DrySession, probe: Probe, ids_kind: Ids) !void {
+        const m = self.m;
+        if (probe.phase == .draft and probe.draft_sampled and m.onEngine() and !self.settled_sampled) {
+            try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
+            self.settled_sampled = true;
+        }
+        const need_ids = @max(probe.rows, 1);
+        if (self.ids_buf.len < need_ids) {
+            const next_buf = try self.gpa.alloc(u32, need_ids);
+            if (self.ids_buf.len > 0) self.gpa.free(self.ids_buf);
+            self.ids_buf = next_buf;
+        }
+        spreadIds(&m.cfg, self.ids_buf[0..probe.rows], ids_kind, probe.has_img);
+
+        m.route_spec = probe.route_spec;
+        m.serves_rows = self.serves_was or (probe.phase == .joined or probe.phase == .draft_batch or probe.phase == .finish_verify_joined);
+
+        const PassCtx = struct { s: *DrySession, probe: Probe, ids_kind: Ids };
+        _ = try self.run_stage.runDriven(PassCtx{ .s = self, .probe = probe, .ids_kind = ids_kind }, struct {
+            fn f(c: PassCtx, stage: *plan.DryStage, driver: *plan.Driver) !void {
+                try c.s.runPass(c.probe, c.ids_kind, stage, driver);
+            }
+        }.f);
+    }
+
+    fn runPass(self: *DrySession, probe: Probe, ids_kind: Ids, stage: *plan.DryStage, driver: *plan.Driver) !void {
+        const m = self.m;
+        const gpa = self.gpa;
+        const PassState = struct {
+            s: *DrySession,
+            probe: Probe,
+            ids_kind: Ids,
+            seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined,
+            segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined,
+            rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined,
+            t1s: [store_mod.max_joined_slots]u32 = undefined,
+            accepteds_buf: [store_mod.max_joined_slots]usize = undefined,
+        };
+        var ps: PassState = .{ .s = self, .probe = probe, .ids_kind = ids_kind };
+
+        {
+            var prep_driver: plan.Driver = .{ .gpa = gpa };
+            defer prep_driver.deinit();
+            try self.prep_stage.recordOne(&prep_driver, .zeros, &ps, struct {
+                fn prep(st_in: *PassState) !void {
+                    const sess = st_in.s;
+                    const mdl = sess.m;
+                    const pr = st_in.probe;
+                    switch (pr.phase) {
+                        .forward, .wide => {
+                            if (!sess.own_seeded) {
+                                try dryState(mdl, pr.n, sess.reach);
+                                sess.own_seeded = true;
+                            } else {
+                                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+                            }
+                        },
+                        .draft => {
+                            if (!sess.own_seeded) {
+                                try dryState(mdl, pr.n, sess.reach);
+                                sess.own_seeded = true;
+                            } else {
+                                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+                            }
+                            if (pr.draft_sampled and sess.probe_suppress == null) {
+                                const owned_mask = mlx.engine.widePhase();
+                                defer owned_mask.end();
+                                sess.probe_suppress = (try mlx_pages.ringBuffer(&.{@intCast(mdl.cfg.vocab)}, .bool_, dsv41_model.stateStream(mdl))).array;
+                            }
+                        },
+                        .finish_verify => {
+                            if (!sess.own_seeded) {
+                                try dryState(mdl, pr.n, sess.reach);
+                                sess.own_seeded = true;
+                            } else {
+                                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+                            }
+                            const st = try dsv41_model.ensureState(mdl);
+                            if (pr.rows > 1) try dsv41_forward.beginVerifyState(mdl, st, pr.rows);
+                            try seedDryVerify(mdl, st, pr.rows);
+                        },
+                        .joined, .draft_batch, .finish_verify_joined => {
+                            for (0..pr.groups.len) |i| {
+                                const ni = if (i < pr.ns.len) pr.ns[i] else pr.n;
+                                if (i >= sess.req_made) {
+                                    var req = try dsv41_model.Request.init(sess.gpa, 0);
+                                    errdefer {
+                                        req.model = null;
+                                        req.deinit();
+                                    }
+                                    {
+                                        const gl = dsv41_model.lend(mdl, &req);
+                                        defer gl.end();
+                                        try dryState(mdl, ni, sess.reach);
+                                        try mdl.makeRequestLogits(&req);
+                                    }
+                                    sess.reqs[i] = req;
+                                    sess.req_made = i + 1;
+                                } else if (sess.reqs[i].state) |*st| {
+                                    try reseedDryState(mdl, st, ni);
+                                } else {
+                                    const gl = dsv41_model.lend(mdl, &sess.reqs[i]);
+                                    defer gl.end();
+                                    try dryState(mdl, ni, sess.reach);
+                                    try mdl.makeRequestLogits(&sess.reqs[i]);
+                                }
+                                st_in.rptrs[i] = &sess.reqs[i];
+                                const w: usize = pr.groups[i];
+                                spreadIds(&mdl.cfg, st_in.seg_ids[i][0..w], st_in.ids_kind, false);
+                                st_in.segs[i] = .{ .request = &sess.reqs[i], .ids = st_in.seg_ids[i][0..w] };
+                                st_in.t1s[i] = st_in.seg_ids[i][0];
+                                if ((pr.phase == .joined and w > 1) or pr.phase == .finish_verify_joined) {
+                                    if (w > 1) try dsv41_forward.beginVerifyReq(mdl, &sess.reqs[i], w);
+                                    st_in.accepteds_buf[i] = if (i < pr.accepteds.len) pr.accepteds[i] else 0;
+                                }
+                                if (pr.phase == .finish_verify_joined) {
+                                    try seedDryVerify(mdl, &sess.reqs[i].state.?, w);
+                                }
+                            }
+                        },
+                    }
+                }
+            }.prep);
+        }
+
+        defer switch (probe.phase) {
+            .forward, .wide, .draft, .finish_verify => if (self.own_seeded) {
+                if (dsv41_model.ensureState(m) catch null) |st| st.dropVerify();
+            },
+            .joined, .draft_batch, .finish_verify_joined => for (0..probe.groups.len) |i| dsv41_forward.dropVerifyReq(&self.reqs[i]),
+        };
+
+        try stage.recordOne(driver, .zeros, &ps, struct {
+            fn exec(st_in: *PassState) !void {
+                const sess = st_in.s;
+                const mdl = sess.m;
+                const pr = st_in.probe;
+                const scope: ?GemmScope = if (pr.phase == .wide or pr.phase == .joined or pr.phase == .draft or pr.phase == .draft_batch or pr.phase == .finish_verify_joined or (pr.phase == .forward and pr.rows > 1)) try GemmScope.begin() else null;
+                defer if (scope) |sc| sc.end();
+
+                switch (pr.phase) {
+                    .forward, .wide => {
+                        var vis_arr = mlx.mlx_array_new();
+                        defer if (vis_arr.ctx != null) {
+                            _ = mlx.mlx_array_free(vis_arr);
+                        };
+                        const vr: ?dsv41_model.VisionRows = if (pr.has_img) blk: {
+                            try mlx.check(mlx.mlx_zeros(&vis_arr, &[_]c_int{ @intCast(pr.rows), @intCast(mdl.cfg.dim) }, 2, mdl.act, dsv41_model.stateStream(mdl)));
+                            break :blk .{ .rows = vis_arr, .offset = 0 };
+                        } else null;
+
+                        const fwd_kind: Model.Forward = if (pr.phase == .wide or pr.rows > exl3.kernels.DECODE_ROWS_MAX) .prefill else .step;
+                        if (pr.ced_skip) {
+                            const armed = mdl.arm(fwd_kind);
+                            defer armed.end();
+                            errdefer dsv41_moe.pipeDrain(mdl.pipeCtx()) catch {};
+                            try dsv41_forward.extendState(mdl, sess.ids_buf[0..pr.rows], dsv41_weights.SPAN, vr, &.{});
+                            try dsv41_moe.pipeDrain(mdl.pipeCtx());
+                        } else if (pr.verify) {
+                            const lg = try dsv41_forward.verify(mdl, sess.ids_buf[0..pr.rows]);
+                            _ = mlx.mlx_array_free(lg);
+                        } else {
+                            const armed = mdl.arm(fwd_kind);
+                            defer armed.end();
+                            armed.lazyHead(pr.lazy_head);
+                            const lg = try dsv41_model.extendVision(mdl, sess.ids_buf[0..pr.rows], pr.want, dsv41_weights.SPAN, vr);
+                            _ = mlx.mlx_array_free(lg);
+                        }
+                    },
+                    .draft => {
+                        var d = if (pr.draft_sampled)
+                            try dsv41_forward.draftMeasuredSampled(mdl, sess.ids_buf[0], @intCast(pr.rows), .{
+                                .sampling = .{
+                                    .temperature = 0.8,
+                                    .top_p = 0.95,
+                                    .top_k = 40,
+                                    .min_p = 0.05,
+                                    .suppress_mask = sess.probe_suppress,
+                                },
+                                .draw_root = 1,
+                                .draw_base = 0,
+                            }, null)
+                        else
+                            try dsv41_forward.draftMeasured(mdl, sess.ids_buf[0], pr.draft_heads, @intCast(pr.rows), null);
+                        d.deinit();
+                    },
+                    .finish_verify => {
+                        try dsv41_forward.finishVerify(mdl, pr.keep - 1);
+                    },
+                    .joined => {
+                        const n = pr.groups.len;
+                        const push = mdl.pushRowsLmHeadNax(if (pr.lm_head_nax) true else null);
+                        defer push.end();
+                        const armed = mdl.arm(.rows);
+                        defer armed.end();
+                        armed.lazyHead(pr.lazy_head);
+                        const joined = try dsv41_forward.extendRows(mdl, st_in.segs[0..n]);
+                        try freeJoinedViewsAndFree(joined, sess.reqs[0..n], st_in.segs[0..n], mdl);
+                    },
+                    .draft_batch => {
+                        const n = pr.groups.len;
+                        var drafts: [store_mod.max_joined_slots]dsv41_forward.Draft = undefined;
+                        try dsv41_forward.draftBatch(mdl, st_in.rptrs[0..n], st_in.t1s[0..n], pr.groups[0..n], pr.draft_heads, drafts[0..n]);
+                        for (drafts[0..n]) |*d| d.deinit();
+                    },
+                    .finish_verify_joined => {
+                        const n = pr.groups.len;
+                        try dsv41_forward.finishVerifyJoined(mdl, st_in.rptrs[0..n], st_in.accepteds_buf[0..n]);
+                    },
+                }
+            }
+        }.exec);
+    }
+};
+
 /// Makes the pipelines a probe's dispatches name, with no forward run and no trace kept (`core.dry_makes`).
 pub const Make = struct {
     pub fn run(_: Make, m: *Model, gpa: std.mem.Allocator, reach: usize, probe: Probe) !void {
-        var passes = try recordPasses(m, gpa, probe, reach, .zeros, .zeros);
-        passes.deinit();
+        var session = try DrySession.init(m, gpa, reach);
+        defer session.deinit();
+        try session.runProbe(probe, .zeros);
     }
 };
 
@@ -1866,8 +2198,8 @@ pub const GroupTicks = struct {
     pub fn forward(self: *GroupTicks, groups: []const u32, at: usize, sink: anytype) !void {
         var total: usize = 0;
         for (groups) |g| total += g;
-        if (groups.len < 2 or groups.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
-        var ns: [16]usize = @splat(at);
+        if (groups.len < 2 or groups.len > store_mod.max_joined_slots or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [store_mod.max_joined_slots]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .joined, .rows = total, .groups = groups, .ns = ns[0..groups.len], .lazy_head = self.m.lazy_head, .route_spec = self.m.route_spec });
         self.ran += 1;
         if (total > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and self.m.dspark_exact and exl3.kernels.gemmNaxOn()) {
@@ -1881,8 +2213,8 @@ pub const GroupTicks = struct {
     pub fn finish(self: *GroupTicks, blocks: []const u32, accepteds: []const usize, at: usize, sink: anytype) !void {
         var total: usize = 0;
         for (blocks) |w| total += w;
-        if (blocks.len == 0 or blocks.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
-        var ns: [16]usize = @splat(at);
+        if (blocks.len == 0 or blocks.len > store_mod.max_joined_slots or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [store_mod.max_joined_slots]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .finish_verify_joined, .rows = total, .groups = blocks, .ns = ns[0..blocks.len], .accepteds = accepteds });
         self.ran += 1;
         _ = &ns;
@@ -1892,8 +2224,8 @@ pub const GroupTicks = struct {
     pub fn drafts(self: *GroupTicks, widths: []const u32, at: usize, sink: anytype) !void {
         var total: usize = 0;
         for (widths) |d| total += d;
-        if (widths.len == 0 or widths.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
-        var ns: [16]usize = @splat(at);
+        if (widths.len == 0 or widths.len > store_mod.max_joined_slots or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [store_mod.max_joined_slots]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .draft_batch, .rows = total, .groups = widths, .ns = ns[0..widths.len], .draft_heads = .conf });
         self.ran += 1;
         _ = &ns;
@@ -1901,7 +2233,7 @@ pub const GroupTicks = struct {
 
     /// `groups` requests over `total` rows, the rows handed out front first: each request takes the widest block
     /// that leaves a row for every request after it. Returns the count of blocks (requests of two rows or more).
-    fn frontSplit(self: *const GroupTicks, total: usize, groups: usize, out: *[16]u32) usize {
+    fn frontSplit(self: *const GroupTicks, total: usize, groups: usize, out: *[store_mod.max_joined_slots]u32) usize {
         const v = self.blockMax();
         var left = total;
         var blocks: usize = 0;
@@ -1917,10 +2249,10 @@ pub const GroupTicks = struct {
     /// `k` blocks over the joined rows, the rows left over as plain requests: as evenly as the rows go, or `front`
     /// first (each block the widest that leaves two rows to every block after it). Returns the count of requests,
     /// or null when the joined rows do not hold `k` blocks beside another request.
-    fn blockSplit(self: *const GroupTicks, k: usize, front: bool, out: *[16]u32) ?usize {
+    fn blockSplit(self: *const GroupTicks, k: usize, front: bool, out: *[store_mod.max_joined_slots]u32) ?usize {
         const v = self.blockMax();
         const room = if (k == 1) self.joined -| 1 else self.joined;
-        if (v < 2 or k == 0 or k > 16 or k * 2 > room) return null;
+        if (v < 2 or k == 0 or k > store_mod.max_joined_slots or k * 2 > room) return null;
         const base = @min(v, room / k);
         var left = room;
         for (out[0..k], 0..) |*g, i| {
@@ -1928,7 +2260,7 @@ pub const GroupTicks = struct {
             g.* = @intCast(w);
             left -= w;
         }
-        const plain = @min(self.joined - (room - left), 16 - k);
+        const plain = @min(self.joined - (room - left), store_mod.max_joined_slots - k);
         for (out[k..][0..plain]) |*g| g.* = 1;
         return if (k + plain < 2) null else k + plain;
     }
@@ -1941,83 +2273,241 @@ pub const GroupTicks = struct {
         for (self.depths(false)) |depth| {
             const at = depth orelse continue;
             var k: usize = 1;
-            while (k * 2 <= self.joined and k <= 16) : (k += 1) {
-                var splits: [2][16]u32 = undefined;
+            while (k * 2 <= self.joined and k <= store_mod.max_joined_slots) : (k += 1) {
+                var splits: [2][store_mod.max_joined_slots]u32 = undefined;
                 for ([_]bool{ false, true }, 0..) |front, i| {
                     const n = self.blockSplit(k, front, &splits[i]) orelse continue;
                     const groups = splits[i][0..n];
                     if (i > 0 and std.mem.eql(u32, groups, splits[0][0..n])) continue;
                     try self.forward(groups, at, sink);
-                    var accepteds: [16]usize = @splat(0);
+                    var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
                     try self.finish(groups[0..k], accepteds[0..k], at, sink);
                     for (accepteds[0..k], groups[0..k]) |*acc, w| acc.* = w - 1;
                     try self.finish(groups[0..k], accepteds[0..k], at, sink);
                 }
             }
             k = 1;
-            while (k < self.joined and k <= 16) : (k += 1) {
+            while (k < self.joined and k <= store_mod.max_joined_slots) : (k += 1) {
                 const max_w = self.draftMax(k);
                 if (max_w == 0) continue;
                 const cap_total = @min(self.joined, k * max_w);
-                var widths: [16]u32 = undefined;
+                var widths: [store_mod.max_joined_slots]u32 = undefined;
                 GroupTicks.frontDraftSplit(max_w, cap_total, widths[0..k]);
                 try self.drafts(widths[0..k], at, sink);
             }
         }
     }
 
-    /// The ticks whose kernels a served tick takes, for the pipelines. A kernel is made by a count of the tick (its
-    /// rows, its requests, a block's rows, the rows a finish keeps, a draft's tokens), so each count is taken with
-    /// each other one it meets: every total of rows at every count of requests, every count of kept rows at every
-    /// count of blocks, every total of draft tokens at every count of drafting requests.
+    /// The ticks whose kernels a served tick takes, for the pipelines. Specialized kernels vary along 1D
+    /// orthogonal axes (`total` joined rows, `lm_head_nax`, per-segment `w` past `rowsMax`, `plain` count for
+    /// `commitMainJoined`, `n > 8` ring-batch chunking, `total_kept` in finish, `total_b` and Markov `M ∈ 2..8`
+    /// in drafts, and `{deep, pend, first}` depths), rather than the full 3D Cartesian product.
     pub fn covering(self: *GroupTicks, sink: anytype) !void {
         const v = self.blockMax();
         if (v < 2) return;
-        for (self.depths(true)) |depth| {
-            const at = depth orelse continue;
-            var n: usize = 2;
-            while (n <= @min(self.joined - 1, 16)) : (n += 1) {
-                var total = n + 1;
-                while (total <= @min(self.joined, n * v)) : (total += 1) {
-                    var groups: [16]u32 = undefined;
-                    _ = self.frontSplit(total, n, &groups);
-                    try self.forward(groups[0..n], at, sink);
-                }
+        const ds = self.depths(true);
+        const deep = ds[0] orelse return;
+
+        // 1. Joined forwards (`.joined`): 1D sweep over every total row count 3..joined at `deep`,
+        //    plus structural edge shapes (`plain == 0`, `plain >= 2`, `n ∈ {9, 10}` ring-batch chunking,
+        //    per-segment width `1..v` when `total > 16`), and per-segment widths at `pend` / `first`.
+        var seen_plain0 = false;
+        var seen_plain2 = false;
+        {
+            var total: usize = 3;
+            while (total <= self.joined) : (total += 1) {
+                const n = @max(@as(usize, 2), (total + v - 1) / v);
+                if (n > store_mod.max_joined_slots or n >= total) continue;
+                var groups: [store_mod.max_joined_slots]u32 = undefined;
+                const blocks = self.frontSplit(total, n, &groups);
+                const plain = n - blocks;
+                if (plain == 0) seen_plain0 = true;
+                if (plain >= 2) seen_plain2 = true;
+                try self.forward(groups[0..n], deep, sink);
             }
-            var k: usize = 1;
-            while (k * 2 <= self.joined and k <= 16) : (k += 1) {
-                var blocks: [16]u32 = undefined;
-                if (self.blockSplit(k, false, &blocks) == null) continue;
-                // Every count of rows the widest blocks keep, and every narrower block keeping one row and all.
-                var w: u32 = 2;
-                while (w <= blocks[0]) : (w += 1) {
-                    var same: [16]u32 = @splat(w);
-                    const of: []const u32 = if (w == blocks[0]) blocks[0..k] else same[0..k];
-                    var rows: usize = 0;
-                    for (of) |b| rows += b;
-                    var kept: usize = k;
-                    while (kept <= rows) : (kept += 1) {
-                        if (w < blocks[0] and kept != k and kept != rows) continue;
-                        var accepteds: [16]usize = undefined;
-                        var extra = kept - k;
-                        for (accepteds[0..k], of) |*acc, b| {
-                            acc.* = @min(extra, b - 1);
-                            extra -= acc.*;
-                        }
-                        try self.finish(of, accepteds[0..k], at, sink);
+            if (self.joined >= 4 and !seen_plain0) {
+                try self.forward(&.{ 2, 2 }, deep, sink);
+            }
+            if (self.joined >= 4 and !seen_plain2) {
+                try self.forward(&.{ 2, 1, 1 }, deep, sink);
+            }
+            // Multi-chunk `kvRowRingBatchInPlace` (`targets.len > 8`): `n == 9` (`8 + 1` single tail) and `n == 10` (`8 + 2`).
+            if (self.joined >= 10) {
+                const g9 = [_]u32{ 2, 1, 1, 1, 1, 1, 1, 1, 1 };
+                try self.forward(&g9, deep, sink);
+            }
+            if (self.joined >= 11) {
+                const g10 = [_]u32{ 2, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+                try self.forward(&g10, deep, sink);
+            }
+            // Past `DECODE_ROWS_MAX` (16), `comp_proj_all` is skipped and each segment runs per-segment compress on `sg.rows`.
+            if (self.joined > exl3.kernels.DECODE_ROWS_MAX) {
+                const wide_tot: usize = exl3.kernels.DECODE_ROWS_MAX + 1;
+                var w: usize = 2;
+                while (w <= v) : (w += 1) {
+                    const rem = wide_tot - w;
+                    const tail_n = @max(@as(usize, 1), (rem + v - 1) / v);
+                    if (1 + tail_n > store_mod.max_joined_slots) continue;
+                    var groups: [store_mod.max_joined_slots]u32 = undefined;
+                    groups[0] = @intCast(w);
+                    var left = rem;
+                    for (groups[1 .. 1 + tail_n], 0..) |*g, i| {
+                        const gw = @min(v, left - (tail_n - i - 1));
+                        g.* = @intCast(gw);
+                        left -= gw;
                     }
-                    _ = &same;
+                    try self.forward(groups[0 .. 1 + tail_n], deep, sink);
+                }
+                // Ensure a plain `w = 1` segment also runs per-segment compress at `total > 16`.
+                const n_plain1 = @min(store_mod.max_joined_slots, @max(@as(usize, 2), (wide_tot - 1 + v - 1) / v) + 1);
+                if (n_plain1 < wide_tot) {
+                    var groups: [store_mod.max_joined_slots]u32 = undefined;
+                    _ = self.frontSplit(wide_tot, n_plain1, &groups);
+                    try self.forward(groups[0..n_plain1], deep, sink);
                 }
             }
-            k = 1;
-            while (k < self.joined and k <= 16) : (k += 1) {
-                const max_w = self.draftMax(k);
-                if (max_w == 0) continue;
-                var total = k;
-                while (total <= @min(self.joined, k * max_w)) : (total += 1) {
-                    var widths: [16]u32 = undefined;
-                    GroupTicks.frontDraftSplit(max_w, total, widths[0..k]);
-                    try self.drafts(widths[0..k], at, sink);
+            for (ds[1..]) |depth| {
+                const at = depth orelse continue;
+                var w: usize = 2;
+                while (w <= v and w + 1 <= self.joined) : (w += 1) {
+                    try self.forward(&.{ @intCast(w), 1 }, at, sink);
+                }
+                if (self.joined >= 4) {
+                    try self.forward(&.{ 2, 2 }, at, sink);
+                    try self.forward(&.{ 2, 1, 1 }, at, sink);
+                }
+                if (self.joined > exl3.kernels.DECODE_ROWS_MAX) {
+                    const n_hi = @max(@as(usize, 2), (self.joined + v - 1) / v);
+                    if (n_hi <= store_mod.max_joined_slots and n_hi < self.joined) {
+                        var groups: [store_mod.max_joined_slots]u32 = undefined;
+                        _ = self.frontSplit(self.joined, n_hi, &groups);
+                        try self.forward(groups[0..n_hi], at, sink);
+                    }
+                }
+            }
+        }
+
+        // 2. Joined finish (`.finish_verify_joined`): `k == 1` for every `keep ∈ 1..v` (`commitMain`),
+        //    `k >= 2` for every `total_kept ∈ 2..joined` (`stage_stq` joined `main_proj`/`wkv`),
+        //    plus trimmed/untrimmed/mixed rollback branches at `pend` / `first`.
+        {
+            var keep: usize = 1;
+            while (keep <= v) : (keep += 1) {
+                try self.finish(&.{@intCast(v)}, &.{keep - 1}, deep, sink);
+            }
+            if (self.joined >= 4) {
+                var total_kept: usize = 2;
+                while (total_kept <= self.joined) : (total_kept += 1) {
+                    const k = @max(@as(usize, 2), (total_kept + v - 1) / v);
+                    if (k * 2 > self.joined or k > store_mod.max_joined_slots) continue;
+                    var blocks: [store_mod.max_joined_slots]u32 = undefined;
+                    if (self.blockSplit(k, false, &blocks) == null) continue;
+                    var max_rows: usize = 0;
+                    for (blocks[0..k]) |b| max_rows += b;
+                    if (total_kept > max_rows) continue;
+                    var accepteds: [store_mod.max_joined_slots]usize = undefined;
+                    var extra = total_kept - k;
+                    for (accepteds[0..k], blocks[0..k]) |*acc, b| {
+                        acc.* = @min(extra, b - 1);
+                        extra -= acc.*;
+                    }
+                    try self.finish(blocks[0..k], accepteds[0..k], deep, sink);
+                }
+            }
+            for (ds[1..]) |depth| {
+                const at = depth orelse continue;
+                try self.finish(&.{@intCast(v)}, &.{0}, at, sink);
+                try self.finish(&.{@intCast(v)}, &.{v - 1}, at, sink);
+                if (self.joined >= 4) {
+                    var blocks: [store_mod.max_joined_slots]u32 = undefined;
+                    if (self.blockSplit(2, false, &blocks) != null) {
+                        try self.finish(blocks[0..2], &.{ 0, 0 }, at, sink);
+                        try self.finish(blocks[0..2], &.{ blocks[0] - 1, blocks[1] - 1 }, at, sink);
+                        if (blocks[1] > 1) {
+                            try self.finish(blocks[0..2], &.{ 0, blocks[1] - 1 }, at, sink);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Batch drafts (`.draft_batch`): solo `k == 1` across `1..draftMax(1)`, 1D `total_b ∈ 2..joined`
+        //    covering Markov `M ∈ 2..8` and `k == 9` (`!can_batch_markov`), plus short-window depth.
+        {
+            const max1 = self.draftMax(1);
+            var w1: usize = 1;
+            while (w1 <= max1) : (w1 += 1) {
+                try self.drafts(&.{@intCast(w1)}, deep, sink);
+            }
+            var hit_k: [10]bool = @splat(false);
+            var hit_uneven = false;
+            var total_b: usize = 2;
+            while (total_b <= self.joined) : (total_b += 1) {
+                var chosen_k: usize = 0;
+                const k_lim = @min(self.joined - 1, store_mod.max_joined_slots);
+                // Prefer an unhit `k ∈ 2..9` that can realize `total_b` so Markov `M ∈ 2..8` and `k == 9` ride the sweep.
+                var cand: usize = 2;
+                while (cand <= @min(k_lim, 9)) : (cand += 1) {
+                    if (hit_k[cand]) continue;
+                    const mw = self.draftMax(cand);
+                    if (mw > 0 and cand <= total_b and total_b <= cand * mw) {
+                        chosen_k = cand;
+                        break;
+                    }
+                }
+                if (chosen_k == 0) {
+                    cand = 2;
+                    while (cand <= k_lim) : (cand += 1) {
+                        const mw = self.draftMax(cand);
+                        if (mw > 0 and cand <= total_b and total_b <= cand * mw) {
+                            chosen_k = cand;
+                            break;
+                        }
+                    }
+                }
+                if (chosen_k == 0) continue;
+                var widths: [store_mod.max_joined_slots]u32 = undefined;
+                GroupTicks.frontDraftSplit(self.draftMax(chosen_k), total_b, widths[0..chosen_k]);
+                if (chosen_k <= 8 and widths[0] > widths[chosen_k - 1] and widths[chosen_k - 1] == 1) hit_uneven = true;
+                try self.drafts(widths[0..chosen_k], deep, sink);
+                if (chosen_k < hit_k.len) hit_k[chosen_k] = true;
+            }
+            var k_miss: usize = 2;
+            while (k_miss <= @min(self.joined - 1, 9)) : (k_miss += 1) {
+                if (hit_k[k_miss] or self.draftMax(k_miss) == 0) continue;
+                var widths: [store_mod.max_joined_slots]u32 = @splat(1);
+                try self.drafts(widths[0..k_miss], deep, sink);
+            }
+            if (!hit_uneven and self.joined >= 3 and self.draftMax(2) >= 2) {
+                try self.drafts(&.{ 2, 1 }, deep, sink);
+            }
+            const dspark_nax = mla.dsparkNaxFits(&self.m.cfg, self.m.act, self.m.attn_nax, self.m.fused);
+            for (ds[1..]) |depth| {
+                const at = depth orelse continue;
+                if (at >= self.m.cfg.window and dspark_nax) continue;
+                if (max1 > 0) {
+                    if (!dspark_nax) {
+                        var ws: usize = 1;
+                        while (ws <= max1) : (ws += 1) {
+                            try self.drafts(&.{@intCast(ws)}, at, sink);
+                        }
+                    } else {
+                        try self.drafts(&.{1}, at, sink);
+                        if (max1 > 1) try self.drafts(&.{@intCast(max1)}, at, sink);
+                    }
+                }
+                if (self.joined >= 3) {
+                    const max2 = self.draftMax(2);
+                    if (max2 > 0) {
+                        if (!dspark_nax) {
+                            var ws: usize = 1;
+                            while (ws <= max2) : (ws += 1) {
+                                try self.drafts(&.{ @intCast(ws), 1 }, at, sink);
+                            }
+                        } else {
+                            try self.drafts(&.{ @intCast(@min(@as(usize, 2), max2)), 1 }, at, sink);
+                        }
+                    }
                 }
             }
         }
@@ -2033,20 +2523,125 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
     if (!m.serves_rows) return true;
     if (m.plans != null) try p.releaseAliasLease();
     if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
-    const was = core.dry_makes;
-    core.dry_makes = true;
-    defer core.dry_makes = was;
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
     const made = core.pipelines;
     const t0 = core.nowNs();
+    var session = try DrySession.init(m, gpa, p.reach);
+    defer session.deinit();
     var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = p.reach, .joined = p.joined };
-    try ticks.covering(Make{});
+    try ticks.covering(&session);
     log.info("[dsv41-plan] grouped DSpark warm: {d} pipelines from {d} dry executions in {d} ms\n", .{ core.pipelines - made, ticks.ran, (core.nowNs() - t0) / std.time.ns_per_ms });
+    return true;
+}
+
+/// Dry-discovers Metal pipelines for `cooler_warm` (`narrow`, `wide`, `beside`, `narrow_after`, and vision)
+/// using a single reusable `DrySession` with `core.dry_makes = true`, avoiding real GPU forwards and SSD reads.
+/// Returns false when no plans exist, under TP, or after `core.sealed`.
+pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
+    const p = m.plans orelse m.recorded orelse return false;
+    if (!plan.dryWarmEligibleNow(m.onEngine(), true, tp.on())) return false;
+    if (m.plans) |pl| try pl.releaseAliasLease();
+    if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+
+    const dry = plan.DryMakesGuard.begin();
+    defer dry.end();
+
+    const made0 = core.pipelines;
+    const t0 = core.nowNs();
+    var session = try DrySession.init(m, gpa, p.reach);
+    defer session.deinit();
+
+    const narrow_max: usize = sampler_draw.max_rows * 2 + 1;
+    const wide_chunk: usize = @min(chunk, p.reach);
+    const max_r: usize = maxRatio(&m.cfg);
+    var probes: usize = 0;
+
+    // 1. Narrow prompt/tail widths 1..narrow_max at cold (`n = 0`), deep (`n = reach - r`), and pending boundaries.
+    const n_lim = @min(narrow_max, wide_chunk);
+    for (1..n_lim + 1) |r| {
+        const ph: Phase = if (r <= exl3.kernels.DECODE_ROWS_MAX) .forward else .wide;
+        const lazy = m.lazy_head and r == 1;
+        try session.runProbe(.{ .phase = ph, .rows = r, .n = 0, .want = .last, .lazy_head = lazy, .route_spec = m.route_spec }, .spread);
+        probes += 1;
+        const n_deep = p.reach -| r;
+        if (n_deep > 0) {
+            try session.runProbe(.{ .phase = ph, .rows = r, .n = n_deep, .want = .last, .lazy_head = lazy, .route_spec = m.route_spec }, .spread);
+            probes += 1;
+        }
+        if (m.route_spec and (r == 1 or r == 2 or r == exl3.kernels.DECODE_ROWS_MAX)) {
+            try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .last, .lazy_head = lazy, .route_spec = false }, .spread);
+            probes += 1;
+        }
+        if (r == 1 or r == 2 or r == exl3.kernels.DECODE_ROWS_MAX or r == exl3.kernels.DECODE_ROWS_MAX + 1 or r == n_lim) {
+            const pend = pendPos(n_deep, max_r);
+            if (pend != n_deep and pend != 0) {
+                try session.runProbe(.{ .phase = ph, .rows = r, .n = pend, .want = .last, .lazy_head = lazy, .route_spec = m.route_spec }, .spread);
+                probes += 1;
+            }
+        }
+        if (m.dspark != null and r >= 2 and r <= cfg_mod.ring_slack and p.reach >= r) {
+            const n_short = @min(@as(usize, 1), n_deep);
+            try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_short, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
+            probes += 1;
+            if (n_deep != n_short) {
+                try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
+                probes += 1;
+            }
+        }
+    }
+
+    // 2. Wide chunks: unaligned (`99`, `100`, `127`, `128`), `beside`, and `wide_chunk` (including CED state-only).
+    const wide_cands = [_]usize{ 64, 99, 100, 127, 128, beside, wide_chunk };
+    for (wide_cands, 0..) |rw, wi| {
+        if (rw <= narrow_max or rw > wide_chunk) continue;
+        var dup = false;
+        for (wide_cands[0..wi]) |prev| if (prev == rw) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        try session.runProbe(.{ .phase = .wide, .rows = rw, .n = 0, .want = .last, .route_spec = m.route_spec }, .spread);
+        probes += 1;
+        const n_deep = p.reach -| rw;
+        if (n_deep > 0) {
+            try session.runProbe(.{ .phase = .wide, .rows = rw, .n = n_deep, .want = .last, .route_spec = m.route_spec }, .spread);
+            probes += 1;
+        }
+        if (rw == wide_chunk and m.ced_split != null and rw > m.cfg.window) {
+            try session.runProbe(.{ .phase = .wide, .rows = rw, .n = 0, .want = .last, .ced_skip = true, .route_spec = m.route_spec }, .spread);
+            probes += 1;
+        }
+    }
+
+    // 3. Vision image-splice paths when the pack carries image bias weights.
+    if (m.cfg.vision != null and m.cfg.image_token_id != 0 and m.cfg.layers > 0) {
+        var has_vl_bias = true;
+        for (m.layers[0..m.cfg.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) {
+            has_vl_bias = false;
+            break;
+        };
+        if (has_vl_bias) {
+            const img_narrow = @min(@as(usize, 2), p.reach);
+            if (img_narrow >= 1) {
+                try session.runProbe(.{ .phase = .forward, .rows = img_narrow, .n = 0, .want = .last, .has_img = true, .route_spec = m.route_spec }, .spread);
+                probes += 1;
+            }
+            const img_wide = @min(wide_chunk, @as(usize, 64));
+            if (img_wide > img_narrow) {
+                try session.runProbe(.{ .phase = .wide, .rows = img_wide, .n = 0, .want = .last, .has_img = true, .route_spec = m.route_spec }, .spread);
+                probes += 1;
+            }
+        }
+    }
+
+    log.info("[dsv41-plan] dry warm: {d} pipelines from {d} probes in {d} ms\n", .{ core.pipelines - made0, probes, (core.nowNs() - t0) / std.time.ns_per_ms });
     return true;
 }
 
 pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const p = m.plans orelse return error.Dsv41NoModel;
-    if (segs.len == 0 or segs.len > 16 or out_views.len < segs.len) return error.Dsv41RowsWidth;
+    if (segs.len == 0 or segs.len > store_mod.max_joined_slots or segs.len > store_mod.joinedSlotsCap() or out_views.len < segs.len) return error.Dsv41RowsWidth;
     var total_rows: usize = 0;
     for (segs) |sg| total_rows += sg.ids.len;
     if (p.joined <= 1 or total_rows == 0 or total_rows > p.joined) return error.Dsv41RowsWidth;
@@ -2357,7 +2952,7 @@ pub fn restoreFromEnvelope(
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,

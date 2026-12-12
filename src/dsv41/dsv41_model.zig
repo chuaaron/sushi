@@ -11,6 +11,7 @@ const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
 const mlx_pages = @import("../mlx_pages.zig");
@@ -452,9 +453,9 @@ pub const Model = struct {
         };
     }
 
-    /// The most requests one joined forward takes on this GPU: `32` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
-    /// `projectRowsI8`) and `16` on SIMD (`1..8` bit-exact scalar `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime
-    /// cap field so uninitialized-model unit tests remain valid.
+    /// The most requests one joined forward takes on this GPU: `64` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
+    /// `projectRowsI8`, `33..64` chunked over the same arms) and `16` on SIMD (`1..8` bit-exact scalar
+    /// `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime cap field so uninitialized-model unit tests remain valid.
     pub fn maxJoinedRows(self: *const Model) usize {
         return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.rows)));
     }
@@ -838,6 +839,16 @@ pub const Model = struct {
         }
     }
 
+    /// Active joined-slot count for `PassFixed` / loop coda-selection owners: bounded by live seats
+    /// (`config.max_concurrent` when installed) and the served/hardware joined ceiling so lower-concurrency
+    /// loads do not allocate 64 full `urows` slots (~576 MiB) needlessly.
+    pub fn passFixedSlots(self: *const Model) usize {
+        if (!self.serves_rows) return 1;
+        const cap = @max(@as(usize, 1), @min(self.servedJoinedRows(), store_mod.joinedSlotsCap()));
+        if (self.seats.len > 0) return @max(@as(usize, 1), @min(self.seats.len, cap));
+        return cap;
+    }
+
     pub fn makePassFixed(self: *Model, reach: usize) !void {
         self.freePassFixed();
         const has_spec = self.cfg.expert_dec != null and switch (self.experts) {
@@ -845,27 +856,40 @@ pub const Model = struct {
             .resident => false,
         };
         const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
+        const n_slots = self.passFixedSlots();
         const pf = try self.gpa.create(store_mod.PassFixed);
         errdefer self.gpa.destroy(pf);
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
-        self.pass_fixed = pf;
+        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
+        errdefer pf.deinit();
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
+            const active_slots = pf.slot_cap;
             if (lp.earlyExitActive() or need_coda) {
                 const wide = mlx.engine.widePhase();
                 defer wide.end();
                 const s = stateStream(self);
+                errdefer {
+                    fixed_ring.freeOne(&lp.early_exit_prev_x);
+                    fixed_ring.freeSlice(&lp.coda_sel_topk);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
+                }
                 if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
                 if (need_coda) {
-                    const n_slots: usize = if (self.serves_rows) store_mod.max_joined_slots else 1;
-                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..n_slots], pf.topk_cap, .int32, s);
-                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..n_slots], pf.cand_i32_cap, .int32, s);
-                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..n_slots], pf.cand_bool_cap, .bool_, s);
+                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..active_slots], pf.topk_cap, .int32, s);
+                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..active_slots], pf.cand_i32_cap, .int32, s);
+                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..active_slots], pf.cand_bool_cap, .bool_, s);
+                    if (active_slots < store_mod.max_joined_slots) {
+                        fixed_ring.freeSlice(lp.coda_sel_topk[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_i32[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_bool[active_slots..]);
+                    }
                 }
             }
         }
+        self.pass_fixed = pf;
     }
 
     pub fn freePassFixed(self: *Model) void {
@@ -954,8 +978,9 @@ pub const Model = struct {
     }
 
     /// Whether a verify row is bit-exact with its one-row step at every width: trellis linears and experts, no active
-    /// loop early-exit gate (whose batch-wide convergence couples rows), and no cache-dependent streamed routing
-    /// (`--expert-cache-bias` / `--expert-pick-tolerance`).
+    /// loop early-exit gate (whose batch-wide convergence couples rows), and no `--expert-pick-tolerance`. Lossy
+    /// `--expert-cache-bias` is intentionally allowed to keep adaptive verify widths and copy rounds because
+    /// cache-biased routing is already cache-state-dependent across runs.
     pub fn widthExact(self: *const Model) bool {
         if (!self.widthExactLinears()) return false;
         if (self.loop) |lp| if (lp.earlyExitActive()) return false;
@@ -964,9 +989,6 @@ pub const Model = struct {
             .hook => |hk| {
                 const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
                 if (streamed and @import("../expert_plan.zig").pick_tolerance > 0) return false;
-                if (hk.has_penalty) |hp| {
-                    for (0..self.layers.len) |li| if (hp(hk.ctx, li)) return false;
-                }
             },
         }
         return true;
@@ -3357,15 +3379,33 @@ pub fn tpSpIndexerEnabled() bool {
 }
 
 fn killSwitchOn(comptime name: [:0]const u8) bool {
-    const raw = if (std.c.getenv(name)) |p| std.mem.sliceTo(p, 0) else null;
-    return tpMicrobatchEnabledWith(raw);
+    const Cache = struct {
+        const key = name;
+        var cached: std.atomic.Value(u8) = .init(0);
+    };
+    const v = Cache.cached.load(.monotonic);
+    if (v != 0) return v == 2;
+    const raw = if (std.c.getenv(Cache.key)) |p| std.mem.sliceTo(p, 0) else null;
+    const on = tpMicrobatchEnabledWith(raw);
+    Cache.cached.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 fn optInSwitchOn(comptime name: [:0]const u8) bool {
-    const raw = if (std.c.getenv(name)) |p| std.mem.sliceTo(p, 0) else return false;
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len == 0) return false;
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    const Cache = struct {
+        const key = name;
+        var cached: std.atomic.Value(u8) = .init(0);
+    };
+    const v = Cache.cached.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = blk: {
+        const raw = if (std.c.getenv(Cache.key)) |p| std.mem.sliceTo(p, 0) else break :blk false;
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) break :blk false;
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    Cache.cached.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 fn lcmUsize(a: usize, b: usize) usize {
@@ -3446,7 +3486,11 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
     const e = &m.engrams[ei];
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .boot);
-    defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+    defer {
+        const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+        m.engram_wait_ns += dt;
+        timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(m.cfg.engram.layers[ei]));
+    }
     if (p.engram_rows[ei].ctx == null) {
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
@@ -4220,7 +4264,11 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         const e = &m.engrams[ei];
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(io, .boot);
-        defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+        defer {
+            const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+            m.engram_wait_ns += dt;
+            timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(li));
+        }
         if (p.engram_rows[ei].ctx == null) {
             const rt = w_mod.readStart();
             defer w_mod.readDone(.engram, rt);

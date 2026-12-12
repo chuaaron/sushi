@@ -675,10 +675,11 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 cand.* = none;
             }
             if (picks.ctx != null) {
-                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots and pf.cand_i32[sh.slot] != null) blk: {
+                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots) blk: {
                     const dt = mlx.mlx_array_dtype(picks);
                     const cap = if (dt == .int32) pf.cand_i32_cap else pf.cand_bool_cap;
                     const buf = if (dt == .int32) &pf.cand_i32[sh.slot] else &pf.cand_bool[sh.slot];
+                    if (buf.* == null) break :blk sc.out(picks);
                     break :blk try store_mod.storeFixed(buf, picks, cap, sc.s);
                 } else sc.out(picks) else sc.out(picks);
             }
@@ -893,10 +894,18 @@ pub const SpRows = struct {
 /// past it one wide scan costs more than the gather that joins the shards.
 pub const sp_index_auto_p0: usize = 8192;
 
+var sp_index_auto_cache: std.atomic.Value(u8) = .init(0);
+
 /// Whether `SUSHI_DSV41_TP_SP_INDEXER` is unset, leaving row-sharded index picks to `sp_index_auto_p0`.
 pub fn spIndexAutoMode() bool {
-    const raw = std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER") orelse return true;
-    return std.mem.trim(u8, std.mem.span(raw), " \t\r\n").len == 0;
+    const cached = sp_index_auto_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER") orelse break :blk true;
+        break :blk std.mem.trim(u8, std.mem.span(raw), " \t\r\n").len == 0;
+    };
+    sp_index_auto_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 /// The row shards auto mode gives a chunk at `p0`, or null.
@@ -1175,12 +1184,19 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
 
 /// Kill switch for one `attnFused` launch over a whole chunk (`SUSHI_DSV41_ATTN_FULL_SPAN=0` launches per span).
 pub var attn_full_span_override: ?bool = null;
+var attn_full_span_cache: std.atomic.Value(u8) = .init(0);
 
 pub fn attnFullSpanOn() bool {
     if (attn_full_span_override) |v| return v;
-    const raw = std.c.getenv("SUSHI_DSV41_ATTN_FULL_SPAN") orelse return true;
-    const s = std.mem.span(raw);
-    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+    const cached = attn_full_span_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_ATTN_FULL_SPAN") orelse break :blk true;
+        const s = std.mem.span(raw);
+        break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+    };
+    attn_full_span_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 /// Whether every span's picks index one table the kernel reads whole (no store, the raw packed store, or unpacked
@@ -1984,6 +2000,15 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
     return in;
 }
 
+/// Whether `dsparkAttention` takes the NAX kernel (`attnDsparkNax`, where `B` and `nw` are runtime `meta` args)
+/// rather than falling back to `attnCore`. Shared by `dsparkAttention`, `GroupTicks.covering`, and `warmOwnFills`.
+pub fn dsparkNaxFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused: bool) bool {
+    return attn_nax and fused and c.rope_dim > 0 and act == .bfloat16 and
+        kernels.attnDecodeNaxFits(c.heads, c.head_dim, act, act, false, 0) and
+        kernels.attnEpilogueFits(c.heads, c.head_dim, c.o_groups) and
+        kernels.kvRowFits(c.head_dim);
+}
+
 /// A DSpark stage's attention for the draft block `h` `[B, dim]`: every row sees the stage's window of committed main
 /// rows and every row of the block, its own too (there is no causal mask). With `ds.batch`, hoists `attnQuery`,
 /// `wq_b`, RoPE, `windowRow`, and `attnOut` once across all requests' draft blocks.
@@ -2005,11 +2030,9 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
                 break;
             }
         };
-        const can_nax_b = ctx.attn_nax and ctx.tap == null and ctx.trace == null and
-            ctx.fusedOn(sc) and mlx.engine.isStream(sc.s) and c.rope_dim > 0 and
-            ctx.act == .bfloat16 and all_bf16 and
-            kernels.attnDecodeNaxFits(c.heads, hd, ctx.act, ctx.act, false, 0) and
-            kernels.attnEpilogueFits(c.heads, hd, c.o_groups) and kernels.kvRowFits(hd);
+        const can_nax_b = ctx.tap == null and ctx.trace == null and
+            mlx.engine.isStream(sc.s) and all_bf16 and
+            dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
         if (can_nax_b) {
             const q_flat = if (ly.wq_b.stq) |qb|
                 (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = batch.pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)
@@ -2050,10 +2073,9 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
     const qr = in[0];
     try tapInput(ctx, li, .q_lora, qr);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const can_nax = ctx.attn_nax and ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
-        ctx.fusedOn(sc) and mlx.engine.isStream(sc.s) and c.rope_dim > 0 and
-        ctx.act == .bfloat16 and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
-        kernels.attnDecodeNaxFits(c.heads, hd, ctx.act, ctx.act, false, 0) and kernels.attnEpilogueFits(c.heads, hd, c.o_groups) and kernels.kvRowFits(hd);
+    const can_nax = ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
+        mlx.engine.isStream(sc.s) and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
+        dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
     if (can_nax) {
         const q_flat = if (ly.wq_b.stq) |qb|
             (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)
@@ -2186,12 +2208,25 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
 
 // ── TP vocabulary shard stitching ───────────────────────────────────────
 
+var all_gather_logits_dtype_cache: std.atomic.Value(u8) = .init(0);
+
 fn allGatherLogitsDtype() mlx.mlx_dtype {
-    const raw = std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE") orelse return .float32;
-    const s = std.mem.span(raw);
-    if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) return .bfloat16;
-    if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) return .float16;
-    return .float32;
+    return switch (all_gather_logits_dtype_cache.load(.monotonic)) {
+        1 => .float32,
+        2 => .bfloat16,
+        3 => .float16,
+        else => blk: {
+            const code: u8, const dt: mlx.mlx_dtype = inner: {
+                const raw = std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE") orelse break :inner .{ 1, .float32 };
+                const s = std.mem.span(raw);
+                if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) break :inner .{ 2, .bfloat16 };
+                if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) break :inner .{ 3, .float16 };
+                break :inner .{ 1, .float32 };
+            };
+            all_gather_logits_dtype_cache.store(code, .monotonic);
+            break :blk dt;
+        },
+    };
 }
 
 /// Stitches `[size * L, pad_vocab]` `all_gather` output back into `[L, vocab]`, trimming right-padding on uneven ranks.
@@ -2467,7 +2502,7 @@ test "dsv41 attnIn: stacked STQ in_shared matches unsharded bit-exact for shared
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2556,7 +2591,7 @@ test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2622,7 +2657,7 @@ test "dsv41 attnInWideShared: supports 3-proj in_shared (sh.count == 3)" {
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2748,7 +2783,7 @@ test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned ha
         .attn_apart = false,
         .rows = .{},
         .prefill_int8 = false,
-        .max_joined_rows = 16,
+        .max_joined_rows = 64,
         .pass_fixed = null,
         .trace = null,
         .tap = null,
@@ -2876,7 +2911,7 @@ test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and com
         .attn_apart = false,
         .rows = .{},
         .prefill_int8 = false,
-        .max_joined_rows = 16,
+        .max_joined_rows = 64,
         .pass_fixed = null,
         .trace = null,
         .tap = null,

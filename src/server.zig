@@ -1291,6 +1291,8 @@ pub fn handleConnection(
         .board_workers_delete,
         .board_workers_max_turns,
         .board_worker_log,
+        .board_workers_external_register,
+        .board_workers_external_item,
         => {
             if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
                 try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key or --admin-key", 403);
@@ -1300,6 +1302,19 @@ pub fn handleConnection(
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
                 return;
             };
+            if (r.id == .board_workers_external_item) {
+                if (http_routes.boardWorkerExternalHeartbeatId(path) != null) {
+                    if (!std.mem.eql(u8, method, "POST")) {
+                        try http_conn.sendMethodNotAllowed(allocator, stream, path, "POST");
+                        return;
+                    }
+                } else {
+                    if (!std.mem.eql(u8, method, "DELETE")) {
+                        try http_conn.sendMethodNotAllowed(allocator, stream, path, "DELETE");
+                        return;
+                    }
+                }
+            }
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
             const res = switch (r.id) {
                 .board_messages => ms.handleBoardMessages(allocator, query),
@@ -1317,6 +1332,13 @@ pub fn handleConnection(
                 .board_workers_delete => ms.handleBoardWorkerDelete(allocator, request_body),
                 .board_workers_max_turns => ms.handleBoardWorkerMaxTurns(allocator, request_body),
                 .board_worker_log => ms.handleBoardWorkerLog(allocator, http_routes.boardWorkerLogId(path) orelse "", query),
+                .board_workers_external_register => ms.handleBoardWorkerExternalRegister(allocator, request_body),
+                .board_workers_external_item => blk: {
+                    if (http_routes.boardWorkerExternalHeartbeatId(path)) |eid| {
+                        break :blk ms.handleBoardWorkerExternalHeartbeat(allocator, eid, request_body);
+                    }
+                    break :blk ms.handleBoardWorkerExternalDelete(allocator, http_routes.boardWorkerExternalId(path) orelse "", request_body);
+                },
                 else => unreachable,
             };
             defer res.deinit(allocator);
@@ -1947,11 +1969,14 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
     var vbuf: [64]u8 = undefined;
     const latest = update_mod.availableVersion(&vbuf);
     const update_key = server_state.g_admin_key orelse server_state.g_api_key;
+    var origin_it = http_head.fields(headers, "origin");
+    const first_origin = origin_it.next();
+    const single_origin: ?[]const u8 = if (origin_it.next() != null) "" else first_origin;
     const ask: update_mod.Ask = .{
         .bind_host = server_state.listen_host,
         .port = server_state.listen_port,
         .peer_loopback = http_conn.peerIsLoopback(stream),
-        .origin = http_head.value(headers, "origin"),
+        .origin = single_origin,
         .key_set = update_key != null,
         .key_ok = if (update_key) |k| http_conn.keyMatches(k, headers, raw_path) else true,
         .host_managed = server_state.host_managed,

@@ -133,9 +133,9 @@ pub var pair_selfprep_for_test: bool = false;
 pub var grouped_widest: c_int = 0;
 
 pub fn addGroup(cfg: mlx.mlx_fast_metal_kernel_config, group: c_int, nslots: c_int) !void {
+    _ = nslots;
     if (group == 0) return;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUP", group));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSLOTS", nslots));
 }
 
 pub fn logGroupedEngaged(group: c_int) void {
@@ -3376,7 +3376,7 @@ var prepared_mid_engaged: bool = false;
 
 pub var grouped_engaged: bool = false;
 
-fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int) !mlx.mlx_array {
+pub fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, dim: c_int, nslots: c_int, nsplit: c_int) !mlx.mlx_array {
     const key = DecodeMidKey{ .dim = dim, .nslots = nslots, .nsplit = nsplit };
     const cfg = decode_mid_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();

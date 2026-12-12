@@ -3,7 +3,7 @@
 // Two bf16 terms retain enough softmax precision under relaxed NAX MMA.
 // D and block IDs are contiguous; KV rows are aligned for uint4 loads.
 using namespace mlx::steel;
-// Two simdgroups split D=256 (warp*128) and share exchange[2][512]; one 32-key tile per KV pass.
+// Two simdgroups split D=256 (warp*128) and share exchange[2][16][32] (lane stride-1); one 32-key tile per KV pass.
 static_assert(NSG == 2 && BK == 32, "sushi_qsa_nax_precise is written for 2 simdgroups and BK 32");
 constexpr int BD = 256, LD = 264, TDH = 8, TK = BK / 16;
 const int qL=q_shape[2], kL=k_shape[2], Hq=q_shape[1], Hk=k_shape[1];
@@ -32,7 +32,7 @@ const device T* Vp=v+bb*v_strides[0]+hk*v_strides[1];
 #endif
 const device T* Qp=q+bb*q_strides[0]+(long)(hk*gqa)*q_strides[1]+(long)s*q_strides[2]+warp*128;
 threadgroup T KV[BK*LD];
-threadgroup float exchange[2][512];
+threadgroup float exchange[2][16][32];
 using ST=NAXTile<float,1,TK>;
 using OT=NAXTile<float,1,TDH>;
 OT O; O.clear();
@@ -70,16 +70,18 @@ for(int t0=0;t0<L;t0+=BK) {
     }
     STEEL_PRAGMA_UNROLL
     for(short i=0;i<8;++i) {
-      exchange[warp][lane*16+i]=S.frag_at(0,ik)[i];
-      exchange[warp][lane*16+8+i]=S.frag_at(0,ik+1)[i];
+      exchange[warp][i][lane]=S.frag_at(0,ik)[i];
+      exchange[warp][8+i][lane]=S.frag_at(0,ik+1)[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     STEEL_PRAGMA_UNROLL
     for(short i=0;i<8;++i) {
-      S.frag_at(0,ik)[i]+=exchange[1-warp][lane*16+i];
-      S.frag_at(0,ik+1)[i]+=exchange[1-warp][lane*16+8+i];
+      S.frag_at(0,ik)[i]+=exchange[1-warp][i][lane];
+      S.frag_at(0,ik+1)[i]+=exchange[1-warp][8+i][lane];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ik + 2 < TK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   }
   STEEL_PRAGMA_UNROLL
   for(short ik=0;ik<TK;++ik) {
@@ -135,11 +137,28 @@ O.template row_bin_op<QsaMul>(inv);
 device T* Op=out+(((long)bb*Hq+hk*gqa)*qL+s)*BD+warp*128;
 O.store_rows(Op,qL*BD,short(gqa));
 #else
+// One query and KV head per threadgroup; selected blocks ascend before the causal tail.
+// PAIRED (GQA 8): rows fm + 8 of the tile are query t + 1's heads, so a 16-row tile carries two
+// queries' 8 heads instead of leaving rows 8..15 idle. The pair walks the ascending union of the
+// two rows' block lists (merged in threadgroup memory) and each row half masks the keys its query
+// did not select. `PAIR` is a template argument: 1 only for the GQA-8 dense launch, so the GQA-12
+// tile and the packed tile keep their threadgroup footprint.
 constexpr int D = 256;
 constexpr int TDH = 8;
 constexpr int SB = 8;
 constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
-threadgroup float xchg[2][8 * 32];
+constexpr int UNI_CAP = 512;  // blocks a paired tile can union (QSA's top-k block count)
+// Transposed exchange xchg[dh][f][i][lane]: lane is stride-1, so all 32 lanes hit distinct
+// banks on both store and load (the old lane*8+i layout had an 8-way bank conflict).
+// PAIR=0 stages both halves (4,096 B <= 8,192 B, 4 TG/core) with ONE barrier before the
+// reads; PAIR=1 keeps a single transposed buffer (2,048 B: 2,048+4,104+1,028+8 = 7,188 B,
+// PSO 7,200 B) so it stays under the 8,192 B cliff at 4 TG/core instead of crossing to
+// 3 TG/core (9,236 B) for the sake of halving its barriers. `PAIR` is a template argument,
+// so the dead branch of the exchange in QSA_NAX_STEP is eliminated at instantiation.
+threadgroup float xchg[2][PAIR ? 1 : 2][8][32];
+threadgroup uint uni[PAIR ? 2 * UNI_CAP + 2 : 1];   // block | row 0's tokens << 24 | row 1's << 27
+threadgroup ushort dpre[PAIR ? UNI_CAP + 2 : 1];    // row 1's entries before j that row 0 also lists
+threadgroup int sg_tot[2];
 
 const int tq = int(threadgroup_position_in_grid.x);
 const int kvh = int(threadgroup_position_in_grid.y);
@@ -153,24 +172,100 @@ const int qL = q_shape[2], kL = k_shape[2], KB = blocks_shape[2];
 const int Hq = q_shape[1], Hk = k_shape[1], gqa = Hq / Hk;
 const int bb = int(threadgroup_position_in_grid.z);
 const float scale2 = scl[0] * 1.44269504089f;
-const int p = kL - qL + tq;
+// A 16-row tile holds 16 heads; at GQA 8 its rows 8..15 are idle, so a paired tile carries the
+// heads of queries t0 and t0 + 1 and walks the union of their block picks.
+const int t0 = PAIR ? 2 * tq : tq;
+const bool has1 = PAIR && t0 + 1 < qL;
+const int p = kL - qL + t0;
 const int complete = (p + 1) >> 2;
 const int nsel = min(KB, complete);
 const int ntail = p + 1 - (complete << 2);
-const int U = nsel + (ntail > 0 ? 1 : 0);
-const int nsteps = (U + SB - 1) / SB;
-const bool r1_ok = fm + 8 < gqa;
+int U = nsel + (ntail > 0 ? 1 : 0);
+const bool r1_ok = PAIR ? has1 : fm + 8 < gqa;
 const int h0 = kvh * gqa + fm;
-const int h1 = kvh * gqa + (r1_ok ? fm + 8 : fm);
+const int h1 = PAIR ? h0 : kvh * gqa + (r1_ok ? fm + 8 : fm);
+const int t1 = has1 ? t0 + 1 : t0;
 
 const int64_t sqh = q_strides[1], sql = q_strides[2];
 const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
 const short fcol = 2 * fn;
 const device bfloat* kb = (const device bfloat*)k + bb * k_strides[0] + kvh * k_strides[1] + dh * 128 + fcol;
 const device bfloat* vb = (const device bfloat*)v + bb * v_strides[0] + kvh * v_strides[1] + dh * 128 + fcol;
-const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + tq * sql + dh * 128 + fcol;
-const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + tq * sql + dh * 128 + fcol;
-const device int* blk = blocks + bb * blocks_strides[0] + tq * blocks_strides[1];
+const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + t0 * sql + dh * 128 + fcol;
+const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + t1 * sql + dh * 128 + fcol;
+const device int* blk = blocks + bb * blocks_strides[0] + t0 * blocks_strides[1];
+
+// Paired: merge the two rows' ascending lists (each the selection then the tail) into `uni`, an
+// entry the block | row 0's visible tokens << 24 | row 1's << 27. Both rows mask what they skipped.
+if (PAIR) {
+  const int tid = dh * 32 + lane;
+  const device int* blk1 = blk + blocks_strides[1];
+  const int c1 = (p + 2) >> 2;
+  const int nsel1 = has1 ? min(KB, c1) : 0;
+  const int ntail1 = has1 ? p + 2 - (c1 << 2) : 0;
+  const int LA = U;
+  const int LB = nsel1 + (ntail1 > 0 ? 1 : 0);
+  auto ea = [&](int i) -> int { return i < nsel ? blk[i] : complete; };
+  auto eb = [&](int j) -> int { return j < nsel1 ? blk1[j] : c1; };
+  auto lowA = [&](int x) -> int {
+    int lo = 0, hi = LA;
+    while (lo < hi) {
+      const int m = (lo + hi) >> 1;
+      if (ea(m) < x) lo = m + 1; else hi = m;
+    }
+    return lo;
+  };
+  auto lowB = [&](int x) -> int {
+    int lo = 0, hi = LB;
+    while (lo < hi) {
+      const int m = (lo + hi) >> 1;
+      if (eb(m) < x) lo = m + 1; else hi = m;
+    }
+    return lo;
+  };
+  // dpre[j]: row 1's entries before j that row 0 also lists (a run of RUN entries a thread).
+  constexpr int RUN = (UNI_CAP + 1 + 63) / 64;
+  const int j0 = tid * RUN;
+  uint dup = 0;
+  int c = 0;
+  for (int r = 0; r < RUN && j0 + r < LB; ++r) {
+    const int x = eb(j0 + r);
+    const int l = lowA(x);
+    if (l < LA && ea(l) == x) {
+      dup |= 1u << r;
+      ++c;
+    }
+  }
+  int pre = simd_prefix_exclusive_sum(c);
+  const int tot = simd_sum(c);
+  if (lane == 0) sg_tot[dh] = tot;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (dh == 1) pre += sg_tot[0];
+  const int dups = sg_tot[0] + sg_tot[1];
+  for (int r = 0; r < RUN && j0 + r < LB; ++r) {
+    dpre[j0 + r] = ushort(pre);
+    pre += (dup >> r) & 1;
+  }
+  if (tid == 0) dpre[LB] = ushort(dups);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = tid; i < LA; i += 64) {
+    const int x = ea(i);
+    const int l = lowB(x);
+    const bool both = l < LB && eb(l) == x;
+    const uint n0 = i < nsel ? 4 : ntail;
+    const uint n1 = both ? (l < nsel1 ? 4 : ntail1) : 0;
+    uni[i + l - dpre[l]] = uint(x) | n0 << 24 | n1 << 27;
+  }
+  for (int j = tid; j < LB; j += 64) {
+    const int x = eb(j);
+    const int l = lowA(x);
+    if (l < LA && ea(l) == x) continue;
+    uni[j - dpre[j] + l] = uint(x) | uint(j < nsel1 ? 4 : ntail1) << 27;
+  }
+  U = LA + LB - dups;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+const int nsteps = (U + SB - 1) / SB;
 
 constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
     16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -199,9 +294,9 @@ UNROLL for (short i = 0; i < 16; ++i) {
 float max_s[2] = {-FLT_MAX, -FLT_MAX};
 float sum_s[2] = {0.0f, 0.0f};
 
-auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+auto blk_at = [&](int u) -> int { return PAIR ? int(uni[u] & 0xFFFFFFu) : (u < nsel ? blk[u] : complete); };
 int nrow_b[4];
-int ncol_n[2];
+int ncol_n[2][2];  // [fragment][row half]
 auto fetch = [&](int u0) {
   UNROLL for (short r = 0; r < 4; ++r) {
     const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
@@ -209,167 +304,208 @@ auto fetch = [&](int u0) {
   }
   UNROLL for (short f = 0; f < 2; ++f) {
     const int u = u0 + 4 * f + (fn >> 2);
-    ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+    if (PAIR) {
+      const uint e = u < U ? uni[u] : 0u;
+      ncol_n[f][0] = int((e >> 24) & 7u);
+      ncol_n[f][1] = int((e >> 27) & 7u);
+    } else {
+      ncol_n[f][0] = u < nsel ? 4 : (u < U ? ntail : 0);
+      ncol_n[f][1] = ncol_n[f][0];
+    }
   }
 };
-fetch(0);
-
-for (int step = 0; step < nsteps; ++step) {
-  uint krow[4];
-  UNROLL for (short r = 0; r < 4; ++r) {
-    krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
-  }
-  int nvis[2];
-  UNROLL for (short f = 0; f < 2; ++f) {
-    nvis[f] = ncol_n[f];
-  }
-  if (step + 1 < nsteps) {
-    fetch((step + 1) * SB);
-  }
-
-  auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
-  UNROLL for (short i = 0; i < 16; ++i) {
-    s_ct[i] = 0.0f;
-  }
-  UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
-    const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
-    const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
-    const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
-    const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
-    const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
-    const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
-    UNROLL for (short j = 0; j < 4; ++j) {
-      qa_ct[j] = qa[j];
-      qa_ct[4 + j] = qb[j];
-      qa_ct[8 + j] = qa[4 + j];
-      qa_ct[12 + j] = qb[4 + j];
-      kb_ct[j] = a0[j];
-      kb_ct[4 + j] = a1[j];
-      kb_ct[8 + j] = a2[j];
-      kb_ct[12 + j] = a3[j];
-      kb_ct[16 + j] = a0[4 + j];
-      kb_ct[20 + j] = a1[4 + j];
-      kb_ct[24 + j] = a2[4 + j];
-      kb_ct[28 + j] = a3[4 + j];
-    }
-    qk_op.run(qa_ct, kb_ct, s_ct);
-  }
-  vec<float, 8> s[2];
-  UNROLL for (short i = 0; i < 8; ++i) {
-    s[0][i] = s_ct[i];
-    s[1][i] = s_ct[8 + i];
-  }
-
-  UNROLL for (short f = 0; f < 2; ++f) {
-    threadgroup float* mine = xchg[dh];
-    const threadgroup float* peer = xchg[1 - dh];
-    UNROLL for (short i = 0; i < 8; ++i) {
-      mine[lane * 8 + i] = s[f][i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    UNROLL for (short i = 0; i < 8; ++i) {
-      s[f][i] += peer[lane * 8 + i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  UNROLL for (short f = 0; f < 2; ++f) {
-    UNROLL for (short j = 0; j < 4; ++j) {
-      const bool ok = j < nvis[f];
-      s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
-      s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
-    }
-  }
-  float factor[2];
-  UNROLL for (short i = 0; i < 2; ++i) {
-    float m = -INFINITY;
-    UNROLL for (short f = 0; f < 2; ++f) {
-      m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3])));
-    }
-    m = max(m, simd_shuffle_xor(m, ushort(1)));
-    m = max(m, simd_shuffle_xor(m, ushort(8)));
-    const float new_max = max(max_s[i], m);
-    float rs = 0.0f;
-    UNROLL for (short f = 0; f < 2; ++f) {
-      UNROLL for (short j = 0; j < 4; ++j) {
-        s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max);
-        rs += s[f][4 * i + j];
-      }
-    }
-    rs += simd_shuffle_xor(rs, ushort(1));
-    rs += simd_shuffle_xor(rs, ushort(8));
-    factor[i] = fast::exp2(max_s[i] - new_max);
-    max_s[i] = new_max;
-    sum_s[i] = sum_s[i] * factor[i] + rs;
-  }
-  if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
-    UNROLL for (short h = 0; h < 2; ++h) {
-      UNROLL for (short j = 0; j < 4; ++j) {
-        of0[8 * h + j] *= factor[0];
-        of0[8 * h + 4 + j] *= factor[1];
-        of1[8 * h + j] *= factor[0];
-        of1[8 * h + 4 + j] *= factor[1];
-        of2[8 * h + j] *= factor[0];
-        of2[8 * h + 4 + j] *= factor[1];
-        of3[8 * h + j] *= factor[0];
-        of3[8 * h + 4 + j] *= factor[1];
-      }
-    }
-  }
-  UNROLL for (short f = 0; f < 2; ++f) {
-    vec<PT, 8> pc[PV_TERMS];
-    {
-      vec<float, 8> rest = s[f];
-      UNROLL for (short tt = 0; tt < PV_TERMS; ++tt) {
-        UNROLL for (short i = 0; i < 8; ++i) {
-          const PT piece = PT(rest[i]);
-          pc[tt][i] = piece;
-          rest[i] -= float(piece);
-        }
-      }
-    }
-    UNROLL for (short id = 0; id < TDH; id += 2) {
-      const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
-      const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
-      UNROLL for (short j = 0; j < 4; ++j) {
-        vb_ct[j] = ra[j];
-        vb_ct[4 + j] = rb[j];
-        vb_ct[8 + j] = ra[4 + j];
-        vb_ct[12 + j] = rb[4 + j];
-        if (PV_K == 32) {
-          vb_ct[16 + j] = ra[j];
-          vb_ct[20 + j] = rb[j];
-          vb_ct[24 + j] = ra[4 + j];
-          vb_ct[28 + j] = rb[4 + j];
-        }
-      }
-      UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) {
-        UNROLL for (short i = 0; i < 8; ++i) {
-          pa_ct[i] = pc[tt][i];
-          if (PV_K == 32) {
-            pa_ct[8 + i] = pc[tt + 1][i];
-          }
-        }
-        if (id == 0) {
-          pv_op.run(pa_ct, vb_ct, of0);
-        } else if (id == 2) {
-          pv_op.run(pa_ct, vb_ct, of1);
-        } else if (id == 4) {
-          pv_op.run(pa_ct, vb_ct, of2);
-        } else {
-          pv_op.run(pa_ct, vb_ct, of3);
-        }
-      }
-    }
-  }
+if (nsteps > 0) {
+  fetch(0);
 }
+
+#define QSA_NAX_STEP(IS_FULL) \
+  do { \
+    uint krow[4]; \
+    UNROLL for (short r = 0; r < 4; ++r) { \
+      krow[r] = (IS_FULL) ? uint(nrow_b[r] * 4 + (fm & 3)) : uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1)); \
+    } \
+    int nvis[2][2]; \
+    if (!(IS_FULL)) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        nvis[f][0] = ncol_n[f][0]; \
+        nvis[f][1] = ncol_n[f][1]; \
+      } \
+    } \
+    if (step + 1 < nsteps) { \
+      fetch((step + 1) * SB); \
+    } \
+    auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>(); \
+    UNROLL for (short i = 0; i < 16; ++i) { \
+      s_ct[i] = 0.0f; \
+    } \
+    UNROLL for (short jj = 0; jj < TDH / 2; ++jj) { \
+      const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj); \
+      const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0); \
+      const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj)); \
+      const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj)); \
+      UNROLL for (short j = 0; j < 4; ++j) { \
+        qa_ct[j] = qa[j]; \
+        qa_ct[4 + j] = qb[j]; \
+        qa_ct[8 + j] = qa[4 + j]; \
+        qa_ct[12 + j] = qb[4 + j]; \
+        kb_ct[j] = a0[j]; \
+        kb_ct[4 + j] = a1[j]; \
+        kb_ct[8 + j] = a2[j]; \
+        kb_ct[12 + j] = a3[j]; \
+        kb_ct[16 + j] = a0[4 + j]; \
+        kb_ct[20 + j] = a1[4 + j]; \
+        kb_ct[24 + j] = a2[4 + j]; \
+        kb_ct[28 + j] = a3[4 + j]; \
+      } \
+      qk_op.run(qa_ct, kb_ct, s_ct); \
+    } \
+    vec<float, 8> s[2]; \
+    UNROLL for (short i = 0; i < 8; ++i) { \
+      s[0][i] = s_ct[i]; \
+      s[1][i] = s_ct[8 + i]; \
+    } \
+    if (PAIR) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          xchg[dh][0][i][lane] = s[f][i]; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          s[f][i] += xchg[1 - dh][0][i][lane]; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+      } \
+    } else { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          xchg[dh][f][i][lane] = s[f][i]; \
+        } \
+      } \
+      threadgroup_barrier(mem_flags::mem_threadgroup); \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short i = 0; i < 8; ++i) { \
+          s[f][i] += xchg[1 - dh][f][i][lane]; \
+        } \
+      } \
+      if (step + 1 < nsteps) { \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+      } \
+    } \
+    if (IS_FULL) { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        s[f] *= scale2; \
+      } \
+    } else { \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          s[f][j] = j < nvis[f][0] ? s[f][j] * scale2 : -INFINITY; \
+          s[f][4 + j] = j < nvis[f][1] ? s[f][4 + j] * scale2 : -INFINITY; \
+        } \
+      } \
+    } \
+    float factor[2]; \
+    UNROLL for (short i = 0; i < 2; ++i) { \
+      float m = -INFINITY; \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3]))); \
+      } \
+      m = max(m, simd_shuffle_xor(m, ushort(1))); \
+      m = max(m, simd_shuffle_xor(m, ushort(8))); \
+      const float new_max = max(max_s[i], m); \
+      float rs = 0.0f; \
+      UNROLL for (short f = 0; f < 2; ++f) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max); \
+          rs += s[f][4 * i + j]; \
+        } \
+      } \
+      rs += simd_shuffle_xor(rs, ushort(1)); \
+      rs += simd_shuffle_xor(rs, ushort(8)); \
+      factor[i] = fast::exp2(max_s[i] - new_max); \
+      max_s[i] = new_max; \
+      sum_s[i] = sum_s[i] * factor[i] + rs; \
+    } \
+    if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) { \
+      UNROLL for (short h = 0; h < 2; ++h) { \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          of0[8 * h + j] *= factor[0]; \
+          of0[8 * h + 4 + j] *= factor[1]; \
+          of1[8 * h + j] *= factor[0]; \
+          of1[8 * h + 4 + j] *= factor[1]; \
+          of2[8 * h + j] *= factor[0]; \
+          of2[8 * h + 4 + j] *= factor[1]; \
+          of3[8 * h + j] *= factor[0]; \
+          of3[8 * h + 4 + j] *= factor[1]; \
+        } \
+      } \
+    } \
+    UNROLL for (short f = 0; f < 2; ++f) { \
+      vec<PT, 8> pc[PV_TERMS]; \
+      { \
+        vec<float, 8> rest = s[f]; \
+        UNROLL for (short tt = 0; tt < PV_TERMS; ++tt) { \
+          UNROLL for (short i = 0; i < 8; ++i) { \
+            const PT piece = PT(rest[i]); \
+            pc[tt][i] = piece; \
+            rest[i] -= float(piece); \
+          } \
+        } \
+      } \
+      UNROLL for (short id = 0; id < TDH; id += 2) { \
+        const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id)); \
+        const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id)); \
+        UNROLL for (short j = 0; j < 4; ++j) { \
+          vb_ct[j] = ra[j]; \
+          vb_ct[4 + j] = rb[j]; \
+          vb_ct[8 + j] = ra[4 + j]; \
+          vb_ct[12 + j] = rb[4 + j]; \
+          if (PV_K == 32) { \
+            vb_ct[16 + j] = ra[j]; \
+            vb_ct[20 + j] = rb[j]; \
+            vb_ct[24 + j] = ra[4 + j]; \
+            vb_ct[28 + j] = rb[4 + j]; \
+          } \
+        } \
+        UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) { \
+          UNROLL for (short i = 0; i < 8; ++i) { \
+            pa_ct[i] = pc[tt][i]; \
+            if (PV_K == 32) { \
+              pa_ct[8 + i] = pc[tt + 1][i]; \
+            } \
+          } \
+          if (id == 0) { \
+            pv_op.run(pa_ct, vb_ct, of0); \
+          } else if (id == 2) { \
+            pv_op.run(pa_ct, vb_ct, of1); \
+          } else if (id == 4) { \
+            pv_op.run(pa_ct, vb_ct, of2); \
+          } else { \
+            pv_op.run(pa_ct, vb_ct, of3); \
+          } \
+        } \
+      } \
+    } \
+  } while (0)
+
+// Peeled interior loop: every block u < full_steps * SB <= nsel has 4 valid keys strictly < kL.
+// In PAIR mode blocks in `uni` can be visible to only one query half, so every step uses IS_FULL=0.
+const int full_steps = PAIR ? 0 : (nsel / SB);
+for (int step = 0; step < full_steps; ++step) {
+  QSA_NAX_STEP(1);
+}
+for (int step = full_steps; step < nsteps; ++step) {
+  QSA_NAX_STEP(0);
+}
+#undef QSA_NAX_STEP
 
 UNROLL for (short i = 0; i < 2; ++i) {
   if (i == 1 && !r1_ok) {
     continue;
   }
   const float rr = 1.0f / sum_s[i];
-  device bfloat* o = (device bfloat*)out + ((size_t(bb) * size_t(Hq) + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
+  device bfloat* o = (device bfloat*)out + ((size_t(bb) * size_t(Hq) + (i == 0 ? h0 : h1)) * qL + (i == 0 ? t0 : t1)) * D + dh * 128 + fcol;
   UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
     vec<bfloat, 8> w;
     UNROLL for (short j = 0; j < 4; ++j) {

@@ -13,6 +13,7 @@ const setting_source = @import("setting_source.zig");
 const settings_schema = @import("settings_schema.zig");
 const sched_policy = @import("sched_policy.zig");
 const loop_spec = @import("loop_spec.zig");
+const script_ban = @import("text/script_ban.zig");
 
 const Source = setting_source.Source;
 
@@ -307,6 +308,12 @@ pub const Override = struct {
     qwen_cooler: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
+    /// The omitted-`temperature` sampling default (`0` = greedy, stored as f64 to avoid f32->f64 JSON drift).
+    temperature: ?f64 = null,
+    /// The omitted-`top_p` sampling default (`(0, 1]`, stored as f64 to avoid f32->f64 JSON drift).
+    top_p: ?f64 = null,
+    /// The omitted-`top_k` sampling default (`0` = off).
+    top_k: ?u32 = null,
     /// The YaRN factor the config is parsed with (`1` = native RoPE, `2` / `4` = YaRN); null = the config.json's own RoPE.
     yarn_factor: ?u8 = null,
     /// The cache-favoring pick (`--expert-cache-bias`), lossy; `off` / `0` = exact routing.
@@ -406,10 +413,14 @@ fn fromValue(v: std.json.Value) Override {
                 } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
                     if (accepts(spec.name, val)) o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(val).?, 10) catch unreachable;
                 } else if (comptime FieldT == ?f64) {
-                    if (accepts(spec.name, val)) @field(o, fname) = switch (val) {
-                        .float => |flt| flt,
-                        .integer => |i| @as(f64, @floatFromInt(i)),
-                        else => unreachable,
+                    if (accepts(spec.name, val)) @field(o, fname) = blk: {
+                        const f: f64 = switch (val) {
+                            .float => |flt| flt,
+                            .integer => |i| @as(f64, @floatFromInt(i)),
+                            .number_string => |s| std.fmt.parseFloat(f64, s) catch unreachable,
+                            else => unreachable,
+                        };
+                        break :blk if (f == 0) 0.0 else f;
                     };
                 } else {
                     if (accepts(spec.name, val)) @field(o, fname) = @intCast(val.integer);
@@ -431,13 +442,15 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
     return (switch (spec.kind) {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
-        .number => if (spec.max_decimals) |d|
+        .number => if (spec.min_exclusive)
+            std.fmt.bufPrint(buf, "a number above {d} and at most {d}", .{ spec.min, spec.max })
+        else if (spec.max_decimals) |d|
             std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit{s}", .{ spec.min, spec.max, d, if (d == 1) "" else "s" })
         else
             std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
         .string => std.fmt.bufPrint(buf, "a non-empty model id", .{}),
         .choice => if (spec.choices.len == 0)
-            std.fmt.bufPrint(buf, "an absolute path", .{})
+            std.fmt.bufPrint(buf, "{s}", .{if (std.mem.eql(u8, spec.name, "workspace_root")) "an absolute path or ~/... directory without '..'" else "an absolute path"})
         else blk: {
             var w = std.Io.Writer.fixed(buf);
             w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
@@ -551,6 +564,126 @@ pub fn defaultPath(buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/.sushi/model-settings.json", .{home}) catch "";
 }
 
+/// Default MCP Board workspace directory (`<home>/.sushi/workspace`), or `""` when `$HOME` is unset.
+pub fn defaultWorkspaceRoot(buf: []u8) []const u8 {
+    return settings_schema.defaultWorkspaceRootForHome(buf, io_util.homeDir());
+}
+
+pub const defaultWorkspaceRootForHome = settings_schema.defaultWorkspaceRootForHome;
+
+pub const McpWorkspaceSource = enum { flag, file, default, none };
+
+pub const ResolvedMcpWorkspace = struct {
+    /// Owned canonical realpath of the active MCP workspace root, or null when filesystem tools stay disabled.
+    path: ?[]u8 = null,
+    source: McpWorkspaceSource = .none,
+};
+
+fn openAndRealPathDirBuf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    const n = try dir.realPath(io, buf);
+    return buf[0..n];
+}
+
+fn openAndRealPathDir(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = try openAndRealPathDirBuf(io, path, &buf);
+    return try allocator.dupe(u8, real);
+}
+
+fn isSelfOrAncestor(candidate: []const u8, target: []const u8) bool {
+    if (std.mem.eql(u8, candidate, target)) return true;
+    if (std.mem.eql(u8, candidate, "/")) return true;
+    return target.len > candidate.len and std.mem.startsWith(u8, target, candidate) and target[candidate.len] == '/';
+}
+
+/// Resolves the effective MCP workspace root when the HTTP MCP listener is enabled (`mcp_port > 0`):
+/// 1. Explicit CLI `--mcp-root` (`cli_mcp_root`) — highest priority; errors if empty, missing, or not a directory.
+/// 2. Saved `server.board.workspace_root` from `model-settings.json` (expands `~/...`); if invalid or
+///    missing on disk, logs a clear warning and falls back to the default `~/.sushi/workspace`.
+/// 3. Auto-default `<home>/.sushi/workspace`: auto-created via `io_util.makeDirPath` if absent and
+///    resolved to its canonical realpath. Never exposes `$HOME`, `~/.sushi`, or any ancestor (`/` etc.) by default.
+pub fn resolveMcpWorkspaceRoot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cli_mcp_root: ?[]const u8,
+    saved_workspace_root: ?[]const u8,
+    home_dir: ?[]const u8,
+) !ResolvedMcpWorkspace {
+    // 1. Explicit CLI `--mcp-root <dir>` wins unconditionally (`locked = true`).
+    if (cli_mcp_root) |raw| {
+        if (raw.len == 0) return error.Empty;
+        var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target: []const u8 = if (std.mem.eql(u8, raw, "~") or std.mem.startsWith(u8, raw, "~/"))
+            try settings_schema.expandWorkspaceRoot(&exp_buf, raw, home_dir)
+        else
+            raw;
+        const real = try openAndRealPathDir(allocator, io, target);
+        return .{ .path = real, .source = .flag };
+    }
+
+    // 2. Saved `server.board.workspace_root` from `model-settings.json`.
+    if (saved_workspace_root) |saved| if (saved.len > 0) {
+        var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (settings_schema.expandWorkspaceRoot(&exp_buf, saved, home_dir)) |expanded| {
+            if (openAndRealPathDir(allocator, io, expanded)) |real| {
+                return .{ .path = real, .source = .file };
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                log.warn("[model-settings] server.board.workspace_root '{s}' cannot be opened ({s}), falling back to default workspace\n", .{ expanded, @errorName(err) });
+            }
+        } else |err| {
+            log.warn("[model-settings] server.board.workspace_root '{s}' is invalid ({s}), falling back to default workspace\n", .{ saved, @errorName(err) });
+        }
+    };
+
+    // 3. Auto-default `~/.sushi/workspace`: auto-create if absent, confine strictly inside it.
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const default_ws = defaultWorkspaceRootForHome(&ws_buf, home_dir);
+    if (default_ws.len == 0) {
+        log.warn("[mcp] HOME is not set; MCP workspace root disabled (pass --mcp-root <dir> or set server.board.workspace_root)\n", .{});
+        return .{ .path = null, .source = .none };
+    }
+    io_util.makeDirPath(io, default_ws) catch |err| {
+        log.warn("[mcp] cannot create default workspace '{s}' ({s}); MCP filesystem tools disabled\n", .{ default_ws, @errorName(err) });
+        return .{ .path = null, .source = .none };
+    };
+    const real = openAndRealPathDir(allocator, io, default_ws) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        log.warn("[mcp] cannot resolve default workspace '{s}' ({s}); MCP filesystem tools disabled\n", .{ default_ws, @errorName(err) });
+        return .{ .path = null, .source = .none };
+    };
+    errdefer allocator.free(real);
+
+    // Security invariant (fail-closed): never expose `~/.sushi`, `$HOME`, or any ancestor (e.g. `/Users`, `/`)
+    // by default — even if `~/.sushi/workspace` is a symlink pointing to `.`, `..`, `../..`, or `/`.
+    // External symlink targets (e.g. `/Volumes/SSD/workspace`) remain allowed.
+    const dot_sushi_path = std.fs.path.dirname(default_ws) orelse {
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    };
+    var dot_sushi_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dot_sushi_real = openAndRealPathDirBuf(io, dot_sushi_path, &dot_sushi_buf) catch |err| {
+        log.warn("[mcp] cannot resolve '{s}' ({s}); refusing default workspace\n", .{ dot_sushi_path, @errorName(err) });
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    };
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_real = openAndRealPathDirBuf(io, home_dir.?, &home_buf) catch |err| {
+        log.warn("[mcp] cannot resolve HOME '{s}' ({s}); refusing default workspace\n", .{ home_dir.?, @errorName(err) });
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    };
+    if (isSelfOrAncestor(real, dot_sushi_real) or isSelfOrAncestor(real, home_real)) {
+        log.warn("[mcp] default workspace '{s}' resolves to '{s}'; refusing to expose ~/.sushi, $HOME, or an ancestor by default\n", .{ default_ws, real });
+        allocator.free(real);
+        return .{ .path = null, .source = .none };
+    }
+
+    return .{ .path = real, .source = .default };
+}
+
 /// The one call load sites make: read the default file, look the model up, log a hit.
 pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) Override {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -562,7 +695,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} temperature={?d} top_p={?d} top_k={?d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -576,6 +709,9 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         if (o.ds41_cooler) |v| (if (v) "on" else "off") else "default",
         if (o.qwen_cooler) |v| (if (v) "on" else "off") else "default",
         o.max_tokens orelse 0,
+        o.temperature,
+        o.top_p,
+        o.top_k,
         o.yarn_factor orelse 0,
         if (o.expert_cache_bias) |b| b.formatLabel(&bias_buf) else "default",
         o.prefill_chunk_max,
@@ -990,6 +1126,13 @@ pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
         .float => |f| if (f == 0) return .{ .string = "off" },
         else => {},
     };
+    if (spec.kind == .number and spec.max_decimals == null) switch (v) {
+        .float => |f| if (f == 0) return .{ .integer = 0 },
+        .number_string => |s| if (std.fmt.parseFloat(f64, s)) |f| {
+            return if (f == 0) .{ .integer = 0 } else .{ .float = f };
+        } else |_| {},
+        else => {},
+    };
     return v;
 }
 
@@ -1028,9 +1171,14 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             const x: f64 = switch (v) {
                 .integer => |i| @floatFromInt(i),
                 .float => |f| f,
+                .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidSetting,
                 else => return error.InvalidSetting,
             };
-            if (!std.math.isFinite(x) or x < spec.min or x > spec.max) return error.InvalidSetting;
+            const below_min = if (spec.min_exclusive)
+                x <= spec.min or @as(f32, @floatCast(x)) <= @as(f32, @floatCast(spec.min))
+            else
+                x < spec.min;
+            if (!std.math.isFinite(x) or below_min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
             if (spec.allow_number) switch (v) {
@@ -1050,6 +1198,10 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
                 else => return error.InvalidSetting,
             };
             if (spec.choices.len == 0) {
+                if (std.mem.eql(u8, spec.name, "workspace_root")) {
+                    if (!settings_schema.isValidWorkspaceRootSyntax(text)) return error.InvalidSetting;
+                    return;
+                }
                 if (text.len == 0 or text.len > std.fs.max_path_bytes or !std.fs.path.isAbsolute(text)) return error.InvalidSetting;
                 return;
             }
@@ -1162,6 +1314,8 @@ pub const Board = struct {
     enabled: ?bool = null,
     /// Optional fast model ID for background compaction; borrows from `Settings`.
     fast_model: ?[]const u8 = null,
+    /// Optional workspace root directory for MCP tools & workers (`~/.sushi/workspace` when unset); borrows from `Settings`.
+    workspace_root: ?[]const u8 = null,
     /// Auto-compaction context threshold percentage: `0` (off) or `50..98` (default `90`).
     default_compact_pct: ?u8 = null,
     /// Default turn cap for spawned board workers: `1..256` (default `96`).
@@ -1170,8 +1324,8 @@ pub const Board = struct {
     default_access: ?BoardAccess = null,
 
     pub fn isEmpty(b: Board) bool {
-        return b.enabled == null and b.fast_model == null and b.default_compact_pct == null and
-            b.default_max_turns == null and b.default_access == null;
+        return b.enabled == null and b.fast_model == null and b.workspace_root == null and
+            b.default_compact_pct == null and b.default_max_turns == null and b.default_access == null;
     }
 };
 
@@ -1199,9 +1353,16 @@ pub const Server = struct {
     max_concurrent: ?u32 = null,
     /// Also discover models already downloaded into the Hugging Face Hub cache (read-only); null = off.
     hf_cache: ?bool = null,
+    /// Output script suppression mode (`off` | `cjk`); null = off.
+    ban_script: ?script_ban.Script = null,
     /// MCP Board settings (`server.board.*`).
     board: Board = .{},
 };
+
+/// Output script suppression: `--ban-script` > `server.ban_script` > `off`.
+pub fn banScript(flag: ?script_ban.Script, file: ?script_ban.Script) setting_source.Setting(script_ban.Script) {
+    return setting_source.resolve(script_ban.Script, flag, file, .off);
+}
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
 pub fn autoCheck(no_update_check: bool, file: ?bool) setting_source.Setting(bool) {
@@ -1244,6 +1405,8 @@ pub fn server(self: *const Settings) Server {
                     if (parsePrefixCacheMemJsonTenths(val)) |tenths| out.prefix_cache_mem_tenths = tenths;
                 } else if (comptime std.mem.eql(u8, spec.name, "port")) {
                     out.port = default_port.fromValue(val);
+                } else if (comptime std.mem.eql(u8, spec.name, "ban_script")) {
+                    if (val == .string) out.ban_script = script_ban.Script.parse(val.string);
                 } else if (comptime FieldT == ?bool) {
                     if (val == .bool) @field(out, fname) = val.bool;
                 } else {
@@ -1268,6 +1431,9 @@ fn boardFromObject(obj: std.json.ObjectMap) Board {
     };
     if (obj.get("fast_model")) |v| {
         b.fast_model = settings_schema.parseFastModelJson(v);
+    }
+    if (obj.get("workspace_root")) |v| {
+        b.workspace_root = settings_schema.parseWorkspaceRootJson(v);
     }
     if (obj.get("default_compact_pct")) |v| {
         b.default_compact_pct = settings_schema.parseBoardCompactPctJson(v);
@@ -1376,7 +1542,9 @@ pub const LaunchLocks = struct {
     continue_after_thought: Lock = .{},
     max_concurrent: Lock = .{},
     hf_cache: Lock = .{},
+    ban_script: Lock = .{},
     fast_model: Lock = .{},
+    mcp_root: Lock = .{},
 
     pub fn model(self: *const LaunchLocks, name: []const u8) ?*const Lock {
         for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
@@ -1903,6 +2071,53 @@ test "model_settings: max_tokens is a positive integer the model's window bounds
     try t.expect((Override{ .max_tokens = 1 }).isEmpty() == false);
 }
 
+test "model_settings: temperature, top_p and top_k bounds, parsing, and applies on every arch" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"temperature": 0, "top_p": 0.95, "top_k": 0}, "/m/b": {"temperature": 0.6, "top_p": 0, "top_k": 40}, "/m/c": {"temperature": 2.5, "top_p": 1.5, "top_k": 1001}, "/m/d": {"temperature": -0.0, "top_p": 1, "top_k": 1000}}
+    );
+    defer s.deinit();
+    // Explicit 0 is a real value (greedy / top-k off), never treated as omitted.
+    try t.expectEqual(@as(?f64, 0), s.lookup("/m/a").temperature);
+    try t.expectEqual(@as(?f64, 0.95), s.lookup("/m/a").top_p);
+    try t.expectEqual(@as(?u32, 0), s.lookup("/m/a").top_k);
+    try t.expectEqual(@as(?f64, 0.6), s.lookup("/m/b").temperature);
+    try t.expectEqual(@as(?f64, null), s.lookup("/m/b").top_p); // top_p 0 rejected: (0, 1]
+    try t.expectEqual(@as(?u32, 40), s.lookup("/m/b").top_k);
+    try t.expectEqual(@as(?f64, null), s.lookup("/m/c").temperature);
+    try t.expectEqual(@as(?f64, null), s.lookup("/m/c").top_p);
+    try t.expectEqual(@as(?u32, null), s.lookup("/m/c").top_k);
+    // -0.0 canonicalizes to 0.0 so it never serializes with a sign.
+    try t.expectEqual(@as(?f64, 0), s.lookup("/m/d").temperature);
+    try t.expect(!std.math.signbit(s.lookup("/m/d").temperature.?));
+    try t.expectEqual(@as(?f64, 1), s.lookup("/m/d").top_p);
+    try t.expectEqual(@as(?u32, 1000), s.lookup("/m/d").top_k);
+    // validate enforces the same bounds the loader applies, including number_string.
+    const temp_k = findKey(&model_keys, "temperature").?;
+    const top_p_k = findKey(&model_keys, "top_p").?;
+    const top_k_k = findKey(&model_keys, "top_k").?;
+    try validate(temp_k, .{ .integer = 0 });
+    try validate(temp_k, .{ .float = 2 });
+    try t.expectError(error.InvalidSetting, validate(temp_k, .{ .float = 2.01 }));
+    try validate(top_p_k, .{ .float = 1 });
+    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .integer = 0 }));
+    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .float = 0 }));
+    try t.expectError(error.InvalidSetting, validate(top_p_k, .{ .number_string = "0" }));
+    try validate(top_p_k, .{ .number_string = "0.95" });
+    try validate(top_k_k, .{ .integer = 0 });
+    try t.expectError(error.InvalidSetting, validate(top_k_k, .{ .integer = 1001 }));
+    var ebuf: [160]u8 = undefined;
+    try t.expectEqualStrings("a number above 0 and at most 1", expectedText(&ebuf, top_p_k));
+    // Like max_tokens and preserve_thinking, all three apply on every architecture.
+    const plain: Fit = .{ .arch = "x", .streams_experts = false, .has_vision = false };
+    for ([_][]const u8{ "temperature", "top_p", "top_k" }) |k| {
+        try t.expect(applies(k, plain));
+        try t.expect(!limit(k, plain).disabled);
+    }
+    try t.expect((Override{ .temperature = 0 }).isEmpty() == false);
+    try t.expect((Override{ .top_k = 0 }).isEmpty() == false);
+}
+
 test "model_settings: server.port is a whole port from 1 to 65535, anything else is ignored" {
     const t = std.testing;
     for ([_]struct { body: []const u8, want: ?u16 }{
@@ -2243,6 +2458,32 @@ test "model_settings: hf_cache defaults off, honors file setting, and --hf-cache
     var s = try parse(t.allocator, "{\"server\":{\"hf_cache\":true}}");
     defer s.deinit();
     try t.expectEqual(@as(?bool, true), server(&s).hf_cache);
+}
+
+test "model_settings: ban_script defaults off, honors file setting, validates choices, and --ban-script outranks file" {
+    const t = std.testing;
+    try t.expectEqual(script_ban.Script.off, banScript(null, null).value);
+    try t.expectEqual(Source.default, banScript(null, null).source);
+    try t.expectEqual(script_ban.Script.cjk, banScript(null, .cjk).value);
+    try t.expectEqual(Source.model_settings, banScript(null, .cjk).source);
+    try t.expectEqual(script_ban.Script.off, banScript(.off, .cjk).value);
+    try t.expectEqual(Source.flag, banScript(.off, .cjk).source);
+    try t.expectEqual(script_ban.Script.cjk, banScript(.cjk, .off).value);
+    try t.expectEqual(Source.flag, banScript(.cjk, .off).source);
+
+    var s = try parse(t.allocator, "{\"server\":{\"ban_script\":\"cjk\"}}");
+    defer s.deinit();
+    try t.expectEqual(@as(?script_ban.Script, .cjk), server(&s).ban_script);
+
+    var bad = try parse(t.allocator, "{\"server\":{\"ban_script\":\"latin\"}}");
+    defer bad.deinit();
+    try t.expectEqual(@as(?script_ban.Script, null), server(&bad).ban_script);
+
+    const spec = findKey(&server_keys, "ban_script").?;
+    try validate(spec, .{ .string = "off" });
+    try validate(spec, .{ .string = "cjk" });
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "latin" }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .bool = true }));
 }
 
 test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutually exclusive with ssd_budget_gb" {
@@ -2599,13 +2840,14 @@ test "model_settings: server.board parses, validates boundaries, and merges subs
     // Parse valid server.board settings.
     {
         var s = try parse(t.allocator,
-            \\{"server":{"port":12345,"board":{"enabled":true,"fast_model":"small-4bpw","default_compact_pct":90,"default_max_turns":96,"default_access":"full_access"}}}
+            \\{"server":{"port":12345,"board":{"enabled":true,"fast_model":"small-4bpw","workspace_root":"/Users/x/work","default_compact_pct":90,"default_max_turns":96,"default_access":"full_access"}}}
         );
         defer s.deinit();
         const srv = server(&s);
         try t.expectEqual(@as(?u16, 12345), srv.port);
         try t.expectEqual(@as(?bool, true), srv.board.enabled);
         try t.expectEqualStrings("small-4bpw", srv.board.fast_model.?);
+        try t.expectEqualStrings("/Users/x/work", srv.board.workspace_root.?);
         try t.expectEqual(@as(?u8, 90), srv.board.default_compact_pct);
         try t.expectEqual(@as(?u16, 96), srv.board.default_max_turns);
         try t.expectEqual(@as(?BoardAccess, .full_access), srv.board.default_access);
@@ -2633,6 +2875,21 @@ test "model_settings: server.board parses, validates boundaries, and merges subs
     try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "" }));
     try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .string = "   " }));
     try t.expectError(error.InvalidSetting, validate(fast_spec, .{ .integer = 7 }));
+
+    const ws_spec = findKey(&board_keys, "workspace_root").?;
+    try validate(ws_spec, .{ .string = "/Users/x/work" });
+    try validate(ws_spec, .{ .string = "~/work" });
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "relative/dir" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/Users/x/../etc" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "~/../etc" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\x00dir" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .string = "/tmp/bad\ndir" }));
+    try t.expectError(error.InvalidSetting, validate(ws_spec, .{ .integer = 42 }));
+
+    var ws_rej_buf: [256]u8 = undefined;
+    const ws_rej = rejectionLine(&ws_rej_buf, "server.board", ws_spec, .{ .string = "relative" }).?;
+    try t.expect(std.mem.indexOf(u8, ws_rej, "an absolute path or ~/...") != null);
 
     var line_buf: [256]u8 = undefined;
     const rej = rejectionLine(&line_buf, "server.board", compact_spec, .{ .integer = 42 }).?;

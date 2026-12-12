@@ -154,7 +154,7 @@ pub const rows = [_]Row{
     .{ .key = "suffix", .kind = .{ .shaped = suffixFault }, .on = &.{.completions} },
     .{ .key = "best_of", .kind = .{ .shaped = bestOfFault }, .on = &.{.completions} },
     .{ .key = "echo", .kind = .flag, .on = &.{.completions} },
-    .{ .key = "ignore_eos", .kind = .flag, .on = &.{.completions}, .unread = "'ignore_eos' is supported on /v1/completions only: a chat reply ends at its end of turn" },
+    .{ .key = "ignore_eos", .kind = .flag, .on = &all },
     .{ .key = "truncation", .kind = .{ .shaped = truncationFault }, .on = &.{.responses} },
     .{ .key = "max_tool_calls", .kind = .{ .whole = .{ .min = 0, .max = std.math.maxInt(u32) } }, .on = &.{.responses} },
     .{ .key = "background", .kind = .flag, .on = &.{.responses} },
@@ -497,6 +497,12 @@ fn templateKwargsFault(buf: []u8, s: Surface, v: std.json.Value) ?[]const u8 {
     };
     if (s == .messages) if (v.object.get("enable_thinking")) |b| if (b != .null) {
         return "'chat_template_kwargs.enable_thinking' is not read by /v1/messages: send 'thinking' or 'output_config.effort'";
+    };
+    if (s != .chat) if (v.object.get("reasoning_effort")) |e| if (e != .null) {
+        return if (s == .messages)
+            "'chat_template_kwargs.reasoning_effort' is not read by /v1/messages: send 'output_config.effort'"
+        else
+            "'chat_template_kwargs.reasoning_effort' is not read by /v1/responses: send 'reasoning.effort'";
     };
     return null;
 }
@@ -882,6 +888,13 @@ test "a bool field is true or false, and chat_template_kwargs and stream_options
     try expectCases(&.{
         .{ .body = "{\"stream\":true,\"store\":false,\"enable_mtp\":true,\"enable_drafter\":false,\"enable_batch_mtp\":true,\"parallel_tool_calls\":false,\"enable_thinking\":true,\"continue_final_message\":false,\"service_tier\":\"auto\"}", .field = null },
         .{ .surface = .completions, .body = "{\"echo\":false,\"ignore_eos\":true,\"stream\":null}", .field = null },
+        .{ .surface = .chat, .body = "{\"ignore_eos\":true}", .field = null },
+        .{ .surface = .chat, .body = "{\"ignore_eos\":false}", .field = null },
+        .{ .surface = .messages, .body = "{\"ignore_eos\":true}", .field = null },
+        .{ .surface = .responses, .body = "{\"ignore_eos\":true}", .field = null },
+        .{ .surface = .chat, .body = "{\"ignore_eos\":\"true\"}", .field = "ignore_eos" },
+        .{ .surface = .messages, .body = "{\"ignore_eos\":1}", .field = "ignore_eos" },
+        .{ .surface = .responses, .body = "{\"ignore_eos\":\"yes\"}", .field = "ignore_eos" },
         .{ .body = "{\"stream\":null,\"store\":null,\"enable_mtp\":null,\"stream_options\":null,\"chat_template_kwargs\":null,\"service_tier\":null}", .field = null },
         .{ .body = "{\"stream_options\":{\"include_usage\":true},\"chat_template_kwargs\":{\"enable_thinking\":false,\"preserve_thinking\":true,\"other\":5}}", .field = null },
         .{ .body = "{\"stream\":\"true\"}", .field = "stream" },
@@ -902,6 +915,12 @@ test "a bool field is true or false, and chat_template_kwargs and stream_options
         .{ .body = "{\"chat_template_kwargs\":{\"preserve_thinking\":1}}", .field = "chat_template_kwargs.preserve_thinking" },
         .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"preserve_thinking\":true}}", .field = null },
         .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .field = "chat_template_kwargs.enable_thinking" },
+        .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .field = "chat_template_kwargs.reasoning_effort" },
+        .{ .surface = .messages, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", .field = null },
+        .{ .surface = .responses, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .field = "chat_template_kwargs.reasoning_effort" },
+        .{ .surface = .responses, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", .field = null },
+        .{ .surface = .chat, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .field = null },
+        .{ .surface = .chat, .body = "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", .field = null },
     });
 }
 
@@ -923,7 +942,6 @@ test "a field a surface does not read is refused by name, never dropped" {
         .{ .surface = .messages, .body = "{\"reasoning_effort\":\"low\"}", .field = "reasoning_effort" },
         .{ .surface = .chat, .body = "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":5}}", .field = "thinking" },
         .{ .surface = .chat, .body = "{\"output_config\":{}}", .field = "output_config" },
-        .{ .surface = .chat, .body = "{\"ignore_eos\":true}", .field = "ignore_eos" },
         .{ .surface = .chat, .body = "{\"echo\":true}", .field = "echo" },
         .{ .surface = .responses, .body = "{\"stream_options\":{\"include_usage\":true}}", .field = null },
         .{ .surface = .responses, .body = "{\"stream_options\":\"all\"}", .field = "stream_options" },

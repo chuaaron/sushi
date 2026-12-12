@@ -14,7 +14,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
 - **OpenAI chat/completions + Responses**: usage ALWAYS carries `prompt_tokens_details.cached_tokens`; on `/v1/chat/completions`
   and `/v1/completions`, stream and non-stream alike, the object is `generation_stream.formatChatUsage`'s, never written
   by hand in a surface; thinking
-  opt-ins = `reasoning_effort` OR `enable_thinking` (top-level, else vLLM's `chat_template_kwargs.enable_thinking`;
+  opt-ins = `reasoning_effort` (top-level, else `chat_template_kwargs.reasoning_effort` on `/v1/chat/completions`;
+  refused on `/v1/messages` and `/v1/responses` pointing to `output_config.effort` / `reasoning.effort`) OR
+  `enable_thinking` (top-level, else vLLM's `chat_template_kwargs.enable_thinking`;
   `reasoning_budget_tokens` outranks); a request naming neither takes the arch default (`defaultEnableThinking`);
   on Responses a `reasoning` object decides alone, and without one the same rule applies; `n>1` 400s.
 - **Effort vocabulary** `off on minimal low medium high xhigh max` (`none` = off; `minimal` keeps the legacy 1024
@@ -26,9 +28,14 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
   the served table once (`effort.servedArms` → `effort.resolve`; a request reads every family's table in one
   `effort.snapshot` and resolves word, default, cap and refusal text against it) on chat, Responses, Anthropic, `--think` and the
   REPL's `/think` alike; the arm's `sends` is what the render passes (`ReasoningEffort.sends`,
-  `model.defaultTemplateEffort`), its cap the decode-time bound. A word the table does not offer is refused with the
+  `model.defaultTemplateEffort`), its cap the decode-time bound. Because effort resolves statelessly per request
+  (including mid-conversation turns and `/v1/responses` `previous_response_id` chains) and `TokenizeCache` keys on
+  both `enable_thinking` and `reasoning_effort`, switching effort on a later turn renders the new leading system-turn
+  effort header and safely re-prefills without stale prefix-cache reuse; steady-effort turns reuse the prefix cache at
+  every effort level (except `thinking = off` under armed `LoopCD-Hidden` on Qwen4/DeepSeek, which isolates non-thinking
+  slots from LoopCD-extrapolated KV). A word the table does not offer is refused with the
   accepted list, and so is an effort field that holds no word (a number such as 40, on `reasoning_effort`,
-  `reasoning.effort` or `output_config.effort`; `request_policy.nonWordEffort`); null reads as absent. An unoffered `off` refuses every way a request turns thinking off (`enable_thinking: false`,
+  `chat_template_kwargs.reasoning_effort`, `reasoning.effort` or `output_config.effort`; `request_policy.nonWordEffort`); null reads as absent. An unoffered `off` refuses every way a request turns thinking off (`enable_thinking: false`,
   `chat_template_kwargs`, Anthropic `thinking: disabled`) with the same 400, as GLM's off always is
   (`request_policy.thinkingOffRefused`); a model that thinks off by its own default still serves a silent request. **Folds** are a row state of the built-in tables only: Qwen `high` and `max` → `xhigh`, GLM `medium`
   → `high` and `xhigh` → `max` (each word the family has no level for uses the nearest one). A fold is served at its
@@ -387,7 +394,7 @@ before reading a completed stream and requires clean EOF.
   `top_p` 0 is GREEDY (`sampler.applyTopP` floors at `floatMin(f32)`).
 - Min-p is the one filter that cuts by VALUE (`sampler.applyMinP`, compared in f32): its definition keeps every id
   tied with the threshold, so `min_p` 1 keeps every id tied at the top.
-- A sampler never draws a RESERVED special or PADDING row (`Tokenizer.bindTemplate` derives the set, `sampler.installSuppressMask` applies it).
+- A sampler never draws a RESERVED special or PADDING row (`Tokenizer.bindTemplate` derives the set, `sampler.installSuppressMask` applies it); `--ban-script cjk` / `server.ban_script` extends that same `[vocab] bool` mask at load with script-banned regular vocab IDs (`text/script_ban.zig`, skipping added/EOS tokens) without changing input tokenization.
 - **A non-streaming `/v1/completions` reply carries the chat reply's `timings`** (`prompt_n`, `cached_n`, `prompt_ms`, `predicted_ms`); `sushi bench` reads it.
 - **`timings.prompt_ms` is the prefill's compute**: the decode ticks it hosted and its prefix-cache lookup and restore are not in it, so `prompt_per_second` is the new tokens over the time that computed them. The restore is timed apart (`Slot.restore_ns`, the `lookup and restore X ms` of the request's `reused` line).
 - **A prefill's last unit returns only once its GPU passes have run**: `PrefillJob.finish` waits for the tail logits (`waitWritten`) when the first token may not read them (a grammar constraint masks them later, a forced call token skips them), so on Sushi Cooler, which submits passes asynchronously, the last chunk's work is not billed to the first decode tick.
@@ -682,7 +689,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   `server.update_check` and `server.pack_update_check` (booleans, `default: true`, `file`, `flag`, `source`, `locked`;
   `--no-update-check` pins both and reports `flag: "--no-update-check"`; a change reaches the check loops at once, no
   restart), `server.skip_mem_preflight` (the same fields, `default: false`; `--skip-mem-preflight` pins it and reports
-  `flag: "--skip-mem-preflight"`; the next load reads it, no restart), `server.continue_after_thought` (boolean, `default: true`, `file`, `flag`, `source`, `locked`, `applies` `"applies at once"`; `--no-continue-after-thought` pins it and reports `flag: "--no-continue-after-thought"`), `server.max_concurrent` (integer `1..32` (`sched_policy.MAX_BATCH_GROUP`), `default: 1`, `file`, `flag`, `source`, `locked`, `applies` `"applies to each model's next load; a model's own value outranks it"`; `--max-concurrent` pins it), `server.port` (an integer 1-65535: `file`, `flag` as typed when `--port` pins it, `default: 12345`, `source`,
+  `flag: "--skip-mem-preflight"`; the next load reads it, no restart), `server.continue_after_thought` (boolean, `default: true`, `file`, `flag`, `source`, `locked`, `applies` `"applies at once"`; `--no-continue-after-thought` pins it and reports `flag: "--no-continue-after-thought"`), `server.max_concurrent` (integer `1..32` (`sched_policy.MAX_BATCH_GROUP`), `default: 1`, `file`, `flag`, `source`, `locked`, `applies` `"applies to each model's next load; a model's own value outranks it"`; `--max-concurrent` pins it), `server.ban_script` (choice `"off"|"cjk"`, `default: "off"`, `choices`, `file`, `flag`, `source`, `locked`, `applies` `"applies at each model's next load"`; `--ban-script` pins it; edited under Settings › Advanced), `server.port` (an integer 1-65535: `file`, `flag` as typed when `--port` pins it, `default: 12345`, `source`,
   `locked`, `applies` "the next start; a running server keeps its port"; the port a server binds without `--port`, and what
   sushibar and `sushi launch` target) and
   `server.prefix_cache_disk_gb` (`file`, `flag` when a launch flag pins it, as typed: `models_dir` whole, the size in the

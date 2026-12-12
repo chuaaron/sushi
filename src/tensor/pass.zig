@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const fill_marks = @import("../fill_marks.zig");
+const timeline = @import("../timeline_trace.zig");
 const log = @import("../log.zig");
 const storage = @import("storage.zig");
 
@@ -69,12 +70,41 @@ pub const RdmaSync = struct {
     fence_wait: metal.Pipeline,
     input_coherent: metal.Pipeline,
     fence_update: metal.Pipeline,
+    /// Optional dedicated `coherent(system)` staging ring copied from GPU L2 before `fence_update`.
+    stage_copy: ?metal.Pipeline = null,
+    stage_buf: ?metal.Buffer = null,
+    stage_ptr: ?[*]u8 = null,
+    stage_slots: u32 = 0,
+    stage_slot_bytes: usize = 0,
     wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
     /// Optional hook invoked by `discardOpenPass` and failed-pass `waitFor` before advancing
     /// completion fences when an open or earlier pass fails with queued RDMA jobs, so the RDMA
     /// worker aborts them instead of transmitting stale or unproduced bytes.
     discard_fn: ?*const fn (ctx: *anyopaque, up_to_seq: u64) void = null,
     ctx: *anyopaque,
+
+    pub const max_stage_slots: usize = 16;
+
+    pub const StageSlice = struct {
+        slot: usize,
+        offset: usize,
+        ptr: [*]const u8,
+    };
+
+    pub fn stageSlice(self: RdmaSync, src: *const Tensor, seq: u64) ?StageSlice {
+        const ptr = self.stage_ptr orelse return null;
+        if (self.stage_buf == null or self.stage_copy == null) return null;
+        const slots = @min(@as(usize, self.stage_slots), max_stage_slots);
+        if (slots == 0 or self.stage_slot_bytes == 0) return null;
+        const nb = src.nbytes();
+        if (nb == 0 or nb > self.stage_slot_bytes or nb > std.math.maxInt(u32)) return null;
+        if (!src.rowContiguous()) return null;
+        if (((@intFromPtr(ptr) | self.stage_slot_bytes) & 3) != 0) return null;
+        if (((src.store.at + src.offset) & 3) != 0) return null;
+        const slot: usize = @intCast(seq % slots);
+        const off = slot * self.stage_slot_bytes;
+        return .{ .slot = slot, .offset = off, .ptr = ptr + off };
+    }
 
     pub fn epochBase(self: RdmaSync) u64 {
         return if (self.fence_epoch_base) |ptr| ptr.load(.acquire) else 0;
@@ -94,6 +124,7 @@ pub const RdmaState = struct {
     pass_rdma_ops: u32 = 0,
     rdma_pending_src_seq: u64 = 0,
     rdma_pending_src_rdma_seq: u64 = 0,
+    stage_slot_seq: [RdmaSync.max_stage_slots]u64 = @splat(0),
 
     pub fn reset(self: *RdmaState) void {
         self.* = .{};
@@ -143,8 +174,17 @@ pub const RdmaState = struct {
         if (rdma_sig == 0) return;
         open_pass.ensureEncoder();
         if (need_barrier) open_pass.memoryBarrier();
-        if (use_input_coherent) {
-            if (rdma_src) |src| {
+        if (rdma_src) |src| {
+            if (rs.stageSlice(src, rdma_sig)) |st| {
+                const nb: u32 = @intCast(src.nbytes());
+                const threads: usize = @as(usize, nb >> 2) + @intFromBool((nb & 3) != 0);
+                open_pass.pipeline(rs.stage_copy.?);
+                open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
+                open_pass.buffer(rs.stage_buf.?, st.offset, 1);
+                open_pass.constant(nb, 2);
+                open_pass.dispatch(.{ .x = threads }, .{ .x = @min(threads, 256) });
+                open_pass.memoryBarrier();
+            } else if (use_input_coherent) {
                 const byte_start = src.store.at + src.offset;
                 const word_start = byte_start & ~@as(usize, 3);
                 const byte_end = byte_start + src.nbytes();
@@ -203,12 +243,14 @@ pub const Flying = struct {
     fence: metal.Fence,
     seq: u64,
     phase: u8 = 0,
+    pass_phase: timeline.PassPhase = .{},
     kernels: Kernels = .{},
 };
 
 pub const Finished = struct {
     cmd: metal.Committed,
     phase: u8,
+    pass_phase: timeline.PassPhase = .{},
     kernels: Kernels,
 };
 
@@ -546,6 +588,7 @@ pub const ExecEnv = struct {
     narrow_mode: bool,
     pass_bounds: PassBounds,
     phase: u8,
+    pass_phase: timeline.PassPhase = .{},
     rdma_cfg: ?RdmaSync,
     use_input_coherent: bool,
     rdma_cb_stride: u32,
@@ -555,6 +598,7 @@ pub const ExecEnv = struct {
     retired: *std.ArrayList(*Store),
     mapped_counters: *storage.MappedCounters,
     take_back_fn: *const fn () void,
+    release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void = null,
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
@@ -658,6 +702,93 @@ inline fn sliceContains(stores: []const *Store, store: *Store) bool {
     return false;
 }
 
+/// Stores a dispatch's bound and written sets settle for O(1) membership: at most four stores across both lists scan
+/// that list (no stack, the common case), and more than four open-address the two sets on the stack. Either way the
+/// bound-and-written overlap costs O(I + O) instead of the O(I*O) of a `sliceContains` scan per store.
+const DispatchSets = struct {
+    /// Slots a stack set holds: a dispatch binding more stores than this is rare, and its set scans instead.
+    const cap = 64;
+
+    /// Stores at most this many across both lists settle by scanning that list: no stack set is opened.
+    const small = 4;
+
+    const Set = struct {
+        /// Occupied slots, so a probe never reads an unset one and the fast path writes no slot at all.
+        used: u64 = 0,
+        slots: [cap]*Store = undefined,
+        /// More stores than slots: membership scans the list the set was built from.
+        overflow: bool = false,
+
+        inline fn home(store: *Store) usize {
+            return (@intFromPtr(store) >> 4) & (cap - 1);
+        }
+
+        fn add(self: *Set, store: *Store) void {
+            if (self.overflow) return;
+            var i = home(store);
+            var probes: usize = 0;
+            while (probes < cap) : (probes += 1) {
+                const bit = @as(u64, 1) << @intCast(i);
+                if (self.used & bit == 0) {
+                    self.used |= bit;
+                    self.slots[i] = store;
+                    return;
+                }
+                if (self.slots[i] == store) return;
+                i = (i + 1) & (cap - 1);
+            }
+            self.overflow = true;
+        }
+
+        inline fn contains(self: *const Set, store: *Store, stores: []const *Store) bool {
+            if (self.overflow) return sliceContains(stores, store);
+            var i = home(store);
+            var probes: usize = 0;
+            while (probes < cap) : (probes += 1) {
+                const bit = @as(u64, 1) << @intCast(i);
+                if (self.used & bit == 0) return false;
+                if (self.slots[i] == store) return true;
+                i = (i + 1) & (cap - 1);
+            }
+            return false;
+        }
+    };
+
+    scan: bool = true,
+    in_set: Set = .{},
+    out_set: Set = .{},
+
+    fn init(self: *DispatchSets, in_stores: []const *Store, out_stores: []const *Store) void {
+        if (in_stores.len + out_stores.len <= small) {
+            @branchHint(.likely);
+            return;
+        }
+        self.scan = false;
+        for (in_stores) |store| self.in_set.add(store);
+        for (out_stores) |store| self.out_set.add(store);
+    }
+
+    /// Whether the dispatch also binds `store` (one of its written stores).
+    inline fn inSet(self: *const DispatchSets, store: *Store, in_stores: []const *Store) bool {
+        if (self.scan) return sliceContains(in_stores, store);
+        return self.in_set.contains(store, in_stores);
+    }
+
+    /// Whether the dispatch also writes `store` (one of its bound stores).
+    inline fn outSet(self: *DispatchSets, store: *Store, out_stores: []const *Store) bool {
+        if (self.scan) return sliceContains(out_stores, store);
+        return self.out_set.contains(store, out_stores);
+    }
+};
+
+pub const PassFlags = packed struct(u8) {
+    dry_on: bool = false,
+    kernel_prof_on: bool = false,
+    recording_on: bool = false,
+    doubling_on: bool = false,
+    _pad: u4 = 0,
+};
+
 pub const Scheduler = struct {
     const RetiringFence = struct {
         fence: metal.Fence,
@@ -667,6 +798,10 @@ pub const Scheduler = struct {
     const max_retiring_fences = 512;
 
     pass: ?metal.Pass = null,
+    /// Pass-scoped flags latched once per `core.pass()` so hot `bind`/`dispatch` calls avoid re-reading globals.
+    pass_flags: PassFlags = .{},
+    /// True only when an RDMA transport is configured (or RDMA fences were recorded), skipping per-bind RDMA checks on single-node.
+    rdma_active: bool = false,
     /// True while `commitPassWithSignal` holds an uncommitted `open` pass off `self.pass`,
     /// so its nested `waitFor` defers `take_back_fn` until `open` is committed or discarded.
     committing_open: bool = false,
@@ -876,6 +1011,7 @@ pub const Scheduler = struct {
     /// The open pass, begun now if none is. Work encoded while the GPU has none of ours to run is handed over early,
     /// in steps that double, so the GPU starts on a draft or a layer while the host still builds the rest of it.
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
+        self.rdma_active = env.rdma_cfg != null;
         if (self.pass) |open| {
             if (self.next_in.count() == 0 and self.next_out.count() == 0) {
                 if (kernel_prof_on and self.pass_dispatches > 0) {
@@ -967,16 +1103,19 @@ pub const Scheduler = struct {
     fn bindBuffer(self: *Scheduler, p: metal.Pass, t: *const Tensor, index: usize, arena_tail_range: ?Range) void {
         if (t.store.origin == .dry or t.store.dry_written) @panic("engine: a real dispatch binds a store a dry recording made or wrote: reset the state it ran on");
         if (t.store.escaped) @panic("engine: a dispatch binds an arena store its execution left alive: its bytes are another execution's");
-        const written = t.store.rdma.get().write_seq;
-        if (written > self.rdma.gpu_waited_rdma) {
-            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
+        if (self.rdma_active) {
+            @branchHint(.unlikely);
+            const written = t.store.rdma.get().write_seq;
+            if (written > self.rdma.gpu_waited_rdma) {
+                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
+            }
         }
         t.store.seq = self.seq;
         if (t.store.bind_seq != self.seq) {
             t.store.bind_seq = self.seq;
             self.pass_binds.append(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
         }
-        if (t.store.origin == .mapped) {
+        if (t.store.fillable) {
             self.appendPassMapped(@intFromPtr(t.store.ptr) + t.offset, t.reach());
         } else if (arena_tail_range) |range| {
             self.appendPassMapped(range.ptr, range.len);
@@ -1063,29 +1202,35 @@ pub const Scheduler = struct {
 
     /// The level in the open pass of the dispatch whose stores were just bound (`Scheduler.rec`), noted for its stores.
     fn dispatchLevel(self: *Scheduler) u32 {
-        const in_stores = self.next_in.slice();
-        const out_stores = self.next_out.slice();
+        return dispatchLevelOf(self, self.next_in.slice(), self.next_out.slice());
+    }
+
+    /// The level of a dispatch that binds `in_stores` and writes `out_stores`, noted on both: a store it both binds and
+    /// writes goes above that store's own write, any other store it writes above its whole-level, and a store it only
+    /// binds above its write level.
+    ///
+    /// The bound/written overlap comes from `DispatchSets` (a stack set past four stores), never from a
+    /// `sliceContains` scan per store, so this costs O(I + O) on a dispatch with many stores.
+    fn dispatchLevelOf(self: *Scheduler, in_stores: []const *Store, out_stores: []const *Store) u32 {
+        var sets: DispatchSets = .{};
+        sets.init(in_stores, out_stores);
         var lev: u32 = 0;
         for (in_stores) |store| lev = @max(lev, levOf(store, self.seq).write);
-        var out_is_whole: u16 = 0;
-        for (out_stores, 0..) |store, i| {
+        for (out_stores) |store| {
             const l = levOf(store, self.seq);
-            const whole = sliceContains(in_stores, store);
-            if (i < 16 and whole) out_is_whole |= @as(u16, 1) << @intCast(i);
-            const after = if (whole) l.write else l.whole;
+            const after = if (sets.inSet(store, in_stores)) l.write else l.whole;
             lev = @max(lev, @max(after, l.read));
         }
         lev += 1;
         self.pass_level_hi = @max(self.pass_level_hi, lev);
         for (in_stores) |store| {
-            if (sliceContains(out_stores, store)) continue;
+            if (sets.outSet(store, out_stores)) continue;
             if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
             levSet(store, self.seq, lev);
         }
-        for (out_stores, 0..) |store, i| {
+        for (out_stores) |store| {
             if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
-            const whole = if (i < 16) (out_is_whole & (@as(u16, 1) << @intCast(i))) != 0 else sliceContains(in_stores, store);
-            levSetWrite(store, self.seq, lev, whole);
+            levSetWrite(store, self.seq, lev, sets.inSet(store, in_stores));
         }
         return lev;
     }
@@ -1277,8 +1422,8 @@ pub const Scheduler = struct {
         open_pass.updateFence(fence);
         noteTestEvent(.update_fence);
         self.clearPassBinds();
-        const want_timing = kernels.n > 0 or metal.metal4TimingEnabled();
-        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
+        const want_timing = kernels.n > 0 or metal.metal4TimingEnabled() or timeline.enabled();
+        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .pass_phase = env.pass_phase, .kernels = kernels });
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
         self.seq += 1;
@@ -1306,12 +1451,42 @@ pub const Scheduler = struct {
         if (env.rdma_cfg == null) return self.submit(env);
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
+        const staged = if (env.rdma_cfg) |rs| rs.stageSlice(src, rdma_seq) else null;
+        // `stage_copy` / `input_coherent` read `src` on the GPU from `encodeSignal`, bypassing `bindBuffer`: give that read the
+        // same fence and buffer-lifetime tracking a bound operand gets. All fallible work runs BEFORE `self.pass = null`, so an
+        // allocation failure leaves the open pass owned by the scheduler instead of orphaning it.
+        const gpu_reads_src = staged != null or env.use_input_coherent;
+        if (gpu_reads_src) {
+            if (src.store.bind_seq != self.seq) self.pass_binds.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+            // A chained collective's `src` may still be written by an earlier RDMA job: the staging read waits for it.
+            const src_written = src.store.rdma.get().write_seq;
+            if (src_written > self.rdma.gpu_waited_rdma) {
+                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, src_written);
+            }
+            src.store.seq = self.seq;
+            if (src.store.bind_seq != self.seq) {
+                src.store.bind_seq = self.seq;
+                self.pass_binds.appendAssumeCapacity(src.store);
+            }
+            if (src.store.origin == .mapped) self.appendPassMapped(@intFromPtr(src.store.ptr) + src.offset, src.reach());
+        }
         self.pass = null;
         const src_gpu_seq = if (src.store.seq == self.seq or src.store.bind_seq == self.seq) self.seq else src.store.seq;
+        if (staged) |st| {
+            // Ensure the RDMA worker finished reading the prior job that used this staging slot
+            // before `stage_copy` overwrites it on GPU.
+            const prev_slot_seq = self.rdma.stage_slot_seq[st.slot];
+            if (prev_slot_seq > self.rdma.gpu_waited_rdma) {
+                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, prev_slot_seq);
+            }
+        }
         if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and self.pass_dispatches < env.pass_bounds.dispatches and self.pass_freed < pass_freed_cap) {
             self.pass = try self.flushPassForRdma(open, env, src, rdma_seq);
         } else {
             try self.commitPassWithSignal(open, env, src, rdma_seq);
+        }
+        if (staged) |st| {
+            self.rdma.stage_slot_seq[st.slot] = rdma_seq;
         }
         const src_marks = src.store.rdma.update();
         const dst_marks = dst.store.rdma.update();
@@ -1321,6 +1496,19 @@ pub const Scheduler = struct {
         self.rdma.rdma_pending_src_seq = @max(self.rdma.rdma_pending_src_seq, src_gpu_seq);
         self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
         env.stats.handovers += 1;
+    }
+
+    /// Records RDMA read/write watermarks for a collective whose source was already synchronized on
+    /// the host (`hostRead`, e.g. wide prefill tensors larger than `stage_slot_bytes`) so GPU
+    /// consumers of `dst` and scratch reuse of `src` still synchronize via `fence_wait`.
+    pub fn recordHostSyncedRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+        self.rdma_active = true;
+        const src_marks = src.store.rdma.update();
+        const dst_marks = dst.store.rdma.update();
+        src_marks.read_seq = @max(src_marks.read_seq, rdma_seq);
+        dst_marks.write_seq = @max(dst_marks.write_seq, rdma_seq);
+        self.rdma.rdma_seq_submitted = @max(self.rdma.rdma_seq_submitted, rdma_seq);
+        self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
     }
 
     /// Reads the times of the finished command buffers in order, stopping at one Metal has not timed yet unless more
@@ -1338,7 +1526,9 @@ pub const Scheduler = struct {
             if ((span[0] <= 0 or span[1] < span[0]) and self.untimed.items.len - n <= backlog) break;
             // An op's time starts where the buffer before it ended: a buffer begun early waits there for its fence.
             const from = @max(span[0], self.gpu_last_end);
-            self.noteGpuSpan(stats, span, done.phase);
+            const dropped = done.cmd.droppedDispatches();
+            self.noteGpuSpanWithPhase(stats, span, done.phase, done.pass_phase, dropped);
+            if (timeline.dispatchEnabled()) done.cmd.emitDispatchTimelineWithPhase(span, done.phase, done.pass_phase);
             if (done.kernels.n > 0 and span[0] > 0 and span[1] >= span[0])
                 profiler.noteKernels(done.kernels, if (span[1] > from) @intFromFloat((span[1] - from) * 1e9) else 0);
             done.cmd.release();
@@ -1348,12 +1538,17 @@ pub const Scheduler = struct {
     }
 
     pub fn noteGpuSpan(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8) void {
+        self.noteGpuSpanWithPhase(stats, span, before, .{}, 0);
+    }
+
+    fn noteGpuSpanWithPhase(self: *Scheduler, stats: *Stats, span: [2]f64, before: u8, pp: timeline.PassPhase, dropped_dispatches: u32) void {
         if (span[0] <= 0 or span[1] < span[0]) {
             stats.gpu_untimed += 1;
             self.gpu_last_end = 0;
             return;
         }
         const from = @max(span[0], self.gpu_last_end);
+        timeline.recordGpuPassWithPhase(span[0], span[1], before, pp, dropped_dispatches);
         if (span[1] > from) stats.gpu_busy_ns += @intFromFloat((span[1] - from) * 1e9);
         if (self.gpu_last_end > 0 and span[0] > self.gpu_last_end and span[0] - self.gpu_last_end < gap_limit_s) {
             const gap: u64 = @intFromFloat((span[0] - self.gpu_last_end) * 1e9);
@@ -1372,7 +1567,10 @@ pub const Scheduler = struct {
         var tries: u32 = 0;
         while (true) {
             self.readGpuSpans(stats, profiler, if (tries < 2000) std.math.maxInt(usize) else 0);
-            if (self.untimed.items.len == 0 or tries >= 2000) return;
+            if (self.untimed.items.len == 0 or tries >= 2000) {
+                timeline.flush();
+                return;
+            }
             tries += 1;
             _ = std.c.nanosleep(&nap, null);
         }
@@ -1384,11 +1582,15 @@ pub const Scheduler = struct {
         var freed_any = false;
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
+            release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
             pub fn removeWriter(r: @This(), st: *Store) void {
                 _ = r.writers.remove(st);
             }
+            pub fn releaseTailBorrow(r: @This(), owner: *storage.ArenaHandle) void {
+                (r.release_tail_borrow_fn orelse unreachable)(owner);
+            }
         };
-        const remover: WriterRemover = .{ .writers = &self.writers };
+        const remover: WriterRemover = .{ .writers = &self.writers, .release_tail_borrow_fn = env.release_tail_borrow_fn };
         const rdma_done = RdmaState.doneCached(env.rdma_cfg);
         for (env.retired.items) |store| {
             const pending = store.rdma.get().last();
@@ -1452,6 +1654,12 @@ pub const Scheduler = struct {
         if (upto <= self.done) {
             if (!keep_warm and self.idle()) self.resetKickAfter();
             self.drainRetired(env);
+            if (self.committing_open) {
+                self.deferred_take_back = true;
+            } else {
+                env.take_back_fn();
+                metal.commitResident();
+            }
             if (commit_err) |e| return e;
             return;
         }
@@ -1522,7 +1730,7 @@ pub const Scheduler = struct {
                 continue;
             }
             if (failed == null and f.cmd.hasTiming()) {
-                self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .kernels = f.kernels }) catch {
+                self.untimed.append(gpa, .{ .cmd = f.cmd, .phase = f.phase, .pass_phase = f.pass_phase, .kernels = f.kernels }) catch {
                     env.stats.gpu_untimed += 1;
                     self.gpu_last_end = 0;
                     f.cmd.release();
@@ -1537,12 +1745,12 @@ pub const Scheduler = struct {
         self.readGpuSpans(env.stats, env.profiler, 64);
         if (kept == 0) self.writers.clearRetainingCapacity();
         self.drainRetired(env);
-        metal.commitResident();
         if (self.committing_open) {
             self.deferred_take_back = true;
         } else {
             env.take_back_fn();
         }
+        metal.commitResident();
         if (commit_err) |e| return e;
         if (failed) |e| return e;
     }
@@ -1678,6 +1886,108 @@ test "pass Scheduler: earlyKickCondition preserves cold ramp while stopping burs
     try t.expect(!Scheduler.earlyKickCondition(false, false, 0));
     try t.expect(!Scheduler.earlyKickCondition(false, false, 1));
     try t.expect(!Scheduler.earlyKickCondition(false, false, 2));
+}
+
+/// Next pass number a dispatch of the level probe opens: the probe never dispatches, so it walks `seq` alone.
+var probe_seq: u64 = 1;
+
+test "pass Scheduler: dispatchLevel counts a store bound and written once, and skips the cross-product scan" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var stores: [4]Store = undefined;
+    for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    const in: []const *Store = &.{ &stores[0], &stores[1] };
+    const out: []const *Store = &.{ &stores[1], &stores[2] };
+
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    sched.pass_level_hi = 0;
+    const lev = Scheduler.dispatchLevelOf(&sched, in, out);
+    // Nothing was written before this dispatch, so it is the first level; the store bound and written is whole there,
+    // while the one only written is not whole (it keeps whatever it held before).
+    try t.expectEqual(@as(u32, 1), lev);
+    try t.expectEqual(@as(u32, 1), sched.pass_level_hi);
+    try t.expectEqual(lev, stores[1].lev_write);
+    try t.expectEqual(lev, stores[1].lev_whole);
+    try t.expectEqual(lev, stores[2].lev_write);
+    try t.expectEqual(@as(u32, 0), stores[2].lev_whole);
+    // A store only bound keeps the read at the level and stays unwritten.
+    try t.expectEqual(@as(u32, 0), stores[0].lev_write);
+    try t.expectEqual(lev, stores[0].lev_read);
+
+    // A second dispatch of the same pass reads what the first wrote and writes a store it only read: it goes above.
+    const in2: []const *Store = &.{ &stores[1], &stores[2] };
+    const out2: []const *Store = &.{ &stores[0], &stores[2] };
+    const lev2 = Scheduler.dispatchLevelOf(&sched, in2, out2);
+    // The first dispatch wrote `stores[1]` and `stores[2]` at level 1: reading them goes one above, and `stores[0]` was
+    // read at 1, so writing it goes above that read too. `stores[2]` is bound and written here, so it is whole now.
+    try t.expectEqual(@as(u32, 2), lev2);
+    try t.expectEqual(lev2, stores[2].lev_write);
+    try t.expectEqual(lev2, stores[2].lev_whole);
+    try t.expectEqual(lev2, stores[0].lev_write);
+}
+
+test "pass Scheduler: dispatchLevel marks the sets past one 64-bit word, with no cross-product scan" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    // 65 stores bound and written: more than one mask holds, so the marks carry the overlap and no scan runs.
+    var stores: [65]Store = undefined;
+    for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    var in: [65]*Store = undefined;
+    for (&in, 0..) |*p, i| p.* = &stores[i];
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    sched.pass_level_hi = 0;
+    const lev = Scheduler.dispatchLevelOf(&sched, &in, &in);
+    try t.expectEqual(@as(u32, 1), lev);
+    for (&stores) |*s| {
+        try t.expectEqual(lev, s.lev_write);
+        try t.expectEqual(lev, s.lev_whole);
+        try t.expectEqual(@as(u32, 0), s.lev_read);
+    }
+
+    // 64 bound and 64 written, overlapping in the middle: the store bound only keeps its read, the one written only
+    // is not whole, and the overlap is found by the stack sets, not by a scan per store.
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    var stores2: [65]Store = undefined;
+    for (&stores2) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    var in2: [64]*Store = undefined;
+    for (&in2, 0..) |*p, i| p.* = &stores2[i];
+    var out2: [64]*Store = undefined;
+    for (&out2, 0..) |*p, i| p.* = &stores2[i + 1];
+    const lev2 = Scheduler.dispatchLevelOf(&sched, &in2, &out2);
+    try t.expectEqual(@as(u32, 1), lev2);
+    try t.expectEqual(@as(u32, 0), stores2[0].lev_write);
+    try t.expectEqual(lev2, stores2[0].lev_read);
+    for (1..64) |i| {
+        try t.expectEqual(lev2, stores2[i].lev_write);
+        try t.expectEqual(lev2, stores2[i].lev_whole);
+        try t.expectEqual(@as(u32, 0), stores2[i].lev_read);
+    }
+    try t.expectEqual(lev2, stores2[64].lev_write);
+    try t.expectEqual(@as(u32, 0), stores2[64].lev_whole);
+    try t.expectEqual(@as(u32, 0), stores2[64].lev_read);
+}
+
+test "pass Scheduler: dispatchLevel puts a dispatch above the write of a store it binds and writes" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var stores: [3]Store = undefined;
+    for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
+    probe_seq += 1;
+    sched.seq = probe_seq;
+    // A dispatch wrote `stores[0]` at level 5: the next one that binds and writes it goes above.
+    stores[0].lev_seq = sched.seq;
+    stores[0].lev_write = 5;
+    stores[0].lev_whole = 5;
+    const in: []const *Store = &.{&stores[0]};
+    const out: []const *Store = &.{ &stores[0], &stores[1] };
+    sched.pass_level_hi = 0;
+    const lev = Scheduler.dispatchLevelOf(&sched, in, out);
+    try t.expectEqual(@as(u32, 6), lev);
+    try t.expectEqual(lev, stores[0].lev_write);
+    try t.expectEqual(lev, stores[1].lev_write);
 }
 
 test "GPU time is the union of the command buffers' spans, and a short pause between two is idle time" {
@@ -2535,4 +2845,98 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     try t.expect(!sched.burst);
     try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
     for (counter_bytes) |b| try t.expectEqual(@as(u8, 0), b);
+}
+
+test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHostSyncedRdma tracks watermarks" {
+    const t = std.testing;
+    var stage_mem: [4 * 64]u8 align(16) = @splat(0);
+    var dummy_gpu: std.atomic.Value(u32) = .init(0);
+    var dummy_rdma: std.atomic.Value(u32) = .init(0);
+    const noopWait = struct {
+        fn f(_: *anyopaque, _: u64) Error!void {}
+    }.f;
+    var dummy_ctx: u8 = 0;
+
+    const rs: RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &dummy_gpu,
+        .rdma_done_ptr = &dummy_rdma,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .stage_copy = .{ .raw = null, .max_threads = 256 },
+        .stage_buf = .{ .raw = null },
+        .stage_ptr = &stage_mem,
+        .stage_slots = 4,
+        .stage_slot_bytes = 64,
+        .wait_fn = noopWait,
+        .ctx = &dummy_ctx,
+    };
+
+    var src_store = makeTestStore(0, .held);
+    var dst_store = makeTestStore(1, .held);
+    var src_t: Tensor = .{
+        .store = &src_store,
+        .offset = 0,
+        .dtype = .uint8,
+        .ndim = 1,
+        .shape = .{ 31, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    var dst_t = src_t;
+    dst_t.store = &dst_store;
+
+    // Aligned non-multiple-of-4 size fits and maps to seq % 4.
+    const sl1 = rs.stageSlice(&src_t, 5).?;
+    try t.expectEqual(@as(usize, 1), sl1.slot);
+    try t.expectEqual(@as(usize, 64), sl1.offset);
+    try t.expectEqual(@intFromPtr(&stage_mem) + 64, @intFromPtr(sl1.ptr));
+
+    // Unaligned source byte offset is rejected (falls back to host-synced path).
+    src_t.offset = 2;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+    src_t.offset = 0;
+
+    // Non-contiguous tensors are rejected: the staging kernel copies one flat byte run.
+    var strided_t = src_t;
+    strided_t.shape[0] = 16;
+    strided_t.strides[0] = 2;
+    strided_t.refreshRowContiguous();
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&strided_t, 5));
+    var rows_t = src_t;
+    rows_t.ndim = 2;
+    rows_t.shape[0] = 4;
+    rows_t.shape[1] = 4;
+    rows_t.strides[0] = 8; // row stride wider than the inner dim
+    rows_t.strides[1] = 1;
+    rows_t.refreshRowContiguous();
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&rows_t, 5));
+    rows_t.strides[0] = 4; // dense rows are fine
+    rows_t.refreshRowContiguous();
+    try t.expect(rs.stageSlice(&rows_t, 5) != null);
+
+    // A slot size that is not a multiple of 4 or a misaligned staging base is rejected.
+    var odd_slot = rs;
+    odd_slot.stage_slot_bytes = 62;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_slot.stageSlice(&src_t, 5));
+    var odd_ptr = rs;
+    odd_ptr.stage_ptr = @as([*]u8, &stage_mem) + 2;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_ptr.stageSlice(&src_t, 5));
+
+    // Oversized tensor (> stage_slot_bytes) is rejected.
+    src_t.shape[0] = 65;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+
+    // Zero-length tensor is rejected.
+    src_t.shape[0] = 0;
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+
+    // recordHostSyncedRdma records both store RDMA fences and scheduler watermarks.
+    var sched: Scheduler = .{};
+    sched.recordHostSyncedRdma(&src_t, &dst_t, 9);
+    try t.expectEqual(@as(u64, 9), src_store.rdma.get().read_seq);
+    try t.expectEqual(@as(u64, 9), dst_store.rdma.get().write_seq);
+    try t.expectEqual(@as(u64, 9), sched.rdma.rdma_seq_submitted);
+    try t.expectEqual(@as(u64, 9), sched.rdma.rdma_pending_src_rdma_seq);
 }

@@ -28,23 +28,26 @@ const Conn = http_conn.Conn;
 pub const tokenize_cache_entries: u32 = 32;
 
 /// Sampling-default resolution chain: request body > CLI launch flag >
-/// model generation_config.json > hardcoded fallback. An explicit request
-/// value of 0 (greedy / disabled) is a value, not an omission.
-pub fn resolveSamplingDefault(comptime T: type, request: ?T, cli: ?T, gen_config: ?T, fallback: T) T {
-    return request orelse cli orelse gen_config orelse fallback;
+/// per-model model-settings.json > model generation_config.json > hardcoded
+/// fallback. An explicit request value of 0 (greedy / disabled) is a value,
+/// not an omission.
+pub fn resolveSamplingDefault(comptime T: type, request: ?T, cli: ?T, model_setting: ?T, gen_config: ?T, fallback: T) T {
+    return request orelse cli orelse model_setting orelse gen_config orelse fallback;
 }
 
 /// The sampler values a request that omits them gets on this model; `request` is the body's own value.
 pub fn samplingTemperature(config: *const model_mod.ModelConfig, request: ?f32) f32 {
-    return resolveSamplingDefault(f32, request, server_state.server_config.default_temperature, config.gen_temperature, 1.0);
+    const model_setting: ?f32 = if (config.overrides.temperature) |t| @floatCast(t) else null;
+    return resolveSamplingDefault(f32, request, server_state.server_config.default_temperature, model_setting, config.gen_temperature, 1.0);
 }
 
 pub fn samplingTopP(config: *const model_mod.ModelConfig, request: ?f32) f32 {
-    return resolveSamplingDefault(f32, request, server_state.server_config.default_top_p, config.gen_top_p, 1.0);
+    const model_setting: ?f32 = if (config.overrides.top_p) |p| @floatCast(p) else null;
+    return resolveSamplingDefault(f32, request, server_state.server_config.default_top_p, model_setting, config.gen_top_p, 1.0);
 }
 
 pub fn samplingTopK(config: *const model_mod.ModelConfig, request: ?u32) u32 {
-    return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.gen_top_k, 0);
+    return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.overrides.top_k, config.gen_top_k, 0);
 }
 
 /// What `tool_choice: "none"` does at decode: ends the turn at the call opener. `eos_ids` is the generation's stop
@@ -240,10 +243,27 @@ pub fn effortWordOnly(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *cons
     return chat_mod.templateConsumesEffort(cc) and !thinkMarkersAtomic(allocator, lm, tok);
 }
 
+fn chatTemplateKwargEffort(root: std.json.ObjectMap) ?std.json.Value {
+    const kw = root.get("chat_template_kwargs") orelse return null;
+    if (kw != .object) return null;
+    return kw.object.get("reasoning_effort");
+}
+
+/// The effort word a `/v1/chat/completions` body named: top-level `reasoning_effort`,
+/// else vLLM's `chat_template_kwargs.reasoning_effort`; null when absent or not a string.
+pub fn chatReasoningEffortWord(root: std.json.ObjectMap) ?[]const u8 {
+    if (root.get("reasoning_effort")) |v| switch (v) {
+        .string => |s| return s,
+        .null => {},
+        else => return null,
+    };
+    if (chatTemplateKwargEffort(root)) |v| if (v == .string) return v.string;
+    return null;
+}
+
 pub fn parseReasoningEffort(root: std.json.ObjectMap, template_consumes_effort: bool, arms: ?[]const effort_mod.EffortArm) error{EffortRefused}!?ReasoningEffort {
-    const v = root.get("reasoning_effort") orelse return null;
-    if (v != .string) return null;
-    return try reasoningEffortFromWord(v.string, template_consumes_effort, arms);
+    const word = chatReasoningEffortWord(root) orelse return null;
+    return try reasoningEffortFromWord(word, template_consumes_effort, arms);
 }
 
 /// One effort word → one thinking config, whatever field carried the word —
@@ -359,9 +379,8 @@ pub fn clampMaxTokensFor(stream: *Conn, max_tokens: u32, client_asked: bool, pro
 
 pub fn withEffortNoticeJson(allocator: std.mem.Allocator, json: []const u8, field: ?[]const u8) ![]u8 {
     const extra = field orelse return allocator.dupe(u8, json);
-    if (extra.len == 0 or json.len == 0 or json[json.len - 1] != '}') return allocator.dupe(u8, json);
-    if (std.mem.indexOf(u8, json, "\"effort_notice\":") != null) return allocator.dupe(u8, json);
-    return std.fmt.allocPrint(allocator, "{s}{s}}}", .{ json[0 .. json.len - 1], extra });
+    const s = http_conn.planEffortNoticeSplice(json, extra) orelse return allocator.dupe(u8, json);
+    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ json[0..s.insert_at], s.extra, json[s.insert_at..] });
 }
 
 /// The 400 text for an effort word the model's table refuses; caller frees.
@@ -416,8 +435,19 @@ pub const EffortSpelling = enum { chat, responses, anthropic };
 /// The request's effort field in `spelling`'s place when it holds something other than a word or null (a number, an
 /// object): refused like an unknown word, never ignored.
 pub fn nonWordEffort(root: std.json.ObjectMap, spelling: EffortSpelling) ?std.json.Value {
+    if (spelling == .chat) {
+        if (root.get("reasoning_effort")) |v| switch (v) {
+            .string, .null => {},
+            else => return v,
+        };
+        if (chatTemplateKwargEffort(root)) |v| switch (v) {
+            .string, .null => {},
+            else => return v,
+        };
+        return null;
+    }
     const v = switch (spelling) {
-        .chat => root.get("reasoning_effort"),
+        .chat => unreachable,
         .responses => if (root.get("reasoning")) |r| (if (r == .object) r.object.get("effort") else null) else null,
         .anthropic => if (root.get("output_config")) |o| (if (o == .object) o.object.get("effort") else null) else null,
     } orelse return null;
@@ -1040,6 +1070,23 @@ test "withEffortNoticeJson appends the notice and leaves the answer bytes" {
     const twice = try withEffortNoticeJson(a, out, field);
     defer a.free(twice);
     try std.testing.expectEqualStrings(out, twice);
+
+    const short_notice = ",\"effort_notice\":\"rerouted\"";
+    for ([_][]const u8{ "{}", "{   }", "  {\n\t}\r\n", "{\"a\":1}\n", "{\"a\": 1 }\r\n", "{\"a\":{}}" }) |valid_json| {
+        const spliced = try withEffortNoticeJson(a, valid_json, short_notice);
+        defer a.free(spliced);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, spliced, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("rerouted", parsed.value.object.get("effort_notice").?.string);
+    }
+    for ([_][]const u8{ "", "{", "}", " }", "abc}", "[]", "{\"a\":1,}", "{\"a\":{}" }) |unchanged| {
+        const got = try withEffortNoticeJson(a, unchanged, short_notice);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(unchanged, got);
+    }
+    const comma_only = try withEffortNoticeJson(a, "{}", ",");
+    defer a.free(comma_only);
+    try std.testing.expectEqualStrings("{}", comma_only);
 }
 
 test "effort refusal and /v1/models list name the model's accepted words" {
@@ -1131,17 +1178,23 @@ test "schema thinking policy defers only a resolved reasoning protocol" {
     }
 }
 
-test "resolveSamplingDefault: request > CLI > generation_config > fallback" {
+test "resolveSamplingDefault: request > CLI > model-settings > generation_config > fallback" {
     // Request value always wins.
-    try std.testing.expectEqual(@as(f32, 0.2), resolveSamplingDefault(f32, 0.2, 0.7, 1.0, 1.0));
+    try std.testing.expectEqual(@as(f32, 0.2), resolveSamplingDefault(f32, 0.2, 0.7, 0.5, 1.0, 1.0));
     // Omitted in request -> CLI launch flag (the app passes Settings here).
-    try std.testing.expectEqual(@as(f32, 0.7), resolveSamplingDefault(f32, null, 0.7, 1.0, 1.0));
-    // No CLI flag -> the model's generation_config.json recommendation.
-    try std.testing.expectEqual(@as(u32, 20), resolveSamplingDefault(u32, null, null, 20, 0));
+    try std.testing.expectEqual(@as(f32, 0.7), resolveSamplingDefault(f32, null, 0.7, 0.5, 1.0, 1.0));
+    // No CLI flag -> the per-model model-settings.json value outranks generation_config.
+    try std.testing.expectEqual(@as(f32, 0.5), resolveSamplingDefault(f32, null, null, 0.5, 1.0, 1.0));
+    try std.testing.expectEqual(@as(u32, 40), resolveSamplingDefault(u32, null, null, 40, 20, 0));
+    // No CLI flag or model setting -> the model's generation_config.json recommendation.
+    try std.testing.expectEqual(@as(u32, 20), resolveSamplingDefault(u32, null, null, null, 20, 0));
     // Nothing anywhere -> hardcoded fallback (pre-existing behavior).
-    try std.testing.expectEqual(@as(f32, 1.0), resolveSamplingDefault(f32, null, null, null, 1.0));
+    try std.testing.expectEqual(@as(f32, 1.0), resolveSamplingDefault(f32, null, null, null, null, 1.0));
     // Explicit request 0 (greedy) must not be treated as omitted.
-    try std.testing.expectEqual(@as(f32, 0.0), resolveSamplingDefault(f32, 0.0, 0.7, 1.0, 1.0));
+    try std.testing.expectEqual(@as(f32, 0.0), resolveSamplingDefault(f32, 0.0, 0.7, 0.5, 1.0, 1.0));
+    // Explicit model-setting 0 is a real value too.
+    try std.testing.expectEqual(@as(f32, 0.0), resolveSamplingDefault(f32, null, null, 0.0, 1.0, 1.0));
+    try std.testing.expectEqual(@as(u32, 0), resolveSamplingDefault(u32, null, null, 0, 20, 0));
 }
 
 test "optSamplingRecJson emits number when present, null when absent" {
@@ -1282,7 +1335,7 @@ test "thinking policy HTTP: Qwen and GLM re-route the missing graded words, MiMo
     try std.testing.expectError(error.EffortRefused, reasoningEffortFromWord("ultra", true, mimo));
 }
 
-test "the sampler values an omitted field gets: launch flag, else the model's generation_config, else the fallback" {
+test "the sampler values an omitted field gets: launch flag, else the per-model setting, else generation_config, else the fallback" {
     const t = std.testing;
     const cfg_slot = &server_state.server_config;
     const saved = .{ cfg_slot.default_temperature, cfg_slot.default_top_p, cfg_slot.default_top_k };
@@ -1298,7 +1351,20 @@ test "the sampler values an omitted field gets: launch flag, else the model's ge
     try t.expectEqual(@as(u32, 0), samplingTopK(&bare, null));
     var tuned = model_mod.ModelConfig{ .gen_temperature = 0.6, .gen_top_p = 0.95, .gen_top_k = 20 };
     try t.expectEqual(@as(f32, 0.6), samplingTemperature(&tuned, null));
+    try t.expectEqual(@as(f32, 0.95), samplingTopP(&tuned, null));
     try t.expectEqual(@as(u32, 20), samplingTopK(&tuned, null));
+    // The per-model setting outranks generation_config but not the CLI flag or the request.
+    tuned.overrides.temperature = 0.4;
+    tuned.overrides.top_p = 0.8;
+    tuned.overrides.top_k = 40;
+    try t.expectEqual(@as(f32, 0.4), samplingTemperature(&tuned, null));
+    try t.expectEqual(@as(f32, 0.8), samplingTopP(&tuned, null));
+    try t.expectEqual(@as(u32, 40), samplingTopK(&tuned, null));
+    // Explicit per-model 0 (greedy / top_k off) is a real value.
+    tuned.overrides.temperature = 0;
+    tuned.overrides.top_k = 0;
+    try t.expectEqual(@as(f32, 0.0), samplingTemperature(&tuned, null));
+    try t.expectEqual(@as(u32, 0), samplingTopK(&tuned, null));
     cfg_slot.default_temperature = 0.3;
     try t.expectEqual(@as(f32, 0.3), samplingTemperature(&tuned, null));
     try t.expectEqual(@as(f32, 0.9), samplingTemperature(&tuned, 0.9));
@@ -1768,6 +1834,12 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
         .{ .chat, "{\"reasoning_effort\":{\"level\":\"low\"}}", true },
         .{ .chat, "{\"reasoning_effort\":\"40\"}", false },
         .{ .chat, "{\"reasoning_effort\":null}", false },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":40}}", true },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":true}}", true },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":{\"level\":\"low\"}}}", true },
+        .{ .chat, "{\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":40}}", true },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"40\"}}", false },
+        .{ .chat, "{\"chat_template_kwargs\":{\"reasoning_effort\":null}}", false },
         .{ .chat, "{}", false },
         .{ .responses, "{\"reasoning\":{\"effort\":40}}", true },
         .{ .responses, "{\"reasoning\":{\"effort\":\"low\"}}", false },
@@ -1782,6 +1854,91 @@ test "effort table: a non-word effort is refused on every surface, a word or nul
         const parsed = try std.json.parseFromSlice(std.json.Value, a, c[1], .{});
         defer parsed.deinit();
         try testing.expectEqual(c[2], nonWordEffort(parsed.value.object, c[0]) != null);
+    }
+}
+
+test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-level reasoning_effort on every turn" {
+    try test_note.needArchs(&.{ "qwen4", "glm5" });
+    const qwen4_template = @embedFile("fixtures/qwen4_moe_chat_template.jinja");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = effort_mod.think_effort_flag;
+    defer effort_mod.think_effort_flag = saved;
+    effort_mod.think_effort_flag = null;
+
+    const q4_arms = effort_mod.servedArms("qwen4_moe").?;
+    // 1. chat_template_kwargs.reasoning_effort resolves word, off, folds, and unknown-word refusal.
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expect(got.enable);
+        try testing.expectEqualStrings("xhigh", got.effort.?);
+        try testing.expectEqualStrings("xhigh", got.sends.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expect(!got.enable);
+        try testing.expectEqualStrings("off", got.sends.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expect(got.enable);
+        try testing.expectEqualStrings("xhigh", got.effort.?);
+        try testing.expectEqualStrings("max", got.rerouted_from.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"ultra\"}}", .{});
+        try testing.expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, q4_arms.slice()));
+    }
+    // 2. Top-level reasoning_effort outranks chat_template_kwargs.reasoning_effort; explicit null falls back.
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expectEqualStrings("low", got.effort.?);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":null,\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .{});
+        const got = (try parseReasoningEffort(p.value.object, false, q4_arms.slice())).?;
+        try testing.expectEqualStrings("xhigh", got.effort.?);
+    }
+    // 3. Under --think off on Qwen, chat_template_kwargs.reasoning_effort still turns thinking on.
+    {
+        effort_mod.think_effort_flag = .off;
+        const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+        const t = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
+        try testing.expect(t.enable);
+        try testing.expectEqualStrings("xhigh", t.template.?);
+        effort_mod.think_effort_flag = null;
+    }
+    // 4. Mid-conversation effort switch renders distinct system effort headers and distinct TokenizeCache keys.
+    {
+        const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+        const turn1 = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}");
+        const turn2 = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
+        var cc: chat_mod.ChatConfig = .{ .chat_template = qwen4_template, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .model_type = "qwen4_moe" };
+        try cc.compile();
+        defer cc.dropCompiled();
+        const msgs = [_]chat_mod.Message{
+            .{ .role = "user", .content = "hi" },
+            .{ .role = "assistant", .content = "hello", .reasoning_content = "short" },
+            .{ .role = "user", .content = "hard question" },
+        };
+        const r1 = try chat_mod.renderChatTemplate(a, &msgs, &cc, null, null, turn1.enable, turn1.template, false);
+        const r2 = try chat_mod.renderChatTemplate(a, &msgs, &cc, null, null, turn2.enable, turn2.template, false);
+        try testing.expect(std.mem.indexOf(u8, r1, "Reasoning effort is set to low.") != null);
+        try testing.expect(std.mem.indexOf(u8, r2, "Reasoning effort is set to xhigh.") != null);
+        const k1 = try tokenize_cache_mod.TokenizeCache.keyFor(a, &msgs, null, null, turn1.enable, turn1.template, false, null);
+        const k2 = try tokenize_cache_mod.TokenizeCache.keyFor(a, &msgs, null, null, turn2.enable, turn2.template, false, null);
+        try testing.expect(!std.mem.eql(u8, k1.bytes, k2.bytes));
+    }
+    // 5. GLM refuses chat_template_kwargs.reasoning_effort: "off".
+    {
+        const glm_arms = effort_mod.servedArms("glm5_next").?;
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}}", .{});
+        try testing.expectError(error.EffortRefused, parseReasoningEffort(p.value.object, false, glm_arms.slice()));
     }
 }
 

@@ -14,8 +14,9 @@ pub const PROJECT_ROWS_MAX: c_int = 8;
 pub const ROWS_NAX_BF16_MAX: c_int = 16;
 /// Maximum rows a single SIMD `simdgroup_matrix<half,8,8>` multi-row launch serves (`ROWS_SMAT_SOURCE`).
 pub const ROWS_SMAT_MAX: c_int = ROWS_NAX_BF16_MAX;
-/// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16 fallback).
-pub const NAX_ROWS_MAX: c_int = 32;
+/// Maximum joined decode rows served on NAX hardware (`1..16` BF16 NAX tile, `17..32` INT8 NAX row-32 or 2x16 BF16
+/// fallback, `33..64` as 2-4 chunks of the same arms; mlx-serve #1673 64-slot port). Non-NAX keeps `ROWS_SMAT_MAX`.
+pub const NAX_ROWS_MAX: c_int = 64;
 /// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
 /// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row verify blocks keep SIMD decode exactness).
 pub const ROUTED_NAX_MIN_ROWS: c_int = PROJECT_ROWS_MAX + 1;
@@ -271,6 +272,11 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
+    // 2048-hidden trunk shapes on M5 Max (keeps Ultra fallback untouched via skip_ultra).
+    .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 4, .nsplit = 8, .skip_ultra = true },
+    .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 4, .nsplit = 4, .skip_ultra = true },
+    .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 4, .nsplit = 4, .skip_ultra = true },
+    .{ .in_dim = 2048, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
 };
 
 /// K5 (`n == 80`) TP2/TP4 dense trunk overrides on `Class.d` GPUs (measured on 64-core M5 Ultra).
@@ -376,16 +382,35 @@ pub fn isNarrowGatedGeometry(hidden: c_int, inter: c_int) bool {
     return hidden == 2560 and inter == 640;
 }
 
+/// Smallest narrow gated MoE geometry (`2048x512`, `Qwen4-35B`): prepared multi-row decode from
+/// 2 rows up, engaging `group = 2` at `rows >= 9` (`c=4` batched verify) where cross-row expert
+/// overlap amortizes the ballot selection.
+pub fn isNarrow2048Geometry(hidden: c_int, inter: c_int) bool {
+    return hidden == 2048 and inter == 512;
+}
+
 /// Large square-scale MoE geometry (`hidden >= 1536`, `inter >= 1536`, both 128-multiples): enables
 /// prepared standalone decode from 2 rows up.
 pub fn isLargeSquareScaleGeometry(hidden: c_int, inter: c_int) bool {
     return hidden >= 1536 and inter >= 1536 and @rem(hidden, 128) == 0 and @rem(inter, 128) == 0;
 }
 
-/// Whether a prepared multi-row decode chain engages default `group = 2` expert deduplication.
-/// `2560x640` (large expert pool) has too little cross-row overlap for `group = 2` to pay.
+/// Whether a prepared multi-row decode chain is eligible for default `group = 2` outside the
+/// `2560x640` narrow-gated geometry (`groupedMinRows` further gates both `2560x640` and `2048x512`
+/// to `ROUTED_NAX_MIN_ROWS = 9` so `c=1` `2..8` rows stay ungrouped).
 pub fn groupedEligible(geo: Geometry) bool {
     return !isNarrowGatedGeometry(geo.hidden, geo.inter);
+}
+
+/// Minimum row count at which a prepared decode chain engages default `group = 2` expert
+/// deduplication. Narrow `2560x640` (512 experts) and `2048x512` (256 experts) stay ungrouped
+/// across `2..8` rows (`c=1` decode/verify) and engage `group = 2` from `9` rows up (`c=4`
+/// continuous-batched verify, `72..160` slots).
+pub fn groupedMinRows(geo: Geometry) c_int {
+    return if (isNarrowGatedGeometry(geo.hidden, geo.inter) or isNarrow2048Geometry(geo.hidden, geo.inter))
+        ROUTED_NAX_MIN_ROWS
+    else
+        2;
 }
 
 // ---- Ragged MoE & shared-expert decode policy ----
@@ -421,7 +446,7 @@ pub fn raggedGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, ov
     if (!prepared) return 0;
     if (rows < 2 or nslots < 0 or nslots > DECODE_GROUP_MAX_SLOTS or overrides.funnel_off) return 0;
     if (overrides.group) |g| return g;
-    if (!groupedEligible(geo)) return 0;
+    if (rows < groupedMinRows(geo)) return 0;
     if (rows > @as(c_int, @intCast(DECODE_ROWS_MAX))) return GROUP_BUCKETS[1];
     return GROUP_BUCKETS[0];
 }
@@ -646,13 +671,14 @@ pub fn decodePolicyCurrent(
 // ---- Uniform-rate MoE decode & prefill policy ----
 
 /// Whether uniform-rate decode prepares the SwiGLU mid once per slot (`4096x2048` rows 1..8,
-/// `2560x640` rows 2..9, bf16).
+/// `2560x640` rows 2..9, `2048x512` rows 2..16, bf16).
 pub fn uniformPreparedMid(geo: Geometry, rows: c_int, is_bf16: bool, overrides: Overrides) bool {
     if (overrides.prepared_mid) |v| return v;
     if (!is_bf16) return false;
     const wide_4096 = geo.hidden == 4096 and geo.inter == 2048 and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 1 and rows <= 8;
     const narrow_2560 = geo.hidden == 2560 and geo.inter == 640 and geo.experts > 0 and geo.experts <= 512 and geo.topk == 10 and rows >= 2 and rows <= 9;
-    return wide_4096 or narrow_2560;
+    const narrow_2048 = isNarrow2048Geometry(geo.hidden, geo.inter) and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 2 and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX));
+    return wide_4096 or narrow_2560 or narrow_2048;
 }
 
 /// A 1-row uniform pair keeps preparing its own K span; multi-row prepared chains run `pairPrepare`.
@@ -664,7 +690,7 @@ pub fn uniformPairPrepared(prepared_mid: bool, rows: c_int, overrides: Overrides
 pub fn uniformDecodeGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, overrides: Overrides) c_int {
     if (rows < 2 or nslots < 0 or nslots > DECODE_GROUP_MAX_SLOTS or overrides.grouped_off) return 0;
     if (overrides.group) |g| return g;
-    if (!groupedEligible(geo)) return 0;
+    if (rows < groupedMinRows(geo)) return 0;
     return if (prepared) DECODE_GROUP_MEMBERS else 0;
 }
 
@@ -916,7 +942,8 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
                 try t.expectEqual(want_none_prep, p_none.prepared);
                 try t.expectEqual(if (want_none_prep) PairKind.prepared else PairKind.fused, p_none.pair_kind);
                 try t.expectEqual(if (want_none_prep) DownKind.prepared else DownKind.fused, p_none.down_kind);
-                const want_none_group: c_int = if (want_none_prep and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS)
+                const group_min: c_int = if (c.want_group_ok) 2 else ROUTED_NAX_MIN_ROWS;
+                const want_none_group: c_int = if (want_none_prep and rows >= group_min and nslots <= DECODE_GROUP_MAX_SLOTS)
                     (if (rows > 16) 4 else 2)
                 else
                     0;
@@ -930,7 +957,7 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
                 try t.expectEqual(want_uf_elig, p_uf.eligible);
                 try t.expectEqual(want_uf_elig, p_uf.prepared);
                 try t.expect(p_uf.shared_first);
-                const want_uf_group: c_int = if (want_uf_elig and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
+                const want_uf_group: c_int = if (want_uf_elig and rows >= group_min and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
                 try t.expectEqual(want_uf_group, p_uf.group);
                 const want_snax = want_uf_elig and is_nax and rows >= 1 and c.want_nax_3;
                 try t.expectEqual(want_snax, p_uf.shared_nax);
@@ -1121,15 +1148,30 @@ test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout
     try t.expectEqual(@as(c_int, 0), uniformDecodePolicy(g_4096, 4, 32, true, true, .{ .funnel_off = true }).group);
     try t.expectEqual(@as(c_int, 2), uniformDecodePolicy(g_4096, 4, 32, true, true, .{ .funnel_off = true }).group_ask);
 
-    // 2560x640: prepared_mid rows 2..9 (bf16), never row 1 or row 10; group=0; gpuWindowPrefillOn true up to 512 experts.
+    // 2560x640: prepared_mid rows 2..9 (bf16), never row 1 or row 10; group=0 for rows<=8, group=2 at row 9; gpuWindowPrefillOn true up to 512 experts.
     for ([_]c_int{ 1, 2, 4, 8, 9, 10, 16 }) |rows| {
         const p = uniformDecodePolicy(g_2560, rows, rows * 10, true, true, .{});
         const want_mid = rows >= 2 and rows <= 9;
         try t.expectEqual(want_mid, p.prepared_mid);
         try t.expectEqual(want_mid, p.pair_prepared);
-        try t.expectEqual(@as(c_int, 0), p.group);
+        try t.expectEqual(if (want_mid and rows >= ROUTED_NAX_MIN_ROWS) @as(c_int, 2) else 0, p.group);
         try t.expect(p.gpu_window_prefill);
     }
+    // 2048x512 (Qwen4-35B): prepared_mid rows 2..16 (bf16), group=0 for rows 2..8, group=2 for rows 9..16; gpuWindowPrefillOn false.
+    const g_2048: Geometry = .{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 8 };
+    for ([_]c_int{ 1, 2, 4, 8, 9, 12, 16, 17 }) |rows| {
+        const p = uniformDecodePolicy(g_2048, rows, rows * 8, true, true, .{});
+        const want_mid = rows >= 2 and rows <= 16;
+        try t.expectEqual(want_mid, p.prepared_mid);
+        try t.expectEqual(want_mid, p.pair_prepared);
+        try t.expectEqual(if (want_mid and rows >= ROUTED_NAX_MIN_ROWS) @as(c_int, 2) else 0, p.group);
+        try t.expectEqual(rows > 16, p.uses_prefill_arm);
+        try t.expect(!p.gpu_window_prefill);
+    }
+    try t.expect(!uniformDecodePolicy(g_2048, 9, 72, false, true, .{}).prepared_mid);
+    try t.expect(!uniformDecodePolicy(g_2048, 9, 72, true, false, .{}).prepared_mid);
+    try t.expectEqual(@as(c_int, 0), uniformDecodePolicy(g_2048, 9, 72, true, true, .{ .grouped_off = true }).group);
+    try t.expectEqual(@as(c_int, 0), uniformDecodePolicy(g_2048, 9, 72, true, true, .{ .funnel_off = true }).group);
     try t.expect(!gpuWindowPrefillOn(.{ .hidden = 2560, .inter = 640, .experts = 513, .topk = 10 }));
     try t.expect(!gpuWindowPrefillOn(g_5120));
     try t.expect(!uniformDecodePolicy(g_5120, 4, 32, true, true, .{}).prepared_mid);
@@ -1172,7 +1214,7 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         const scope = device.withProfile(prof_m5_max);
         defer scope.end();
         const p = device.current();
-        try t.expectEqual(@as(c_int, 32), rowsMax(exact_wide, p, .{}));
+        try t.expectEqual(@as(c_int, 64), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{ .gemm_nax_failed = true }));
 
         const g_5120 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, null, null, .{});
@@ -1308,10 +1350,10 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
     const g_wide8: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 256, .topk = 8, .tile_major = true };
     const g_wide6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
 
-    // Row and slot crossover thresholds on matrix-unit GPUs (.none up to NAX_ROWS_MAX=32, .ungated_fused up to 16).
-    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17, 24, 32, 33 }) |rows| {
-        try t.expectEqual(rows >= 9 and rows <= 32, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
-        try t.expectEqual(rows >= 12 and rows <= 32, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
+    // Row and slot crossover thresholds on matrix-unit GPUs (.none up to NAX_ROWS_MAX=64, .ungated_fused up to 16).
+    for ([_]c_int{ 1, 4, 8, 9, 12, 16, 17, 24, 32, 33, 64, 65 }) |rows| {
+        try t.expectEqual(rows >= 9 and rows <= 64, decodePolicy(.none, g_lat, rows, rows * 16, prof_m5_ultra, false, .{}).routed_nax_prefill);
+        try t.expectEqual(rows >= 12 and rows <= 64, decodePolicy(.none, g_mid, rows, rows * 8, prof_m5_max, false, .{}).routed_nax_prefill);
         try t.expectEqual(rows >= 12 and rows <= 16, decodePolicy(.ungated_fused, g_wide8, rows, rows * 8, prof_m5_ultra, true, .{}).routed_nax_prefill);
         try t.expectEqual(rows == 16, decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{}).routed_nax_prefill);
         // On Class.d (64-core Ultra), sparse E=384 topk=6 stays on SIMD decode at rows=16 (96 < 128 slots).
@@ -1423,5 +1465,40 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expect(dp_exact.eligible);
         try t.expect(!dp_exact.shared_nax);
         try t.expect(!dp_exact.routed_nax_prefill);
+    }
+}
+
+test "exl3 policy: NAX_TUNED hidden=2048 trunk splits engage on M5 Max, guard M5 Ultra and shared experts" {
+    const t = std.testing;
+    const exact_wide: RowsMode = .{ .exact = true, .wide = true };
+    const tuned_2048 = [_]struct { in: c_int, out: c_int, kph: c_int, nsplit: c_int }{
+        .{ .in = 4096, .out = 2048, .kph = 4, .nsplit = 8 },
+        .{ .in = 2048, .out = 12288, .kph = 4, .nsplit = 4 },
+        .{ .in = 2048, .out = 9216, .kph = 4, .nsplit = 4 },
+        .{ .in = 2048, .out = 248320, .kph = 2, .nsplit = 1 },
+    };
+    for ([_]c_int{ 64, 96 }) |n| {
+        for (tuned_2048) |c| {
+            for ([_]c_int{ 1, 4, 8, 16 }) |rows| {
+                const g = rowsGeometry(c.in, c.out, rows, 1, n, exact_wide, prof_m5_max, null, null, .{});
+                try t.expect(g.nax);
+                try t.expectEqual(@as(c_int, 4), g.tgrp);
+                try t.expectEqual(c.kph, g.kph);
+                try t.expectEqual(c.nsplit, g.nsplit);
+                try t.expectEqual(@as(c_int, 2), g.unr);
+                try t.expectEqual(c.nsplit == 1, rowsFolds(g));
+            }
+            // skip_ultra keeps M5 Ultra on its heuristic kph == 1 fallback until measured on Class.d.
+            const g_ultra = rowsGeometry(c.in, c.out, 8, 1, n, exact_wide, prof_m5_ultra, null, null, .{});
+            try t.expect(g_ultra.nax);
+            try t.expectEqual(@as(c_int, 1), g_ultra.kph);
+        }
+        // Shared-expert shapes stay off NAX_TUNED (kph == 1, nsplit >= 2).
+        for ([_][2]c_int{ .{ 2048, 1024 }, .{ 512, 2048 } }) |sh| {
+            const g_sh = rowsGeometry(sh[0], sh[1], 8, 1, n, exact_wide, prof_m5_max, null, null, .{});
+            try t.expect(g_sh.nax);
+            try t.expectEqual(@as(c_int, 1), g_sh.kph);
+            try t.expect(g_sh.nsplit >= 2);
+        }
     }
 }

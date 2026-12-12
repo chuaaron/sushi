@@ -78,6 +78,12 @@ fn hcMixFcFilter(targs: []const custom.RuntimeTarg) bool {
     return tg >= 32 and tg <= 1024 and @rem(tg, 32) == 0 and r * m <= tg;
 }
 
+fn hcPrefillUpMixFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const r = findIntTarg(targs, "R") orelse return false;
+    const h = findIntTarg(targs, "H") orelse return false;
+    return r > 0 and @rem(r, 64) == 0 and h > 0 and @rem(h, 16) == 0;
+}
+
 fn hcIdentFilter(vals: []const CtVal) bool {
     // vals: [T, WT]
     return vals[1].dtype == vals[0].dtype or vals[0].dtype == .float32;
@@ -582,7 +588,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = hcMixFcFilter,
     },
 
-    // ── src/hc_prefill.zig (2 kernels) ──
+    // ── src/hc_prefill.zig (3 kernels) ──
     .{
         .name = "sushi_hc_prefill_norm",
         .source = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_norm.metal") else "",
@@ -619,6 +625,30 @@ const static_specs = [_]KernelSpec{
             .{ .name = "HC", .kind = .fc_int },
             .{ .name = "H", .kind = .fc_int },
         },
+    },
+    .{
+        // The NAX up projection with the mix in its epilogue: MLX's qmm_t_nax tile loop in its K order, so the
+        // [rows, 4 * hidden] product is never written and the result is bit-equal to the mix over it.
+        .name = "sushi_hc_prefill_upmix",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_upmix.metal") else "",
+        .inputs = &.{
+            .{ .name = "act", .ty = par("T") },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "scales", .ty = par("T") },
+            .{ .name = "biases", .ty = par("T") },
+            .{ .name = "xn", .ty = par("T") },
+            .{ .name = "sigtab", .ty = par("T") },
+        },
+        .outputs = &.{.{ .name = "mixed", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+        },
+        .fc_filter = hcPrefillUpMixFcFilter,
     },
 
     // ── src/sparse_select.zig (5 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──
@@ -871,6 +901,62 @@ const static_specs = [_]KernelSpec{
             .{ .name = "DK", .kind = .fc_int },
             .{ .name = "DV", .kind = .fc_int },
             .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = qsaQsplitFcFilter,
+    },
+    .{
+        // Batched-decode (2..4 slots, S=1) variant of the split pass: one launch serves
+        // every slot (grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity).
+        // Quantized triples only; dense batched decode keeps the solo dispatch above.
+        .name = "sushi_attn_qsa256_qsplit_slots",
+        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = attn.QSA_ATTN_SLOTS_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "kq0", .ty = fix(.uint32) },
+            .{ .name = "ksc0", .ty = par("T") },
+            .{ .name = "kbi0", .ty = par("T") },
+            .{ .name = "vq0", .ty = fix(.uint32) },
+            .{ .name = "vsc0", .ty = par("T") },
+            .{ .name = "vbi0", .ty = par("T") },
+            .{ .name = "kq1", .ty = fix(.uint32) },
+            .{ .name = "ksc1", .ty = par("T") },
+            .{ .name = "kbi1", .ty = par("T") },
+            .{ .name = "vq1", .ty = fix(.uint32) },
+            .{ .name = "vsc1", .ty = par("T") },
+            .{ .name = "vbi1", .ty = par("T") },
+            .{ .name = "kq2", .ty = fix(.uint32) },
+            .{ .name = "ksc2", .ty = par("T") },
+            .{ .name = "kbi2", .ty = par("T") },
+            .{ .name = "vq2", .ty = fix(.uint32) },
+            .{ .name = "vsc2", .ty = par("T") },
+            .{ .name = "vbi2", .ty = par("T") },
+            .{ .name = "kq3", .ty = fix(.uint32) },
+            .{ .name = "ksc3", .ty = par("T") },
+            .{ .name = "kbi3", .ty = par("T") },
+            .{ .name = "vq3", .ty = fix(.uint32) },
+            .{ .name = "vsc3", .ty = par("T") },
+            .{ .name = "vbi3", .ty = par("T") },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
         },
         .fc_filter = qsaQsplitFcFilter,
     },

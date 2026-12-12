@@ -43,6 +43,7 @@ const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
 const loop_download = @import("loop_download.zig");
 const status_mod = @import("status.zig");
+const script_ban = @import("text/script_ban.zig");
 
 const Edit = model_settings.Edit;
 
@@ -89,8 +90,10 @@ pub const ServerView = struct {
     total_ram: u64 = 0,
     wired_in_use: u64 = 0,
     wire_now: bills_machine.WireLimits = .{},
-    /// Workspace root passed via `--mcp-root` (null when unset).
+    /// Workspace root passed via `--mcp-root` or auto-resolved (null when unset).
     mcp_root: ?[]const u8 = null,
+    /// Resolved built-in default MCP workspace root (`<home>/.sushi/workspace`, or `""` when HOME is unset).
+    default_workspace_root: []const u8 = "",
     /// True when the loopback HTTP MCP listener / Board is actively running in this server process.
     board_active: bool = false,
 };
@@ -110,6 +113,8 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
                         2 => "2",
                         else => "4",
                     } };
+                } else if (comptime std.mem.eql(u8, spec.name, "temperature") or std.mem.eql(u8, spec.name, "top_p")) {
+                    return if (@floor(val) == val and val >= 0 and val <= 2) .{ .integer = @intFromFloat(val) } else .{ .float = val };
                 } else if (comptime std.mem.eql(u8, spec.name, "loop_cd_omega")) {
                     return if (@floor(val) == val and val >= 0 and val <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(val) } else .{ .float = val };
                 } else if (comptime std.mem.eql(u8, spec.name, "loop_exit_cos")) {
@@ -143,6 +148,9 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .preserve_thinking = config.overrides.preserve_thinking,
         .vision = config.overrides.vision,
         .max_tokens = config.overrides.max_tokens,
+        .temperature = config.overrides.temperature,
+        .top_p = config.overrides.top_p,
+        .top_k = config.overrides.top_k,
         .yarn_factor = config.overrides.yarn_factor,
         .expert_cache_bias = config.overrides.expert_cache_bias,
         .prefill_chunk_max = config.overrides.prefill_chunk_max,
@@ -163,6 +171,16 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
 
 /// What a loaded model's keys resolve to when the file and the launch flags say nothing, read from the loader's own
 /// resolvers on a config with its overrides cleared. `ctx_size` and `ssd_budget_gb` stay null: they are measured at load.
+/// Format-clean an f32 pack default into f64: print the f32 short, parse as f64,
+/// so 0.6 serializes as 0.6 instead of the f32->f64 drift 0.6000000238418579.
+fn cleanF64FromF32(v: f32) f64 {
+    const clean: f32 = if (v == 0) 0.0 else v;
+    var buf: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{clean}) catch return @floatCast(clean);
+    const parsed = std.fmt.parseFloat(f64, text) catch @as(f64, @floatCast(clean));
+    return if (parsed == 0) 0.0 else parsed;
+}
+
 pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Override {
     var bare = config.snapshot();
     model_load.applyModelSettings(&bare, .{});
@@ -175,6 +193,9 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .preserve_thinking = model_settings.default_preserve_thinking,
         .vision = model_settings.VisionChoice.resolve(null, null, model_load.visionDefaultOn(&bare, bare.expert_streaming)).on,
         .max_tokens = request_policy.filledMaxTokensWith(0, bare.defaultMaxTokens()),
+        .temperature = cleanF64FromF32(bare.gen_temperature orelse 1.0),
+        .top_p = cleanF64FromF32(bare.gen_top_p orelse 1.0),
+        .top_k = bare.gen_top_k orelse 0,
         .expert_cache_bias = .off,
         .loop = false,
         .loop_cd_omega = 0,
@@ -216,6 +237,7 @@ fn writeSpec(jw: *JsonWriter, spec: model_settings.KeySpec) !void {
         .int, .number => {
             try jw.fieldFloat("min", spec.min);
             try jw.fieldFloat("max", spec.max);
+            if (spec.min_exclusive) try jw.fieldBool("min_exclusive", true);
             if (spec.max_decimals) |d| try jw.fieldInt("max_decimals", d);
         },
         .choice => if (spec.choices.len > 0) {
@@ -519,6 +541,18 @@ pub fn render(
             try jw.fieldStr("applies", if (locks_arg.max_concurrent.set) max_concurrent_flag_applies else max_concurrent_applies);
             try jw.endObject();
 
+            try jw.beginObjectField("ban_script");
+            try jw.fieldOptStr("file", if (srv.ban_script) |s| s.wireName() else null);
+            if (locks_arg.ban_script.set) try jw.fieldStr("flag", locks_arg.ban_script.text()) else try jw.fieldNull("flag");
+            try jw.fieldStr("default", script_ban.Script.off.wireName());
+            try jw.beginArrayField("choices");
+            for (script_ban.Script.choices) |c| try jw.elemStr(c);
+            try jw.endArray();
+            try jw.fieldStr("source", if (locks_arg.ban_script.set) "flag" else if (srv.ban_script != null) "file" else "default");
+            try jw.fieldBool("locked", locks_arg.ban_script.set);
+            try jw.fieldStr("applies", if (locks_arg.ban_script.set) ban_script_flag_applies else ban_script_applies);
+            try jw.endObject();
+
             try jw.beginObjectField("port");
             try jw.fieldOptInt("file", srv.port);
             if (locks_arg.port.set) try jw.fieldStr("flag", locks_arg.port.text()) else try jw.fieldNull("flag");
@@ -562,6 +596,17 @@ pub fn render(
             try jw.fieldStr("source", if (locks_arg.fast_model.set) "flag" else if (srv.board.fast_model != null) "file" else "default");
             try jw.fieldBool("locked", locks_arg.fast_model.set);
             try jw.fieldStr("applies", if (locks_arg.fast_model.set) fast_model_flag_applies else "applies at once");
+            try jw.endObject();
+
+            const ws_locked = locks_arg.mcp_root.set;
+            const ws_flag: ?[]const u8 = if (ws_locked) locks_arg.mcp_root.text() else null;
+            try jw.beginObjectField("workspace_root");
+            try jw.fieldOptStr("file", srv.board.workspace_root);
+            try jw.fieldOptStr("flag", ws_flag);
+            try jw.fieldStr("default", view_arg.default_workspace_root);
+            try jw.fieldStr("source", if (ws_locked) "flag" else if (srv.board.workspace_root != null) "file" else "default");
+            try jw.fieldBool("locked", ws_locked);
+            try jw.fieldStr("applies", if (ws_locked) workspace_root_flag_applies else workspace_root_applies);
             try jw.endObject();
 
             try jw.beginObjectField("default_compact_pct");
@@ -749,13 +794,17 @@ fn collectBoard(arena: std.mem.Allocator, obj: std.json.ObjectMap, edits: *std.A
             edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
             continue;
         }
-        // Empty string for fast_model clears it back to Auto (default primary).
-        if (std.mem.eql(u8, spec.name, "fast_model") and kv.value_ptr.* == .string and kv.value_ptr.string.len == 0) {
+        // Empty string for fast_model / workspace_root clears it back to default.
+        if ((std.mem.eql(u8, spec.name, "fast_model") or std.mem.eql(u8, spec.name, "workspace_root")) and kv.value_ptr.* == .string and kv.value_ptr.string.len == 0) {
             edits.append(arena, .{ .key = spec.name, .value = null }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
             continue;
         }
-        model_settings.validate(spec, kv.value_ptr.*) catch
+        model_settings.validate(spec, kv.value_ptr.*) catch {
+            if (std.mem.eql(u8, spec.name, "workspace_root")) {
+                return reject(arena, 400, "invalid_setting", "\"board.workspace_root\" must be an absolute path or ~/... without '..' or control characters", .{});
+            }
             return reject(arena, 400, "invalid_setting", "\"board.{s}\" does not take that value", .{spec.name});
+        };
         edits.append(arena, .{ .key = spec.name, .value = model_settings.canonicalValue(spec, kv.value_ptr.*) }) catch return reject(arena, 500, "internal_error", "out of memory", .{});
     }
     return null;
@@ -1022,6 +1071,8 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     defer allocator.free(default_dir);
     const hf_dir = model_discovery.hfHubCacheRoot(allocator) catch null;
     defer if (hf_dir) |p| allocator.free(p);
+    var default_ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const default_ws = model_settings.defaultWorkspaceRoot(&default_ws_buf);
     const roots: []const []const u8 = if (registry.discovery) |d| d.roots else &.{};
     const body = try render(allocator, path, &file, rows, &model_settings.launch_locks, .{
         .default_models_dir = default_dir,
@@ -1034,6 +1085,7 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
         .wired_in_use = bills_machine.ceilingNow().declared orelse 0,
         .wire_now = bills_machine.wireLimitsNow(),
         .mcp_root = server_state.mcp_root,
+        .default_workspace_root = default_ws,
         .board_active = server_state.global_mcp_server != null,
     });
     defer allocator.free(body);
@@ -1292,6 +1344,10 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
     if (eql(u8, e.key, "max_request_mb")) return differs(u32, was.max_request_mb, now_int, model_settings.default_max_request_mb);
     if (eql(u8, e.key, "wired_margin_gib")) return !locks.wired_margin_gib.set and differs(u32, was.wired_margin_gib, now_int, model_settings.default_wired_margin_gib);
     if (eql(u8, e.key, "max_concurrent")) return !locks.max_concurrent.set and differs(u32, was.max_concurrent, now_int, default_max_concurrent);
+    if (eql(u8, e.key, "ban_script")) {
+        const now_script: ?script_ban.Script = if (e.value) |v| script_ban.Script.parse(v.string) else null;
+        return !locks.ban_script.set and differs(script_ban.Script, was.ban_script, now_script, .off);
+    }
     if (eql(u8, e.key, "hf_cache")) return !locks.hf_cache.set and differs(bool, was.hf_cache, if (e.value) |v| v.bool else null, false);
     return false;
 }
@@ -1323,6 +1379,7 @@ fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_
     if (eql(u8, e.key, "port")) return portMessage(locks);
     if (eql(u8, e.key, "mcp_port")) return mcpPortMessage(locks);
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
+    if (eql(u8, e.key, "ban_script")) return applyBanScript(locks, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
 }
@@ -1351,11 +1408,18 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
     if (plan.namesEffort()) {
         if (try effortSections(arena, &file, plan.effort, &next, &sections)) |refused| return .{ .refused = refused };
     }
+    if (plan.board_reset and (locks.mcp_root.set or server_state.mcp_root_locked)) {
+        return .{ .refused = "workspace_root is locked by --mcp-root; restart without --mcp-root to reset board settings" };
+    }
+    const board_edits = switch (try resolveBoardEditsForSave(arena, io, locks, plan.board_edits)) {
+        .ok => |edits| edits,
+        .refused => |message| return .{ .refused = message },
+    };
     if (plan.server_edits.len > 0) try sections.append(arena, .{ .section = model_settings.server_section, .edits = plan.server_edits });
     if (plan.board_reset) {
         try sections.append(arena, .{ .section = model_settings.server_section, .edits = &.{.{ .key = model_settings.board_subsection, .value = null }} });
-    } else if (plan.board_edits.len > 0) {
-        try sections.append(arena, .{ .section = model_settings.server_section, .subsection = model_settings.board_subsection, .edits = plan.board_edits });
+    } else if (board_edits.len > 0) {
+        try sections.append(arena, .{ .section = model_settings.server_section, .subsection = model_settings.board_subsection, .edits = board_edits });
     }
     if (plan.model_edits.len > 0) try sections.append(arena, .{ .section = model_path, .edits = plan.model_edits });
 
@@ -1416,10 +1480,10 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
-    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
+    for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
         try std.testing.expect(!reachesLoad(key));
     }
     // A new key must be classified above before it ships.
@@ -1436,7 +1500,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1587,6 +1651,28 @@ pub fn applyModelEditsOnEntry(
             const val: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
             c.overrides.max_tokens = val;
             if (xfm) |x| x.config.overrides.max_tokens = val;
+            out.applied += 1;
+        } else if (eql(u8, e.key, "temperature") or eql(u8, e.key, "top_p")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?f64 = if (e.value) |v| switch (v) {
+                .integer => |i| @as(f64, @floatFromInt(i)),
+                .float => |f| if (f == 0) 0.0 else f,
+                .number_string => |s| if (std.fmt.parseFloat(f64, s)) |f| (if (f == 0) 0.0 else f) else |_| null,
+                else => null,
+            } else null;
+            if (eql(u8, e.key, "temperature")) {
+                c.overrides.temperature = val;
+                if (xfm) |x| x.config.overrides.temperature = val;
+            } else {
+                c.overrides.top_p = val;
+                if (xfm) |x| x.config.overrides.top_p = val;
+            }
+            out.applied += 1;
+        } else if (eql(u8, e.key, "top_k")) {
+            if (isLocked(locks, e.key)) continue;
+            const val: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
+            c.overrides.top_k = val;
+            if (xfm) |x| x.config.overrides.top_k = val;
             out.applied += 1;
         } else if (eql(u8, e.key, "max_kv_tokens")) {
             if (isLocked(locks, e.key)) continue;
@@ -2055,6 +2141,14 @@ fn applyMaxConcurrent(locks: *const model_settings.LaunchLocks, value: ?std.json
     return if (locks.max_concurrent.set) "saved; --max-concurrent still sets it until a start without it" else max_concurrent_applies;
 }
 
+const ban_script_applies = "applies at each model's next load";
+const ban_script_flag_applies = "set by --ban-script until a start without it";
+
+fn applyBanScript(locks: *const model_settings.LaunchLocks, value: ?std.json.Value) []const u8 {
+    server_state.setBanScriptFile(if (value) |v| script_ban.Script.parse(v.string) else null);
+    return if (locks.ban_script.set) "saved; --ban-script still sets it until a start without it" else ban_script_applies;
+}
+
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
     return if (locks.port.set) "saved; the --port flag still sets the port until a start without it" else "saved; applies at the next start";
 }
@@ -2062,6 +2156,55 @@ fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
 const fast_model_flag_applies = "set by --fast-model until a start without it";
 const board_enabled_applies = "saved; applies at the next start";
 const board_enabled_flag_applies = "set by --mcp-port until a start without it";
+const workspace_root_applies = "saved; applies at the next start";
+const workspace_root_flag_applies = "set by --mcp-root until a start without it";
+
+const ResolvedBoardEdits = union(enum) {
+    ok: []const Edit,
+    refused: []const u8,
+};
+
+/// Validates any `server.board.workspace_root` edit against `--mcp-root` lock, `~/` expansion,
+/// and existing-directory checks, returning normalized edits with `~/` expanded to an absolute path.
+fn resolveBoardEditsForSave(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    locks: *const model_settings.LaunchLocks,
+    raw_edits: []const Edit,
+) !ResolvedBoardEdits {
+    var has_ws = false;
+    for (raw_edits) |e| if (std.mem.eql(u8, e.key, "workspace_root")) {
+        has_ws = true;
+        break;
+    };
+    if (!has_ws) return .{ .ok = raw_edits };
+
+    const out = try arena.dupe(Edit, raw_edits);
+    for (out) |*e| {
+        if (!std.mem.eql(u8, e.key, "workspace_root")) continue;
+        if (locks.mcp_root.set or server_state.mcp_root_locked) {
+            return .{ .refused = "workspace_root is locked by --mcp-root; restart without --mcp-root to change it" };
+        }
+        const v = e.value orelse continue; // null or "" resets to default ~/.sushi/workspace
+        if (v != .string) return .{ .refused = "workspace_root must be an absolute path or ~/... directory" };
+        var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const expanded = settings_schema.expandWorkspaceRoot(&exp_buf, v.string, io_util.homeDir()) catch |err| {
+            return .{ .refused = switch (err) {
+                error.HomeNotSet => "workspace_root: HOME is not set; cannot expand '~'",
+                else => "workspace_root must be an absolute path or ~/... without '..' or control characters",
+            } };
+        };
+        var dir = std.Io.Dir.openDirAbsolute(io, expanded, .{}) catch |err| {
+            return .{ .refused = switch (err) {
+                error.AccessDenied, error.PermissionDenied => "workspace_root: no permission to open directory",
+                else => "workspace_root must be an existing directory",
+            } };
+        };
+        dir.close(io);
+        e.value = .{ .string = try arena.dupe(u8, expanded) };
+    }
+    return .{ .ok = out };
+}
 
 fn applyBoardEdit(io: std.Io, e: Edit) void {
     const eql = std.mem.eql;
@@ -2080,11 +2223,14 @@ fn applyBoardEdit(io: std.Io, e: Edit) void {
 
 fn boardMessage(locks: *const model_settings.LaunchLocks, plan: Plan) []const u8 {
     var touched_enabled = plan.board_reset;
+    var touched_workspace = plan.board_reset;
     var touched_fast = plan.board_reset;
     var touched_other = plan.board_reset;
     for (plan.board_edits) |e| {
         if (std.mem.eql(u8, e.key, "enabled")) {
             touched_enabled = true;
+        } else if (std.mem.eql(u8, e.key, "workspace_root")) {
+            touched_workspace = true;
         } else if (std.mem.eql(u8, e.key, "fast_model")) {
             touched_fast = true;
         } else {
@@ -2094,9 +2240,14 @@ fn boardMessage(locks: *const model_settings.LaunchLocks, plan: Plan) []const u8
     if (touched_fast and locks.fast_model.set) {
         return "saved; --fast-model still sets the fast model until a start without it";
     }
-    if (touched_enabled) {
-        if (locks.mcp_port.set) return "saved; --mcp-port still controls the MCP listener until a start without it";
-        if (touched_fast or touched_other) return "saved; board enabled applies at the next start, other board settings apply at once";
+    if (touched_enabled or touched_workspace) {
+        if (touched_enabled and locks.mcp_port.set) return "saved; --mcp-port still controls the MCP listener until a start without it";
+        if (touched_workspace and locks.mcp_root.set) return "saved; --mcp-root still sets the workspace root until a start without it";
+        if (touched_fast or touched_other) {
+            if (touched_enabled and touched_workspace) return "saved; board enabled and workspace_root apply at the next start, other board settings apply at once";
+            if (touched_workspace) return "saved; workspace_root applies at the next start, other board settings apply at once";
+            return "saved; board enabled applies at the next start, other board settings apply at once";
+        }
         return board_enabled_applies;
     }
     return "applies at once";
@@ -2168,7 +2319,7 @@ test "settings api: a request names real keys with valid values, or is refused w
     try testing.expect(ok.ok.model_edits[1].value == null);
     try testing.expectEqualStrings("m", ok.ok.model_id.?);
 
-    try expectRejected("{\"model\":\"m\",\"set\":{\"temperature\":1}}", 400, "unknown_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"colour\":1}}", 400, "unknown_setting");
     try expectRejected("{\"server\":{\"colour\":1}}", 400, "unknown_setting");
     try expectRejected("{\"model\":\"m\",\"set\":{\"ssd_prefetch\":101}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"models_dir\":\"relative\"}}", 400, "invalid_setting");
@@ -3020,6 +3171,94 @@ test "settings api: max_tokens round-trips as a positive integer and is refused 
     try testing.expect(std.mem.indexOf(u8, msg, "\"max_tokens\"") != null);
     try testing.expect(std.mem.indexOf(u8, msg, "131072") != null);
     try testing.expect(refusalMessage(arena_state.allocator(), fit, null, &.{.{ .key = "max_tokens", .value = .{ .integer = 131072 } }}) == null);
+}
+
+test "settings api: temperature, top_p and top_k bounds, clean defaults, and live hot-apply with null clear" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Round-trips: temperature 0 (greedy) and top_k 0 (off) are real values.
+    const ok = parseRequest(a, "{\"model\":\"m\",\"set\":{\"temperature\":0,\"top_p\":0.95,\"top_k\":0}}");
+    try testing.expectEqual(@as(usize, 3), ok.ok.model_edits.len);
+    // top_p strictly enforces (0, 1]: 0 and anything above 1 are refused.
+    try expectRejected("{\"model\":\"m\",\"set\":{\"top_p\":0}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"top_p\":1.5}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"temperature\":2.5}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"temperature\":-0.1}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"top_k\":1001}}", 400, "invalid_setting");
+    try expectRejected("{\"model\":\"m\",\"set\":{\"top_k\":1.5}}", 400, "invalid_setting");
+    // The spec advertises min_exclusive so the WebUI rejects top_p 0 too.
+    const tp_spec = model_settings.findKey(&model_settings.model_keys, "top_p").?;
+    try testing.expect(tp_spec.min_exclusive);
+    var spec_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("a number above 0 and at most 1", model_settings.expectedText(&spec_buf, tp_spec));
+
+    // Clean defaults: f32 pack values serialize as 0.6 / 0.95, not f32->f64 drift.
+    var cfg = model_mod.ModelConfig{ .gen_temperature = 0.6, .gen_top_p = 0.95, .gen_top_k = 20 };
+    const defs = resolvedDefaults(&cfg);
+    try testing.expectEqual(@as(?f64, 0.6), defs.temperature);
+    try testing.expectEqual(@as(?f64, 0.95), defs.top_p);
+    try testing.expectEqual(@as(?u32, 20), defs.top_k);
+    try testing.expectEqualStrings("0.6", try std.fmt.allocPrint(a, "{d}", .{defs.temperature.?}));
+    try testing.expectEqualStrings("0.95", try std.fmt.allocPrint(a, "{d}", .{defs.top_p.?}));
+    // No pack values: the engine fallbacks.
+    var bare = model_mod.ModelConfig{};
+    const bare_defs = resolvedDefaults(&bare);
+    try testing.expectEqual(@as(?f64, 1.0), bare_defs.temperature);
+    try testing.expectEqual(@as(?f64, 1.0), bare_defs.top_p);
+    try testing.expectEqual(@as(?u32, 0), bare_defs.top_k);
+    // loadedWith reads back what the load stamped.
+    try testing.expectEqual(@as(?f64, null), loadedWith(&cfg).temperature);
+    cfg.overrides.temperature = 0;
+    cfg.overrides.top_p = 0.95;
+    cfg.overrides.top_k = 0;
+    try testing.expectEqual(@as(?f64, 0), loadedWith(&cfg).temperature);
+    try testing.expectEqual(@as(?f64, 0.95), loadedWith(&cfg).top_p);
+    try testing.expectEqual(@as(?u32, 0), loadedWith(&cfg).top_k);
+    // overrideValue emits whole numbers as integers, fractions as floats.
+    try testing.expectEqual(@as(i64, 0), overrideValue(loadedWith(&cfg), "temperature").?.integer);
+    try testing.expectEqual(@as(f64, 0.95), overrideValue(loadedWith(&cfg), "top_p").?.float);
+    try testing.expectEqual(@as(i64, 0), overrideValue(loadedWith(&cfg), "top_k").?.integer);
+
+    // Live hot-apply on a ready entry, including a null clear back to unset.
+    var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/tmp/m", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    defer entry.config = null;
+    const locks: model_settings.LaunchLocks = .{};
+    const set_edits = [_]Edit{
+        .{ .key = "temperature", .value = .{ .float = 0.3 } },
+        .{ .key = "top_p", .value = .{ .float = 0.9 } },
+        .{ .key = "top_k", .value = .{ .integer = 40 } },
+    };
+    const res = applyModelEditsOnEntry(a, entry, &set_edits, &locks);
+    try testing.expectEqual(@as(usize, 3), res.applied);
+    try testing.expectEqual(@as(?f64, 0.3), cfg.overrides.temperature);
+    try testing.expectEqual(@as(?f64, 0.9), cfg.overrides.top_p);
+    try testing.expectEqual(@as(?u32, 40), cfg.overrides.top_k);
+    const clear_edits = [_]Edit{
+        .{ .key = "temperature", .value = null },
+        .{ .key = "top_p", .value = null },
+        .{ .key = "top_k", .value = null },
+    };
+    const cleared = applyModelEditsOnEntry(a, entry, &clear_edits, &locks);
+    try testing.expectEqual(@as(usize, 3), cleared.applied);
+    try testing.expectEqual(@as(?f64, null), cfg.overrides.temperature);
+    try testing.expectEqual(@as(?f64, null), cfg.overrides.top_p);
+    try testing.expectEqual(@as(?u32, null), cfg.overrides.top_k);
+    // Reject f64->f32 underflow to 0.0 for exclusive-min top_p.
+    try expectRejected("{\"model\":\"m\",\"set\":{\"top_p\":1e-46}}", 400, "invalid_setting");
+    // Canonicalize -0.0 to 0 in canonicalValue and live edits.
+    const neg_zero = model_settings.canonicalValue(model_settings.findKey(&model_settings.model_keys, "temperature").?, .{ .float = -0.0 });
+    try testing.expectEqual(@as(i64, 0), neg_zero.integer);
+    // A launch-flag lock keeps the live value: the save lands in the file only.
+    var locked_locks: model_settings.LaunchLocks = .{};
+    locked_locks.modelMut("temperature").pin("0.7", .{});
+    const blocked = applyModelEditsOnEntry(a, entry, &.{.{ .key = "temperature", .value = .{ .float = 0.3 } }}, &locked_locks);
+    try testing.expectEqual(@as(usize, 0), blocked.applied);
+    try testing.expectEqual(@as(?f64, null), cfg.overrides.temperature);
 }
 
 fn renderJson(file: *const model_settings.Settings, view: ServerView) !std.json.Parsed(std.json.Value) {
@@ -4661,6 +4900,7 @@ test "settings api: server.board renders defaults, file values, and --fast-model
             .boot_roots = &.{},
             .ask_bytes = 20 << 30,
             .mcp_root = "/workspace/project",
+            .default_workspace_root = "/h/.sushi/workspace",
         });
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
@@ -4673,6 +4913,13 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expect(b.get("fast_model").?.object.get("file").? == .null);
         try testing.expect(b.get("fast_model").?.object.get("flag").? == .null);
         try testing.expectEqualStrings("default", b.get("fast_model").?.object.get("source").?.string);
+        const ws = b.get("workspace_root").?.object;
+        try testing.expect(ws.get("file").? == .null);
+        try testing.expect(ws.get("flag").? == .null);
+        try testing.expectEqualStrings("/h/.sushi/workspace", ws.get("default").?.string);
+        try testing.expectEqualStrings("default", ws.get("source").?.string);
+        try testing.expectEqual(false, ws.get("locked").?.bool);
+        try testing.expectEqualStrings("saved; applies at the next start", ws.get("applies").?.string);
         try testing.expectEqual(@as(i64, 90), b.get("default_compact_pct").?.object.get("default").?.integer);
         try testing.expectEqual(@as(i64, 50), b.get("default_compact_pct").?.object.get("min").?.integer);
         try testing.expectEqual(@as(i64, 98), b.get("default_compact_pct").?.object.get("max").?.integer);
@@ -4681,20 +4928,29 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expectEqualStrings("read_only", b.get("default_access").?.object.get("default").?.string);
     }
 
-    // Render with persisted file values + --fast-model and --mcp-port launch locks.
+    // Render with persisted file values + --fast-model, --mcp-port, and --mcp-root launch locks.
     {
         var file = try model_settings.parse(a,
-            \\{"server":{"mcp_port":12346,"board":{"enabled":true,"fast_model":"file-fast","default_compact_pct":85,"default_max_turns":128,"default_access":"full_access"}}}
+            \\{"server":{"mcp_port":12346,"board":{"enabled":true,"fast_model":"file-fast","workspace_root":"/saved/work","default_compact_pct":85,"default_max_turns":128,"default_access":"full_access"}}}
         );
         defer file.deinit();
         var locks: model_settings.LaunchLocks = .{};
         locks.fast_model.pin("cli-fast", .{});
         locks.mcp_port.pin("12347", .{});
-        const body = try render(a, "/h/s.json", &file, &.{}, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30, .board_active = true });
+        locks.mcp_root.pin("/cli/root", .{});
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, .{
+            .default_models_dir = "/h",
+            .boot_roots = &.{},
+            .ask_bytes = 20 << 30,
+            .mcp_root = "/cli/root",
+            .default_workspace_root = "/h/.sushi/workspace",
+            .board_active = true,
+        });
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
         const b = parsed.value.object.get("server").?.object.get("board").?.object;
+        try testing.expectEqualStrings("/cli/root", b.get("mcp_root").?.string);
         try testing.expectEqual(true, b.get("active").?.bool);
         try testing.expectEqual(true, b.get("enabled").?.object.get("file").?.bool);
         try testing.expectEqual(true, b.get("enabled").?.object.get("default").?.bool);
@@ -4706,6 +4962,13 @@ test "settings api: server.board renders defaults, file values, and --fast-model
         try testing.expectEqualStrings("cli-fast", b.get("fast_model").?.object.get("flag").?.string);
         try testing.expectEqualStrings("flag", b.get("fast_model").?.object.get("source").?.string);
         try testing.expect(b.get("fast_model").?.object.get("locked").?.bool);
+        const ws = b.get("workspace_root").?.object;
+        try testing.expectEqualStrings("/saved/work", ws.get("file").?.string);
+        try testing.expectEqualStrings("/cli/root", ws.get("flag").?.string);
+        try testing.expectEqualStrings("/h/.sushi/workspace", ws.get("default").?.string);
+        try testing.expectEqualStrings("flag", ws.get("source").?.string);
+        try testing.expect(ws.get("locked").?.bool);
+        try testing.expectEqualStrings("set by --mcp-root until a start without it", ws.get("applies").?.string);
         try testing.expectEqual(@as(i64, 85), b.get("default_compact_pct").?.object.get("file").?.integer);
         try testing.expectEqual(@as(i64, 128), b.get("default_max_turns").?.object.get("file").?.integer);
         try testing.expectEqualStrings("full_access", b.get("default_access").?.object.get("file").?.string);
@@ -4737,8 +5000,133 @@ test "settings api: server.board renders defaults, file values, and --fast-model
     try expectRejected("{\"server\":{\"board\":{\"default_max_turns\":257}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"default_access\":\"admin\"}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":{\"fast_model\":42}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"relative/path\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"/tmp/../etc\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"~/../etc\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":\"/tmp/a\\u0000b\"}}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"board\":{\"workspace_root\":123}}}", 400, "invalid_setting");
     try expectRejected("{\"server\":{\"board\":123}}", 400, "invalid_request_error");
     try expectRejected("{\"server\":{\"board\":{}}}", 400, "invalid_request_error");
+}
+
+test "settings api: server.board.workspace_root validates existing dir, refuses when --mcp-root locked, and resets on null or empty" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    try tmp.dir.createDirPath(io, "ws_valid");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_file.txt", .data = "x" });
+
+    var settings_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = try std.fmt.bufPrint(&settings_buf, "{s}/model-settings.json", .{base});
+    var ws_valid_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_valid = try std.fmt.bufPrint(&ws_valid_buf, "{s}/ws_valid", .{base});
+    var ws_missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_missing = try std.fmt.bufPrint(&ws_missing_buf, "{s}/no_such_dir", .{base});
+    var ws_file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_file = try std.fmt.bufPrint(&ws_file_buf, "{s}/ws_file.txt", .{base});
+
+    const saved_locks = model_settings.launch_locks;
+    const saved_locked = server_state.mcp_root_locked;
+    defer {
+        model_settings.launch_locks = saved_locks;
+        server_state.mcp_root_locked = saved_locked;
+    }
+    model_settings.launch_locks = .{};
+    server_state.mcp_root_locked = false;
+
+    const StubHost = struct {
+        io: std.Io,
+        path: []const u8,
+        fn write(self: *@This(), arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+            return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
+        }
+        fn forgetAll(_: *@This()) void {}
+        fn forgetModel(_: *@This()) void {}
+        fn cacheBudget(_: *@This(), _: ?std.json.Value) []const u8 {
+            return "";
+        }
+        fn modelCacheBudget(_: *@This(), _: ?std.json.Value) void {}
+        fn modelsDir(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn hfCache(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn rearmDisk(_: *@This()) void {}
+    };
+    var host = StubHost{ .io = io, .path = settings_path };
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Valid existing directory persists cleanly (trailing slash trimmed).
+    const body_ok = try std.fmt.allocPrint(arena, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}/\"}}}}}}", .{ws_valid});
+    const out_ok = try save(&host, arena, io, settings_path, parseRequest(arena, body_ok).ok, "", null);
+    try testing.expect(out_ok == .saved);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expectEqualStrings(ws_valid, model_settings.server(&disk).board.workspace_root.?);
+    }
+
+    // 2. Nonexistent directory is refused with clear human-readable message.
+    const body_missing = try std.fmt.allocPrint(arena, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{ws_missing});
+    const out_missing = try save(&host, arena, io, settings_path, parseRequest(arena, body_missing).ok, "", null);
+    try testing.expect(out_missing == .refused);
+    try testing.expectEqualStrings("workspace_root must be an existing directory", out_missing.refused);
+
+    // 3. Regular file (not a directory) is refused.
+    const body_file = try std.fmt.allocPrint(arena, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{ws_file});
+    const out_file = try save(&host, arena, io, settings_path, parseRequest(arena, body_file).ok, "", null);
+    try testing.expect(out_file == .refused);
+    try testing.expectEqualStrings("workspace_root must be an existing directory", out_file.refused);
+
+    // 4. Locked by --mcp-root refuses setting a valid directory, null / "" reset, and full board reset without clobbering disk.
+    model_settings.launch_locks.mcp_root.pin("{s}", .{ws_valid});
+    server_state.mcp_root_locked = true;
+    const out_locked = try save(&host, arena, io, settings_path, parseRequest(arena, body_ok).ok, "", null);
+    try testing.expect(out_locked == .refused);
+    try testing.expect(std.mem.indexOf(u8, out_locked.refused, "--mcp-root") != null);
+    const out_locked_null = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":null}}}").ok, "", null);
+    try testing.expect(out_locked_null == .refused);
+    const out_locked_empty = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":\"\"}}}").ok, "", null);
+    try testing.expect(out_locked_empty == .refused);
+    const out_locked_board_reset = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":null}}").ok, "", null);
+    try testing.expect(out_locked_board_reset == .refused);
+    try testing.expect(std.mem.indexOf(u8, out_locked_board_reset.refused, "--mcp-root") != null);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expectEqualStrings(ws_valid, model_settings.server(&disk).board.workspace_root.?);
+    }
+
+    // 5. Unlocked null and "" both clear workspace_root back to default; combined boardMessage names both next-start keys.
+    model_settings.launch_locks = .{};
+    server_state.mcp_root_locked = false;
+    const combined_plan = parseRequest(arena, "{\"server\":{\"board\":{\"enabled\":true,\"workspace_root\":null,\"default_max_turns\":64}}}").ok;
+    try testing.expectEqualStrings(
+        "saved; board enabled and workspace_root apply at the next start, other board settings apply at once",
+        boardMessage(&model_settings.launch_locks, combined_plan),
+    );
+    const out_clear_empty = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":\"\"}}}").ok, "", null);
+    try testing.expect(out_clear_empty == .saved);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expect(model_settings.server(&disk).board.workspace_root == null);
+    }
+    const out_set2 = try save(&host, arena, io, settings_path, parseRequest(arena, body_ok).ok, "", null);
+    try testing.expect(out_set2 == .saved);
+    const out_clear_null = try save(&host, arena, io, settings_path, parseRequest(arena, "{\"server\":{\"board\":{\"workspace_root\":null}}}").ok, "", null);
+    try testing.expect(out_clear_null == .saved);
+    {
+        var disk = model_settings.load(a, io, settings_path);
+        defer disk.deinit();
+        try testing.expect(model_settings.server(&disk).board.workspace_root == null);
+    }
 }
 
 test "settings api: saving server.board persists to file and updates live server_state" {
@@ -4835,6 +5223,9 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
     defer parsed_specs.deinit();
     var seen_pt = false;
     var seen_mt = false;
+    var seen_temp = false;
+    var seen_top_p = false;
+    var seen_top_k = false;
     for (parsed_specs.value.array.items) |item| {
         const nm = item.object.get("name").?.string;
         if (std.mem.eql(u8, nm, "preserve_thinking")) {
@@ -4843,11 +5234,22 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
         } else if (std.mem.eql(u8, nm, "max_tokens")) {
             try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
             seen_mt = true;
+        } else if (std.mem.eql(u8, nm, "temperature")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            try testing.expect(item.object.get("min_exclusive") == null);
+            seen_temp = true;
+        } else if (std.mem.eql(u8, nm, "top_p")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            try testing.expectEqual(true, item.object.get("min_exclusive").?.bool);
+            seen_top_p = true;
+        } else if (std.mem.eql(u8, nm, "top_k")) {
+            try testing.expectEqual(false, item.object.get("reaches_load").?.bool);
+            seen_top_k = true;
         } else {
             try testing.expect(item.object.get("reaches_load") == null);
         }
     }
-    try testing.expect(seen_pt and seen_mt);
+    try testing.expect(seen_pt and seen_mt and seen_temp and seen_top_p and seen_top_k);
 
     // 2. Live hot-reconfig on a ready entry with static ledger + RAM prefix cache.
     var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
@@ -4941,4 +5343,99 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
     try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
     try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
     try testing.expectEqual(@as(u32, 4), cfg.max_concurrent);
+}
+
+test "settings api: ban_script renders default off, choices, flag lock, saves to server_state, and rejects invalid values" {
+    const a = testing.allocator;
+    const saved_locks = model_settings.launch_locks;
+    const saved_file = server_state.banScriptFile();
+    const saved_flag = server_state.ban_script_flag;
+    defer {
+        model_settings.launch_locks = saved_locks;
+        server_state.setBanScriptFile(saved_file);
+        server_state.ban_script_flag = saved_flag;
+    }
+    model_settings.launch_locks = .{};
+    server_state.ban_script_flag = null;
+    server_state.setBanScriptFile(null);
+
+    const view: ServerView = .{ .default_models_dir = "/h/.sushi/models", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+    var locks: model_settings.LaunchLocks = .{};
+    {
+        var file = try model_settings.parse(a, "{\"server\": {\"ban_script\": \"cjk\"}}");
+        defer file.deinit();
+        const body = try render(a, "/h/s.json", &file, &.{}, &locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const bs = parsed.value.object.get("server").?.object.get("ban_script").?.object;
+        try testing.expectEqualStrings("cjk", bs.get("file").?.string);
+        try testing.expectEqualStrings("off", bs.get("default").?.string);
+        try testing.expectEqualStrings("file", bs.get("source").?.string);
+        try testing.expect(!bs.get("locked").?.bool);
+        try testing.expect(bs.get("flag").? == .null);
+        const choices = bs.get("choices").?.array.items;
+        try testing.expectEqual(@as(usize, 2), choices.len);
+        try testing.expectEqualStrings("off", choices[0].string);
+        try testing.expectEqualStrings("cjk", choices[1].string);
+    }
+
+    locks.ban_script.pin("cjk", .{});
+    {
+        var empty = try model_settings.parse(a, "{}");
+        defer empty.deinit();
+        const body = try render(a, "/h/s.json", &empty, &.{}, &locks, view);
+        defer a.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const bs = parsed.value.object.get("server").?.object.get("ban_script").?.object;
+        try testing.expect(bs.get("file").? == .null);
+        try testing.expectEqualStrings("cjk", bs.get("flag").?.string);
+        try testing.expectEqualStrings("flag", bs.get("source").?.string);
+        try testing.expect(bs.get("locked").?.bool);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    try testing.expectEqualStrings("cjk", parseRequest(ar, "{\"server\":{\"ban_script\":\"cjk\"}}").ok.server_edits[0].value.?.string);
+    try testing.expectEqualStrings("off", parseRequest(ar, "{\"server\":{\"ban_script\":\"off\"}}").ok.server_edits[0].value.?.string);
+    try testing.expect(parseRequest(ar, "{\"server\":{\"ban_script\":null}}").ok.server_edits[0].value == null);
+    try expectRejected("{\"server\":{\"ban_script\":\"latin\"}}", 400, "invalid_setting");
+    try expectRejected("{\"server\":{\"ban_script\":true}}", 400, "invalid_setting");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const path = try std.fmt.allocPrint(ar, "{s}/model-settings.json", .{dir});
+
+    var host: TestHost = .{ .io = testing.io, .path = path };
+    const out1 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":\"cjk\"}}").ok, "", null);
+    try testing.expect(out1 == .saved);
+    try testing.expectEqual(@as(?script_ban.Script, .cjk), server_state.banScriptFile());
+    try testing.expectEqual(script_ban.Script.cjk, server_state.activeBanScript().value);
+    try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
+
+    host = .{ .io = testing.io, .path = path };
+    const out2 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":null}}").ok, "", null);
+    try testing.expect(out2 == .saved);
+    try testing.expectEqual(@as(?script_ban.Script, null), server_state.banScriptFile());
+    try testing.expectEqual(script_ban.Script.off, server_state.activeBanScript().value);
+    try testing.expectEqualSlices(TestHost.Event, &.{ .write, .forget_all }, host.events[0..host.n_events]);
+
+    // When --ban-script pins the launch lock, save() persists to file without triggering forget_all
+    // and returns the flag-lock message while activeBanScript() keeps the flag value.
+    model_settings.launch_locks.ban_script.pin("cjk", .{});
+    server_state.ban_script_flag = .cjk;
+    host = .{ .io = testing.io, .path = path };
+    const out3 = try save(&host, ar, testing.io, path, parseRequest(ar, "{\"server\":{\"ban_script\":\"off\"}}").ok, "", null);
+    try testing.expect(out3 == .saved);
+    try testing.expectEqual(@as(usize, 1), out3.saved.len);
+    try testing.expectEqualStrings("saved; --ban-script still sets it until a start without it", out3.saved[0]);
+    try testing.expectEqualSlices(TestHost.Event, &.{.write}, host.events[0..host.n_events]);
+    try testing.expectEqual(@as(?script_ban.Script, .off), server_state.banScriptFile());
+    const active = server_state.activeBanScript();
+    try testing.expectEqual(script_ban.Script.cjk, active.value);
+    try testing.expect(active.source == .flag);
 }

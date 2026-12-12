@@ -7,6 +7,7 @@ Guard: `build/webui_gen.zig` (build-time invariants) and `tests/test_webui_theme
 ## Rules
 
 - Served as one self-contained HTML response assembled and validated at build time (`build/webui_gen.zig` + `src/webui/manifest.json` -> `src/webui.zig`), with no framework, external bundler, web font or CDN; a design change keeps the assembled page growth small.
+- The assembled response stays below 1.01 MiB (`build/webui_gen.zig`), keeping a small size margin while leaving room for the built-in dashboard statistics.
 - Every colour, duration and easing is a custom property in the `:root` block. Light and dark come from the same token
   through `light-dark()`; `data-theme` (`system`, `day`, `night`, stored as `sushi-theme`) only sets `color-scheme`.
 - Token names are a contract with the dashboard's charts and any branch that draws in the page: rename none; add new ones.
