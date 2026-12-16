@@ -14,7 +14,6 @@
 //! against identity Hessians), or `capture` (Hessians from a layer-major calibration capture's `calib/` directory,
 //! using Step-5's post-SiLU clamped SwiGLU for routed `down_proj` Hessians).
 const std = @import("std");
-const builtin = @import("builtin");
 const io_util = @import("mlx_host").io_util;
 const host = @import("mlx_host");
 const api = @import("sushi_exl3");
@@ -27,9 +26,9 @@ const st = @import("safetensors.zig");
 const rate_plan = @import("rate_plan.zig");
 const pool_mod = @import("pool.zig");
 const encode = @import("encode.zig");
-const hessians = @import("hessians.zig");
 const drv = @import("stq_driver.zig");
-const mlx = host.mlx;
+const metal_ctx = @import("metal_ctx.zig");
+const pair_search = @import("pair_search.zig");
 
 const step5_config = host.step5_config;
 const census = host.step5_census;
@@ -64,6 +63,7 @@ pub const Options = struct {
     /// Experts quantized together per search batch.
     batch: usize = 16,
     pin_pass: u32 = encode.default_pin_pass,
+    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
     /// Continue an interrupted conversion in `out_dir`; keeps shards carrying this run's `pack_revision`.
     resuming: bool = false,
     /// Quantize and include trailing MTP layers (`num_hidden_layers .. num_hidden_layers + num_nextn_predict_layers`)
@@ -388,7 +388,7 @@ fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index:
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
     h.update("step5");
-    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass);
+    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass, opts.pair1_i8_aware orelse pair_search.i8_aware);
     h.update(&.{@intFromBool(opts.include_mtp)});
     h.update(opts.trunk_rate.kText(&k_buf));
     h.update(opts.head_rate.kText(&k_buf));
@@ -402,6 +402,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 
 /// `run` with explicit tile order; `pair_major = false` is test-only reference against which pair-major output is checked.
 fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_major: bool) !Summary {
+    const prev_i8 = pair_search.i8_aware;
+    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
+    defer pair_search.i8_aware = prev_i8;
     if (!encode.searchable(opts.expert_dec, opts.rate) or !encode.searchable(trunk_dec, opts.trunk_rate) or !encode.searchable(trunk_dec, opts.head_rate))
         return error.RateUnsupported;
     const cwd = std.Io.Dir.cwd();
@@ -446,13 +449,6 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
             return error.Step5ExpertLayout;
     };
 
-    if (opts.codes != .synthetic) {
-        if (builtin.is_test) {
-            try hessians.ensureTf32Env();
-        } else {
-            try hessians.ensureTf32Off();
-        }
-    }
     var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
     defer out.close(io);
     if (opts.resuming and !try pack.hasPublishedShard(io, out)) return error.ResumeNothingToResume;
@@ -478,7 +474,6 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
     defer pool.deinit();
     var w = Writer{
-        .s = mlx.gpuStream(),
         .pool = pool,
         .a = a,
         .io = io,
@@ -1145,7 +1140,7 @@ test "step5 convert: synthetic pack with rate plan holds every census tensor, re
 
 test "step5 convert: identity-Hessian pack decodes near source and matches single-bank quantizeDense (STEP5_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1174,7 +1169,7 @@ test "step5 convert: identity-Hessian pack decodes near source and matches singl
         const w = try a.alloc(f32, loc.shape[0] * loc.shape[1]);
         defer a.free(w);
         try src.readLinearPublic(a, base, loc.shape[0], loc.shape[1], w);
-        var alone = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
+        var alone = try drv.quantizeDense(a, pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
         defer alone.deinit(a);
         try testing.expectEqualSlices(u16, alone.trellis, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.trellis", .{base})).?));
         try testing.expectEqualSlices(u16, alone.suh, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.suh", .{base})).?));
@@ -1184,7 +1179,7 @@ test "step5 convert: identity-Hessian pack decodes near source and matches singl
 
 test "step5 convert: capture of identity sums and starved experts equals identity pack byte for byte (STEP5_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1224,7 +1219,7 @@ test "step5 convert: capture of identity sums and starved experts equals identit
 
 test "step5 convert: capture pack beats identity pack under captured Hessians for trunk and routed experts (STEP5_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1314,7 +1309,7 @@ test "step5 convert: capture pack beats identity pack under captured Hessians fo
 
 test "step5 convert: f32 mlp-in matches bf16 twin and ambiguous both-forms capture is refused (STEP5_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1372,7 +1367,7 @@ test "step5 convert: f32 mlp-in matches bf16 twin and ambiguous both-forms captu
 
 test "step5 convert: --resume keeps matching revision shards and produces byte-identical pack (STEP5_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1642,6 +1637,29 @@ test "step5 convert: revisionId hashes pin_pass, expert_dec window/table, and in
     const id_mtp = try revisionId(&bufs[5], &diff_mtp, "cfg", "idx", "cap");
     try testing.expect(!std.mem.eql(u8, id_base, id_mtp));
 
+    // PAIR1 i8_aware mode binds into revisionId for PAIR1, preserves off, and leaves SPEC1 unchanged.
+    const prev_i8 = pair_search.i8_aware;
+    defer pair_search.i8_aware = prev_i8;
+    pair_search.i8_aware = .off;
+    var i8_bufs: [4][64]u8 = undefined;
+    var o_off = base;
+    o_off.pair1_i8_aware = .off;
+    const id_i8_off = try revisionId(&i8_bufs[0], &o_off, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_base, id_i8_off);
+    var o_blend = base;
+    o_blend.pair1_i8_aware = .blend;
+    const id_i8_blend = try revisionId(&i8_bufs[1], &o_blend, "cfg", "idx", "cap");
+    var o_pure = base;
+    o_pure.pair1_i8_aware = .pure;
+    const id_i8_pure = try revisionId(&i8_bufs[2], &o_pure, "cfg", "idx", "cap");
+    try testing.expect(!std.mem.eql(u8, id_i8_off, id_i8_blend));
+    try testing.expect(!std.mem.eql(u8, id_i8_off, id_i8_pure));
+    try testing.expect(!std.mem.eql(u8, id_i8_blend, id_i8_pure));
+    var s1_blend = diff_win;
+    s1_blend.pair1_i8_aware = .blend;
+    const id_s1_blend = try revisionId(&i8_bufs[3], &s1_blend, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_spec1_w15, id_s1_blend);
+
     // Confirm --resume rejects changed --pin-pass on a real partial pack when fixture is available.
     const src_env = std.c.getenv("STEP5_BF16_TINY_STQ") orelse return;
     const a = testing.allocator;
@@ -1901,7 +1919,7 @@ test "step5 convert: MTP layers L>=num_hidden_layers encode STQ policy, support 
 
     // 3. Capture mode with MTP layers on GPU: falls back to identity Hessian when `trunk-08.safetensors` is absent,
     //    and uses calibrated Hessians when `trunk-08.safetensors` provides them.
-    if (!mlx.noGpuBackend()) {
+    if (!metal_ctx.noGpuBackend()) {
         var fake_src_obj = try source.SafetensorsSource.open(a, io, sd);
         defer fake_src_obj.deinit();
 

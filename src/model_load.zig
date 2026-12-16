@@ -14,12 +14,14 @@ const warmup_mod = @import("model_load/warmup.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
 const arch_config = @import("arch/config.zig");
+const arch_kv_offload = @import("arch/kv_offload.zig");
 const arch_handle = @import("arch/handle.zig");
 const arch_load = @import("arch/handle.zig");
 const arch_sched = @import("arch/sched.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_cooler = @import("arch/handle.zig");
 const mlx = @import("mlx.zig");
+const metal = @import("metal.zig");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const generate_mod = @import("generate.zig");
@@ -38,6 +40,7 @@ const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const gpu_mem = @import("gpu_mem.zig");
+const disk_placement = @import("disk_placement.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
 const dflash_mod = @import("dflash.zig");
@@ -234,6 +237,9 @@ pub const AsyncCpuPreload = struct {
     committed: bool = false,
     merged: bool = false,
 
+    // A settings save can race the synchronous caller before it claims the model.
+    pub threadlocal var on_started_for_test: ?*const fn (*AsyncCpuPreload) void = null;
+
     pub fn start(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !*AsyncCpuPreload {
         if (model_discovery.isGgufModelPath(io, model_dir)) return error.ModelFormatUnsupported;
 
@@ -269,6 +275,9 @@ pub const AsyncCpuPreload = struct {
             workerMain(p);
             break :blk null;
         };
+        if (comptime @import("builtin").is_test) {
+            if (on_started_for_test) |on_started| on_started(p);
+        }
         return p;
     }
 
@@ -503,6 +512,11 @@ fn failExpertCacheRefusal(
     return refused.err;
 }
 
+fn warnLiveKvOffload(config: *const ModelConfig) void {
+    if (config.kv_offload_active and server_state.kv_offload_flag != .on)
+        log.warnYellow("warning: SSD KV offload is an experimental feature");
+}
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -595,6 +609,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
     if (streamed) {
+        if (params.config.kv_offload_active) {
+            var pf_reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
+            settings.replanKvOffloadForStreamedBudget(params.config, streaming_budget.bytes, pf_reader.read());
+        }
         refusal_len = 0;
         const rs = streaming.resolveStreamingBudgetPlan(sch.io, sch.allocator, .{
             .profile = .serve,
@@ -687,6 +705,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
         var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
         var avail_bytes = reader.read();
+        settings.replanKvOffloadForHeadroom(params.config, weights_bytes, avail_bytes);
         const mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on;
         var priced = settings.preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
         var serving = priced.serving;
@@ -777,6 +796,43 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
         };
+    } else if (params.config.kv_offload_active) {
+        const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
+        var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
+        settings.replanKvOffloadForHeadroom(params.config, weights_bytes, reader.read());
+    }
+
+    warnLiveKvOffload(params.config);
+    if (params.config.kv_offload_active) {
+        var dir_override_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const offload_dir = disk_placement.kvOffloadDir(server_state.activeKvOffloadDir(sch.io, &dir_override_buf), &dir_buf);
+        const kvp_fd = @import("kv_offload/store.zig").openKvpDirFd(offload_dir, true) catch |err|
+            return disk_placement.kvOffloadInitError(offload_dir, err);
+        _ = std.c.close(kvp_fd);
+        const free_bytes: ?u64 = if (disk_placement.volumeSpaceNear(offload_dir)) |v| v.free else null;
+        const kv_launch = bills_policy.kvCacheForLaunch(params.config, params.kv_quant);
+        const kv_bits: u8 = if (kv_launch.config.isQuant()) kv_launch.config.bits else 16;
+        const conc: u32 = @max(params.config.max_concurrent, 1);
+        const load_ctx = model_settings.contextPick(sch.ctx_size_flag, params.config.overrides.ctx);
+        const explicit_ctx = load_ctx.value > 0;
+        const target_ctx: u32 = if (explicit_ctx)
+            load_ctx.value
+        else
+            @min(params.config.contextCap(), bills_ledger.ledgerAutoWindow(params.config));
+        const ssd_bill = arch_kv_offload.loadSpillBill(params.config, kv_bits, target_ctx, conc, free_bytes, !explicit_ctx);
+        const auto_capped_to = if (ssd_bill.context_tokens < target_ctx) ssd_bill.context_tokens else 0;
+        if (auto_capped_to != 0) params.config.kv_offload_ssd_ctx_cap = auto_capped_to;
+        if (!ssd_bill.fits and !scheduler_mod.skipMemPreflight()) {
+            var text_buf: [2048]u8 = undefined;
+            const text = bills_refusal.kvOffloadDiskRefusalText(&text_buf, ssd_bill, offload_dir);
+            log.err("{s}\n", .{text});
+            if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
+            return error.KvOffloadDiskInsufficient;
+        }
+        var line_buf: [384]u8 = undefined;
+        const line = bills_refusal.kvOffloadDiskLine(&line_buf, ssd_bill, offload_dir, auto_capped_to);
+        if (line.len > 0) log.info("[kv-offload] {s}\n", .{line});
     }
 
     if (try arch_load.prepareDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, streaming_resident_bytes)) |prepared| {
@@ -802,6 +858,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const skip_warm = comptime @import("builtin").is_test;
     txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) cooler_lifecycle.beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
 
+    if (txn.pipelines) |*pipelines| {
+        if (load_catalog) |cat| pipelines.bindPlanPack(cat);
+    }
     try txn.loadTrunk(sch.io, params.model_dir, load_catalog, load_vision, settings.mtpChoiceFor(params.mtp, params.config).on);
     const weights_ptr = txn.weights_ptr.?;
     const xfm_ptr = txn.xfm_ptr.?;
@@ -1029,6 +1088,9 @@ fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced
 fn retire(entry: *LoadedModel, why: []const u8) void {
     const on_mlx = !arch_handle.onEngine(entry.handle, entry.config);
     scheduler_mod.flushLiveState(entry, why);
+    if (std.mem.eql(u8, why, "unload") or std.mem.eql(u8, why, "evict")) {
+        if (@import("adaptive_serving.zig").current) |rt| rt.parkExportsForUnload(entry);
+    }
     entry.unloadResident();
     if (entry.config) |c| arch_serve.unloadModel(c);
     if (on_mlx) _ = mlx.mlx_clear_cache();
@@ -1041,11 +1103,24 @@ fn dropViewsOf(sch: *Scheduler, entry: *LoadedModel) void {
     scheduler_mod.publishHotCacheResidency(sch);
 }
 
+fn flushEviction(evicted_cooler: bool) void {
+    if (!evicted_cooler or !metal.deviceInitialized()) return;
+    if (metal.healthFault() == null) mlx.engine.close();
+    mlx.engine.trim();
+    metal.commitResident();
+    if (metal.isMetal4Stalled()) metal.recoverStalledQueue();
+    if (metal.healthFault() == null) {
+        const dev = metal.device() catch unreachable;
+        dev.touchAfterEviction();
+    }
+}
+
 pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
     const job = cooler_lifecycle.JobTurn.begin(null, req.config);
     defer job.end();
     const wired_before = if (req.evict_entries.len > 0) status.getWiredMemBytes() else 0;
     var evicted_bytes: u64 = 0;
+    var evicted_cooler = false;
     for (req.evict_entries) |victim| {
         const victim_bytes = victim.bytes_resident;
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
@@ -1055,6 +1130,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         {
             const victim_job = cooler_lifecycle.JobTurn.begin(victim.handle, victim.config);
             defer victim_job.end();
+            evicted_cooler = evicted_cooler or victim_job.own;
             retire(victim, "evict");
         }
         dropViewsOf(sch, victim);
@@ -1064,6 +1140,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         sch.registry.finalizeEvictionLocked(victim);
         sch.registry.mutex.unlock(sch.io);
     }
+    flushEviction(evicted_cooler);
     if (evicted_bytes > 0) waitForUnwire(sch.io, wired_before, evicted_bytes);
     sch.registry.mutex.lockUncancelable(sch.io);
     const idle = sch.registry.countLoadedLocked() == 0;
@@ -1080,6 +1157,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         req.entry.id,
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
+    if (@import("adaptive_serving.zig").current) |rt| rt.onModelReady(req.entry);
     _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;
@@ -1108,9 +1186,11 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     });
     const wired_before = status.getWiredMemBytes();
     const job = cooler_lifecycle.JobTurn.begin(entry.handle, entry.config);
+    const was_cooler = job.own;
     retire(entry, "unload");
-    waitForUnwire(sch.io, wired_before, bytes);
     job.end();
+    flushEviction(was_cooler);
+    waitForUnwire(sch.io, wired_before, bytes);
     dropViewsOf(sch, entry);
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.accountEvictedLocked(bytes);
@@ -1120,7 +1200,7 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     scheduler_mod.publishDiskStats(sch);
 
     if (left > 0) weights_mod.retryWiredPin();
-    if (!(job.own and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+    if (!(was_cooler and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
 
     req.done_mu.lockUncancelable(sch.io);
     req.done = true;
@@ -1133,11 +1213,25 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
 fn waitForUnwire(io: std.Io, wired_before: u64, freed: u64) void {
     if (wired_before == 0 or freed == 0) return;
     var waited_ms: u32 = 0;
-    while (!settings.unwireSettled(wired_before, status.getWiredMemBytes(), freed) and waited_ms < unwire_wait_max_ms and !server_state.shutdown_requested.load(.acquire)) : (waited_ms += 50) {
+    const deadline = unwireDeadline(freed);
+    while (!server_state.shutdown_requested.load(.acquire)) : (waited_ms += 50) {
+        const now = status.getWiredMemBytes();
+        if (settings.unwireSettled(wired_before, now, freed)) break;
+        if (waited_ms >= deadline) {
+            const short = freed -| (wired_before -| now);
+            if (deadline != 0 and short > 2 << 30)
+                log.warn("[registry] unwire deadline after {d} ms, wired memory fell {d} MiB short of the expected drop\n", .{ waited_ms, short >> 20 });
+            break;
+        }
         if (comptime @import("builtin").is_test) _ = unwire_polls_for_test.fetchAdd(1, .acq_rel);
         std.Io.sleep(io, .fromMilliseconds(50), .real) catch return;
     }
     if (waited_ms > 0) log.info("[registry] waited {d} ms for the unloaded model's memory to unwire\n", .{waited_ms});
+}
+
+fn unwireDeadline(freed: u64) u32 {
+    if (freed > 10 << 30 and unwire_wait_max_ms == UNWIRE_WAIT_MAX_MS) return 8000;
+    return unwire_wait_max_ms;
 }
 
 const UNWIRE_WAIT_MAX_MS: u32 = 3000;
@@ -1319,4 +1413,114 @@ test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EO
         freeCpuState(testing.allocator, &s);
         return error.TestExpectedError;
     } else |_| {}
+}
+
+test "large evictions extend the unwire deadline and honor test overrides" {
+    try testing.expectEqual(@as(u32, 3000), unwireDeadline(10 << 30));
+    try testing.expectEqual(@as(u32, 8000), unwireDeadline(11 << 30));
+    const saved = unwire_wait_max_ms;
+    defer unwire_wait_max_ms = saved;
+    unwire_wait_max_ms = 0;
+    try testing.expectEqual(@as(u32, 0), unwireDeadline(11 << 30));
+}
+
+test "Cooler eviction flushes dirty residency and touches the queue once" {
+    const dev = metal.device() catch return error.SkipZigTest;
+    const buf = try dev.alloc(4096);
+    metal.commitResident();
+    buf.release();
+    const before = metal.touchesCount();
+    flushEviction(false);
+    try testing.expect(metal.residentDirty());
+    try testing.expectEqual(before, metal.touchesCount());
+    flushEviction(true);
+    try testing.expect(!metal.residentDirty());
+    try testing.expectEqual(before + 1, metal.touchesCount());
+    try testing.expect(metal.healthFault() == null);
+}
+
+test "Cooler eviction commits even when unhealthy and recovers a stalled queue before touching" {
+    const dev = metal.device() catch return error.SkipZigTest;
+    const buf = try dev.alloc(4096);
+    metal.commitResident();
+    buf.release();
+    const before = metal.touchesCount();
+    {
+        metal.TestQueues.unhealthy(true);
+        defer metal.TestQueues.unhealthy(false);
+        try testing.expect(metal.residentDirty());
+        flushEviction(true);
+        try testing.expect(!metal.residentDirty());
+        try testing.expectEqual(before, metal.touchesCount());
+    }
+    if (dev.metal4Active()) {
+        const queues = try metal.TestQueues.install();
+        defer queues.restore();
+        metal.TestQueues.stall();
+        flushEviction(true);
+        try testing.expect(metal.healthFault() == null);
+        try testing.expectEqual(before + 2, metal.touchesCount());
+    }
+}
+
+test "Cooler eviction drains retired mappings and the free pool during a JobTurn" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+    if (!arch_handle.onEngine(null, &cfg)) return error.SkipZigTest;
+    const enabled = mlx.engine.enabled;
+    defer @import("test_support.zig").restoreEngine(enabled);
+    const job = cooler_lifecycle.JobTurn.begin(null, &cfg);
+    defer job.end();
+    const live = try core.freshForHost(.uint8, &.{4096});
+    defer core.release(live);
+    live.store.ptr[0] = 73;
+    const before = core.mappedTotal();
+    {
+        const region = try model_weights.ownedRegionUnpinned(4096);
+        const src = core.wrapMapped(region.ptr, .float32, &.{1024}, region, struct {
+            fn release(raw: ?*anyopaque) callconv(.c) void {
+                model_weights.destroyRegion(@ptrCast(@alignCast(raw.?)));
+            }
+        }.release) catch |err| {
+            model_weights.destroyRegion(region);
+            return err;
+        };
+        defer core.release(src);
+        const copy = try @import("tensor/ops.zig").contiguousCopy(src);
+        core.release(copy);
+    }
+    try testing.expect(core.mappedTotal() > before);
+    try testing.expect(core.poolFree() > 0);
+    flushEviction(true);
+    try testing.expectEqual(before, core.mappedTotal());
+    try testing.expectEqual(@as(u64, 0), core.poolFree());
+    try testing.expectEqual(@as(u8, 73), live.store.ptr[0]);
+}
+
+test "live KV offload warns only for active loads without the launch flag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    try log.openFile(try std.fmt.bufPrint(&path, "{s}/offload.log", .{root}), 0);
+    defer log.closeFile();
+    const level = log.getLevel();
+    defer log.setLevel(level);
+    log.setLevel(.warn);
+    const flag = server_state.kv_offload_flag;
+    defer server_state.kv_offload_flag = flag;
+    server_state.kv_offload_flag = null;
+    var config = ModelConfig{};
+    warnLiveKvOffload(&config);
+    config.kv_offload_active = true;
+    server_state.kv_offload_flag = .on;
+    warnLiveKvOffload(&config);
+    try testing.expectEqual(0, (try tmp.dir.statFile(testing.io, "offload.log", .{})).size);
+    server_state.kv_offload_flag = null;
+    warnLiveKvOffload(&config);
+    const lines = try tmp.dir.readFileAlloc(testing.io, "offload.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(1, std.mem.count(u8, lines, "warning: SSD KV offload is an experimental feature"));
 }

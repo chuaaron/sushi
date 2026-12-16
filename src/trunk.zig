@@ -493,6 +493,9 @@ pub const Trunk = struct {
     /// offset: every layer of one decode step shares the row, the next token
     /// replaces it.
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
+    /// Set by an arch plan executor (`beginExec` -> `clearExecCaches`) while it owns the active
+    /// plan/arena and guarantees `clearQkAngleCache` runs before leaving the region.
+    qk_angle_cache_owned: bool = false,
 
     yarn: YarnTables = .{},
 
@@ -712,8 +715,8 @@ pub const Trunk = struct {
         }
         if (config.trunk_quant) |dec| {
             const counts = layer_weights.TrunkCounts.of(loaded.moe_layers);
-            log.info("[trunk-stq] {d} trellis projections ({d} stacked), lm_head {s}; {s} window {d}\n", .{
-                counts.banks, counts.stacks, if (trunk_stq.isStq(lm_head_w)) "trellis" else "affine", @tagName(dec.codebook), dec.window.bits(),
+            log.info("[trunk-stq] {d} trellis projections ({d} stacked), lm_head {s}; {s} window {s}\n", .{
+                counts.banks, counts.stacks, if (trunk_stq.isStq(lm_head_w)) "trellis" else "affine", @tagName(dec.codebook), dec.window.text(),
             });
         }
         if (head_views.items.len > 0) {

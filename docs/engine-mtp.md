@@ -5,7 +5,7 @@ spec-verify invariant, draft re-scoring, the measured round-cost table, head KV 
 `src/mtp.zig`, `src/mtp_*.zig`, `src/mimo2/mimo_mtp.zig`, `src/round_cost.zig` or the MTP orchestration in
 `src/generate.zig`, `src/mtp_policy.zig` and `src/mtp_round.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [engine-prefix-cache](engine-prefix-cache.md#spec-state),
 [perf-baselines](qwen4-perf.md#mtp).
 
@@ -89,6 +89,8 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   correction from ORIGINAL `verify_logits[accepted]`.
 - A block decoder checks its ENTRY token before drafting (`generate.tokenStops`); the token budget is a PRE-COMMIT
   invariant; a committed argmax is a `CommittedArgmax` (only `verifyArgmax` builds one, masking reserved ids).
+- The `[think-bound]` log reports the generated token count when the reasoning budget triggers.
+  It excludes the tokens the server forces to close the thought. The completion total still includes them.
 - A reasoning budget (or loop-recovery close) keeps MTP on for the answer: the forced closer re-seeds the head
   (`mtpResumeAfterForced`: qwen4 head reset; MiMo's three heads take the hole like an adaptive serial block) and the slot
   ramps back through the serial exit. A round before the bound may emit at most the thought room (`decode_constraints.ThinkBound.room`):
@@ -262,6 +264,11 @@ trellis-trunk pack it once took the prefill GEMM for every trunk projection, 57 
 serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladderFor(drafter.dflashCostLadder(xfm))` (backed by `qwen4_drafter.dflash_cost_ladder` on Flash-Next) is that table plus the 4 ms a DFlash2 round pays whatever its width.
 
 ## Round cost table
+
+- A solo drafter probe adjusts the smoothed plain cost by a factor of ⅛ to 8. A change over 10% corrects
+  the marginal row cost toward its prior if the old baseline biased it in the opposite direction.
+  Streamed fast backoff keeps its own smoothed plain cost across serial and pipelined samples and one-row
+  verifies. A probe can raise that reference, since a warm probe can underprice cold expert reads.
 
 - **Round cost is MEASURED** per model/width/KV bucket from live single-chunk rounds (`round_cost.zig`;
   `SUSHI_MTP_COST_TABLE=0` = prior only); width trials m_lo then m_lo+1 never m_lo−1; the silicon depth row is a

@@ -5,12 +5,12 @@ load and unload on the inference thread, settings precedence, the scheduler's sl
 ownership rules that keep request data alive. Read this before touching `src/scheduler.zig` or its split files below, `src/model_registry.zig`,
 `src/model_settings.zig`, `src/main.zig` or `src/cli.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-http-apis.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-http-apis.md),
 [engine-memory-admission](engine-memory-admission.md), [engine-mlx-gotchas](engine-mlx-gotchas.md).
 
 ## Entry points
 
-- `src/main.zig`: entry, CLI flags + subcommands (`run/pull/list/launch/kld/bench/convert/repack/update/serve`).
+- `src/main.zig`: entry, CLI flags + subcommands (`run/pull/list/launch/kld/bench/repack/memory-bill/update/serve`; conversion moved to standalone `bento`).
 - `--model <path>` and `sushi run <path>` accept a relative path: `cli.resolveRelativeDir` makes an existing directory absolute (cwd at launch) before anything reads it, because the layout, discovery and cache helpers take absolute paths only.
 - `src/cli.zig`: alias → HF repo, resumable pull into `~/.sushi/models/<org>/<repo>`, `list`, `run` REPL.
 - `pull` takes top-level files, `mtp/` and GLM's `GLM-5.3-Flash-DFlash2/` assistant (the loader auto-detects that folder; a
@@ -228,6 +228,11 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   every other model first, and one that then loads alone is the load preflight's call (`mem_cap_binds_alone`); an
   explicit `--max-resident-mem` binds a sole model too. Before this the 2.3bpw MiMo pack could not cold-load through
   `/v1/load-model` (the app's path) on a 128 GB Mac at default flags.
+- **Cooler eviction and explicit unload** end the victim’s job before polling wired memory. On a healthy queue,
+  Cooler drains retired stores, trims unused pool buffers, commits residency changes and submits a short touch.
+  A fault skips the drain. Cooler still trims safe buffers and commits residency, then attempts stall recovery before touching.
+  The wait ends at a 90% drop or after 3 seconds (8 seconds above 10 GiB). A shortfall above 2 GiB at the
+  deadline logs a warning.
 - **A reload FREES the CPU state `unloadResident` retains** while the entry is `.loading` (`releaseRetainedCpuState`):
   a reader holding no refcount takes the mutex AND skips them while `.loading`.
 - **Multi-model residency policy is ONE host-tier module (`src/residency_policy.zig`)**: `ModelRegistry` takes one consistent snapshot of active entries (reading each resident ledger once through `Ledger.cedeSnapshot`, so concurrent request activity cannot tear donor ordering or cede math) and delegates eviction planning (`planLoad` via `planEvictionsDetailedLocked` / `planEvictionsLocked`), dry-run pre-load preview (`previewLoadLocked`, zero registry or ledger mutation), refusal bounds (`refusalBounds` via `memCapForRefusalLocked`), donor ranking and two-pass headroom ceding (`rankDonors` / `planDonorCede` via `collectLedgerDonors` and `model_load/cooler_lifecycle.cedeDonorsToFit`), and idle sweeps (`scanIdleEvictable` via `idleEvictScanLocked`) to `residency_policy`. A cold load beside a resident Cooler (ledger) model counts its post-cede unseen budget (`post_cede_unseen`), preferring to cede idle donor headroom (first unparked surplus, then parked state) before evicting an LRU resident model, and preferring off-ledger victims over ledger donors when both can be evicted; when a load cannot fit, `planLoad` distinguishes count-cap vs memory-cap refusals directly with pinned active-request blockers. Under a memory cap of 0 the registry plans no memory evictions; a candidate that cannot fit alone is refused with its numbers.
@@ -247,6 +252,13 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 
 <a id="settings"></a>
 ## Settings precedence
+
+- Native workers read `server.board.thinking_watchdog_chars` at the start of each turn. Board Settings
+  accepts 0–524288. Clearing the field or setting it to `null` restores the default of 64000 UTF-8 bytes.
+  For limits of at least two bytes, the worker queues “You're thinking too much, act now!” once at
+  half the limit (32000 bytes by default, rounded down for odd limits) without interrupting the turn.
+  Reaching the limit or detecting a loop cancels the turn and removes any pending automatic nudge
+  before recovery or settlement. Zero disables both the nudge and the size cap and keeps both repetition and counting loop detection active.
 
 - **An explicit launch flag outranks `model-settings.json`**, which outranks the default (`settings_resolve.resolve`,
   the one single-key resolver: `Setting(T) = { value, source: flag | model_settings | default }`; `--ctx-size 0` = not given). Applies to `--mtp/--no-mtp`, `--kv-quant`, `--ctx-size`,
@@ -612,6 +624,11 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   pack's wired pages fell away while the server sat idle (~197 GB on 2.7bpw on the M5 Ultra), and the first 4k code
   prompt read 1,086 tok/s against 2,779 with it (1.75bpw 1,419 against 2,764; zero physical reads in both). Under a Sushi Cooler load the tick
   passes the engine's queue alone ([engine-own-forward](engine-own-forward.md)).
+- **Grouped switch banks** keep transient sources outside shared slabs and skip pinning them. On Cooler,
+  `loadSwitchMlpBankIndexed` (Qwen3.8-Flash-Next and MiMo-V2.6-Flash) releases each group after copying it.
+  The Step-5 (`step5`) and Hy4-Flash (`hy4flash`) loaders release sources per layer. The combined bank defers
+  pinning to one worker. Every fourth layer commits residency changes and requests a pin scan. Load settlement
+  joins the worker and pins remaining regions.
 - **Idle wired pinning (`--wired auto|on|off`, default `auto`, #790)**: macOS's IOGPU wired collector drops idle Metal residency sets within seconds after `--gpu-warm-secs` ends, exposing large resident models (~190 GB) to the VM compressor under background memory demand. `wired_pin.zig` pins owned weight regions (`MappedRegion`), owned expert slabs (`PageSlab`), and Cooler static arenas via POSIX `mlock(2)` on macOS (zero idle CPU/GPU wakeups; unlocked immediately on borrow, unload, or exit via `munlock(2)`). In `auto` mode an `EAGAIN`/`ENOMEM` from `vm.user_wire_limit`/`vm.global_user_wire_limit` retries after load-time temp weights drop and degrades with a warning naming the `sysctl` command; `--wired on` fails the load instead; `--wired off` disables pinning and MLX's wired limit.
 - `Slot.deinit` runs on conn threads: it stores marks, the inference thread frees.
 - **A `submit` that fails after its slot is built hands the slot to the inference thread** (`Scheduler.abandoned`, an

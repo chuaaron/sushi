@@ -354,6 +354,8 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     const fold_b = (if (opts.secondary) fc_b_fold_out else fc_fold_out) - spec.fc_bool_base;
     const p1_b = (if (opts.secondary) fc_b_is_pair1 else fc_a_is_pair1) - spec.fc_bool_base;
 
+    try raw.print(a, "#define EXL3_WIN_MASK as_type<uint>(FC_I{d})\n", .{win_fc});
+    try raw.appendSlice(a, kernel_src.WINDOW_MACROS);
     if (opts.fc_nhw) {
         // Unified single-rate FC header (Part A via FC_B11, Part B via FC_B15): serves BOTH scalar
         // (mul1/mcg/alpha/spec1/std1) and PAIR1, dead-code-eliminated at PSO specialization time.
@@ -365,7 +367,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    const uint c = cw.y & as_type<uint>(FC_I{d});
             \\    const uint p = c * as_type<uint>(FC_I{d});
             \\    const half4 h = as_type<half4>(uint2(p & as_type<uint>(FC_I{d}), rotate(p, as_type<uint>(FC_I{d})) & as_type<uint>(FC_I{d})));
-            \\    return half2(h.x + h.y, h.z + h.w);
+            \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));
             \\  if (FC_I{d} == 2) {{
@@ -379,7 +381,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    const uint2 mixed = cw * uint2(0x83DCD12Du);
             \\    const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
             \\    const uint2 byte_sum = uint2(0x6400u) + (pair_sums & uint2(0xFFFFu)) + (pair_sums >> uint2(16u));
-            \\    const half2 h = as_type<half2>(ushort2(byte_sum & uint2(0xFFFFu)));
+            \\    const half2 h = as_type<half2>(ushort2(byte_sum));
             \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
             \\  }}
             \\}}
@@ -448,10 +450,10 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_unscaled_n(uint2 cw) {{
             \\  if (FC_B{d}) {{
             \\    constexpr exl3_pair_row r = exl3_pair_row_at(N);
-            \\    const uint c = cw.y & as_type<uint>(FC_I{d});
+            \\    const uint c = cw.y & EXL3_WIN_MASK_N(N);
             \\    const uint p = c * r.mult;
             \\    const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));
-            \\    return half2(h.x + h.y, h.z + h.w);
+            \\    return h.xz + h.yw;
             \\  }}
             \\  cw &= uint2(as_type<uint>(FC_I{d}));
             \\  if (FC_I{d} == 2) {{
@@ -466,7 +468,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\    const uint2 mixed = cw * uint2(0x83DCD12Du);
             \\    const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
             \\    const uint2 byte_sum = uint2(0x6400u) + (pair_sums & uint2(0xFFFFu)) + (pair_sums >> uint2(16u));
-            \\    const half2 h = as_type<half2>(ushort2(byte_sum & uint2(0xFFFFu)));
+            \\    const half2 h = as_type<half2>(ushort2(byte_sum));
             \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
             \\  }}
             \\}}
@@ -497,7 +499,6 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\
         , .{
             p1_b,
-            win_fc,
             win_fc,
             cb_fc,
             fc_table_id,
@@ -551,11 +552,11 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  const uint s = (0u - end) & 31u;
     \\  const uint sh0 = exl3_lane_sh(N, 0u);
     \\  const uint shf = exl3_lane_sh(N, EXL3_LANE_FIRST);
-    \\  if (shf + 16u <= 32u) {
+    \\  if (shf + EXL3_WIDTH_N(N) <= 32u) {
     \\    return uint3(exl3_fc_funnel(words[last], words[prev], s), 0u, 0u);
     \\  }
-    \\  if (EXL3_LANE_FIRST == 1u || sh0 + 16u <= 64u) {
-    \\    const bool full = (shf + 16u > 32u + (low < 32u ? low : 32u));
+    \\  if (EXL3_LANE_FIRST == 1u || sh0 + EXL3_WIDTH_N(N) <= 64u) {
+    \\    const bool full = (shf + EXL3_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
     \\    const uint a = words[last];
     \\    const uint b = words[prev];
     \\    const uint w0 = exl3_fc_funnel(a, b, s);
@@ -569,7 +570,7 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\    }
     \\    return uint3(w0, b >> s, 0u);
     \\  }
-    \\  const bool full = (shf + 16u > 64u + (low < 32u ? low : 32u));
+    \\  const bool full = (shf + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u));
     \\  const uint third = prev == 0u ? W - 1u : prev - 1u;
     \\  const uint a = words[last];
     \\  const uint b = words[prev];
@@ -582,13 +583,13 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  }
     \\  return uint3(w0, w1, c >> s);
     \\}
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_fc(uint3 bits, uint sh) {
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word_fc(uint N, uint3 bits, uint sh) {
     \\  if (EXL3_LANE_FIRST == 1u) {
-    \\    return (sh <= 16u) ? (bits.x >> sh) : uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh);
+    \\    return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh) : uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh);
     \\  }
-    \\  return (sh <= 16u) ? (bits.x >> sh)
+    \\  return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh)
     \\    : (sh < 32u) ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh)
-    \\    : (sh <= 48u) ? (bits.y >> (sh - 32u))
+    \\    : (sh <= 64u - EXL3_WIDTH_N(N)) ? (bits.y >> (sh - 32u))
     \\    : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
     \\
@@ -602,20 +603,26 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\}
     \\template<bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pairh_fc(uint2 cw, uint N) {
-    \\  if constexpr (Scaled) return exl3_pairh_fc(cw & uint2(0xffffu), N);
-    \\  else return exl3_mma_pairh_fc(cw & uint2(0xffffu), N);
+    \\  if constexpr (Scaled) return exl3_pairh_fc(cw, N);
+    \\  else return exl3_mma_pairh_fc(cw, N);
     \\}
     \\template<bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pair_fc(uint f, uint s0, uint s1, uint N) {
     \\  return smat_pairh_fc<Scaled>(uint2(f >> s0, f >> s1), N);
     \\}
-    \\static inline constexpr uint smat_split(uint N) {
-    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= 16u ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= 16u ? 5u : 3u;
+    \\static inline constexpr uint smat_split(uint N, uint max_span) {
+    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= max_span ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= max_span ? 5u : 3u;
     \\}
     \\template<bool Scaled = false>
     \\__attribute__((always_inline)) static inline void smat_group_fc(uint N, const device uint *words, uint g, thread half2 *p) {
     \\  if (EXL3_LANE_FIRST == 1u) {
-    \\    if (N == 64u) {
+    \\    if (EXL3_WIDTH_N(N) == 18u) {
+    \\      const uint W = N / 2u;
+    \\      const uint low = W & (0u - W);
+    \\      const bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\      const ulong bits = exl3_window(words, (g + 1u)*W, W, full);
+    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh_fc<Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u*j+1u))), N);
+    \\    } else if (N == 64u) {
     \\      const uint curr = words[g];
     \\      const uint prev = words[(g + 31u) & 31u];
     \\      p[0] = smat_pairh_fc<Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)), N);
@@ -661,7 +668,7 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\    p[1] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)), 80u);
     \\    p[2] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)), 80u);
     \\    p[3] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 5u), uint(bits)), 80u);
-    \\  } else if (exl3_end(N, 3u) - exl3_end(N, 0u) > 16u || N / 2u - exl3_end(N, 4u) > 16u) {
+    \\  } else if (exl3_end(N, 3u) - exl3_end(N, 0u) > 32u - EXL3_WIDTH_N(N) || N / 2u - exl3_end(N, 4u) > 32u - EXL3_WIDTH_N(N)) {
     \\    const uint W = N / 2u;
     \\    const uint end = W * g + W;
     \\    const uint last = (end - 1u) >> 5u;
@@ -671,28 +678,28 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\    const uint a = words[last], b = words[prev], c = words[third];
     \\    const uint w0 = smat_funnel(a, b, s);
     \\    const uint w1 = smat_funnel(b, c, s);
-    \\    if (exl3_lane_sh(N, 0u) + 16u <= 64u) {
+    \\    if (exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 64u) {
     \\      const ulong bits = as_type<ulong>(uint2(w0, w1));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
     \\        p[j] = smat_pairh_fc<Scaled>(uint2(uint(bits >> exl3_lane_sh(N, 2u * j)), uint(bits >> exl3_lane_sh(N, 2u * j + 1u))), N);
     \\      }
     \\    } else {
     \\      const uint low = W & (0u - W);
-    \\      const bool need4 = exl3_lane_sh(N, 0u) + 16u > 64u + (low < 32u ? low : 32u);
+    \\      const bool need4 = exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u);
     \\      const uint w2 = need4 ? smat_funnel(c, words[third == 0u ? W - 1u : third - 1u], s) : (c >> s);
     \\      const ulong b0 = as_type<ulong>(uint2(w0, w1));
     \\      const ulong b1 = as_type<ulong>(uint2(w1, w2));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
     \\        const uint sh0 = exl3_lane_sh(N, 2u * j);
     \\        const uint sh1 = exl3_lane_sh(N, 2u * j + 1u);
-    \\        const uint c0 = sh0 <= 48u ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
-    \\        const uint c1 = sh1 <= 48u ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
+    \\        const uint c0 = sh0 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
+    \\        const uint c1 = sh1 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
     \\        p[j] = smat_pairh_fc<Scaled>(uint2(c0, c1), N);
     \\      }
     \\    }
     \\  } else {
     \\    const uint W = N / 2u;
-    \\    const uint L = smat_split(N);
+    \\    const uint L = smat_split(N, 32u - EXL3_WIDTH_N(N));
     \\    const uint lo = uint(exl3_window(words, W * g + exl3_end(N, L), W, false));
     \\    const uint hi = (L < 7u) ? uint(exl3_window(words, W * g + W, W, false)) : 0u;
     \\    const uint E = exl3_end(N, L);
@@ -716,8 +723,8 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\using nfrag = vec<half, 8>;
         \\template<bool Scaled = false>
         \\__attribute__((always_inline)) static inline half2 nax_pairh_fc(uint2 cw, uint N) {
-        \\  if constexpr (Scaled) return exl3_pairh_fc(cw & uint2(0xffffu), N);
-        \\  else return exl3_mma_pairh_fc(cw & uint2(0xffffu), N);
+        \\  if constexpr (Scaled) return exl3_pairh_fc(cw, N);
+        \\  else return exl3_mma_pairh_fc(cw, N);
         \\}
         \\__attribute__((always_inline)) static inline uint nax_funnel(uint late, uint early, uint s) { return uint(((ulong(early) << 32u) | ulong(late)) >> s); }
         \\template<bool Scaled = false>
@@ -771,7 +778,66 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\template<bool Scaled = false>
         \\__attribute__((always_inline)) static inline nfrag nax_wfrag_fc(uint N, const device uint *words, uint lane) {
         \\  if (EXL3_LANE_FIRST == 1u) {
-        \\    if (N == 64u) {
+        \\    if (EXL3_WIDTH_N(N) == 18u && N == 64u) {
+        \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
+        \\      const uint2 cur = *(const device uint2 *)(words + source0);
+        \\      const uint prev = words[(source0 + 31u) & 31u];
+        \\      const uint s = 8u - (((lane >> 3u) & 1u) << 3u);
+        \\      const half2 p0 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(cur.x, prev, s + 16u)), 64u);
+        \\      const half2 p1 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(cur.x, prev, s)), 64u);
+        \\      const half2 p2 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s + 16u)), 64u);
+        \\      const half2 p3 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s)), 64u);
+        \\      return nfrag(p0.x, p0.y, p2.x, p2.y, p1.x, p1.y, p3.x, p3.y);
+        \\    } else if (EXL3_WIDTH_N(N) == 18u && (N == 58u || N == 60u)) {
+        \\      const uint W = N / 2u;
+        \\      const uint b = (lane >> 3u) & 1u;
+        \\      const uint group = ((lane & 16u) >> 1u) + (lane & 7u);
+        \\      const uint end = group * N + W + nax_end(N, b, 5u);
+        \\      const uint last = (end - 1u) >> 5u;
+        \\      const uint s = (0u - end) & 31u;
+        \\      const uint d = nax_sh(N, b, 1u);
+        \\      uint a, c, p2;
+        \\      if (N == 60u) {
+        \\        const uint prev_i = last - 1u;
+        \\        const uint even = prev_i & ~1u;
+        \\        const bool odd = (prev_i & 1u) != 0u;
+        \\        const uint third_i = odd ? last : (prev_i == 0u ? W - 1u : prev_i - 1u);
+        \\        const uint2 pair = *(const device uint2 *)(words + even);
+        \\        const uint third = words[third_i];
+        \\        p2 = odd ? pair.x : third;
+        \\        c = odd ? pair.y : pair.x;
+        \\        a = odd ? third : pair.y;
+        \\      } else {
+        \\        a = words[last];
+        \\        c = words[last - 1u];
+        \\        p2 = words[last == 1u ? W - 1u : last - 2u];
+        \\      }
+        \\      const uint w0 = nax_funnel(a, c, s);
+        \\      const uint w1 = nax_funnel(c, p2, s);
+        \\      const half2 p0 = nax_pairh_fc<Scaled>(uint2(0u, w1 >> (W + d - 32u)), N);
+        \\      const half2 p1 = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(w0, w1, W)), N);
+        \\      const half2 p2h = nax_pairh_fc<Scaled>(uint2(0u, nax_funnel(w0, w1, d)), N);
+        \\      const half2 p3 = nax_pairh_fc<Scaled>(uint2(0u, w0), N);
+        \\      return nfrag(p0.x, p0.y, p2h.x, p2h.y, p1.x, p1.y, p3.x, p3.y);
+        \\    } else if (EXL3_WIDTH_N(N) == 18u && N >= 58u) {
+        \\      // N == 62: even an aligned end needs bit 64. Merge after alignment.
+        \\      const uint W = N / 2u;
+        \\      const uint b = (lane >> 3u) & 1u;
+        \\      const uint group = ((lane & 16u) >> 1u) + (lane & 7u);
+        \\      const uint end = group * N + W + nax_end(N, b, 5u);
+        \\      const uint last = (end - 1u) >> 5u;
+        \\      const uint s = (0u - end) & 31u;
+        \\      const uint a = words[last], c = words[last - 1u];
+        \\      const uint d = words[last == 1u ? W - 1u : last - 2u];
+        \\      const ulong hi = (ulong(c) << 32u) | a;
+        \\      const ulong lo = (ulong(d) << 32u) | c;
+        \\      // At N=62 even an aligned end needs bit 64. Merge after alignment.
+        \\      const ulong bottom = uint(hi >> s);
+        \\      const ulong top = lo >> s;
+        \\      const ulong earlier = (bottom >> W) | (top << (32u - W));
+        \\      const ulong later = bottom | (top << 32u);
+        \\      return nax_quads_fc<Scaled>(N, earlier, later, 0u, nax_sh(N, b, 1u), 0u);
+        \\    } else if (N == 64u) {
         \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
         \\      const uint2 current = *(const device uint2 *)(words + source0);
         \\      const uint previous = words[(source0 + 31u) & 31u];
@@ -878,7 +944,9 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\  const uint s0 = nax_sh(N, b, 0u);
         \\  const uint s1 = nax_sh(N, b, 1u);
         \\  const uint s4 = nax_sh(N, b, 4u);
-        \\  if (N <= 58u) {
+        \\  const uint max_s0 = (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) > (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u))
+        \\    ? (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) : (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u));
+        \\  if (W + max_s0 + EXL3_WIDTH_N(N) <= 64u) {
         \\    const uint p1 = l == 0u ? W - 1u : l - 1u;
         \\    const uint p0 = p1 == 0u ? W - 1u : p1 - 1u;
         \\    const uint w2 = words[l], w1 = words[p1], w0 = words[p0];
@@ -1074,7 +1142,7 @@ pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "constexpr uint sh[8] = ", "const uint sh[8] = ");
     s = try replaceOptAlloc(a, s, "exl3_lane_bits<N>", "uint3");
     s = try replaceOptAlloc(a, s, "exl3_lane<N>(", "exl3_lane_fc(N, ");
-    s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(");
+    s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
     s = try replaceOptAlloc(a, s, "smat_group<N>(", "smat_group_fc<false>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N, true>(", "nax_wfrag_fc<true>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N>(", "nax_wfrag_fc<false>(N, ");
@@ -1214,7 +1282,7 @@ pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefil
                         .down = !is_pair,
                         .pack_pair = is_pair,
                         .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
-                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g2") != null) .grouped else .ungrouped,
+                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g") != null) .grouped else .ungrouped,
                         .mid = is_mid,
                     });
                 }

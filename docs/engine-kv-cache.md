@@ -4,7 +4,7 @@ What the KV cache stores, how a quantized cache is read, how it grows, and which
 output. Read this before touching `KVCache` in `src/kv_cache.zig`, `src/kv_quant.zig`, or any attention path that
 reads cached keys.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-prefix-cache](engine-prefix-cache.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engine-prefix-cache.md),
 [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [mimo2-arch](mimo2-arch.md) (sliding-window ring),
 [engine-memory-admission](engine-memory-admission.md), [engine-kernels](engine-kernels.md).
 
@@ -21,6 +21,25 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-prefix-cache](engi
   [glm5-arch](glm5-arch.md#scope)); kv6 is served the same way (416 bytes per 512-wide latent row against kv8's 544), kv4 is refused.
 - Nothing picks a packed read per request: MiMo's global-layer decode chooses its packed arm per step from the
   cache's length (`mimoGlobalDecodeArm`), and Flash-Next's QSA arms follow the indexer.
+
+## Experimental SSD KV offload
+
+`--kv-offload on` or `server.kv_offload = "on"` enables SSD paging on supported Cooler loads.
+The default is off. Settings → Advanced exposes the same switch. An explicit flag wins over the saved value.
+D97 sizes the RAM slab pool and checks disk space for live `.kvp` files before load.
+Each restored base keeps one `.kvp` descriptor per chain entry for reads. `Base.close()` releases the whole chain, and a failed open releases every descriptor it acquired.
+
+Qwen4-35B-A3B and Flash-Next can join projections across up to 64 rows on supported hardware.
+With a live slab pool, each projected slice appends and resolves its own KV pages. The 16-slot projected
+attention path requires dense cache views. Qwen4 and DeepSeek-V4.1 prefill prompts individually while
+offloading so each request owns its own append and lookup window. Single-prompt chunking still applies.
+Qwen4 offloads trunk attention while keeping its optional MTP head RAM-only in a local window bounded to `indexer_budget` (priming only the prompt's trailing half-budget during prefill). Extra loop passes keep their KV and checkpoints in RAM.
+
+Each hosted offload runtime registers its own Cooler callbacks until its final GPU sync. Suspension
+checks all live runtimes for pending waits and pins. A shared queue failure wakes every listener,
+and unloading either model leaves the other model’s callbacks active.
+Step-5 detaches sparse layers before destroying the runtime, including on failed loads.
+Step-5 and DeepSeek clear runtime references on requests that outlive their seats.
 
 ## The kv-quant contract
 

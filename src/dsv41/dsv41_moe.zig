@@ -527,7 +527,7 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
     const has_lora = w_mod.sharedLora(ly);
     if (has_lora and (!allow_shared_lora or keep != null or sl.act != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16 or sl.tap != null)) return null;
     const se = (if (has_lora) sharedBankRaw(ly) else w_mod.sharedBank(ly)) orelse return null;
-    const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb } else null;
+    const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() } else null;
     var shared_lora: ?exl3.rate_groups.SharedLora = null;
     var msc = sc.child();
     defer msc.deinit();
@@ -571,9 +571,9 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         shared_lora = cfg;
     }
     // `shared_nax` runs the same `16x32x16` NAX MMA and fixed split-K across `rows = 1..16`, so rows
-    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `9..16`-row routed NAX
+    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `5..16`-row routed NAX
     // changes sum order relative to 1-row decode and stays gated on `lm_head_nax`.
-    const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX));
+    const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) >= @as(usize, @intCast(exl3.policy.ROUTED_NAX_I8_MIN_ROWS));
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
@@ -632,8 +632,16 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true, false);
 }
 
+/// Adaptive banks need every served width plus a separate wide prefill probe.
+/// The last two probes can both be 64 rows but require different pipelines.
+pub fn adaptiveWarmProbe(index: usize, cap: usize) struct { rows: usize, joined: bool } {
+    std.debug.assert(index <= cap);
+    if (index == cap) return .{ .rows = 64, .joined = false };
+    return .{ .rows = index + 1, .joined = index >= exl3.kernels.DECODE_ROWS_MAX };
+}
+
 /// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE entry
-/// (`moeDecodeClampedWith`, which redirects `17..32` NAX rows to sorted INT8/BF16 NAX MoE with
+/// (`moeDecodeClampedWith`, which redirects `17..64` NAX rows to sorted INT8/BF16 NAX MoE with
 /// `finishSortedInverseSharedExpand` / `finishSortedInverseShared`, and widens non-NAX SIMD fallback to
 /// `group = 4` + `downFinishReduceSharedExpand`) paired with INT8 NAX row-32 `sharedExpert`, instead of
 /// falling off the 16-row cliff into `moePrefillSharedFusedEarly`.
@@ -647,7 +655,7 @@ pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_row
 }
 
 /// Host-testable resolution of the EXL3 ragged MoE decode policy and arm selected by `stqRouted`
-/// for a joined `17..32`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
+/// for a joined `17..64`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
 /// active device profile, and policy overrides.
 pub fn joinedDecodeMoeDispatch(
     rows: usize,
@@ -698,7 +706,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         // The shared chain left its own codec active.
         exl3.kernels.setDecodeParams(dec);
         if (expand) |e| {
-            const epi: exl3.rate_groups.StreamExpand = .{ .x = e.x, .post = e.post, .comb = e.comb };
+            const epi: exl3.rate_groups.StreamExpand = .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() };
             const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi }));
             return sc.reshape(y, mlx.getShape(e.x));
         }
@@ -810,7 +818,7 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
     const decode_rows = rows <= exl3.kernels.DECODE_ROWS_MAX or (!sh.spec_on and joinedDecodeMoeRow(rows, ctx.layers[li].top_k, ctx.rows));
-    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or !sh.spec_on) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or (!sh.spec_on and !kernels.hcExpandIsFp32())) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         decode_rows and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
@@ -842,15 +850,17 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             @memcpy(rode[0..ride.len], ride);
             const rode_n = ride.len + @intFromBool(pred.ctx != null);
             if (pred.ctx != null) rode[ride.len] = pred;
-            const early_submit = pred.ctx != null and !sh.spec_ride_cb;
+            const early_ok = if (dim(h, 0) == 1) prefetchRow1Early() else true;
+            const early_submit = pred.ctx != null and !sh.spec_ride_cb and early_ok;
             var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (early_submit) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
             const out = try sc.astype(q.out, ctx.act);
             sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .kept = q.kept };
             if (pred.ctx != null) {
+                const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
-                sh.spec.?.pred_visit = sh.visit + ctx.prefetch_lead_rows;
+                sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(dim(h, 0), true, tight) orelse ctx.prefetch_lead_rows);
             }
             return out;
         }
@@ -864,7 +874,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
-        // Joined 17..32-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
+        // Joined 17..64-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
         // matrix-unit GPUs, `group = 4` SIMD fallback off-NAX) paired with INT8 NAX row-32 `sharedExpert` and
         // folded `hcExpand` epilogue (`!wide`, `!rides`).
         const joined_decode = resident and joinedDecodeMoeRow(rows, ly.top_k, ctx.rows);
@@ -1254,14 +1264,56 @@ pub fn residentRidesCB(layers: usize, core_end: usize, li: usize) bool {
     return (li + 1) % resident_cb_run != 0;
 }
 
+fn envBoolDefault(name: [*:0]const u8, default_val: bool) bool {
+    const v = std.c.getenv(name) orelse return default_val;
+    const sl = std.mem.span(v);
+    if (std.mem.eql(u8, sl, "0") or std.mem.eql(u8, sl, "false") or std.mem.eql(u8, sl, "off")) return false;
+    if (std.mem.eql(u8, sl, "1") or std.mem.eql(u8, sl, "true") or std.mem.eql(u8, sl, "on")) return true;
+    return default_val;
+}
+
+/// Whether expert cache residency is tight enough (<50% of experts resident per layer, e.g. 64 GB)
+/// for NAX 1-row SSD prefetch to hide misses rather than add router/host overhead.
+pub fn isTightResidency(slots_per_layer: u32, experts: u32) bool {
+    return slots_per_layer * 2 < experts;
+}
+
+/// Whether 1-row SSD expert prefetch is active for a target layer.
+/// Defaults on for non-NAX GPUs (all bias modes) and for NAX GPUs only when `--expert-cache-bias > 0`
+/// and cache residency is tight (<50% resident, e.g. 64 GB); at high residency (e.g. 96 GB, ~61%
+/// resident) cache hit rate is ~99% so 1-row P1 prefetch adds net overhead.
+pub fn prefetchRow1OnFor(cache_bias_on: bool, tight_residency: bool) bool {
+    return envBoolDefault("SUSHI_DSV41_PREFETCH_ROW1", !exl3.kernels.gemmNaxOn() or (cache_bias_on and tight_residency));
+}
+
+pub fn prefetchRow1Early() bool {
+    return envBoolDefault("SUSHI_DSV41_PREFETCH_EARLY", true);
+}
+
+pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool, tight_residency: bool) ?usize {
+    if (std.c.getenv("SUSHI_DSV41_PREFETCH_LEAD")) |v| {
+        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return null;
+        return if (n >= 1 and n <= 12) n else null;
+    }
+    return if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) (if (exl3.kernels.gemmNaxOn()) 6 else 7) else null;
+}
+
+pub fn effectivePrefetchLead(base_lead: u8, rows: usize, cache_bias_on: bool, tight_residency: bool) u8 {
+    if (base_lead == 0) return 0;
+    return @intCast(prefetchLeadOverrideFor(rows, cache_bias_on, tight_residency) orelse base_lead);
+}
+
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
 pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?usize {
     const hk = switch (ctx.experts.*) {
         .resident => return null,
         .hook => |hk| hk,
     };
-    if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS) return null;
-    const lead: usize = ctx.prefetch_lead_rows;
+    const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
+    const may_row1 = prefetchRow1OnFor(true, tight);
+    const min_rows: usize = if (may_row1) 1 else 2;
+    if (hk.prefetch == null or ctx.prefetch_lead_rows == 0 or rows < min_rows or rows > NARROW_ROWS) return null;
+    const lead: usize = prefetchLeadOverrideFor(rows, true, tight) orelse ctx.prefetch_lead_rows;
     const target: usize = if (ctx.loop_meta) |mt|
         (if (ctx.loop_depth > 1)
             loop_mod.prefetchLayer(mt, ctx.cfg.layers, ctx.loop_depth, sh.visit, lead) orelse return null
@@ -1273,6 +1325,10 @@ pub fn prefetchTarget(ctx: MoeCtx, sh: *const Shared, li: usize, rows: usize) ?u
         return null
     else
         li + lead;
+    if (rows == 1) {
+        const target_bias_on = if (hk.has_penalty) |hp| hp(hk.ctx, target) else false;
+        if (!prefetchRow1OnFor(target_bias_on, tight)) return null;
+    }
     if (hk.can_prefetch) |can| if (!can(hk.ctx, target)) return null;
     return target;
 }
@@ -2425,4 +2481,46 @@ test "dsv41 SpecRing: FIFO settle, LIFO rollback order, fixed undo arbitration, 
     try t.expect(!shouldRideSpecCB(true, 2, 0, false));
     try t.expect(!shouldRideSpecCB(true, 1, 0, true));
     try t.expect(!shouldRideSpecCB(false, 2, 0, true));
+}
+
+test "dsv41 joined NAX dispatch and adaptive warm widths preserve the separate prefill probe" {
+    const t = std.testing;
+    const m5 = exl3.device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    for (12..17) |r| {
+        try t.expect(!joinedDecodeMoeRow(r, 6, mode));
+        const n: c_int = @intCast(r);
+        const dp = exl3.policy.decodePolicy(.ungated_fused, .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true }, n, n * 6, m5, false, .{});
+        try t.expect(!dp.routed_nax_prefill);
+        try t.expectEqual(2, dp.group);
+    }
+    for (17..65) |r| {
+        const probe = adaptiveWarmProbe(r - 1, 64);
+        try t.expectEqual(r, probe.rows);
+        try t.expect(probe.joined);
+        for ([_]bool{ false, true }) |expand| {
+            const d = joinedDecodeMoeDispatch(r, 6, 384, 5120, 2304, true, expand, mode, m5, .{}).?;
+            try t.expectEqual(if (expand) exl3.policy.RaggedDecodeArm.sorted_nax_shared_expand else .sorted_nax_shared, d.arm);
+        }
+    }
+    for ([_]usize{ 16, 24, 32, 64 }) |cap| {
+        const prefill = adaptiveWarmProbe(cap, cap);
+        try t.expectEqual(64, prefill.rows);
+        try t.expect(!prefill.joined);
+    }
+}
+
+test "dsv41 shared INT8 gate and up tiles cover each joined row once" {
+    const t = std.testing;
+    for (33..65) |rows| {
+        const tiles = w_mod.sharedPairTiles(rows);
+        var next: usize = 0;
+        for (tiles) |tile| {
+            try t.expect(tile.hi <= rows);
+            try t.expect(tile.hi - tile.lo >= 17 and tile.hi - tile.lo <= 32);
+            try t.expectEqual(next, tile.lo + tile.skip);
+            next = tile.hi;
+        }
+        try t.expectEqual(rows, next);
+    }
 }

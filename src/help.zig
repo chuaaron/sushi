@@ -60,11 +60,6 @@ const shared =
     \\                      drive a running server (--url; tests/bench.sh boots
     \\                      it and takes the box rules).
     \\                      `sushi bench --help` for options
-    \\  convert exl3        Convert a Qwen3.8-Flash-Next, MiMo-V2.6-Flash,
-    \\                      GLM-5.3-Flash, DeepSeek-V4.1-Flash, Hy4-Flash or
-    \\                      Step-5 source checkpoint into a Sushi pack (routed
-    \\                      experts as EXL3 / STQ). `sushi convert --help` for
-    \\                      options
     \\  repack <pack>       Rewrite an STQ pack in place into the
     \\                      pair-major layout. A shard is replaced only after
     \\                      its rewrite reads back equal; a cut-off run
@@ -295,6 +290,14 @@ const shared =
     \\                        across restarts instead of recomputed. 0/off
     \\                        disables the tier; with RAM retention also off
     \\                        (the default) that ends all prefix reuse.
+    \\  --kv-offload <mode>  [Experimental] Spill KV-cache pages to the SSD and prefetch them behind decode
+    \\                      so long contexts at high concurrency fit in RAM: on (the memory
+    \\                      bill sizes the RAM slab pool itself; refuse load if none fits)
+    \\                      or off (default). Archs with no offloadable KV ignore it.
+    \\                      Outranks model-settings.json `server.kv_offload`.
+    \\  --kv-offload-dir <path>
+    \\                      [Experimental] Absolute directory for live KV pages. Defaults to
+    \\                      $SUSHI_PREFIX_CACHE_DIR/kv_offload or $HOME/.cache/sushi/kv_offload.
     \\  --ssm-checkpoint-max <n>
     \\                      Cap on SSM checkpoint states held in memory per
     \\                        cache entry (default: 16). The first and the
@@ -587,7 +590,7 @@ pub const memory_bill_usage =
 pub const think_values = thinkRefusalParts(", ");
 
 /// The commands the launcher takes: its own, the archs', and the rest.
-pub const known_commands = "run, pull, list, launch, mcp, kld, bench, convert, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
+pub const known_commands = "run, pull, list, launch, mcp, kld, bench, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
 
 fn archCommands() []const u8 {
     comptime {
@@ -674,5 +677,5 @@ test "the arch gate order and the packs' product names make the refusal lists" {
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
     try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
     try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
-    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
+    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", known_commands);
 }

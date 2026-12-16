@@ -1,18 +1,20 @@
 //! `--factor-precision 32`: the block-LDL factor of `quantize.ldlFactor` computed in float32 on the GPU for
-//! a bank of Hessians. The float64 CPU factor stays the default and the oracle.
+//! a bank of Hessians via direct Metal (`metal_ctx`). The float64 CPU factor stays the default and the oracle.
+//!
+//! Uses 3 fixed safe-math Metal pipelines (`ldl_full`, `ldl_panel`, `ldl_syrk`) compiled once per process,
+//! unified-memory buffers written/read directly by CPU workers, and a single serial command buffer executing
+//! in-place trailing SYRK updates and direct panel writes into `L` with fused pivot + finiteness checks.
 const std = @import("std");
-const mlx = @import("mlx_host").mlx;
+const metal_ctx = @import("metal_ctx.zig");
+const metal = metal_ctx.metal;
 const quantize = @import("quantize.zig");
 const stages_mod = @import("stages.zig");
 const pool_mod = @import("pool.zig");
 
-pub const Error = error{
+pub const Error = metal.Error || error{
     ShapeMismatch,
     GeometryUnsupported,
     HessianNotPositiveDefinite,
-    MetalKernelCompileFailed,
-    MetalKernelBadOutputCount,
-    MlxError,
     OutOfMemory,
 };
 
@@ -27,29 +29,68 @@ pub const Stats = struct {
 
 pub const Options = struct {
     gpu_retries: usize = quantize.max_cholesky_retries,
-    chunk_elems: usize = 40 * 2560 * 2560,
+    chunk_elems: usize = 32 * 4096 * 4096,
     max_threads: u32 = device_threads,
 };
 
 const block = 16;
-const k_chunk = 256;
+const nb_block = 256;
 // The most a threadgroup can hold on any Apple GPU; a pipeline may allow fewer.
 const device_threads = 1024;
 const simd_width = 32;
 // The kernel loads a 16x16 tile with one thread per element.
 const min_threads = 256;
-// The smallest pipeline limit MLX has reported so far; a launch never asks for more.
-var learned_threads: u32 = std.math.maxInt(u32);
 
-/// Float32 helpers of the kernel. The Cholesky factor of a 16x16 tile and its inverse run on one thread; a
-/// pivot that is not positive clears the matrix's flag and is replaced by 1 so the later steps stay finite.
-const kernel_header =
+const FullParams = extern struct {
+    n: u32,
+    threads: u32,
+};
+
+const PanelParams = extern struct {
+    n: u32,
+    j0: u32,
+    nb: u32,
+    threads: u32,
+};
+
+const SyrkParams = extern struct {
+    n: u32,
+    j_next: u32,
+    nb: u32,
+    _pad: u32 = 0,
+};
+
+/// Single-library MSL source for all 3 fixed block-LDL pipelines, compiled once with `MTLMathModeSafe`.
+const ldl_msl_source: [:0]const u8 =
+    \\#include <metal_stdlib>
+    \\#include <metal_simdgroup_matrix>
+    \\using namespace metal;
+    \\
+    \\struct FullParams {
+    \\    uint n;
+    \\    uint threads;
+    \\};
+    \\
+    \\struct PanelParams {
+    \\    uint n;
+    \\    uint j0;
+    \\    uint nb;
+    \\    uint threads;
+    \\};
+    \\
+    \\struct SyrkParams {
+    \\    uint n;
+    \\    uint j_next;
+    \\    uint nb;
+    \\    uint _pad;
+    \\};
+    \\
     \\inline bool chol_inverse16(threadgroup float* t, threadgroup float* inv) {
     \\    bool ok = true;
     \\    for (int j = 0; j < 16; ++j) {
     \\        float d = t[j * 16 + j];
     \\        for (int k = 0; k < j; ++k) d -= t[j * 16 + k] * t[j * 16 + k];
-    \\        if (!(d > 0.0f)) { ok = false; d = 1.0f; }
+    \\        if (!(d > 0.0f) || !isfinite(d)) { ok = false; d = 1.0f; }
     \\        float r = metal::precise::sqrt(d);
     \\        t[j * 16 + j] = r;
     \\        for (int i = j + 1; i < 16; ++i) {
@@ -72,9 +113,10 @@ const kernel_header =
     \\    return ok;
     \\}
     \\
-    \\inline void finish_row(const device float* a_row, thread const float* acc, threadgroup const float* inv, device float* w_row, device float* l_row) {
+    \\inline bool finish_row(const device float* a_row, thread const float* acc, threadgroup const float* inv, device float* w_row, device float* l_row) {
     \\    float col[16];
     \\    float w[16];
+    \\    bool finite = true;
     \\    for (int c = 0; c < 16; ++c) col[c] = a_row[c] - acc[c];
     \\    for (int i = 0; i < 16; ++i) {
     \\        float sum = 0.0f;
@@ -85,185 +127,361 @@ const kernel_header =
     \\    for (int i = 0; i < 16; ++i) {
     \\        float sum = 0.0f;
     \\        for (int c = i; c < 16; ++c) sum += w[c] * inv[c * 16 + i];
+    \\        if (!isfinite(sum)) finite = false;
     \\        l_row[i] = sum;
     \\    }
+    \\    return finite;
     \\}
-;
-
-/// One threadgroup per matrix runs the whole left-looking block factorization: a step takes 16 columns, updates
-/// them from the earlier Cholesky columns `w`, factors the 16x16 diagonal tile (c), and writes W = A21 c^-T into
-/// `w` and the output block column L21 = W c^-1 into `l`. MLX's float32 matmul runs below float32 accuracy on
-/// this GPU, so the products are plain FMA loops over threadgroup-staged chunks.
-const kernel_body =
-    \\uint tid = thread_position_in_threadgroup.x;
-    \\size_t mat = threadgroup_position_in_grid.x;
-    \\const device float* ab = a + mat * N * N;
-    \\device float* wb = w + mat * N * N;
-    \\device float* lb = l + mat * N * N;
-    \\threadgroup float4 top[16 * (KC / 4)];
-    \\threadgroup float tile[256];
-    \\threadgroup float inv[256];
-    \\threadgroup uint good_tg;
-    \\if (tid == 0) good_tg = 1;
-    \\const int rr = tid >> 4;
-    \\const int cc = tid & 15;
-    \\for (int j = 0; j < N / 16; ++j) {
-    \\    const int c0 = j * 16;
-    \\    const int rows_below = N - c0 - 16;
-    \\    for (int idx = tid; idx < (c0 + 16) * 16; idx += T) lb[(size_t)(idx >> 4) * N + c0 + (idx & 15)] = 0.0f;
-    \\    const int waves = rows_below > 0 ? (rows_below + 2 * T - 1) / (2 * T) : 1;
-    \\    for (int wave = 0; wave < waves; ++wave) {
-    \\        const int r_a = c0 + 16 + wave * 2 * T + (int)tid;
-    \\        const int r_b = r_a + T;
-    \\        const int s_a = min(r_a, N - 1);
-    \\        const int s_b = min(r_b, N - 1);
-    \\        float acc_a[16];
-    \\        float acc_b[16];
-    \\        for (int c = 0; c < 16; ++c) { acc_a[c] = 0.0f; acc_b[c] = 0.0f; }
-    \\        float dacc = 0.0f;
-    \\        for (int k0 = 0; k0 < c0; k0 += KC) {
-    \\            const int kc = min(KC, c0 - k0);
-    \\            const int kv = kc / 4;
-    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\            for (int idx = tid; idx < 16 * kv; idx += T) {
-    \\                const int row = idx / kv;
-    \\                const int col4 = idx - row * kv;
-    \\                top[row * (KC / 4) + col4] = ((const device float4*)(wb + (size_t)(c0 + row) * N + k0))[col4];
-    \\            }
-    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\            const device float4* pa = (const device float4*)(wb + (size_t)s_a * N + k0);
-    \\            const device float4* pb = (const device float4*)(wb + (size_t)s_b * N + k0);
-    \\            for (int kk = 0; kk < kv; ++kk) {
-    \\                const float4 va = pa[kk];
-    \\                const float4 vb = pb[kk];
-    \\                for (int c = 0; c < 16; ++c) {
-    \\                    const float4 t = top[c * (KC / 4) + kk];
-    \\                    acc_a[c] += dot(va, t);
-    \\                    acc_b[c] += dot(vb, t);
+    \\
+    \\kernel void ldl_full(
+    \\    const device float* a [[buffer(0)]],
+    \\    device float* l [[buffer(1)]],
+    \\    device float* w [[buffer(2)]],
+    \\    device uint* good_out [[buffer(3)]],
+    \\    constant FullParams& p [[buffer(4)]],
+    \\    uint tid [[thread_position_in_threadgroup]],
+    \\    uint mat_u [[threadgroup_position_in_grid]])
+    \\{
+    \\    constexpr int KC = 256;
+    \\    const int N = (int)p.n;
+    \\    const int T = (int)p.threads;
+    \\    const size_t mat = (size_t)mat_u;
+    \\    const device float* ab = a + mat * (size_t)N * (size_t)N;
+    \\    device float* wb = w + mat * (size_t)N * (size_t)N;
+    \\    device float* lb = l + mat * (size_t)N * (size_t)N;
+    \\    threadgroup float4 top[16 * (KC / 4)];
+    \\    threadgroup float tile[256];
+    \\    threadgroup float inv[256];
+    \\    threadgroup atomic_uint good_tg;
+    \\    if (tid == 0u) atomic_store_explicit(&good_tg, 1u, memory_order_relaxed);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    bool local_ok = true;
+    \\    const int rr = (int)(tid >> 4);
+    \\    const int cc = (int)(tid & 15u);
+    \\    for (int j = 0; j < N / 16; ++j) {
+    \\        const int c0 = j * 16;
+    \\        const int rows_below = N - c0 - 16;
+    \\        for (int idx = (int)tid; idx < (c0 + 16) * 16; idx += T) {
+    \\            lb[(size_t)(idx >> 4) * (size_t)N + (size_t)(c0 + (idx & 15))] = 0.0f;
+    \\        }
+    \\        const int waves = rows_below > 0 ? (rows_below + 2 * T - 1) / (2 * T) : 1;
+    \\        for (int wave = 0; wave < waves; ++wave) {
+    \\            const int r_a = c0 + 16 + wave * 2 * T + (int)tid;
+    \\            const int r_b = r_a + T;
+    \\            const int s_a = min(r_a, N - 1);
+    \\            const int s_b = min(r_b, N - 1);
+    \\            float acc_a[16];
+    \\            float acc_b[16];
+    \\            for (int c = 0; c < 16; ++c) { acc_a[c] = 0.0f; acc_b[c] = 0.0f; }
+    \\            float dacc = 0.0f;
+    \\            for (int k0 = 0; k0 < c0; k0 += KC) {
+    \\                const int kc = min(KC, c0 - k0);
+    \\                const int kv = kc / 4;
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                for (int idx = (int)tid; idx < 16 * kv; idx += T) {
+    \\                    const int row = idx / kv;
+    \\                    const int col4 = idx - row * kv;
+    \\                    top[row * (KC / 4) + col4] = ((const device float4*)(wb + (size_t)(c0 + row) * (size_t)N + k0))[col4];
     \\                }
-    \\                if (wave == 0 && tid < 256) dacc += dot(top[rr * (KC / 4) + kk], top[cc * (KC / 4) + kk]);
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                const device float4* pa = (const device float4*)(wb + (size_t)s_a * (size_t)N + k0);
+    \\                const device float4* pb = (const device float4*)(wb + (size_t)s_b * (size_t)N + k0);
+    \\                for (int kk = 0; kk < kv; ++kk) {
+    \\                    const float4 va = pa[kk];
+    \\                    const float4 vb = pb[kk];
+    \\                    for (int c = 0; c < 16; ++c) {
+    \\                        const float4 t = top[c * (KC / 4) + kk];
+    \\                        acc_a[c] += dot(va, t);
+    \\                        acc_b[c] += dot(vb, t);
+    \\                    }
+    \\                    if (wave == 0 && tid < 256u) dacc += dot(top[rr * (KC / 4) + kk], top[cc * (KC / 4) + kk]);
+    \\                }
+    \\            }
+    \\            if (wave == 0) {
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                if (tid < 256u) tile[tid] = ab[(size_t)(c0 + rr) * (size_t)N + (size_t)(c0 + cc)] - dacc;
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                if (tid == 0u && !chol_inverse16(tile, inv)) atomic_store_explicit(&good_tg, 0u, memory_order_relaxed);
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            }
+    \\            if (r_a < N) {
+    \\                if (!finish_row(ab + (size_t)r_a * (size_t)N + c0, acc_a, inv, wb + (size_t)r_a * (size_t)N + c0, lb + (size_t)r_a * (size_t)N + c0)) local_ok = false;
+    \\            }
+    \\            if (r_b < N) {
+    \\                if (!finish_row(ab + (size_t)r_b * (size_t)N + c0, acc_b, inv, wb + (size_t)r_b * (size_t)N + c0, lb + (size_t)r_b * (size_t)N + c0)) local_ok = false;
     \\            }
     \\        }
-    \\        if (wave == 0) {
-    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\            if (tid < 256) tile[tid] = ab[(size_t)(c0 + rr) * N + c0 + cc] - dacc;
-    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\            if (tid == 0 && !chol_inverse16(tile, inv)) good_tg = 0;
-    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\        }
-    \\        if (r_a < N) finish_row(ab + (size_t)r_a * N + c0, acc_a, inv, wb + (size_t)r_a * N + c0, lb + (size_t)r_a * N + c0);
-    \\        if (r_b < N) finish_row(ab + (size_t)r_b * N + c0, acc_b, inv, wb + (size_t)r_b * N + c0, lb + (size_t)r_b * N + c0);
+    \\        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     \\    }
-    \\    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    \\    if (!local_ok) atomic_store_explicit(&good_tg, 0u, memory_order_relaxed);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (tid == 0u) good_out[mat] = atomic_load_explicit(&good_tg, memory_order_relaxed);
     \\}
-    \\if (tid == 0) good_out[mat] = good_tg;
+    \\
+    \\kernel void ldl_panel(
+    \\    const device float* a [[buffer(0)]],
+    \\    device float* l [[buffer(1)]],
+    \\    device float* w [[buffer(2)]],
+    \\    device uint* good_out [[buffer(3)]],
+    \\    constant PanelParams& p [[buffer(4)]],
+    \\    uint tid [[thread_position_in_threadgroup]],
+    \\    uint mat_u [[threadgroup_position_in_grid]])
+    \\{
+    \\    constexpr int NB = 256;
+    \\    const int N = (int)p.n;
+    \\    const int J0 = (int)p.j0;
+    \\    const int M = N - J0;
+    \\    const int T = (int)p.threads;
+    \\    const size_t mat = (size_t)mat_u;
+    \\    const device float* ab = a + mat * (size_t)N * (size_t)N;
+    \\    device float* lb = l + mat * (size_t)N * (size_t)N;
+    \\    device float* wb = w + mat * (size_t)N * (size_t)NB;
+    \\    threadgroup float4 top[16 * (NB / 4)];
+    \\    threadgroup float tile[256];
+    \\    threadgroup float inv[256];
+    \\    threadgroup atomic_uint good_tg;
+    \\    if (tid == 0u) atomic_store_explicit(&good_tg, 1u, memory_order_relaxed);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    bool local_ok = true;
+    \\    const int rr = (int)(tid >> 4);
+    \\    const int cc = (int)(tid & 15u);
+    \\    for (int j = 0; j < NB / 16; ++j) {
+    \\        const int c0 = j * 16;
+    \\        const int rows_below = M - c0 - 16;
+    \\        // Zero every entry above and on the 16x16 diagonal block for columns [J0+c0 .. J0+c0+16).
+    \\        for (int idx = (int)tid; idx < (J0 + c0 + 16) * 16; idx += T) {
+    \\            lb[(size_t)(idx >> 4) * (size_t)N + (size_t)(J0 + c0 + (idx & 15))] = 0.0f;
+    \\        }
+    \\        const int waves = rows_below > 0 ? (rows_below + 2 * T - 1) / (2 * T) : 1;
+    \\        for (int wave = 0; wave < waves; ++wave) {
+    \\            const int r_a = c0 + 16 + wave * 2 * T + (int)tid;
+    \\            const int r_b = r_a + T;
+    \\            const int s_a = min(r_a, M - 1);
+    \\            const int s_b = min(r_b, M - 1);
+    \\            float acc_a[16];
+    \\            float acc_b[16];
+    \\            for (int c = 0; c < 16; ++c) { acc_a[c] = 0.0f; acc_b[c] = 0.0f; }
+    \\            float dacc = 0.0f;
+    \\            if (c0 > 0) {
+    \\                const int kv = c0 / 4;
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                for (int idx = (int)tid; idx < 16 * kv; idx += T) {
+    \\                    const int row = idx / kv;
+    \\                    const int col4 = idx - row * kv;
+    \\                    top[row * (NB / 4) + col4] = ((const device float4*)(wb + (size_t)(c0 + row) * (size_t)NB))[col4];
+    \\                }
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                const device float4* pa = (const device float4*)(wb + (size_t)s_a * (size_t)NB);
+    \\                const device float4* pb = (const device float4*)(wb + (size_t)s_b * (size_t)NB);
+    \\                for (int kk = 0; kk < kv; ++kk) {
+    \\                    const float4 va = pa[kk];
+    \\                    const float4 vb = pb[kk];
+    \\                    for (int c = 0; c < 16; ++c) {
+    \\                        const float4 t = top[c * (NB / 4) + kk];
+    \\                        acc_a[c] += dot(va, t);
+    \\                        acc_b[c] += dot(vb, t);
+    \\                    }
+    \\                    if (wave == 0 && tid < 256u) dacc += dot(top[rr * (NB / 4) + kk], top[cc * (NB / 4) + kk]);
+    \\                }
+    \\            }
+    \\            if (wave == 0) {
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                const int hi_i = max(rr, cc);
+    \\                const int lo_i = min(rr, cc);
+    \\                if (tid < 256u) tile[tid] = ab[(size_t)(J0 + c0 + hi_i) * (size_t)N + (size_t)(J0 + c0 + lo_i)] - dacc;
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\                if (tid == 0u && !chol_inverse16(tile, inv)) atomic_store_explicit(&good_tg, 0u, memory_order_relaxed);
+    \\                threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            }
+    \\            if (r_a < M) {
+    \\                if (!finish_row(ab + (size_t)(J0 + r_a) * (size_t)N + (size_t)(J0 + c0), acc_a, inv, wb + (size_t)r_a * (size_t)NB + c0, lb + (size_t)(J0 + r_a) * (size_t)N + (size_t)(J0 + c0))) local_ok = false;
+    \\            }
+    \\            if (r_b < M) {
+    \\                if (!finish_row(ab + (size_t)(J0 + r_b) * (size_t)N + (size_t)(J0 + c0), acc_b, inv, wb + (size_t)r_b * (size_t)NB + c0, lb + (size_t)(J0 + r_b) * (size_t)N + (size_t)(J0 + c0))) local_ok = false;
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    \\    }
+    \\    if (!local_ok) atomic_store_explicit(&good_tg, 0u, memory_order_relaxed);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (tid == 0u && atomic_load_explicit(&good_tg, memory_order_relaxed) == 0u) good_out[mat] = 0u;
+    \\}
+    \\
+    \\// Exact IEEE-754 float32 symmetric in-place trailing update:
+    \\// A[j_next:, j_next:] -= W[NB:, :] @ W[NB:, :]^T (lower triangle only; race-free in-place).
+    \\kernel void ldl_syrk(
+    \\    device float* a [[buffer(0)]],
+    \\    const device float* w [[buffer(1)]],
+    \\    constant SyrkParams& p [[buffer(2)]],
+    \\    uint2 tid2 [[thread_position_in_threadgroup]],
+    \\    uint2 tg_pos [[threadgroup_position_in_grid]])
+    \\{
+    \\    constexpr uint NB = 256u;
+    \\    const uint tid = tid2.x;
+    \\    const uint N = p.n;
+    \\    const uint j_next = p.j_next;
+    \\    const uint ti = tg_pos.x;
+    \\    const size_t mat = (size_t)tg_pos.y;
+    \\    uint tr = uint((sqrt(float(8u * ti + 1u)) - 1.0f) * 0.5f);
+    \\    while ((tr + 1u) * (tr + 2u) / 2u <= ti) tr++;
+    \\    while (tr * (tr + 1u) / 2u > ti) tr--;
+    \\    const uint tc = ti - tr * (tr + 1u) / 2u;
+    \\    const uint r0 = tr * 64u;
+    \\    const uint c0 = tc * 64u;
+    \\    const uint sg = tid >> 5u;
+    \\    const uint sg_r = sg >> 1u;
+    \\    const uint sg_c = sg & 1u;
+    \\    device float* ab = a + mat * (size_t)N * (size_t)N;
+    \\    const device float* wb = w + mat * (size_t)N * (size_t)NB + (size_t)NB * (size_t)NB;
+    \\    threadgroup float smem[4096];
+    \\    threadgroup float* As = smem;
+    \\    threadgroup float* Bs = smem + 2048;
+    \\    simdgroup_float8x8 acc[4][4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i)
+    \\        #pragma clang loop unroll(full)
+    \\        for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    for (uint k0 = 0u; k0 < NB; k0 += 32u) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint e = tid; e < 512u; e += 128u) {
+    \\            const uint lr = e >> 3u;
+    \\            const uint lc4 = e & 7u;
+    \\            ((threadgroup float4*)As)[e] = ((const device float4*)(wb + (size_t)(r0 + lr) * (size_t)NB + k0))[lc4];
+    \\            ((threadgroup float4*)Bs)[e] = ((const device float4*)(wb + (size_t)(c0 + lr) * (size_t)NB + k0))[lc4];
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint kk = 0u; kk < 32u; kk += 8u) {
+    \\            simdgroup_float8x8 af[4], bf[4];
+    \\            #pragma clang loop unroll(full)
+    \\            for (int i = 0; i < 4; ++i) simdgroup_load(af[i], As + (sg_r * 32u + uint(i) * 8u) * 32u + kk, 32u);
+    \\            #pragma clang loop unroll(full)
+    \\            for (int j = 0; j < 4; ++j) simdgroup_load(bf[j], Bs + (sg_c * 32u + uint(j) * 8u) * 32u + kk, 32u, ulong2(0), true);
+    \\            #pragma clang loop unroll(full)
+    \\            for (int i = 0; i < 4; ++i)
+    \\                #pragma clang loop unroll(full)
+    \\                for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i)
+    \\        #pragma clang loop unroll(full)
+    \\        for (int j = 0; j < 4; ++j)
+    \\            simdgroup_store(acc[i][j], smem + (sg_r * 32u + uint(i) * 8u) * 64u + (sg_c * 32u + uint(j) * 8u), 64u);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint e = tid; e < 4096u; e += 128u) {
+    \\        const uint lr = e >> 6u;
+    \\        const uint lc = e & 63u;
+    \\        const uint gr = r0 + lr;
+    \\        const uint gc = c0 + lc;
+    \\        if (tr > tc || gr >= gc) {
+    \\            ab[(size_t)(j_next + gr) * (size_t)N + (size_t)(j_next + gc)] -= smem[e];
+    \\        }
+    \\    }
+    \\}
 ;
 
-const max_kernels = 4;
-var kernel_ns: [max_kernels]usize = @splat(0);
-var kernel_threads: [max_kernels]u32 = @splat(0);
-var kernels: [max_kernels]mlx.mlx_fast_metal_kernel = undefined;
-var kernel_count: usize = 0;
-
-fn getKernel(allocator: std.mem.Allocator, n: usize, threads: u32) Error!mlx.mlx_fast_metal_kernel {
-    for (kernel_ns[0..kernel_count], kernel_threads[0..kernel_count], kernels[0..kernel_count]) |kn, kt, k| if (kn == n and kt == threads) return k;
-    const body = try std.fmt.allocPrintSentinel(allocator, "const int N = {d};\nconst int KC = {d};\nconst int T = {d};\n{s}", .{ n, k_chunk, threads, kernel_body }, 0);
-    defer allocator.free(body);
-    var name_buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "sushi_encoder_ldl_factor_n{d}_t{d}", .{ n, threads }, 0) catch unreachable;
-    const ins = [_][*:0]const u8{"a"};
-    const outs = [_][*:0]const u8{ "l", "w", "good_out" };
-    const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, body.ptr, kernel_header, true, false);
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    if (kernel_count == max_kernels) {
-        _ = mlx.mlx_fast_metal_kernel_free(kernels[0]);
-        kernel_ns[0] = n;
-        kernel_threads[0] = threads;
-        kernels[0] = kernel;
-        return kernel;
-    }
-    kernel_ns[kernel_count] = n;
-    kernel_threads[kernel_count] = threads;
-    kernels[kernel_count] = kernel;
-    kernel_count += 1;
-    return kernel;
-}
-
-const Arr = mlx.mlx_array;
-
-fn drop(a: Arr) void {
-    _ = mlx.mlx_array_free(a);
-}
-
-const Chunk = struct {
-    l: Arr,
-    good: Arr,
-    sum: Arr,
-
-    fn deinit(self: *Chunk) void {
-        drop(self.l);
-        drop(self.good);
-        drop(self.sum);
-    }
+const Pipelines = struct {
+    full: metal.Pipeline,
+    panel: metal.Pipeline,
+    syrk: metal.Pipeline,
 };
 
-fn factorChunk(allocator: std.mem.Allocator, s: mlx.mlx_stream, host: []const f32, count: usize, n: usize, threads: u32) Error!Chunk {
-    const kernel = try getKernel(allocator, n, threads);
-    const b: c_int = @intCast(count);
-    const nn: c_int = @intCast(n);
-    const a = mlx.mlx_array_new_data(host.ptr, &[_]c_int{ b, nn, nn }, 3, .float32);
-    defer drop(a);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ b, nn, nn }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ b, nn, nn }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{b}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, b * @as(c_int, @intCast(threads)), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(threads), 1, 1));
-    const inputs = [_]Arr{a};
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, kernel, inputs_vec, cfg, s));
-    if (mlx.mlx_vector_array_size(outputs) != 3) return error.MetalKernelBadOutputCount;
-    var l = mlx.mlx_array_new();
-    errdefer drop(l);
-    var good = mlx.mlx_array_new();
-    errdefer drop(good);
-    try mlx.check(mlx.mlx_vector_array_get(&l, outputs, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&good, outputs, 2));
-    var rows = mlx.mlx_array_new();
-    defer drop(rows);
-    try mlx.check(mlx.mlx_sum_axis(&rows, l, 2, false, s));
-    var total = mlx.mlx_array_new();
-    errdefer drop(total);
-    try mlx.check(mlx.mlx_sum_axis(&total, rows, 1, false, s));
-    const evals = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(evals);
-    try mlx.check(mlx.mlx_vector_array_append_value(evals, l));
-    try mlx.check(mlx.mlx_vector_array_append_value(evals, good));
-    try mlx.check(mlx.mlx_vector_array_append_value(evals, total));
-    try mlx.check(mlx.mlx_eval(evals));
-    return .{ .l = l, .good = good, .sum = total };
+fn getPipelines(ctx: *metal_ctx.Ctx) Error!Pipelines {
+    try ctx.compileEntries("gpu_factor_v1", ldl_msl_source, &.{ "ldl_full", "ldl_panel", "ldl_syrk" }, true);
+    return .{
+        .full = ctx.getCached("gpu_factor_v1:ldl_full") orelse return error.MetalCompile,
+        .panel = ctx.getCached("gpu_factor_v1:ldl_panel") orelse return error.MetalCompile,
+        .syrk = ctx.getCached("gpu_factor_v1:ldl_syrk") orelse return error.MetalCompile,
+    };
 }
 
-/// Runs the kernel at `want` threads, or at the pipeline limit MLX reports when the pipeline cannot take that many.
-fn factorChunkFit(allocator: std.mem.Allocator, s: mlx.mlx_stream, host: []const f32, count: usize, n: usize, want: u32) Error!Chunk {
-    var threads = @min(want, learned_threads) / simd_width * simd_width;
-    while (threads >= min_threads) {
-        return factorChunk(allocator, s, host, count, n, threads) catch |e| {
-            const limit = (if (e == error.MlxError) mlx.takeThreadgroupLimit() else null) orelse return e;
-            learned_threads = @min(learned_threads, limit);
-            threads = @min(threads - simd_width, limit / simd_width * simd_width);
-            continue;
-        };
+fn clampThreads(want: u32, pipe_max: usize) Error!u32 {
+    if (pipe_max < min_threads) return error.GeometryUnsupported;
+    const hw_cap: u32 = @intCast(@min(pipe_max, device_threads));
+    const clamped = @min(want, hw_cap) / simd_width * simd_width;
+    return @max(min_threads, clamped);
+}
+
+fn parallelCopyToUnified(dst_all: []f32, damped: []const []const f32, means: []const f64, batch: []const usize, n: usize, attempt: usize) void {
+    const nn = n * n;
+    const Ctx = struct {
+        dst_all: []f32,
+        damped: []const []const f32,
+        means: []const f64,
+        batch: []const usize,
+        n: usize,
+        nn: usize,
+        attempt: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This()) void {
+            while (true) {
+                const slot = self.next.fetchAdd(1, .monotonic);
+                if (slot >= self.batch.len) return;
+                const idx = self.batch[slot];
+                const dst = self.dst_all[slot * self.nn ..][0..self.nn];
+                @memcpy(dst, self.damped[idx]);
+                if (self.attempt > 0) {
+                    const bump = quantize.retryBump(self.means[idx]);
+                    for (0..self.n) |i| for (0..self.attempt) |_| {
+                        dst[i * self.n + i] += bump;
+                    };
+                }
+            }
+        }
+    };
+    var ctx = Ctx{ .dst_all = dst_all, .damped = damped, .means = means, .batch = batch, .n = n, .nn = nn, .attempt = attempt };
+    const n_workers = @min(batch.len, 8);
+    if (n_workers <= 1 or nn < 256 * 256) {
+        ctx.run();
+        return;
     }
-    return error.MlxError;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned + 1 < n_workers) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+    }
+    ctx.run();
+    for (threads[0..spawned]) |th| th.join();
+}
+
+fn parallelCopyOut(allocator: std.mem.Allocator, ls: [][]f32, l_ptr: [*]const f32, batch: []const usize, good: [*]const u32, n: usize) Error!void {
+    const nn = n * n;
+    for (batch, 0..) |idx, slot| {
+        if (good[slot] == 0) continue;
+        ls[idx] = try allocator.alloc(f32, nn);
+    }
+    const Ctx = struct {
+        ls: [][]f32,
+        l_ptr: [*]const f32,
+        batch: []const usize,
+        good: [*]const u32,
+        nn: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This()) void {
+            while (true) {
+                const slot = self.next.fetchAdd(1, .monotonic);
+                if (slot >= self.batch.len) return;
+                if (self.good[slot] == 0) continue;
+                const idx = self.batch[slot];
+                @memcpy(self.ls[idx], self.l_ptr[slot * self.nn ..][0..self.nn]);
+            }
+        }
+    };
+    var ctx = Ctx{ .ls = ls, .l_ptr = l_ptr, .batch = batch, .good = good, .nn = nn };
+    const n_workers = @min(batch.len, 8);
+    if (n_workers <= 1 or nn < 256 * 256) {
+        ctx.run();
+        return;
+    }
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned + 1 < n_workers) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+    }
+    ctx.run();
+    for (threads[0..spawned]) |th| th.join();
 }
 
 /// Factors every Hessian of `damped` (each `n` x `n`, already through `quantize.dampDiagonal`, whose mean is in
@@ -271,7 +489,6 @@ fn factorChunkFit(allocator: std.mem.Allocator, s: mlx.mlx_stream, host: []const
 /// path's diagonal bump, then falls back to the float64 factor.
 pub fn factorBatch(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     damped: []const []const f32,
     means: []const f64,
     n: usize,
@@ -287,42 +504,106 @@ pub fn factorBatch(
         allocator.free(l.*);
         l.* = &.{};
     };
+    if (damped.len == 0) return;
+
     const t0 = stages_mod.nowNs();
     defer stats.ns += stages_mod.nowNs() - t0;
 
+    const ctx = try metal_ctx.default();
+    const pipes = try getPipelines(ctx);
+    const blocked = n >= 512 and n % nb_block == 0;
+    const threads = try clampThreads(opts.max_threads, if (blocked) pipes.panel.max_threads else pipes.full.max_threads);
+
     const per_chunk = @max(1, opts.chunk_elems / (n * n));
-    const staging = try allocator.alloc(f32, @min(damped.len, per_chunk) * n * n);
-    defer allocator.free(staging);
+    const max_batch = @min(damped.len, per_chunk);
+    const mat_bytes = max_batch * n * n * @sizeOf(f32);
+    const w_bytes = if (blocked) max_batch * n * nb_block * @sizeOf(f32) else mat_bytes;
+    const good_bytes = max_batch * @sizeOf(u32);
+
+    const a_entry = try ctx.acquirePooled(mat_bytes);
+    defer ctx.releasePooled(a_entry);
+    const l_entry = try ctx.acquirePooled(mat_bytes);
+    defer ctx.releasePooled(l_entry);
+    const w_entry = try ctx.acquirePooled(w_bytes);
+    defer ctx.releasePooled(w_entry);
+    const good_entry = try ctx.acquirePooled(good_bytes);
+    defer ctx.releasePooled(good_entry);
+
+    const a_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, a_entry.buf.bytes()[0..mat_bytes]));
+    const l_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l_entry.buf.bytes()[0..mat_bytes]));
+    const good_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, good_entry.buf.bytes()[0..good_bytes]));
+
     const pending = try allocator.alloc(usize, damped.len);
     defer allocator.free(pending);
     for (pending, 0..) |*p, i| p.* = i;
     var live: usize = pending.len;
     var attempt: usize = 0;
+
     while (live > 0) : (attempt += 1) {
         var failed: usize = 0;
         var start: usize = 0;
         while (start < live) : (start += per_chunk) {
             const batch = pending[start..@min(live, start + per_chunk)];
-            for (batch, 0..) |idx, slot| {
-                const dst = staging[slot * n * n ..][0 .. n * n];
-                @memcpy(dst, damped[idx]);
-                const bump = quantize.retryBump(means[idx]);
-                for (0..n) |i| for (0..attempt) |_| {
-                    dst[i * n + i] += bump;
-                };
+            const count = batch.len;
+            parallelCopyToUnified(a_f32[0 .. count * n * n], damped, means, batch, n, attempt);
+            @memset(good_u32[0..count], 1);
+
+            const pass = ctx.begin();
+            if (blocked) {
+                const steps = n / nb_block;
+                for (0..steps) |jb| {
+                    const j0 = jb * nb_block;
+                    if (jb > 0 and !pass.isMetal4()) pass.memoryBarrier();
+                    pass.pipeline(pipes.panel);
+                    pass.buffer(a_entry.buf, 0, 0);
+                    pass.buffer(l_entry.buf, 0, 1);
+                    pass.buffer(w_entry.buf, 0, 2);
+                    pass.buffer(good_entry.buf, 0, 3);
+                    pass.constant(PanelParams{
+                        .n = @intCast(n),
+                        .j0 = @intCast(j0),
+                        .nb = nb_block,
+                        .threads = threads,
+                    }, 4);
+                    pass.dispatchGroups(.{ .x = count }, .{ .x = threads });
+
+                    if (jb + 1 < steps) {
+                        const j_next = j0 + nb_block;
+                        const m2 = n - j_next;
+                        const tm = m2 / 64;
+                        const num_tri = tm * (tm + 1) / 2;
+                        if (!pass.isMetal4()) pass.memoryBarrier();
+                        pass.pipeline(pipes.syrk);
+                        pass.buffer(a_entry.buf, 0, 0);
+                        pass.buffer(w_entry.buf, 0, 1);
+                        pass.constant(SyrkParams{
+                            .n = @intCast(n),
+                            .j_next = @intCast(j_next),
+                            .nb = nb_block,
+                        }, 2);
+                        pass.dispatchGroups(.{ .x = num_tri, .y = count }, .{ .x = 128 });
+                    }
+                }
+            } else {
+                pass.pipeline(pipes.full);
+                pass.buffer(a_entry.buf, 0, 0);
+                pass.buffer(l_entry.buf, 0, 1);
+                pass.buffer(w_entry.buf, 0, 2);
+                pass.buffer(good_entry.buf, 0, 3);
+                pass.constant(FullParams{
+                    .n = @intCast(n),
+                    .threads = threads,
+                }, 4);
+                pass.dispatchGroups(.{ .x = count }, .{ .x = threads });
             }
-            var chunk = try factorChunkFit(allocator, s, staging[0 .. batch.len * n * n], batch.len, n, opts.max_threads);
-            defer chunk.deinit();
-            const good = mlx.mlx_array_data_uint32(chunk.good).?;
-            const sums = mlx.mlx_array_data_float32(chunk.sum).?;
-            const l_ptr = mlx.mlx_array_data_float32(chunk.l).?;
+            try pass.commit().wait();
+
+            try parallelCopyOut(allocator, ls, l_f32.ptr, batch, good_u32.ptr, n);
             for (batch, 0..) |idx, slot| {
-                if (good[slot] == 0 or !std.math.isFinite(sums[slot])) {
+                if (good_u32[slot] == 0) {
                     pending[failed] = idx;
                     failed += 1;
-                    continue;
                 }
-                ls[idx] = try allocator.dupe(f32, l_ptr[slot * n * n ..][0 .. n * n]);
             }
         }
         live = 0;
@@ -444,13 +725,13 @@ const Bank = struct {
 };
 
 test "gpu_factor: float32 matches the float64 factor on a bank of SPD Hessians" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 256;
     var bank = try Bank.init(t.allocator, 11, 3, n, 24, 0);
     defer bank.deinit();
     var stats = Stats{};
-    try factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{}, &stats, bank.ls);
+    try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
     try t.expectEqual(@as(usize, 0), stats.fallbacks);
     for (bank.raw, bank.ls) |raw, got| {
         const want = try quantize.ldlFactor(t.allocator, raw, n);
@@ -508,13 +789,13 @@ fn reconstructionResidual(allocator: std.mem.Allocator, h: []const f32, l: []con
 }
 
 test "gpu_factor: the float32 factor reconstructs H as (I+L) D (I+L)^T" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 512;
     var bank = try Bank.init(t.allocator, 12, 2, n, 24, 0.5);
     defer bank.deinit();
     var stats = Stats{};
-    try factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{}, &stats, bank.ls);
+    try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
     for (bank.damped, bank.ls) |h, l| {
         const r = try reconstructionResidual(t.allocator, h, l, n);
         try t.expect(r < bound_recon);
@@ -544,13 +825,13 @@ fn bankWithBadPivot(allocator: std.mem.Allocator, scale: f32) !Bank {
 }
 
 test "gpu_factor: a failed float32 pivot is retried with the CPU path's bump and lands on its factor" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 64;
     var bank = try bankWithBadPivot(t.allocator, -0.1);
     defer bank.deinit();
     var stats = Stats{};
-    try factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{}, &stats, bank.ls);
+    try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
     try t.expectEqual(@as(usize, 2), stats.retries);
     try t.expectEqual(@as(usize, 0), stats.fallbacks);
     for (bank.raw, bank.ls) |raw, got| {
@@ -562,13 +843,13 @@ test "gpu_factor: a failed float32 pivot is retried with the CPU path's bump and
 }
 
 test "gpu_factor: past the GPU retries a matrix falls back to the float64 factor, byte for byte" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 64;
     var bank = try bankWithBadPivot(t.allocator, -0.1);
     defer bank.deinit();
     var stats = Stats{};
-    try factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{ .gpu_retries = 1 }, &stats, bank.ls);
+    try factorBatch(t.allocator, bank.view(), bank.means, n, .{ .gpu_retries = 1 }, &stats, bank.ls);
     try t.expectEqual(@as(usize, 1), stats.retries);
     try t.expectEqual(@as(usize, 1), stats.fallbacks);
     const want = try quantize.ldlFactor(t.allocator, bank.raw[1], n);
@@ -577,50 +858,50 @@ test "gpu_factor: past the GPU retries a matrix falls back to the float64 factor
 }
 
 test "gpu_factor: a Hessian no bump repairs fails like the float64 path" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 64;
     var bank = try bankWithBadPivot(t.allocator, -1000);
     defer bank.deinit();
     var stats = Stats{};
-    try t.expectError(error.HessianNotPositiveDefinite, factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{}, &stats, bank.ls));
+    try t.expectError(error.HessianNotPositiveDefinite, factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls));
     try t.expectError(error.HessianNotPositiveDefinite, quantize.ldlFactor(t.allocator, bank.raw[1], n));
     for (bank.ls) |l| try t.expectEqual(@as(usize, 0), l.len);
 }
 
 test "gpu_factor: the chunk size does not change a byte" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 128;
     var bank = try Bank.init(t.allocator, 31, 5, n, 16, 0);
     defer bank.deinit();
     var stats = Stats{};
-    const s = mlx.gpuStream();
-    try factorBatch(t.allocator, s, bank.view(), bank.means, n, .{}, &stats, bank.ls);
+    try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
     var small = try Bank.init(t.allocator, 31, 5, n, 16, 0);
     defer small.deinit();
-    try factorBatch(t.allocator, s, small.view(), small.means, n, .{ .chunk_elems = 2 * n * n }, &stats, small.ls);
+    try factorBatch(t.allocator, small.view(), small.means, n, .{ .chunk_elems = 2 * n * n }, &stats, small.ls);
     for (bank.ls, small.ls) |a, b| try t.expectEqualSlices(f32, a, b);
 }
 
 test "gpu_factor: a pipeline limit below the launch size lowers the threadgroup and not a byte of the factor" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
-    const n = 128;
-    const s = mlx.gpuStream();
-    var base = try Bank.init(t.allocator, 51, 4, n, 16, 0);
-    defer base.deinit();
-    var stats = Stats{};
-    try factorBatch(t.allocator, s, base.view(), base.means, n, .{}, &stats, base.ls);
-    // 2048 is refused by every pipeline (the device caps a threadgroup at 1024); 384 is a limit an M2 Pro reports.
-    for ([_]u32{ 2048, 384, 256 }) |cap| {
-        var bank = try Bank.init(t.allocator, 51, 4, n, 16, 0);
-        defer bank.deinit();
-        try factorBatch(t.allocator, s, bank.view(), bank.means, n, .{ .max_threads = cap }, &stats, bank.ls);
-        try t.expectEqual(@as(usize, 0), stats.fallbacks);
-        for (base.ls, bank.ls) |a, b| try t.expectEqualSlices(f32, a, b);
+    // Test both the single-kernel path (n = 128) and the blocked SYRK path (n = 512).
+    for ([_]usize{ 128, 512 }) |n| {
+        const count: usize = if (n == 128) 4 else 2;
+        var base = try Bank.init(t.allocator, 51, count, n, 16, 0);
+        defer base.deinit();
+        var stats = Stats{};
+        try factorBatch(t.allocator, base.view(), base.means, n, .{}, &stats, base.ls);
+        // 2048 is clamped directly against pipeline.max_threads; 384 and 256 exercise smaller threadgroups.
+        for ([_]u32{ 2048, 384, 256 }) |cap| {
+            var bank = try Bank.init(t.allocator, 51, count, n, 16, 0);
+            defer bank.deinit();
+            try factorBatch(t.allocator, bank.view(), bank.means, n, .{ .max_threads = cap }, &stats, bank.ls);
+            try t.expectEqual(@as(usize, 0), stats.fallbacks);
+            for (base.ls, bank.ls) |a, b| try t.expectEqualSlices(f32, a, b);
+        }
     }
-    try t.expect(!mlx.errorPending());
 }
 
 test "gpu_factor: shapes and geometry are refused by name" {
@@ -629,19 +910,19 @@ test "gpu_factor: shapes and geometry are refused by name" {
     var one = [_][]f32{&.{}};
     const h: [400]f32 = @splat(0);
     const hs = [_][]const f32{&h};
-    try t.expectError(error.GeometryUnsupported, factorBatch(t.allocator, mlx.gpuStream(), &hs, &.{1}, 20, .{}, &stats, &one));
-    try t.expectError(error.ShapeMismatch, factorBatch(t.allocator, mlx.gpuStream(), &hs, &.{ 1, 1 }, 16, .{}, &stats, &one));
-    try t.expectError(error.ShapeMismatch, factorBatch(t.allocator, mlx.gpuStream(), &hs, &.{1}, 16, .{}, &stats, &one));
+    try t.expectError(error.GeometryUnsupported, factorBatch(t.allocator, &hs, &.{1}, 20, .{}, &stats, &one));
+    try t.expectError(error.ShapeMismatch, factorBatch(t.allocator, &hs, &.{ 1, 1 }, 16, .{}, &stats, &one));
+    try t.expectError(error.ShapeMismatch, factorBatch(t.allocator, &hs, &.{1}, 16, .{}, &stats, &one));
 }
 
 test "gpu_factor: a Flash-Next sized bank stays within the float32 bound of the float64 factor" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const n = 2560;
     var bank = try Bank.init(t.allocator, 41, 2, n, 64, 0.5);
     defer bank.deinit();
     var stats = Stats{};
-    try factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{}, &stats, bank.ls);
+    try factorBatch(t.allocator, bank.view(), bank.means, n, .{}, &stats, bank.ls);
     try t.expectEqual(@as(usize, 0), stats.fallbacks);
     const pool = try pool_mod.Pool.init(t.allocator, @min(std.Thread.getCpuCount() catch 4, 8));
     defer pool.deinit();

@@ -25,7 +25,8 @@ const rate_plan = @import("rate_plan.zig");
 const pool_mod = @import("pool.zig");
 const encode = @import("encode.zig");
 const drv = @import("stq_driver.zig");
-const mlx = host.mlx;
+const metal_ctx = @import("metal_ctx.zig");
+const pair_search = @import("pair_search.zig");
 
 const hy4_config = host.hy4_config;
 const census = host.hy4_census;
@@ -59,6 +60,7 @@ pub const Options = struct {
     /// Experts per search batch: the converter's peak memory.
     batch: usize = 16,
     pin_pass: u32 = encode.default_pin_pass,
+    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
     /// Continue an interrupted pack in `out_dir`: a shard already stamped with this run's `pack_revision` is kept.
     resuming: bool = false,
     /// Seeds every synthetic tensor's codes, with its name.
@@ -372,7 +374,7 @@ fn captureDigest(a: std.mem.Allocator, io: std.Io, capture_dir: []const u8, dens
 fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index: []const u8, capture_digest: []const u8) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
-    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass);
+    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass, opts.pair1_i8_aware orelse pair_search.i8_aware);
     h.update(opts.trunk_rate.kText(&k_buf));
     h.update(opts.drafterRate().kText(&k_buf));
     return drv.finishRevisionId(buf, &h, opts.codes, source_config, index, capture_digest, opts.min_rows);
@@ -387,6 +389,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 /// `run` with the routed experts' layout named. `pair_major` false writes the pack order, which no pack is made in: only the tests
 /// call it, as the reference the pair-major write is held against.
 fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_major: bool) !Summary {
+    const prev_i8 = pair_search.i8_aware;
+    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
+    defer pair_search.i8_aware = prev_i8;
     if (!encode.searchable(opts.expert_dec, opts.rate) or !encode.searchable(trunk_dec, opts.trunk_rate) or
         !encode.searchable(trunk_dec, opts.drafterRate())) return error.RateUnsupported;
     const cwd = std.Io.Dir.cwd();
@@ -442,7 +447,6 @@ fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
     defer pool.deinit();
     var w = Writer{
-        .s = mlx.gpuStream(),
         .pool = pool,
         .a = a,
         .io = io,
@@ -692,7 +696,7 @@ test "hy4 convert: a synthetic pack holds every census tensor in its stated form
 // `HY4_BF16_TINY_STQ` rounded for real against an identity Hessian: the same layout, weights near the source's.
 test "hy4 convert: an identity-Hessian pack holds every census tensor and decodes near the source (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -722,7 +726,7 @@ test "hy4 convert: an identity-Hessian pack holds every census tensor and decode
         const w = try a.alloc(f32, loc.shape[0] * loc.shape[1]);
         defer a.free(w);
         try src.readLinearPublic(a, base, loc.shape[0], loc.shape[1], w);
-        var alone = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
+        var alone = try drv.quantizeDense(a, pool, w, null, loc.shape[1], loc.shape[0], default_trunk_rate, encode.default_pin_pass, base, &stages);
         defer alone.deinit(a);
         try testing.expectEqualSlices(u16, alone.trellis, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.trellis", .{base})).?));
         try testing.expectEqualSlices(u16, alone.suh, st.slice(u16, pk.get(try std.fmt.bufPrint(&wb, "{s}.suh", .{base})).?));
@@ -1040,7 +1044,7 @@ fn capturePaths(a: std.mem.Allocator, root: []const u8) ![3][]u8 {
 // path: the same banks, byte for byte, and every expert projection counted against the identity.
 test "hy4 convert: a capture of identity sums and starved experts gives the identity pack's banks (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1090,7 +1094,7 @@ test "hy4 convert: a capture of identity sums and starved experts gives the iden
 // holds give the same pack byte for byte; a capture holding both forms is refused before anything is written.
 test "hy4 convert: a capture at f32 products (mlp-in-LL.f32) gives its BF16 twin's pack, and both forms are refused (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1161,7 +1165,7 @@ test "hy4 convert: a capture at f32 products (mlp-in-LL.f32) gives its BF16 twin
 // and a non-empty directory without --resume are refused by name.
 test "hy4 convert: --resume keeps the shards of this revision and writes the rest to the uninterrupted pack's bytes (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1225,7 +1229,7 @@ test "hy4 convert: --resume keeps the shards of this revision and writes the res
 // so in its shard and the config's `drafter_quant`, decoding near the source; every other bank keeps the trunk's K6.
 test "hy4 convert: the drafter's banks round at their own rate, the trunk's at its own (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1267,7 +1271,7 @@ test "hy4 convert: the drafter's banks round at their own rate, the trunk's at i
         const pool = try pool_mod.Pool.init(a, 4);
         defer pool.deinit();
         var stages: @import("stages.zig").Stages = .{};
-        var dense = try drv.quantizeDense(a, mlx.gpuStream(), pool, w, null, in_dim, out_dim, k4, encode.default_pin_pass, base, &stages);
+        var dense = try drv.quantizeDense(a, pool, w, null, in_dim, out_dim, k4, encode.default_pin_pass, base, &stages);
         defer dense.deinit(a);
         const dec = try a.alloc(u16, in_dim * out_dim);
         defer a.free(dec);
@@ -1301,7 +1305,7 @@ fn embedAndDflyBanks(src: *const source.SafetensorsSource, cfg: *const hy4_confi
 // bank's and an expert's error are below the identity pack's.
 test "hy4 convert: a capture pack's banks beat the identity pack's under the captured Hessians (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1463,7 +1467,7 @@ test "hy4 convert: every BF16 linear of a layer maps to the capture sum of its i
 // A capture is checked whole before anything is written: a sum the source's linears read and every MoE layer's rows.
 test "hy4 convert: a capture missing a tapped sum or a layer's rows is refused before anything is written (HY4_BF16_TINY_STQ)" {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1646,7 +1650,7 @@ fn isRoutedTrellis(name: []const u8) bool {
 
 fn convertBothLayouts(codes: Codes) !void {
     const src_env = std.c.getenv("HY4_BF16_TINY_STQ") orelse return error.SkipZigTest;
-    if (codes != .synthetic and mlx.noGpuBackend()) return error.SkipZigTest;
+    if (codes != .synthetic and metal_ctx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const src_root = std.mem.span(src_env);
@@ -1847,6 +1851,29 @@ test "hy4 convert: revisionId hashes pin_pass, expert_dec window/table, and per-
     const id_notab = try revisionId(&bufs[5], &diff_tab, "cfg", "idx", "cap");
     try testing.expect(!std.mem.eql(u8, id_w15, id_notab));
 
+    // PAIR1 i8_aware mode binds into revisionId for PAIR1, preserves off, and leaves SPEC1 unchanged.
+    const prev_i8 = pair_search.i8_aware;
+    defer pair_search.i8_aware = prev_i8;
+    pair_search.i8_aware = .off;
+    var i8_bufs: [4][64]u8 = undefined;
+    var o_off = base;
+    o_off.pair1_i8_aware = .off;
+    const id_i8_off = try revisionId(&i8_bufs[0], &o_off, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_base, id_i8_off);
+    var o_blend = base;
+    o_blend.pair1_i8_aware = .blend;
+    const id_i8_blend = try revisionId(&i8_bufs[1], &o_blend, "cfg", "idx", "cap");
+    var o_pure = base;
+    o_pure.pair1_i8_aware = .pure;
+    const id_i8_pure = try revisionId(&i8_bufs[2], &o_pure, "cfg", "idx", "cap");
+    try testing.expect(!std.mem.eql(u8, id_i8_off, id_i8_blend));
+    try testing.expect(!std.mem.eql(u8, id_i8_off, id_i8_pure));
+    try testing.expect(!std.mem.eql(u8, id_i8_blend, id_i8_pure));
+    var s1_blend = diff_win;
+    s1_blend.pair1_i8_aware = .blend;
+    const id_s1_blend = try revisionId(&i8_bufs[3], &s1_blend, "cfg", "idx", "cap");
+    try testing.expectEqualStrings(id_w15, id_s1_blend);
+
     // Per-layer capture inputs must bind into the capture-mode revision even when trunk-head.safetensors is unchanged.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1929,7 +1956,6 @@ test "encoder hy4: cloneEngram leaks nothing on OOM across every allocation poin
             var w: Writer = .{
                 .a = alloc,
                 .io = io_arg,
-                .s = undefined,
                 .src = src_arg,
                 .cfg = cfg_arg,
                 .opts = opts_arg,

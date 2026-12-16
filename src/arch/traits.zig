@@ -180,6 +180,8 @@ pub const RuntimeTraits = struct {
     sample_end: ?*const fn (*Trunk) anyerror!void = null,
     sample_fail: ?*const fn (*Trunk) void = null,
     forward_ids: ?*const fn (*Trunk, []const i32) anyerror!?mlx.mlx_array = null,
+    macro_prefill_chunk_max: ?*const fn (*Trunk, *const ForwardCtx, usize) usize = null,
+    forward_macro_prefill_ids: ?*const fn (*Trunk, *ForwardCtx, []const i32) anyerror!mlx.mlx_array = null,
     glue_begin: ?*const fn (*Trunk) anyerror!bool = null,
     glue_keep: ?*const fn (*Trunk, *mlx.mlx_array) anyerror!void = null,
     glue_end: ?*const fn (*Trunk) anyerror!void = null,
@@ -235,6 +237,7 @@ pub const RuntimeTraits = struct {
     adaptive_follow: ?*const fn (*Trunk) anyerror!void = null,
     adaptive_stamp_identity: ?*const fn (*ModelConfig, *Trunk, KVQuantConfig) void = null,
     adaptive_capture: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, []const u8, cache_transfer.Budget) anyerror!cache_transfer.Snapshot = null,
+    adaptive_park_all: ?*const fn (*model_registry.LoadedModel, std.mem.Allocator, std.Io, *cache_transfer.ParkedExportStore, cache_transfer.Budget) usize = null,
     adaptive_attach: ?*const fn (*model_registry.LoadedModel, []const u8, cache_transfer.Decoded, cache_transfer.Budget, ?*const ablation.Registry) anyerror!void = null,
 
     // Optional live hot-reconfig hooks (zero-reload parameter updates on an idle ready model).
@@ -321,6 +324,7 @@ pub fn SpecTraits(comptime HeadT: type, comptime CacheT: type) type {
         cost_surface: ?*const fn (HeadT, *const Trunk, KVQuantConfig) spec_kind.MtpCostSurface = null,
         ev_seed: ?*const fn (HeadT) ?spec_types.EvSeed = null,
         set_ev_seed: ?*const fn (HeadT, [mtp_mod.MAX_DEPTH]f32, u32) void = null,
+        local_history_window: ?*const fn (HeadT, *const Trunk) ?spec_types.LocalHistoryWindow = null,
 
         // Arch-level speculation & DFlash2 hooks.
         drafter_diag: ?*const fn () drafter_rows.Diag = null,

@@ -128,7 +128,7 @@ pub const PlannedStep = struct {
 pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 4 },
-    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 4 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
 };
 
 const cooler_load_fault_mlx_tests = [_]TestRef{
@@ -188,6 +188,7 @@ pub const test_domains = [_]TestDomain{
         .run_gib = 9,
         .needs_encoder = true,
         .steps = &.{
+            .{ .name = "test-dsv41-kv-offload", .files = &.{"dsv41/dsv41_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
             .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels_test", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },
@@ -204,6 +205,7 @@ pub const test_domains = [_]TestDomain{
         .run_gib = 6,
         .steps = &.{
             .{ .name = "test-qwen-shared", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_shared", "qwen4/qwen4_hc", "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 34 },
+            .{ .name = "test-qwen4-kv-offload", .files = &.{"qwen4/qwen4_offload_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-qwen-core", .group = "test-qwen-core", .rest = true, .weight = 38 },
             .{
                 .name = "test-qwen-qsa",
@@ -255,6 +257,10 @@ pub const test_domains = [_]TestDomain{
         .run_gib = 3,
         .env = step5_tf32_off,
         .weight = 10,
+        .steps = &.{
+            .{ .name = "test-step5-kv-offload", .files = &.{"step5/step5_offload_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
+            .{ .name = "test-step5", .rest = true, .run_gib = 3, .weight = 10 },
+        },
     },
     .{
         .name = "kernels",
@@ -264,6 +270,7 @@ pub const test_domains = [_]TestDomain{
         .steps = &.{
             .{ .name = "test-kernels-stock", .files = &.{ "tensor/stock_test", "tensor/core_test" }, .run_gib = 4, .weight = 40 },
             .{ .name = "test-kernels-nax", .files = &.{ "affine_int8_nax", "fp8_int8_nax", "verify_moe", "verify_qmm", "nax_gate" }, .run_gib = 4, .weight = 35 },
+            .{ .name = "test-kv-offload-gpu", .files = &.{"kv_offload_gpu_test"}, .run_gib = 2, .lane = .gpu, .weight = 10 },
             .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 30 },
             .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16 },
             .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25 },
@@ -271,8 +278,8 @@ pub const test_domains = [_]TestDomain{
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 10, .run_gib = 2, .weight = 14 },
-    .{ .name = "load", .root = "src/tests.zig", .compile_gib = 8, .run_gib = 7, .weight = 24 },
-    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true, .needs_encoder = true },
+    .{ .name = "load", .root = "src/tests.zig", .compile_gib = 10, .run_gib = 7, .weight = 24 },
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_webui = true },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24 },
 };
 
@@ -1164,7 +1171,9 @@ test "resource lanes classify pso and gpu steps accurately across domains, alone
         try std.testing.expectEqual(expected_domain, d.lane);
         for (d.steps) |s| {
             const lane = s.lane orelse d.lane;
-            if (std.mem.eql(u8, s.name, "cooler-prefill-bill")) {
+            if (std.mem.eql(u8, s.name, "cooler-prefill-bill") or
+                std.mem.eql(u8, s.name, "test-kv-offload-gpu"))
+            {
                 try std.testing.expectEqual(Lane.gpu, lane);
             } else {
                 try std.testing.expectEqual(expected_domain, lane);

@@ -57,6 +57,7 @@ const downloads = @import("downloads.zig");
 const usage_stats = @import("usage_stats.zig");
 const loop_download = @import("loop_download.zig");
 const metrics_history = @import("metrics_history.zig");
+const expert_stats = @import("expert_stats.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
 const settings_api = @import("settings_api.zig");
 const bills = @import("billing/root.zig");
@@ -247,6 +248,7 @@ pub fn serve(
         adaptive_cfg.active_profiles.store(null, .release);
         if (adaptive_started) {
             adaptive.current = null;
+            adaptive_rt.parked_exports.deinit(io);
             adaptive_rt.manager.deinit(io);
         }
         adaptive_rt.config.deinit();
@@ -1124,7 +1126,7 @@ pub fn handleConnection(
             return;
         },
         .health => {
-            const health = boot_gate.process.health();
+            const health = boot_gate.process.healthWithGpuFault(@import("metal.zig").healthFault() != null);
             log.debug("GET  /health -> {s}\n", .{health.status});
             try http_conn.sendResponse(stream, health.status, "application/json", health.body);
             return;
@@ -2120,12 +2122,21 @@ fn detokenizeResponseJson(allocator: std.mem.Allocator, text: []const u8) ![]u8 
 const GaugeSamplerCtx = struct {
     metrics: *instr.Metrics,
     scheduler: *scheduler_mod.Scheduler,
+    bw: ?*GaugeBwState = null,
+};
+
+const GaugeBwState = struct {
+    prev_step_bytes: u64 = 0,
+    prev_step_ns: u64 = 0,
+    ssd: instr.SsdRateTracker = .{},
 };
 
 /// Sample instantaneous system/queue state into the gauges. Non-blocking
 /// syscalls plus a brief scheduler-counter lock. Called by the sampler thread.
 /// Returns true while the scheduler or background warm has active work.
 fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
+    var local_bw: GaugeBwState = .{};
+    const bw = ctx.bw orelse &local_bw;
     // System gauges (non-blocking syscalls).
     ctx.metrics.gpu_utilization_pct.set(@as(u64, metrics.getGpuPct()));
     if (reset_clock_baseline) {
@@ -2157,6 +2168,32 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     // return to 0 the moment the prefill ends.
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic));
+    // The admission cap never changes after init; publishing it here (with the other gauges) keeps
+    // /metrics.json's `max_concurrent` in step with the queue counts beside it.
+    ctx.metrics.max_concurrent.set(ctx.scheduler.max_concurrent);
+
+    // Effective decode memory bandwidth over the latest active window (`Δbytes / Δns`), plus live measured SSD read rate.
+    const cur_step_bytes = ctx.metrics.decode_step_bytes_total.load();
+    const cur_step_ns = ctx.metrics.decode_step_ns_total.load();
+    const exp_snap = expert_stats.process.snapshot();
+    const mono_ms = io_util.nowMsMonotonic(ctx.scheduler.io);
+
+    var sample_eff_bw_mbps: u64 = 0;
+    if (cur_step_ns > bw.prev_step_ns and cur_step_bytes >= bw.prev_step_bytes) {
+        sample_eff_bw_mbps = instr.effectiveBwMbps(cur_step_bytes - bw.prev_step_bytes, cur_step_ns - bw.prev_step_ns);
+        if (sample_eff_bw_mbps > 0) ctx.metrics.decode_eff_bw_mbps.set(sample_eff_bw_mbps);
+    }
+    const sample_ssd_mbps = bw.ssd.sample(
+        exp_snap.ssd_read_bytes,
+        exp_snap.engines,
+        exp_snap.forwards,
+        running,
+        mono_ms,
+        reset_clock_baseline,
+    );
+    ctx.metrics.ssd_read_mbps.set(sample_ssd_mbps);
+    bw.prev_step_bytes = cur_step_bytes;
+    bw.prev_step_ns = cur_step_ns;
 
     metrics_history.process.push(ctx.scheduler.io, .{
         .t_ms = io_util.nowMs(ctx.scheduler.io),
@@ -2171,6 +2208,8 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
         .waiting = @intCast(@min(waiting, std.math.maxInt(u16))),
         .prefilling = @intCast(@min(phases.prefilling, std.math.maxInt(u16))),
         .batched = @intCast(@min(ctx.metrics.batched_group_size.load(), std.math.maxInt(u16))),
+        .eff_bw_mbps = @intCast(@min(sample_eff_bw_mbps, std.math.maxInt(u32))),
+        .ssd_read_mbps = @intCast(@min(sample_ssd_mbps, std.math.maxInt(u32))),
     });
     usage_stats.global_store.storeDefault();
     return gs.busy or running > 0 or waiting > 0 or (warm_total > 0 and warm_bytes < warm_total);
@@ -2270,12 +2309,16 @@ fn stopGaugeSampler() void {
 fn gaugeSamplerLoop(ctx: GaugeSamplerCtx, gate: *server_state.GaugeSampler) void {
     const io = ctx.scheduler.io;
     ctx.metrics.gpu_clock_max_mhz.set(gpu_clock_live.maxMhz());
+    ctx.metrics.soc_peak_mem_bw_gbps.set(instr.detectSocPeakMemBandwidthGbps());
+    var bw_state: GaugeBwState = .{};
+    var loop_ctx = ctx;
+    loop_ctx.bw = &bw_state;
     var seen_activity = gate.activitySeq();
     var seen_scrape = gate.scrapeSeq();
     var seen_wake: u64 = 0;
 
     // Sample once immediately so the panel / Grafana show real values from the first scrape.
-    var work_active = sampleGauges(ctx, false);
+    var work_active = sampleGauges(loop_ctx, false);
     var now_ms = io_util.nowMsMonotonic(io);
     var last_work_ms: ?i64 = if (work_active) now_ms else null;
     var last_sample_ms: ?i64 = now_ms;
@@ -2288,7 +2331,7 @@ fn gaugeSamplerLoop(ctx: GaugeSamplerCtx, gate: *server_state.GaugeSampler) void
         if (!gate.waitNext(wait_ms, &seen_activity, &seen_wake, &seen_scrape)) break;
         const wake_now = io_util.nowMsMonotonic(io);
         const reset_clock = server_state.GaugeSamplerPolicy.shouldResetClockBaseline(wake_now, last_sample_ms);
-        work_active = sampleGauges(ctx, reset_clock);
+        work_active = sampleGauges(loop_ctx, reset_clock);
         now_ms = io_util.nowMsMonotonic(io);
         if (work_active or seen_activity != prev_activity) last_work_ms = now_ms;
         last_sample_ms = now_ms;

@@ -1489,7 +1489,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         .free = 99 * GiB,
     };
     const fit_t = streaming_budget.memoryBudgetThatFits(1100, &pack, true, 0, false, readings_99);
-    const want_fit_t: u32 = if (@import("sushi_exl3").kernels.int8MoeActive()) 992 else 990;
+    const want_fit_t: u32 = if (@import("sushi_exl3").kernels.int8MoeActive()) 991 else 992;
     try t.expectEqual(want_fit_t, fit_t);
     const ev_fit = (try streaming_budget.solveMemoryBudgetForPack(&pack, streaming_budget.memoryBudgetTenthsToBytes(fit_t), true, 0, false)).fits;
     try t.expect(streaming_budget.expertCacheRefusal(&ev_fit.config, ev_fit.resident, readings_99) == null);
@@ -1860,7 +1860,7 @@ test "DeepSeek ablation bills the unfused Engram and expanded stream" {
 }
 
 test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
-    var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .static_prefill_chunk = 2048 };
+    var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .stream_mtp_head = true, .static_prefill_chunk = 2048 };
     config.dsv41 = try dsv41_config.releaseStqForTest();
     config.cooler.for_test = true;
     const c = &config.dsv41.?;
@@ -2026,6 +2026,71 @@ test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --
     try t.expect(live_6.totalBytes() <= p_256.totalBytes());
 }
 
+test "DeepSeek: arch/kv_offload dispatches DS4.1 -- supported, pageGeometry, policy, planOnConfig (host tier)" {
+    const t = std.testing;
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const cooler_side = @import("../cooler_side.zig");
+    const kv_offload_types = @import("../kv_offload/types.zig");
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    cooler_side.forTest(&cfg, true);
+    try t.expect(arch_kv_offload.supported(&cfg));
+    try t.expectEqual(kv_offload_types.Policy.host_predictive_exact, arch_kv_offload.policyOf(&cfg));
+    const g = arch_kv_offload.pageGeometry(&cfg, 16);
+    try t.expectEqual(dsv41_bill.pageGeometryFor(&c), g);
+    // Release: the 4 `ls.comp` stores (layers 2/8/14/20) offload as 16 KiB slabs of 56 rows.
+    try t.expectEqual(@as(u16, 4), g.offloaded_layers);
+    try t.expectEqual(@as(u32, 16384), g.page_bytes);
+    try t.expectEqual(@as(u32, 56), g.page_tokens);
+    try t.expectEqual(@as(u16, dsv41_bill.offload_max_pinned_windows), g.max_pinned_windows);
+    // The pre-load plan stamps `kv_offload_active` + slab pool bytes only in `.on` mode, and clears stale plans.
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
+    try t.expect(cfg.kv_offload_active);
+    try t.expect(cfg.kv_offload_slab_bytes > 0);
+    try t.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes % g.page_bytes);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .off }, 8, 32 << 30, 0);
+    try t.expect(!cfg.kv_offload_active);
+    try t.expectEqual(@as(u64, 0), cfg.kv_offload_slab_bytes);
+    // No DS4.1 config parsed: nothing offloadable, plan stays inactive.
+    var empty = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    try t.expect(!arch_kv_offload.supported(&empty));
+    arch_kv_offload.planOnConfig(&empty, .{ .mode = .on }, 8, 32 << 30, 0);
+    try t.expect(!empty.kv_offload_active);
+}
+
+test "DeepSeek: ledgerTerms with kv_offload_active drops the compressed rows per token and adds the pinned active tail to fixed" {
+    const t = std.testing;
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    const ram = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    const ram_cps = dsv41_bill.ramCheckpointCount(&cfg, 4096);
+    cfg.kv_offload_active = true;
+    const off = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    const off_cps = dsv41_bill.ramCheckpointCount(&cfg, 4096);
+    // Per-token: only the resident `idx_k` rows + the 4 B/page index entry bill in RAM (the `ls.comp`
+    // rows live in the slab pool): release 890 B/tok -> ~137 B/tok, i.e. over 80% cheaper per token.
+    try t.expect(off.per_token * 5 < ram.per_token);
+    const g = dsv41_bill.pageGeometryFor(&c);
+    const rate_off: u64 = @divExact(off.per_token, 1 + off_cps);
+    try t.expectEqual(dsv41_bill.indexBytesPerToken(&c) + g.page_index_bytes_per_token + (std.math.divCeil(u64, dsv41_bill.indexBytesPerToken(&c) + g.page_index_bytes_per_token, 16) catch unreachable), rate_off);
+    // Fixed: the offloaded stores' pool-page floors and their share of the verify-rows floor go, and the
+    // per-layer pinned active-tail slabs (3 slabs x 4 layers x 16 KiB on release) are added instead.
+    const rate_ram: u64 = @divExact(ram.per_token, 1 + ram_cps);
+    var kv_bufs: u64 = 0;
+    for (0..c.layers) |l| if (c.isKvSource(l)) {
+        kv_bufs += 2;
+    };
+    const gone: u64 = kv_bufs * (16 << 10) + (rate_ram - rate_off) * dsv41_config.verify_rows;
+    const tail: u64 = @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes;
+    try t.expect(tail > 0);
+    try t.expectEqual(ram.fixed - gone + tail, off.fixed);
+    // Toggling the plan back off restores the all-RAM terms exactly.
+    cfg.kv_offload_active = false;
+    const back = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    try t.expectEqual(ram.per_token, back.per_token);
+    try t.expectEqual(ram.fixed, back.fixed);
+}
+
 test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 100% resident without streaming demotion or PassFixed bloat" {
     const t = std.testing;
     const status = @import("../status.zig");
@@ -2175,4 +2240,82 @@ test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 1
         try t.expectEqual(@as(u64, 16), store.joinedSlotsCap());
         try t.expectEqual(@as(u64, 16) * slot_b, dsv41_bill.passFixedUrowsBytesForSlots(&own, 24));
     }
+}
+
+test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith cover earlier chunks and joined verify at hoist cliff" {
+    // Regression witnesses for `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers` & `ablationWorkspace_hoist_cliff_counterexample`.
+    const t = std.testing;
+    var config: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .static_prefill_chunk = 512,
+        .max_concurrent = 1,
+    };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+
+    // Witness B (prefill): chunk=512 at prompt=132096 must cover chunk #256 at seq=131072 (both ablated & plain),
+    // and chunk=256 at prompt=66048 must cover seq=65536.
+    try t.expect(dsv41_bill.ablationWorkspace(&config, 132_096, 64) >= dsv41_bill.forwardCapOnWith(c, true, 512, 131_072, true));
+    try t.expect(dsv41_bill.requestBillWith(&config, 132_096, 64, 16, 512, .{}, false).? >= dsv41_bill.requestBillWith(&config, 131_072, 64, 16, 512, .{}, false).?);
+    try t.expect(dsv41_bill.requestBillWith(&config, 132_096, 64, 16, 512, .{}, true).? >= dsv41_bill.requestBillWith(&config, 131_072, 64, 16, 512, .{}, true).?);
+    config.static_prefill_chunk = 256;
+    try t.expect(dsv41_bill.ablationWorkspace(&config, 66_048, 64) >= dsv41_bill.forwardCapOnWith(c, true, 256, 65_536, true));
+    try t.expect(dsv41_bill.requestBillWith(&config, 66_048, 64, 16, 256, .{}, false).? >= dsv41_bill.requestBillWith(&config, 65_536, 64, 16, 256, .{}, false).?);
+
+    // Witness A (joined-verify): slots=2, eff_block=8 (per_slot=9), served_context=4620 -> must cover [9, 9] at [82, 4608].
+    var l: @import("../billing/ledger.zig").Ledger = .{};
+    l.served_context.store(4620, .release);
+    config.static_ledger = &l;
+    config.max_concurrent = 2;
+    config.static_prefill_chunk = 2048;
+    config.loop.folded_dspark_block_size = 8;
+    const hold = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    try t.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 9, 9 }, &.{ 82, 4608 }, true));
+}
+
+test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block, respects !drafterOn(), and uses tight O(1) spans" {
+    // Anchor witnesses for `JoinedVerifyAndMonotonicity.ablation_loop_upper_bounds_all_splits_at_max_seq` & `PoolClass.spans_overcount_savings_32`.
+    const t = std.testing;
+    const dsv41_flags = @import("dsv41_flags.zig");
+    var config: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .static_prefill_chunk = 2048,
+        .max_concurrent = 4,
+    };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+    var l: @import("../billing/ledger.zig").Ledger = .{};
+    l.served_context.store(4620, .release);
+    config.static_ledger = &l;
+
+    // CE-5: folded_dspark_block_size > max_block (16) is clamped to 16 in both mtpDepthCap and ablationWorkspace.
+    config.loop.folded_dspark_block_size = 16;
+    const at_16 = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    config.loop.folded_dspark_block_size = 17;
+    try t.expectEqual(@as(u32, dsv41_config.max_block), dsv41_flags.mtpDepthCap(&config).?.max_depth);
+    try t.expectEqual(at_16, dsv41_bill.ablationWorkspace(&config, 1, 64));
+
+    // Opt 5: when drafter is OFF (`!config.drafterOn()`), eff_block drops to 0 (per_slot=1), avoiding spurious 17-row
+    // wide-MoE triggers while still covering 1-row joined ticks.
+    config.loop.folded_dspark_block_size = 0;
+    const with_drafter = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    config.stream_mtp_head = false;
+    const without_drafter = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    const peer_end = 4620 + dsv41_config.verify_rows;
+    const seqs4 = [_]u64{ 1 + 64 + dsv41_config.verify_rows, peer_end, peer_end, peer_end };
+    try t.expect(without_drafter < with_drafter);
+    try t.expect(without_drafter >= dsv41_bill.joinedCapOnWith(c, true, &seqs4, true));
+
+    // Opt 4: O(1) affine spans still upper-bounds unbalanced splits `[16, 14, 1, 1]` and `[13, 1, 1, 1]`.
+    config.stream_mtp_head = true;
+    config.loop.folded_dspark_block_size = 15;
+    const at_15 = dsv41_bill.ablationWorkspace(&config, 1, 64);
+    try t.expect(at_15 >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 16, 14, 1, 1 }, &seqs4, true));
+    try t.expect(at_15 >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 13, 1, 1, 1 }, &seqs4, true));
 }

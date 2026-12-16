@@ -8,6 +8,8 @@ pub const Line = enum {
     weights,
     /// The expert stream: slabs, bounce, union workspace, kept scales.
     slots,
+    /// The SSD KV-offload slab pool (`kv_offload` pinned-tail + LRU frames): one fixed block per load, never `pipelines`.
+    kv_slab,
     /// What a load makes on the engine and keeps: tables, maps, kernel configs' arrays.
     static,
     pipelines,
@@ -552,6 +554,7 @@ pub fn unseenBeside(reader: ?*const Ledger) u64 {
 pub const ModelBill = struct {
     weights: u64 = 0,
     slots: u64 = 0,
+    kv_slab: u64 = 0,
     static: u64 = 0,
     pipelines: u64 = 0,
     arena: u64 = 0,
@@ -559,7 +562,7 @@ pub const ModelBill = struct {
     margin: u64 = 0,
 
     const owners = [_]struct { Line, []const u8 }{
-        .{ .weights, "weights" }, .{ .slots, "slots" }, .{ .static, "static" }, .{ .pipelines, "pipelines" },
+        .{ .weights, "weights" }, .{ .slots, "slots" }, .{ .kv_slab, "kv_slab" }, .{ .static, "static" }, .{ .pipelines, "pipelines" },
         .{ .arena, "arena" },     .{ .host, "host" },   .{ .margin, "margin" },
     };
 
@@ -626,7 +629,8 @@ pub const Verdict = enum {
 pub fn decide(s: Snapshot, need: u64) Verdict {
     const fits = struct {
         fn without(snap: Snapshot, ask: u64, freed: u64) bool {
-            return (snap.committed -| freed) +| ask <= snap.budget;
+            const after = snap.committed -| freed;
+            return after <= snap.budget and ask <= snap.budget - after;
         }
     }.without;
     if (fits(s, need, 0)) return .admit;

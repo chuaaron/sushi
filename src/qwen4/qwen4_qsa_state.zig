@@ -140,6 +140,13 @@ pub fn markPosOf(m: *const QsaHeadMark) usize {
     return @intCast(@max(m.pos, 0));
 }
 
+/// Callback table binding a live `QsaEntryAccel` to a `qwen4_offload.Runtime` layer slot
+/// without introducing a circular import between `qwen4_qsa_state` (Tier 0) and `qwen4_offload`.
+pub const OffloadVTable = struct {
+    truncate: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) anyerror!void,
+    release: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8) void,
+};
+
 /// QSA-owned live accelerator state stored inline inside `SSMCacheEntry.aux_ext`.
 /// Keeps raw-key ring capacity buffers, pooled-bank / score-bank capacity buffers,
 /// request reservations, and verify-rollback alternates out of shared `ssm_cache.zig`.
@@ -155,6 +162,11 @@ pub const QsaEntryAccel = struct {
     score_bank: mlx.mlx_array = .{ .ctx = null },
     score_buf: mlx_pages.InPlace = .none,
     score_blocks: c_int = 0,
+    /// Packed offload metadata (fits in trailing 4B alignment padding after `score_blocks`).
+    offload_slot: u8 = 0,
+    offload_ord: u8 = 0,
+    offload_bound: bool = false,
+    loop_extra_pass: u8 = 0,
     /// Rows this entry's QSA history is asked to hold up front (`KVCache.reserve_tokens`).
     reserve_rows: usize = 0,
     /// Request's last row (`KVCache.requestEnd`): no history grow passes it. 0 = unbound.
@@ -165,8 +177,34 @@ pub const QsaEntryAccel = struct {
     /// Heap-allocated extra-pass state for Cooler looped reasoning (`T >= 2`, core layers only).
     /// Strictly `null` (`0 B` heap) when loop is off (`T = 1`).
     loop_extra: ?*LoopLayerExtra = null,
+    /// Optional SSD KV offload runtime binding for atomic rollback & teardown.
+    offload_ctx: ?*anyopaque = null,
+    offload_vt: ?*const OffloadVTable = null,
+
+    pub fn bindOffload(self: *QsaEntryAccel, ctx: *anyopaque, vt: *const OffloadVTable, req_slot: u8, layer_ord: u8) void {
+        self.offload_ctx = ctx;
+        self.offload_vt = vt;
+        self.offload_slot = req_slot;
+        self.offload_ord = layer_ord;
+        self.offload_bound = true;
+    }
+
+    pub fn truncateOffload(self: *const QsaEntryAccel, keep_pos: usize) !void {
+        if (!self.offload_bound) return;
+        const ctx = self.offload_ctx orelse return;
+        const vt = self.offload_vt orelse return;
+        try vt.truncate(ctx, self.offload_slot, self.offload_ord, keep_pos);
+    }
 
     pub fn freeBuffers(self: *QsaEntryAccel) void {
+        if (self.offload_bound) {
+            if (self.offload_ctx) |ctx| {
+                if (self.offload_vt) |vt| vt.release(ctx, self.offload_slot, self.offload_ord);
+            }
+            self.offload_bound = false;
+            self.offload_ctx = null;
+            self.offload_vt = null;
+        }
         self.key_buf.deinit();
         self.key_alt.deinit();
         self.pooled_buf.deinit();
@@ -911,6 +949,20 @@ fn packExtraKvSide(
     return owned;
 }
 
+/// Compact 24-byte checkpoint header for SSD-offloaded looped extra-pass QSA KV:
+/// stores logical pass count & token length instead of deep-cloning full `extra_kv` arrays in RAM.
+pub const LOOP_OFFLOAD_MAGIC: u32 = 0x514F4646; // "QOFF"
+
+fn packOffloadExtraKvMeta(e_cnt: usize, keep_pos: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var hdr: [24]u8 = @splat(0);
+    std.mem.writeInt(u32, hdr[0..4], LOOP_OFFLOAD_MAGIC, .little);
+    std.mem.writeInt(u32, hdr[4..8], @intCast(e_cnt), .little);
+    std.mem.writeInt(u32, hdr[8..12], @intCast(keep_pos), .little);
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    return mlx.newData(&hdr, &.{24}, .uint8);
+}
+
 /// Magic of the flat extra-pass GDN blob a PLE layer's `qsa_pooled` carries: that layer's
 /// `aux_state` is its dilated-conv window, so the extra-pass conv and ssm stacks share one array.
 const LOOP_GDN_BLOB_MAGIC: u32 = 0x314E4447; // "GDN1"
@@ -1065,12 +1117,19 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
         if (le.extra_kv) |*kv| {
             // Core QSA layer: pack extra-pass K/V into unused `dst.conv_state` / `dst.ssm_state`,
             // and stack axis-0 extra-pass QSA raw-key leftover onto `dst.aux_state` (and pooled onto `dst.qsa_pooled`).
-            if (dst.conv_state.ctx == null and dst.ssm_state.ctx == null and cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
-                const pk = try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
+            const is_offloaded = le.extra_ssm.len > 0 and qsaAccelConst(&le.extra_ssm[0]).offload_bound;
+            if (dst.conv_state.ctx == null and dst.ssm_state.ctx == null and cp.pos > 0 and kv.entries.len > 0 and (kv.entries[0].initialized or is_offloaded)) {
+                const pk = if (is_offloaded)
+                    try packOffloadExtraKvMeta(kv.entries.len, cp.pos, s)
+                else
+                    try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
                 errdefer if (pk.ctx != null) {
                     _ = mlx.mlx_array_free(pk);
                 };
-                const pv = try packExtraKvSide(le.gpa, kv, false, cp.pos, s);
+                const pv = if (is_offloaded)
+                    try packOffloadExtraKvMeta(kv.entries.len, cp.pos, s)
+                else
+                    try packExtraKvSide(le.gpa, kv, false, cp.pos, s);
                 errdefer if (pv.ctx != null) {
                     _ = mlx.mlx_array_free(pv);
                 };
@@ -1250,6 +1309,24 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                 if (klen < 24 or vlen != klen) return error.MlxError;
                 if (!std.mem.eql(u8, ka[0..24], va[0..24])) return error.MlxError;
                 const magic = std.mem.readInt(u32, ka[0..4], .little);
+                if (magic == LOOP_OFFLOAD_MAGIC) {
+                    if (klen != 24) return error.MlxError;
+                    const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
+                    const pos = std.mem.readInt(u32, ka[8..12], .little);
+                    if (e_cnt == 0 or pos == 0 or e_cnt != kv.entries.len) return error.MlxError;
+                    for (kv.entries) |*ent| {
+                        kv_cache.resetKVEntry(ent);
+                        ent.offset = pos;
+                        ent.initialized = false;
+                        ent.shared_view = false;
+                    }
+                    kv.step = pos;
+                    for (le.extra_ssm) |*xs| {
+                        const xacc = qsaAccel(xs);
+                        xacc.clearScoreBank();
+                        try xacc.truncateOffload(pos);
+                    }
+                } else {
                 if (magic != LOOP_QKV_MAGIC) return error.MlxError;
                 const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
                 const kv_h = std.mem.readInt(u32, ka[8..12], .little);
@@ -1286,6 +1363,7 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                     ent.shared_view = false;
                 }
                 kv.step = pos;
+                }
             } else {
                 // Dense BF16 [E, kv_h, pos, hd].
                 const ksh = mlx.getShape(le.pending_a);
@@ -1558,6 +1636,10 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
             const ratio = @max(entry.qsa_ratio, 1);
             if (entry.aux_state.ctx == null) {
                 if (keep < 0 or keep > hist or @mod(keep, ratio) != 0) return error.QsaRollbackBeyondRing;
+                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                    core.setRefusal("qsa.rollbackQsaAux: fallback pooled materialization refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
                 entry.qsa_hist_rows = keep;
                 const acc = qsaAccel(entry);
@@ -1573,6 +1655,10 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 if (keep < 0 or drop_tail < 0 or drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
                 const new_held = ks[1] - drop_tail;
                 if (new_held < @mod(keep, ratio)) return error.QsaRollbackBeyondRing;
+                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                    core.setRefusal("qsa.rollbackQsaAux: fallback aux materialization refused during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 const owned: mlx.mlx_array = if (new_held > 0) blk: {
                     const start = [_]c_int{ 0, 0, 0 };
                     const stop = [_]c_int{ ks[0], new_held, ks[2] };
@@ -1588,20 +1674,47 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
                 try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
                 const pooled = entry.qsa_pooled;
                 entry.qsa_pooled = .{ .ctx = null };
-                // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
+                // Preserve `loop_extra` and offload binding across ring reslice (only free pass-0 QSA buffers).
                 const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
                     const le = acc.loop_extra;
                     acc.loop_extra = null;
                     break :blk le;
                 } else null;
+                const SavedOffload = struct {
+                    bound: bool = false,
+                    slot: u8 = 0,
+                    ord: u8 = 0,
+                    ctx: ?*anyopaque = null,
+                    vt: ?*const OffloadVTable = null,
+                };
+                const saved_offload: SavedOffload = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
+                    const so: SavedOffload = .{
+                        .bound = acc.offload_bound,
+                        .slot = acc.offload_slot,
+                        .ord = acc.offload_ord,
+                        .ctx = acc.offload_ctx,
+                        .vt = acc.offload_vt,
+                    };
+                    acc.offload_bound = false;
+                    acc.offload_ctx = null;
+                    acc.offload_vt = null;
+                    break :blk so;
+                } else .{};
                 ssmFreeQsaState(entry);
                 if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
+                if (saved_offload.bound) {
+                    qsaAccel(entry).bindOffload(saved_offload.ctx.?, saved_offload.vt.?, saved_offload.slot, saved_offload.ord);
+                }
                 entry.qsa_pooled = pooled;
                 entry.aux_state = owned;
                 qsaAccel(entry).key_rows = new_held;
                 entry.qsa_hist_rows = keep;
                 qsaAccel(entry).pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
             }
+        }
+        // Atomic SSD KV offload truncation AFTER `QsaRollbackBeyondRing` validation & stale bank clearing.
+        if (entry.aux_ext.getConst(QsaEntryAccel, &qsa_accel_vtable)) |acc| {
+            try acc.truncateOffload(@intCast(@max(keep, 0)));
         }
     }
     // Roll back extra-pass QSA KV/history on this layer and any linked core GDN peers.
@@ -1909,6 +2022,10 @@ pub fn truncatePooled(pooled: *mlx.mlx_array, keep_rows: c_int, ratio: c_int, s:
 /// half of `capBufAppend`, done once. A tight seed made the next append grow (two full passes
 /// over the prefix, ~81 ms at 393k). Byte-identical to the pair it replaces.
 pub fn seedCapBuf(s: mlx.mlx_stream, src: mlx.mlx_array, axis: usize, reserve: usize) !mlx_pages.InPlace {
+    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        core.setRefusal("qsa.seedCapBuf: capacity buffer allocation refused during an active arena execution");
+        return error.FixedBlocksHeld;
+    }
     const sh = mlx.getShape(src);
     const nd: usize = sh.len;
     std.debug.assert(nd <= 4 and axis < nd);
@@ -1947,6 +2064,10 @@ fn pagedAxis(s: mlx.mlx_stream, like: mlx.mlx_array, axis: usize, len: usize) us
 /// Replaces `buf`, which holds `count` rows along `axis`, by a buffer of `new_cap` rows (on MLX's page grid) that has those rows
 /// at its front: the shape and dtype of `like` (a chunk that is appended, or `buf` itself) give its other dimensions.
 pub fn growCapBuf(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, count: c_int, axis: usize, like: mlx.mlx_array, new_cap: usize) !void {
+    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        core.setRefusal("qsa.growCapBuf: capacity buffer growth refused during an active arena execution");
+        return error.FixedBlocksHeld;
+    }
     const csh = mlx.getShape(like);
     const nd: usize = csh.len;
     const dtype = mlx.mlx_array_dtype(like);
@@ -1985,11 +2106,21 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
     const nd: usize = csh.len;
     std.debug.assert(nd <= 4 and axis < nd);
     const add = csh[axis];
-    if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
-    view.* = .{ .ctx = null };
 
     const cap: usize = if (buf.array.ctx != null) @intCast(mlx.getShape(buf.array)[axis]) else 0;
     const plan = qsaKeyAppendPlan(@intCast(count.*), cap, @intCast(add), hold, ratio);
+    if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (plan.new_cap != cap or buf.array.ctx == null or !mlx.engine.isOurs(buf.array)) {
+            core.setRefusal("qsa.capBufAppend: capacity buffer missing or undersized during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+        if (!(try mlx.engine.soleWithView(buf.array, view.*))) {
+            core.setRefusal("qsa.capBufAppend: capacity buffer is held by another live view during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+    }
+    if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
+    view.* = .{ .ctx = null };
     var start = [_]c_int{ 0, 0, 0, 0 };
     var stop = [_]c_int{ 0, 0, 0, 0 };
     const strides = [_]c_int{ 1, 1, 1, 1 };
@@ -2246,6 +2377,10 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
         break :blk mlx.mlx_array_dtype(arr) == .float32 and ash.len == 4 and ash[0] == batch and ash[1] == 1 and ash[2] == idx_hd and ash[3] >= nb;
     } else false;
     if (!keep_buf) {
+        if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            core.setRefusal("qsa.qsaScoreBank: score buffer missing or undersized during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         acc.score_buf.deinit();
         acc.score_buf = .none;
     }
@@ -2284,9 +2419,6 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         ));
         view = tmp;
     }
-    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-    entry.aux_state = .{ .ctx = null };
-    acc.key_rows = 0;
     const is_ring_buf = struct {
         fn ok(buf: *const mlx_pages.InPlace, b: c_int, hd: c_int, stream: mlx.mlx_stream) bool {
             const arr = buf.array;
@@ -2295,9 +2427,22 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
             return mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == b and ash[1] >= QSA_RING_ROWS and ash[2] == hd and buf.writable(stream);
         }
     }.ok;
-    // If an external snapshot/rollback shares `key_buf`, flip to `key_alt` before writing in-place.
-    if (mlx.engine.isStream(s) and is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and !(try mlx.engine.sole(acc.key_buf.array))) {
-        if (is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(acc.key_alt.array) or try mlx.engine.sole(acc.key_alt.array))) {
+    const arena_on = mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive();
+    if (arena_on) {
+        const primary_ok = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
+        const alt_ok = !primary_ok and is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_alt.array) and try mlx.engine.sole(acc.key_alt.array);
+        if (!primary_ok and !alt_ok) {
+            core.setRefusal("qsa.qsaInstallRing: raw key ring missing or held by another live view during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+    }
+    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+    entry.aux_state = .{ .ctx = null };
+    acc.key_rows = 0;
+    // If `key_buf` is missing/mismatched or shared by an external snapshot/rollback, flip to `key_alt` before writing in-place.
+    if (mlx.engine.isStream(s)) {
+        const key_ready = is_ring_buf(&acc.key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.sole(acc.key_buf.array);
+        if (!key_ready and is_ring_buf(&acc.key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(acc.key_alt.array) or try mlx.engine.sole(acc.key_alt.array))) {
             std.mem.swap(mlx_pages.InPlace, &acc.key_buf, &acc.key_alt);
         }
     }
@@ -2314,6 +2459,10 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         updated = .{ .ctx = null };
         try acc.key_buf.landed(s);
     } else {
+        if (arena_on) {
+            core.setRefusal("qsa.qsaInstallRing: ring allocation refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         acc.key_buf.deinit();
         acc.key_buf = .none;
         // The ring's own fixed rows, shared with `src`: a ring keeps its size off the page grid.
@@ -2333,6 +2482,210 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
     }
     try mlx.check(mlx.mlx_slice(&entry.aux_state, acc.key_buf.array, &start, 3, &stop, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
     acc.key_rows = n;
+}
+
+const api = @import("../tensor/api.zig");
+const core = api.core_mod;
+const custom = @import("../tensor/metallib_custom.zig");
+
+// The custom launcher has twelve output slots. The direct encoder binds all
+// sixteen destinations as writes, including the eight V pointers in the input list.
+pub const scatter_kernel = custom.KernelSpec{
+    .name = "sushi_qwen4_scatter_append",
+    .inputs = &blk: {
+        var ins: [18]custom.InputSlot = undefined;
+        ins[0] = .{ .name = "meta", .ty = .{ .fixed = .uint32 } };
+        ins[1] = .{ .name = "values", .ty = .{ .fixed = .uint16 } };
+        for (0..8) |i| {
+            ins[2 + i] = .{ .name = std.fmt.comptimePrint("s{d}", .{i}), .ty = .{ .fixed = .uint16 } };
+            ins[10 + i] = .{ .name = std.fmt.comptimePrint("v{d}", .{i}), .ty = .{ .fixed = .uint16 } };
+        }
+        break :blk @as([18]custom.InputSlot, ins);
+    },
+    .outputs = &blk: {
+        var outs: [8]custom.OutputSlot = undefined;
+        for (&outs, 0..) |*o, i| o.* = .{ .name = std.fmt.comptimePrint("d{d}", .{i}), .ty = .{ .fixed = .uint16 } };
+        break :blk @as([8]custom.OutputSlot, outs);
+    },
+    .source =
+    \\uint3 g = thread_position_in_grid;
+    \\uint i = g.z;
+    \\const device uint *m = meta + 10*i;
+    \\const device ushort *sources[] = {s0,s1,s2,s3,s4,s5,s6,s7};
+    \\device ushort *keys[] = {d0,d1,d2,d3,d4,d5,d6,d7};
+    \\const device ushort *vs[] = {v0,v1,v2,v3,v4,v5,v6,v7};
+    \\uint col = g.x * 4;
+    \\uint width = m[0], at = m[1], drop = m[2], rows = m[3];
+    \\device ushort *dst = keys[i] + g.y*m[7] + col;
+    \\const device ushort *src = sources[i] + m[4] + g.y*m[6] + col;
+    \\// Each lane owns four columns across the whole ring, including the overlap.
+    \\if (drop) for (uint r=0; r<at; ++r)
+    \\    *reinterpret_cast<device ushort4*>(dst+r*width) = *reinterpret_cast<const device ushort4*>(dst+(r+drop)*width);
+    \\for (uint r=0; r<rows; ++r) {
+    \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m[5]);
+    \\    if (m[7]) {
+    \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m[7] + col;
+    \\        const device ushort *v = values + i*m[8] + g.y*m[9] + col;
+    \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*meta[80]);
+    \\    }
+    \\}
+    ,
+};
+
+const scatter_name = blk: {
+    @setEvalBranchQuota(10000);
+    var buf: [256]u8 = undefined;
+    var ins: [scatter_kernel.inputs.len]custom.Dtype = undefined;
+    for (scatter_kernel.inputs, &ins) |slot, *d| d.* = slot.ty.fixed;
+    var outs: [scatter_kernel.outputs.len]custom.Dtype = undefined;
+    for (scatter_kernel.outputs, &outs) |slot, *d| d.* = slot.ty.fixed;
+    const name = custom.customFnName(&buf, &scatter_kernel, &.{}, &ins, &outs) catch unreachable;
+    break :blk buf[0..name.len].*;
+};
+const scatter_spec = api.kernel_mod.Precompiled{ .fn_name = &scatter_name };
+
+pub fn warmScatter(s: mlx.mlx_stream) !void {
+    if (mlx.engine.isStream(s) and !mlx.engine.sealed()) _ = try api.kernel_mod.precompiledPipeline(scatter_spec);
+}
+
+const Scatter = struct {
+    src: api.Arr,
+    slot: usize = 0,
+    dst: api.Arr,
+    at: usize,
+    drop: usize = 0,
+    value: api.Arr = api.none,
+};
+
+fn scatterAppend(jobs: []const Scatter, values: ?api.Arr) !void {
+    const dt = try core.ready(jobs[0].dst);
+    const kv = values != null;
+    const width: usize = @intCast(dt.shape[dt.ndim - 1]);
+    const heads: usize = if (kv) @intCast(dt.shape[1]) else 1;
+    const v = try core.ready(values orelse jobs[0].src);
+    var meta: [81]u32 = @splat(0);
+    meta[80] = @intCast(v.strides[v.ndim - 2]);
+    for (jobs, 0..) |j, i| {
+        const t = try core.ready(j.src);
+        const d = try core.ready(j.dst);
+        if (kv) _ = try core.ready(j.value);
+        meta[i * 10 ..][0..10].* = .{
+            @intCast(width),                 @intCast(j.at),                  @intCast(j.drop),       @intCast(t.shape[t.ndim - 2]),
+            @intCast(j.slot * t.strides[0]), @intCast(t.strides[t.ndim - 2]), @intCast(t.strides[1]), if (kv) @intCast(d.strides[1]) else 0,
+            @intCast(v.strides[0]),          @intCast(v.strides[1]),
+        };
+    }
+    const pipeline = try api.kernel_mod.precompiledPipeline(scatter_spec);
+    const p = try core.pass();
+    p.pipeline(pipeline);
+    p.bytes(std.mem.asBytes(&meta), 0);
+    core.bind(p, v, 1);
+    for (0..8) |i| {
+        const j = jobs[@min(i, jobs.len - 1)];
+        core.bind(p, core.of(j.src), 2 + i);
+        if (kv) core.bindOut(p, core.of(j.value), 10 + i) else core.bind(p, v, 10 + i);
+        core.bindOut(p, core.of(j.dst), 18 + i);
+    }
+    core.dispatch(p, .{ .x = width / 4, .y = heads, .z = jobs.len }, .{ .x = width / 4, .y = 1, .z = 1 });
+}
+
+fn scatterSource(a: api.Arr) bool {
+    if (!core.isOurs(a)) return false;
+    const t = core.of(a);
+    if (t.ndim < 2 or t.pending != null or t.dtype != .bfloat16 or
+        (t.store.at + t.offset) % 8 != 0 or t.strides[t.ndim - 1] != 1) return false;
+    for (t.strides[0 .. t.ndim - 1], t.shape[0 .. t.ndim - 1]) |stride, n| {
+        if (stride % 4 != 0 and n > 1) return false;
+        if (stride > std.math.maxInt(u32)) return false;
+    }
+    return t.reach() <= std.math.maxInt(u32);
+}
+
+fn scatterTarget(buf: mlx_pages.InPlace, view: api.Arr, s: mlx.mlx_stream) !bool {
+    const a = buf.array;
+    return a.ctx != null and buf.writable(s) and scatterSource(a) and core.of(a).rowContiguous() and
+        try mlx.engine.soleWithView(a, view);
+}
+
+pub fn scatterHistory(self: *Trunk, entries: []const *SSMCacheEntry, chunks: []const api.Arr, offsets: []const c_int, pooled: bool) !bool {
+    var jobs: [8]Scatter = undefined;
+    var views: [8]api.Arr = @splat(api.none);
+    defer for (views) |v| if (v.ctx != null) api.free(v);
+    var ends: [8]c_int = undefined;
+    if (entries.len < 2 or entries.len > 8 or entries.len != chunks.len or
+        entries.len != offsets.len or !mlx.engine.isStream(self.s)) return false;
+    const first = mlx.getShape(chunks[0]);
+    if (first.len != 3 or (first[2] != 128 and first[2] != 256)) return false;
+    const width = first[2];
+    for (entries, chunks, offsets, 0..) |e, chunk, offset, i| {
+        const acc = qsaAccel(e);
+        const buf = if (pooled) acc.pooled_buf else acc.key_buf;
+        const view = if (pooled) e.qsa_pooled else e.aux_state;
+        const held = if (pooled) acc.pooled_blocks else acc.key_rows;
+        if (view.ctx == null or mlx.getShape(view).len != 3 or held != mlx.getShape(view)[1] or !scatterSource(chunk) or !try scatterTarget(buf, view, self.s)) return false;
+        if (pooled) {
+            if (held != offset or qsaHold(e) == null) return false;
+        } else if (qsaHistoryRows(e) != offset) return false;
+        const sh = mlx.getShape(chunk);
+        const cap = mlx.getShape(buf.array);
+        if (sh.len != 3 or sh[0] != 1 or sh[2] != width or sh[1] <= 0 or sh[1] >= QSA_RING_ROWS or
+            cap.len != 3 or cap[0] != 1 or cap[2] != width) return false;
+        const end = if (pooled) held + sh[1] else @min(held + sh[1], QSA_RING_ROWS);
+        if (end > cap[1] or (!pooled and held > QSA_RING_ROWS)) return false;
+        ends[i] = end;
+        jobs[i] = .{ .src = chunk, .dst = buf.array, .at = @intCast(end - sh[1]), .drop = @intCast(held + sh[1] - end) };
+        views[i] = try api.slice(buf.array, &.{ 0, 0, 0 }, &.{ 1, end, width }, &.{ 1, 1, 1 });
+    }
+    try scatterAppend(jobs[0..entries.len], null);
+    for (entries, offsets, chunks, 0..) |e, offset, chunk, i| {
+        const acc = qsaAccel(e);
+        const view = if (pooled) &e.qsa_pooled else &e.aux_state;
+        api.free(view.*);
+        view.* = views[i];
+        views[i] = api.none;
+        if (pooled) acc.pooled_blocks = ends[i] else {
+            acc.key_rows = ends[i];
+            e.qsa_hist_rows = offset + mlx.getShape(chunk)[1];
+        }
+    }
+    return true;
+}
+
+// Only the steady-state dense case. Growth, shared restores and sliding caches
+// retain KVCache.updateDense's allocation, copy and compaction rules.
+pub fn scatterDense(s: mlx.mlx_stream, caches: []const *KVCache, layer: u32, k: api.Arr, v: api.Arr) !bool {
+    if (caches.len < 2 or caches.len > 8 or !mlx.engine.isStream(s) or caches[0].config.scheme != .off) return false;
+    const sh = mlx.getShape(k);
+    if (sh.len != 4 or sh[0] != caches.len or sh[1] != 2 or sh[2] <= 0 or sh[2] > 16 or sh[3] != 256 or !std.mem.eql(c_int, sh, mlx.getShape(v)) or
+        !scatterSource(k) or !scatterSource(v)) return false;
+    const rows: usize = @intCast(sh[2]);
+    var jobs: [8]Scatter = undefined;
+    var views: [16]api.Arr = @splat(api.none);
+    defer for (views) |view| if (view.ctx != null) api.free(view);
+    for (caches, 0..) |cache, i| {
+        const e = &cache.entries[layer];
+        if (cache.config.scheme != .off or !e.initialized or e.ringed or e.shared_view or cache.swa_ring_window != 0 or
+            !try scatterTarget(e.keys, e.key_view, s) or !try scatterTarget(e.values, e.value_view, s)) return false;
+        const cap = mlx.getShape(e.keys.array);
+        if (cap.len != 4 or cap[0] != 1 or cap[1] != 2 or cap[3] != 256 or cap[2] < e.offset + rows or !std.mem.eql(c_int, cap, mlx.getShape(e.values.array))) return false;
+        jobs[i] = .{ .src = k, .slot = i, .dst = e.keys.array, .value = e.values.array, .at = e.offset };
+        for ([_]api.Arr{ e.keys.array, e.values.array }, 0..) |a, j| {
+            views[2 * i + j] = try api.slice(a, &.{ 0, 0, 0, 0 }, &.{ 1, 2, @intCast(e.offset + rows), 256 }, &.{ 1, 1, 1, 1 });
+        }
+    }
+    try scatterAppend(jobs[0..caches.len], v);
+    for (caches, 0..) |cache, i| {
+        const e = &cache.entries[layer];
+        api.free(e.key_view);
+        api.free(e.value_view);
+        e.key_view = views[2 * i];
+        e.value_view = views[2 * i + 1];
+        views[2 * i] = api.none;
+        views[2 * i + 1] = api.none;
+        e.offset += rows;
+        if (layer == 0) cache.step += rows;
+    }
+    return true;
 }
 
 /// Append this forward's raw indexer keys `[B, S, hd]` to the layer's QSA ring and
@@ -2364,6 +2717,10 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
                 acc.key_rows = 0;
             }
         } else {
+            if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                core.setRefusal("qsa.qsaAppendKeys: raw key ring missing or mismatched during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             acc.key_buf.deinit();
             acc.key_buf = .none;
             acc.key_rows = 0;
@@ -2379,6 +2736,19 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
     if (add >= QSA_RING_ROWS or acc.key_buf.array.ctx == null) {
         try qsaInstallRing(self, entry, k_raw, s, false);
     } else if (held + add <= QSA_RING_ROWS) {
+        if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            const ksh = mlx.getShape(k_raw);
+            const primary_sole = mlx.engine.isOurs(acc.key_buf.array) and try mlx.engine.soleWithView(acc.key_buf.array, entry.aux_state);
+            const alt_ok = !primary_sole and acc.key_alt.array.ctx != null and blk: {
+                const arr = acc.key_alt.array;
+                const ash = mlx.getShape(arr);
+                break :blk mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == ksh[0] and ash[1] >= QSA_RING_ROWS and ash[2] == ksh[2] and acc.key_alt.writable(s) and mlx.engine.isOurs(arr) and try mlx.engine.sole(arr);
+            };
+            if (!primary_sole and !alt_ok) {
+                core.setRefusal("qsa.qsaAppendKeys: raw key ring is held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
         entry.aux_state = .{ .ctx = null };
         acc.key_rows = 0;
@@ -2455,6 +2825,12 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                         std.mem.swap(mlx_pages.InPlace, &acc.pooled_buf, &acc.pooled_alt);
                     }
                 }
+                if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                    if (!mlx.engine.isOurs(acc.pooled_buf.array) or !(try mlx.engine.sole(acc.pooled_buf.array))) {
+                        core.setRefusal("qsa.qsaAppendPooled: pooled buffer is held by another live view during an active arena execution");
+                        return error.FixedBlocksHeld;
+                    }
+                }
                 var updated = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(updated);
                 const next = try acc.pooled_buf.write(&updated, p_keep, &.{ 0, 0, 0 }, &.{ nsh[0], nb_cached, nsh[2] }, s);
@@ -2477,6 +2853,10 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 acc.pooled_blocks = 0;
             }
         } else {
+            if (mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+                core.setRefusal("qsa.qsaAppendPooled: pooled buffer missing or undersized during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
             if (nb_cached > 0 and entry.qsa_pooled.ctx != null) {
                 const seed_ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
                 const seeded = try seedCapBuf(s, entry.qsa_pooled, 1, acc.reserve_rows / seed_ratio);
@@ -2493,14 +2873,14 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
     // One row per completed block of `ratio` tokens.
     const ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
     if (mlx.engine.isStream(s) and acc.pooled_buf.array.ctx != null) {
-        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
-        entry.qsa_pooled = .{ .ctx = null };
-        const need_swap = mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.sole(acc.pooled_buf.array));
+        const need_swap = mlx.engine.isOurs(acc.pooled_buf.array) and !(try mlx.engine.soleWithView(acc.pooled_buf.array, entry.qsa_pooled));
         if (need_swap and acc.pooled_alt.array.ctx != null and (!mlx.engine.isOurs(acc.pooled_alt.array) or try mlx.engine.sole(acc.pooled_alt.array))) {
             const nsh = mlx.getShape(new3);
             const total = nb_cached + nsh[1];
             const ash = mlx.getShape(acc.pooled_alt.array);
             if (mlx.mlx_array_dtype(acc.pooled_alt.array) == mlx.mlx_array_dtype(new3) and ash.len == 3 and ash[0] == nsh[0] and ash[1] >= total and ash[2] == nsh[2]) {
+                if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
+                entry.qsa_pooled = .{ .ctx = null };
                 var cat = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(cat);
                 var write_src = new3;
@@ -6780,4 +7160,139 @@ test "applyQsaHistoryAt and unpackPendingLoopExtra clear stale score_bank and ex
     try t.expectEqual(@as(c_int, 0), qsaAccelConst(&e2).score_blocks);
     try t.expect(qsaAccelConst(&le2.extra_ssm[0]).score_bank.ctx == null);
     try t.expectEqual(@as(c_int, 0), qsaAccelConst(&le2.extra_ssm[0]).score_blocks);
+}
+
+test "qsa scatter shifts full rings and appends strided rows in one dispatch" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const scope = mlx.engine.enter(mlx.engine.stream());
+    defer scope.end();
+    var host: [8 * 2 * 256]u16 = undefined;
+    for (&host, 0..) |*x, i| x.* = @intCast(i + 1);
+    const src = try api.newData(&host, &.{ 8, 2, 256 }, .bfloat16);
+    defer api.free(src);
+    const keys = try api.slice(src, &.{ 0, 0, 128 }, &.{ 8, 2, 256 }, &.{ 1, 1, 1 });
+    defer api.free(keys);
+    var jobs: [8]Scatter = undefined;
+    var made: usize = 0;
+    defer for (jobs[0..made]) |job| api.free(job.dst);
+    for (&jobs, 0..) |*job, i| {
+        job.* = .{ .src = keys, .slot = i, .dst = try api.newData(&host, &.{ 1, 32, 128 }, .bfloat16), .at = 30, .drop = 2 };
+        made += 1;
+    }
+    const before = mlx.engine.stats().dispatches;
+    try warmScatter(mlx.engine.stream());
+    const sealed = mlx.engine.sealed();
+    const late = mlx.engine.latePipelines();
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(sealed);
+    try scatterAppend(&jobs, null);
+    try testing.expectEqual(late, mlx.engine.latePipelines());
+    try testing.expectEqual(before + 1, mlx.engine.stats().dispatches);
+    for (jobs, 0..) |job, i| {
+        const got = try api.data(u16, job.dst);
+        try testing.expectEqualSlices(u16, host[256..], got[0 .. 30 * 128]);
+        for (0..2) |r| {
+            const start = (2 * i + r) * 256 + 128;
+            try testing.expectEqualSlices(u16, host[start..][0..128], got[(30 + r) * 128 ..][0..128]);
+        }
+    }
+}
+
+test "qsa scatter publishes raw and pooled views and declines shared snapshots" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var t: Trunk = undefined;
+    t.s = s;
+    t.allocator = testing.allocator;
+    var rng = std.Random.DefaultPrng.init(432);
+    var a = try reservedLiveEntry(&t, rng.random(), 256, 8, 512, s);
+    defer ssmFreeQsaState(&a);
+    var b = try reservedLiveEntry(&t, rng.random(), 256, 8, 512, s);
+    defer ssmFreeQsaState(&b);
+    const entries = [_]*SSMCacheEntry{ &a, &b };
+    var chunks: [2]api.Arr = @splat(api.none);
+    defer for (chunks) |x| api.free(x);
+    for (&chunks) |*x| x.* = try attn256RandBf16(rng.random(), &.{ 1, 1, 256 }, s);
+    try testing.expect(!try scatterHistory(&t, &.{ &a, &a }, &chunks, &.{ 32, 32 }, false));
+    {
+        const saved = try api.copy(b.qsa_pooled);
+        defer api.free(saved);
+        try testing.expect(!try scatterHistory(&t, &entries, &chunks, &.{ 8, 8 }, true));
+    }
+    {
+        const saved = try api.copy(a.aux_state);
+        defer api.free(saved);
+        try testing.expect(!try scatterHistory(&t, &entries, &chunks, &.{ 32, 32 }, false));
+    }
+    try testing.expect(try scatterHistory(&t, &entries, &chunks, &.{ 32, 32 }, false));
+    try testing.expect(try scatterHistory(&t, &entries, &chunks, &.{ 8, 8 }, true));
+    for (entries, chunks) |e, x| {
+        try testing.expectEqual(33, qsaHistoryRows(e));
+        const expected = try api.data(u16, x);
+        try testing.expectEqualSlices(u16, expected, (try api.data(u16, e.aux_state))[31 * 256 ..]);
+        try testing.expectEqualSlices(u16, expected, (try api.data(u16, e.qsa_pooled))[8 * 256 ..]);
+    }
+}
+
+test "qsa scatter writes both dense KV heads for eight slots with different offsets" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    var slots: [8]KVCache = undefined;
+    var caches: [8]*KVCache = undefined;
+    var host: [8 * 2 * 2 * 256]u16 = undefined;
+    for (&host, 0..) |*x, i| x.* = @intCast(i + 1);
+    const k = try api.newData(&host, &.{ 8, 2, 2, 256 }, .bfloat16);
+    defer api.free(k);
+    for (&host) |*x| x.* += 10000;
+    const v = try api.newData(&host, &.{ 8, 2, 2, 256 }, .bfloat16);
+    defer api.free(v);
+    var initialized: usize = 0;
+    defer for (slots[0..initialized]) |*cache| cache.deinit();
+    for (&slots, 0..) |*cache, i| {
+        cache.* = try KVCache.init(testing.allocator, 1);
+        initialized += 1;
+        cache.bound(16);
+        caches[i] = cache;
+        const seed = try api.zeros(&.{ 1, 2, @intCast(i + 1), 256 }, .bfloat16);
+        defer api.free(seed);
+        var view = try cache.update(0, seed, seed, s, 0);
+        defer view.deinit();
+        _ = try core.ready(view.k);
+        _ = try core.ready(view.v);
+    }
+    {
+        const saved = try api.copy(slots[7].entries[0].value_view);
+        defer api.free(saved);
+        try testing.expect(!try scatterDense(s, &caches, 0, k, v));
+    }
+    const too_many = caches ++ [_]*KVCache{caches[0]};
+    try testing.expect(!try scatterDense(s, &too_many, 0, k, v));
+    try warmScatter(s);
+    const before = mlx.engine.stats().dispatches;
+    try testing.expect(try scatterDense(s, &caches, 0, k, v));
+    try testing.expectEqual(before + 1, mlx.engine.stats().dispatches);
+    for (caches, 0..) |cache, i| {
+        const e = cache.entries[0];
+        try testing.expectEqual(i + 3, e.offset);
+        try testing.expectEqual(i + 3, cache.step);
+        for ([_]api.Arr{ e.keys.array, e.values.array }, [_]api.Arr{ k, v }) |dst, src| {
+            const got = try api.data(u16, dst);
+            const expected = try api.data(u16, src);
+            const cap: usize = @intCast(mlx.getShape(dst)[2]);
+            for (0..2) |h| try testing.expectEqualSlices(u16, expected[(i * 2 + h) * 512 ..][0..512], got[(h * cap + i + 1) * 256 ..][0..512]);
+        }
+    }
 }

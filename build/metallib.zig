@@ -50,7 +50,6 @@ const custom_warn_suppress = [_][]const u8{
 
 pub fn addSushiMetallib(
     b: *std.Build,
-    target: std.Build.ResolvedTarget,
     built_archs: []const []const u8,
     folders: []const []const u8,
 ) SushiMetallibs {
@@ -130,19 +129,20 @@ pub fn addSushiMetallib(
         gen_units.append(b.allocator, b.fmt("arch_{s}_simd", .{folder})) catch @panic("OOM");
     }
 
+    const host = b.graph.host;
     const exl3_host_stub = b.createModule(.{
         .root_source_file = b.path("src/metallib_exl3_host.zig"),
-        .target = target,
+        .target = host,
         .optimize = .Debug,
     });
     const gen_device_mod = b.createModule(.{
         .root_source_file = b.path("src/device.zig"),
-        .target = target,
+        .target = host,
         .optimize = .Debug,
     });
     const exl3_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
-        .target = target,
+        .target = host,
         .optimize = .Debug,
         .imports = &.{
             .{ .name = "mlx_host", .module = exl3_host_stub },
@@ -158,7 +158,7 @@ pub fn addSushiMetallib(
         .name = "gen-metallib",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/metallib_gen_main.zig"),
-            .target = target,
+            .target = host,
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "build_options", .module = gen_options.createModule() },
@@ -256,6 +256,7 @@ pub fn addLiteMetallib(
 ) std.Build.LazyPath {
     const shared_units = [_][]const u8{
         "ops_all",
+        "shared_simd",
         "exl3_simd",
         "exl3_fz_simd_p0of2",
         "exl3_fz_simd_p1of2",
@@ -270,7 +271,7 @@ pub fn addLiteMetallib(
     if (lite_arch == .all or lite_arch == .shared) {
         units.appendSlice(b.allocator, &shared_units) catch @panic("OOM");
     }
-    if (lite_arch == .all or lite_arch == .qwen4) {
+    if (lite_arch == .qwen4) {
         units.append(b.allocator, "shared_simd") catch @panic("OOM");
     }
     const arch_list: []const []const u8 = switch (lite_arch) {

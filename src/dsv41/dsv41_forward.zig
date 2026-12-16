@@ -85,6 +85,15 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     defer gpa.free(passes);
     var begun: usize = 0;
     defer for (passes[0..begun]) |*p| p.deinit(gpa);
+    var rows: JoinedRows = .{
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
+    defer rows.deinit();
+    // Start the joined Engram reads before any `beginPassWith` embedding work: token ids are
+    // known now, histories are still committed (no pass has appended yet), so the hash below
+    // is exactly the one `beginPassWith` recomputes per pass. The later `prefetchJoinedEngram`
+    // becomes a no-op while this job is in flight/adopted.
+    prefetchJoinedEngramEarly(m, segs, &rows, total_rows);
     for (segs, passes, 0..) |sg, *p, i| {
         const st = &sg.request.state.?;
         p.* = try dsv41_model.beginPassWith(m, st, sg.ids, st.n, SPAN, null);
@@ -94,12 +103,8 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     }
     var joined = try Shared.init(gpa, 1);
     defer joined.deinit(gpa);
-    var rows: JoinedRows = .{
-        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
-    };
-    defer rows.deinit();
     prefetchJoinedEngram(m, passes, &rows, total_rows);
-    try runLayersRows(m, passes, segs, &joined, &rows, total_rows);
+    try runLayersRows(m, passes, segs, &joined, &rows, total_rows, 0);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
     if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and w_mod.width_probe == null) {
         if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, passes, &joined, &rows, total_rows, 1);
@@ -243,7 +248,9 @@ const JoinedSpecRing = moe_mod.SpecRing(JoinedSpecEntry);
 
 /// A joined forward's rows between layers: every request's rows in one array, split per request (`Pass.x`, `Pass.cpre`)
 /// only before a layer that takes a request's own input and after the last.
-const JoinedRows = struct {
+pub const JoinedRows = struct {
+    /// Optional wide block over the same per-request attention segments and loop visits.
+    wide_block: ?*const fn (*Scope, *const Model, usize, A, A, *Shared, []const AttnSeg) anyerror!dsv41_model.Pair = null,
     x: A = none,
     pre: A = none,
     spec_ring: JoinedSpecRing = .{},
@@ -262,7 +269,7 @@ const JoinedRows = struct {
         self.pre = none;
     }
 
-    fn deinit(self: *JoinedRows) void {
+    pub fn deinit(self: *JoinedRows) void {
         self.deinitArrays();
         self.spec_ring.deinit();
         if (self.engram_pf) |pf| pf.finish();
@@ -274,7 +281,7 @@ const JoinedRows = struct {
     }
 
     /// Each request's rows back into its pass, owned there.
-    fn split(self: *JoinedRows, m: *Model, ps: []Pass) !void {
+    pub fn split(self: *JoinedRows, m: *Model, ps: []Pass) !void {
         var sc = m.scope();
         defer sc.deinit();
         var row: usize = 0;
@@ -291,11 +298,15 @@ const JoinedRows = struct {
 /// Starts a background `engram.Prefetch` on `m.engram_pool` for all joined rows before layer 0 whenever any joined
 /// Engram row misses `RowCache`, hiding SSD reads behind layer 0 (for layer 1) and layers 0..13 (for layer 14).
 fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
+    if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
     if (plan_api.session.mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
-    for (m.engrams) |*e| if (e.wkv.stq == null) return;
+    // No `wkv.stq` gate: the gather (`Table.readWithCtx`) is byte-identical for resident and
+    // STQ loads; only the projection differs, and `joinedEngram`'s own-input fallback still
+    // covers a non-STQ projection. Gating here left resident-link loads doing the L1 SSD read
+    // synchronously inside layer 1 (the c=4 p95 tail).
     const cols = hs.cols();
     const n_layers = hs.n_layers;
     if (n_layers != m.engrams.len or cols > engram.MAX_COLS) return;
@@ -306,24 +317,54 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
         @memcpy(all_ids[off..][0..p.rows.len], p.rows);
         off += p.rows.len;
     }
-    var mine_buf: [JOINED_NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
-    var all_cached = true;
-    for (m.engrams, 0..) |*e, ei| {
-        const cache = e.table.cache orelse {
-            all_cached = false;
-            break;
-        };
-        const mine = mine_buf[0 .. total_rows * cols];
-        for (0..total_rows) |t| @memcpy(mine[t * cols ..][0..cols], all_ids[(t * n_layers + ei) * cols ..][0..cols]);
-        if (!cache.hasAll(mine)) {
-            all_cached = false;
-            break;
-        }
-    }
-    if (all_cached) return;
+    // No `hasAll` pre-scan here: it re-probes every row id synchronously before
+    // `startPriority`, delaying the SSD reads it exists to overlap (only layer 0
+    // hides them). `readWithCtx` already serves cache hits; starting the job
+    // unconditionally overlaps cache-hit probes too. Ready prefetches never
+    // split the GPU CB (`pf.isReady` gate in `joinedEngram`).
     var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
     for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
-    rows.engram_pf = engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
+    // Priority: this job's first span is needed after layer 0 alone, ahead of any queued
+    // warm/ahead job on the shared pool (see `PrefetchNode.priority`).
+    rows.engram_pf = engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
+}
+
+/// Hashes every joined request's ids against its own committed history (no GPU, no state
+/// mutation) and starts the priority prefetch; `beginPassWith` then re-hashes identically
+/// into each `Pass.rows`. Starting here puts the SSD reads behind the embedding/start-stream
+/// host work of every pass instead of only behind layer 0. Null-gated like
+/// `prefetchJoinedEngram`; `expect_rows` must match what `beginPassWith` will store.
+fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
+    if (plan_api.session.mode == .dry) return;
+    const hs = &(m.hash orelse return);
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
+        m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
+    const cols = hs.cols();
+    const n_layers = hs.n_layers;
+    if (n_layers != m.engrams.len or cols == 0 or cols > engram.MAX_COLS) return;
+    if (m.engram_pool == null) {
+        // No shared pool: a standalone-thread prefetch still overlaps the embedding work.
+    }
+    var all_ids_buf: [JOINED_NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
+    var off: usize = 0;
+    for (segs) |sg| {
+        const st = sg.request.state orelse return;
+        // Same call `beginPassWith` makes (committed hist + this chunk), per request.
+        var comp_buf: [cfg_mod.ring_slack]u32 = undefined;
+        if (sg.ids.len > comp_buf.len) return;
+        for (sg.ids, comp_buf[0..sg.ids.len]) |t, *o| o.* = m.compressedId(t);
+        hs.rows(st.hist.items, comp_buf[0..sg.ids.len], all_ids[off..][0 .. sg.ids.len * n_layers * cols]);
+        off += sg.ids.len * n_layers * cols;
+    }
+    // No `hasAll` pre-scan here: it re-probes every row id synchronously before
+    // `startPriority`, delaying the SSD reads it exists to overlap (only layer 0
+    // hides them). `readWithCtx` already serves cache hits; starting the job
+    // unconditionally overlaps cache-hit probes too. Ready prefetches never
+    // split the GPU CB (`pf.isReady` gate in `joinedEngram`).
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+    rows.engram_pf = engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = total_rows, .ids = all_ids }}, cols, total_rows) catch null;
 }
 
 /// An Engram layer of a joined forward with an STQ table: every request's ids in one gather and one projection, in
@@ -608,10 +649,10 @@ pub fn applyLoopCdRows(
 
 /// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
 /// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
-fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize) !void {
+pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize, first_layer: usize) !void {
     const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
     const lp = lp_active orelse {
-        for (0..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        for (first_layer..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
         try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
         return;
     };
@@ -626,7 +667,7 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     dsv41_model.restoreLoopStock(m, lp);
     rows.loop_q = 0;
     m.loop_pass = 0;
-    for (0..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+    for (first_layer..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
 
     const cd_mask = classifyLoopCd(segs, lp.cd_omega);
     const cd_at: ?usize = if (cd_mask.any) loop_mod.cdRefPass(lp.cd_omega, lp.cd_ref, lp.depth) else null;
@@ -830,8 +871,22 @@ pub fn canNextSpecRows(m: *const Model, total_rows: usize, li: usize) bool {
 /// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): queues
 /// layer `li` into `rows.spec_ring` up to `SpecGate.targetDepth()` layers deep, rolling back all newer layers in
 /// reverse LIFO order on miss.
-fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
+pub fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
     return passLayerRowsWithAnchor(m, ps, joined, li, rows, total_rows, null);
+}
+
+/// Replay rewrites the same rows. The earliest query needs at most window - 1
+/// prior rows, so a whole chunk that fits beside them has single-row undo
+/// semantics. Undo.takeAt uses its width only to decide whether to save the
+/// window. Pending groups, verify buffers and append cursors still need undo.
+pub fn joinedUndoWidth(cap: usize, window: usize, rows: usize) usize {
+    return if (cap >= window and cap - window >= rows - 1) 1 else rows;
+}
+
+fn takeJoinedUndo(m: *Model, p: *Pass, li: usize, fixed: bool) !Undo {
+    const window = loop_mod.extraRingWindow(m.cfg.window, p.sh.loop_window);
+    const width = joinedUndoWidth(p.st.layers[li].win.cap, window, p.ids.len);
+    return Undo.takeAt(&m.cfg, p.st, li, width, m.s, fixed);
 }
 
 fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize, anchor_pin: ?JoinedAnchorPin) !void {
@@ -867,7 +922,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
         defer for (undos[0..n_undo]) |*u| u.deinit();
         std.debug.assert(ps.len <= undos.len);
         for (ps) |*p| {
-            undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+            undos[n_undo] = try takeJoinedUndo(m, p, li, use_fixed_undo);
             n_undo += 1;
         }
         joined.spec_on = false;
@@ -967,7 +1022,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
         use_fixed_undo = rows.spec_ring.acquireFixedUndo();
         undo_slot_held = use_fixed_undo;
         for (ps) |*p| {
-            undos[n_undo] = try Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+            undos[n_undo] = try takeJoinedUndo(m, p, li, use_fixed_undo);
             n_undo += 1;
         }
     }
@@ -1028,18 +1083,25 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         x = written;
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     } else if (x.ctx == null or layerTakesOwnInput(m, li)) {
-        if (x.ctx != null) try rows.split(m, ps);
+        // layerInput changes x only. Keep the original joined pre across
+        // the split, including when fixed storage cannot coalesce slices.
+        if (x.ctx != null) {
+            pre = try sc.share(pre);
+            try rows.split(m, ps);
+        }
         const xs = try gpa.alloc(A, ps.len);
         defer gpa.free(xs);
-        const pres = try gpa.alloc(A, ps.len);
-        defer gpa.free(pres);
-        for (ps, xs, pres) |*p, *xx, *pp| {
+        for (ps, xs) |*p, *xx| {
             try dsv41_model.layerInput(m, p, li, &sc, &ev, false);
             xx.* = p.x;
-            pp.* = p.cpre;
         }
         x = try sc.concat(xs, 0);
-        pre = try sc.concat(pres, 0);
+        if (pre.ctx == null) {
+            // startStreams seeds every row with the same one-hot vector.
+            // Materialize it once even for ragged, stride-zero segments.
+            const seed = try sc.slice(ps[0].cpre, 0, 0, 1);
+            pre = try sc.contiguous(try sc.broadcast(seed, &.{ ci(row), ci(m.cfg.hc_mult) }));
+        }
         for (ps) |*p| {
             _ = mlx.mlx_array_free(p.x);
             _ = mlx.mlx_array_free(p.cpre);
@@ -1050,11 +1112,15 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         try captureJoinedTargets(&sc, m, ps, segs, li, x, &ev);
     }
     const dst_x: ?A = if (dim(x, 0) <= JOINED_NARROW_ROWS) if (m.activePassFixed()) |pf| pf.x[rows.x_turn ^ 1] else null else null;
-    const out = try dsv41_model.blockInto(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs, dst_x);
+    const out = if (rows.wide_block) |block|
+        try block(&sc, m, li, x, pre, joined, segs)
+    else
+        try dsv41_model.blockInto(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs, dst_x);
     var new_unres = joined.spec;
     joined.spec = null;
     errdefer if (new_unres) |*u| u.deinit();
-    if (if (dim(out.x, 0) <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
+    const joined_width = dim(out.x, 0);
+    if (if (joined_width <= JOINED_NARROW_ROWS) m.activePassFixed() else null) |pf| {
         try w_mod.adoptFixedStream(pf, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, out.x, out.pre, sc.s);
         if (new_unres) |*u| try w_mod.adoptFixedUnresolved(pf, &rows.unres_turn, u, sc.s);
     } else {
@@ -1063,14 +1129,11 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         rows.pre = out.pre;
     }
     if (new_unres) |u| try ev.append(gpa, u.idx);
-    // A run of consecutive resident layers (Loop-3 core `24..35` under `layerResident`) goes out as one command buffer,
-    // so the GPU gets one long uninterrupted burst per core pass instead of three fences through it. Streamed loads
-    // only (`residentRidesCB`): a full-resident pass keeps the 4-layer stride it was tuned to, and under TP the
-    // collective commits each layer.
+    // Match single-pass scheduling using the combined width of the joined requests.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = dsv41_model.activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else dsv41_model.residentRidesCB(m.cfg.layers, li, joined_width)) and on_engine and moe_mod.residentLayer(m.moeCtx(), li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     try ev.append(gpa, rows.x);
@@ -1173,13 +1236,17 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
     }
     if (commit_passes <= 1 or commit_rows > m.maxJoinedRows()) return false;
 
+    // captureJoinedTargets gives consecutive views of each target. Rejoin
+    // those views first (Cooler coalesces them without a dispatch), then
+    // concatenate features once. Mixed verify batches have gaps in the rows.
+    const all_commit = commit_passes == passes.len and m.onEngine() and m.activePassFixed() == null;
     const parts = try sc.a.alloc(A, commit_passes);
     defer sc.a.free(parts);
     var pi: usize = 0;
     for (passes) |*p| {
         dsv41_model.reportChunk(m, p.ids.len);
         p.st.n = p.p0 + p.ids.len;
-        if (p.st.ds.len == 0) continue;
+        if (all_commit or p.st.ds.len == 0) continue;
         const main_rows = try sc.concat(p.targets[0..c.dspark.n_targets], -1);
         if (p.st.verify) |*v| {
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
@@ -1195,7 +1262,14 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
             pi += 1;
         }
     }
-    const all_rows = try sc.concat(parts, 0);
+    const all_rows = if (all_commit) blk: {
+        var targets: [cfg_mod.max_targets]A = undefined;
+        for (targets[0..c.dspark.n_targets], 0..) |*target, ti| {
+            for (passes, parts) |*p, *part| part.* = p.targets[ti];
+            target.* = try sc.concat(parts, 0);
+        }
+        break :blk try sc.concat(targets[0..c.dspark.n_targets], -1);
+    } else try sc.concat(parts, 0);
     const main_x = try sc.rms(try ds.main_proj.apply(sc, all_rows), ds.main_norm, c.eps);
     const fus = dsv41_model.fusedOn(sc, m) and kernels.kvRowFits(c.head_dim);
     const actx = m.attnCtx();
@@ -1299,6 +1373,75 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
+pub var markov_head_gathers_for_test: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+
+/// Whether a DSpark draft with `with_heads` needs the full `[vocab, rank]` `markov_head` on static TP
+/// (vocab-sharded, sharded `markov_head`, no `adaptive_modes.full_markov_head`, and `!use_packed`).
+pub fn needsFullMarkovHead(m: *const Model, with_heads: bool) bool {
+    if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return false;
+    if (!m.vocabSharded()) return false;
+    const ds = m.dspark orelse return false;
+    if (ds.markov_head.ctx == null) return false;
+    if (dim(ds.markov_head, 0) != m.localVocab()) return false;
+    const fused = m.fused and mlx.streamIsGpu(m.s);
+    const use_packed = !with_heads and fused;
+    return !use_packed;
+}
+
+/// Materializes and caches the full `[vocab, rank]` Markov head once on static TP (`adaptive_modes == null`),
+/// preserving `ds.markov_embed`'s dtype (BF16) via `mla.allGatherVocabNative`. Safe only outside Cooler
+/// planned/arena execution (`!plan_api.planned()`); subsequent calls return immediately with zero collectives.
+pub fn ensureFullMarkovHead(m: *Model) !void {
+    if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return;
+    if (!m.vocabSharded()) return;
+    const ds = &(m.dspark orelse return);
+    if (ds.markov_head.ctx == null or dim(ds.markov_head, 0) != m.localVocab()) return;
+    const follower = tp.isFollower();
+    if (m.full_markov_head_cached and m.full_markov_head_src == ds.markov_head.ctx and (follower or m.full_markov_head != null)) return;
+    if (plan_api.planned()) return;
+
+    const wide = if (m.onEngine()) mlx.engine.widePhase() else null;
+    defer if (wide) |w| w.end();
+    const cap = if (m.onEngine()) mlx.engine.uncapped() else null;
+    defer if (cap) |was| mlx.engine.capped(was);
+
+    var sc = m.scope();
+    defer sc.deinit();
+    if (comptime @import("builtin").is_test) markov_head_gathers_for_test += 1;
+    const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+    const mh_all = try mla.allGatherVocabNative(&sc, mh_t, m.head_plan.?);
+    var full = try sc.transpose(mh_all, &.{ 1, 0 });
+    if (ds.markov_embed.ctx != null) {
+        const target_dt = mlx.mlx_array_dtype(ds.markov_embed);
+        if (mlx.mlx_array_dtype(full) != target_dt) full = try sc.astype(full, target_dt);
+    }
+    full = try sc.contiguous(full);
+    try mlx.check(mlx.mlx_array_eval(full));
+
+    m.freeFullMarkovHead();
+    m.full_markov_head_src = ds.markov_head.ctx;
+    m.full_markov_head_cached = true;
+    if (!follower) m.full_markov_head = sc.out(full);
+}
+
+fn gatherMarkovHead(sc: *Scope, m: *Model, ds: *const w_mod.DsparkW) !A {
+    if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) return am.full_markov_head;
+    if (!plan_api.planned()) try ensureFullMarkovHead(m);
+    if (m.full_markov_head_cached and m.full_markov_head_src == ds.markov_head.ctx) {
+        if (tp.isFollower()) return m.full_markov_head orelse ds.markov_head;
+        if (m.full_markov_head) |cached| return cached;
+    }
+    if (comptime @import("builtin").is_test) markov_head_gathers_for_test += 1;
+    const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+    const mh_all = try mla.allGatherVocabNative(sc, mh_t, m.head_plan.?);
+    const full = try sc.transpose(mh_all, &.{ 1, 0 });
+    if (ds.markov_embed.ctx != null) {
+        const target_dt = mlx.mlx_array_dtype(ds.markov_embed);
+        if (mlx.mlx_array_dtype(full) != target_dt) return sc.astype(full, target_dt);
+    }
+    return full;
+}
+
 fn draftPass(
     m: *Model,
     t1: u32,
@@ -1363,13 +1506,8 @@ fn draftPass(
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);
     const use_packed = sharded and markov_sharded and !with_heads and fused;
+    const mhead = if (markov_sharded and !use_packed) try gatherMarkovHead(&sc, m, ds) else ds.markov_head;
     const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
-    const mhead = if (markov_sharded and !use_packed) blk: {
-        if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) break :blk am.full_markov_head;
-        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
-        const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
-        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
-    } else ds.markov_head;
     if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
@@ -1498,6 +1636,43 @@ fn draftPass(
     return out;
 }
 
+/// Active requests stay in slot order. Each surviving lane advances one
+/// row in its original request-major logit span at each Markov depth.
+pub const MarkovBatch = struct {
+    slots: [8]usize = undefined,
+    indices: [8]i32 = undefined,
+    len: usize,
+    depth: usize = 0,
+
+    pub fn init(widths: []const u32) MarkovBatch {
+        var batch = MarkovBatch{ .len = widths.len };
+        var offset: i32 = 0;
+        for (widths, 0..) |width, i| {
+            batch.slots[i] = i;
+            batch.indices[i] = offset;
+            offset += @intCast(width);
+        }
+        return batch;
+    }
+
+    pub fn rows(self: *const MarkovBatch) []const i32 {
+        return self.indices[0..self.len];
+    }
+
+    pub fn advance(self: *MarkovBatch, widths: []const u32) void {
+        self.depth += 1;
+        var next: usize = 0;
+        for (0..self.len) |a| {
+            const i = self.slots[a];
+            if (widths[i] <= self.depth) continue;
+            self.slots[next] = i;
+            self.indices[next] = self.indices[a] + 1;
+            next += 1;
+        }
+        self.len = next;
+    }
+};
+
 /// Batched DSpark draft across `reqs.len` concurrent requests in ONE joined pass through the DSpark stages and ONE
 /// shared `m.head.apply` (reading the ~1.2 GB LM head once instead of N times), with ONE GPU wait for all drafts.
 /// Each request `i` drafts `widths[i]` tokens starting from `t1s[i]` (`sum(widths) <= maxJoinedRows()`).
@@ -1601,13 +1776,8 @@ pub fn draftBatch(
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);
     const use_packed = sharded and markov_sharded and !with_heads and fused;
+    const mhead = if (markov_sharded and !use_packed) try gatherMarkovHead(&sc, m, ds) else ds.markov_head;
     const logits = if (sharded and !use_packed) try mla.allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
-    const mhead = if (markov_sharded and !use_packed) blk: {
-        if (m.adaptive_modes) |am| if (am.full_markov_head.ctx != null) break :blk am.full_markov_head;
-        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
-        const mh_all = try mla.allGatherVocab(&sc, mh_t, m.head_plan.?);
-        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
-    } else ds.markov_head;
     if (sharded and !use_packed and (m.skip_head or tp.isFollower())) {
         try evalAll(&.{ logits, mhead });
         for (out_drafts[0..n_reqs]) |*d| d.* = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
@@ -1620,49 +1790,29 @@ pub fn draftBatch(
     var r0: usize = 0;
     const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= 8 and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
     if (can_batch_markov) {
-        var req_r0: [store_mod.max_joined_slots]usize = undefined;
-        var cur_ids: [store_mod.max_joined_slots]A = undefined;
-        var max_b: usize = 0;
-        for (t1s, widths, 0..) |t1, b, i| {
-            req_r0[i] = r0;
-            cur_ids[i] = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
-            if (b > max_b) max_b = b;
-            r0 += b;
-        }
-        for (0..max_b) |k| {
-            var active_req: [8]usize = undefined;
-            var active_prev: [8]A = undefined;
-            var active_row: [8]i32 = undefined;
-            var na: usize = 0;
-            for (widths, 0..) |b, i| {
-                if (k < b) {
-                    active_req[na] = i;
-                    active_prev[na] = cur_ids[i];
-                    active_row[na] = @intCast(req_r0[i] + k);
-                    na += 1;
-                }
+        var batch = MarkovBatch.init(widths);
+        var first: [8]i32 = undefined;
+        for (t1s, 0..) |t1, i| first[i] = @intCast(t1);
+        var prevs = try sc.ints(first[0..n_reqs], &.{ci(n_reqs)});
+        while (batch.len > 0) {
+            const count = batch.len;
+            const step = if (count == 1)
+                try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, prevs, hout, ds.conf, @intCast(batch.indices[0]), with_heads)
+            else
+                try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, prevs, hout, ds.conf, batch.rows(), with_heads);
+            for (batch.rows(), 0..) |row, a| {
+                const pos: usize = @intCast(row);
+                picks_all[pos] = if (count == 1) step.pick else try sc.slice(step.pick, 0, a, a + 1);
+                if (with_heads) rows_all[pos] = if (count == 1) step.row else try sc.slice(step.row, 0, a, a + 1);
+                if (with_conf) confs_all[pos] = if (count == 1) step.conf else try sc.slice(step.conf, 0, a, a + 1);
             }
-            if (na == 1) {
-                const i = active_req[0];
-                const lg_i = try sc.slice(logits, 0, req_r0[i], req_r0[i] + widths[i]);
-                const h_i = try sc.slice(hout, 0, req_r0[i], req_r0[i] + widths[i]);
-                const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur_ids[i], h_i, ds.conf, k, with_heads);
-                rows_all[req_r0[i] + k] = step.row;
-                if (with_conf) confs_all[req_r0[i] + k] = step.conf;
-                cur_ids[i] = step.pick;
-                picks_all[req_r0[i] + k] = step.pick;
-            } else {
-                const prevs_k = try sc.concat(active_prev[0..na], 0);
-                const step = try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, prevs_k, hout, ds.conf, active_row[0..na], with_heads);
-                for (0..na) |a| {
-                    const i = active_req[a];
-                    const pos_slot = req_r0[i] + k;
-                    const pk = try sc.slice(step.pick, 0, a, a + 1);
-                    cur_ids[i] = pk;
-                    picks_all[pos_slot] = pk;
-                    if (with_heads) rows_all[pos_slot] = try sc.slice(step.row, 0, a, a + 1);
-                    if (with_conf) confs_all[pos_slot] = try sc.slice(step.conf, 0, a, a + 1);
-                }
+            batch.advance(widths);
+            // The whole pick vector is already the next input until a lane retires.
+            prevs = step.pick;
+            if (batch.len != 0 and batch.len < count) {
+                var active: [8]A = undefined;
+                for (batch.rows(), 0..) |row, a| active[a] = picks_all[@intCast(row - 1)];
+                prevs = try sc.concat(active[0..batch.len], 0);
             }
         }
     } else for (t1s, widths) |t1, b| {
@@ -1700,11 +1850,17 @@ pub fn draftBatch(
     const all_p = try sc.concat(picks_all[0..total_b], 0);
     const all_h = if (with_heads) try sc.concat(rows_all[0..total_b], 0) else all_p;
     const all_c = if (with_conf) try sc.reshape(try sc.concat(confs_all[0..total_b], 0), &.{ci(total_b)}) else all_p;
-    try evalAll(&.{ all_p, all_h, all_c });
+    // Evaluate once for the entire group. hostResult preserves dry-plan
+    // readbacks without another array_eval / evalPoint per output.
+    if (with_heads) {
+        try evalAll(&.{ all_p, all_h, all_c });
+    } else if (with_conf) {
+        try evalAll(&.{ all_p, all_c });
+    } else try evalAll(&.{all_p});
 
-    const p_host = try sc_mod.hostResultI32(all_p, @intCast(c.vocab));
-    const h_host = if (with_heads) try sc_mod.hostResultF32(all_h) else &[_]f32{};
-    const c_host = if (with_conf) try sc_mod.hostResultF32(all_c) else &[_]f32{};
+    const p_host = try mlx.hostResult(i32, all_p, @intCast(c.vocab));
+    const h_host = if (with_heads) try mlx.hostResult(f32, all_h, null) else &[_]f32{};
+    const c_host = if (with_conf) try mlx.hostResult(f32, all_c, null) else &[_]f32{};
 
     var filled: usize = 0;
     errdefer for (out_drafts[0..filled]) |*d| d.deinit();
@@ -1789,6 +1945,13 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
             var sc = mdl.scope();
             defer sc.deinit();
             const end = ver.n0;
+            // Pre-pass: rewind SSD-offloaded layers before any `rows.used` moves, so a truncate
+            // failure aborts the restore cleanly into `resetState` (which resets the slot).
+            for (state.layers, 0..) |*ls, li| {
+                const r = mdl.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |rows| try state.rollbackOffloadComp(&mdl.cfg, li, rows.used, ver.comp_used[li]);
+            }
             for (state.layers, 0..) |*ls, li| {
                 const r = mdl.ratio(li);
                 if (r == 0) continue;
@@ -1866,6 +2029,14 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
         const keep = accepted + 1;
         const end = v.n0 + keep;
         if (keep < v.rows) {
+            // Pre-pass: rewind SSD-offloaded layers before any `rows.used` moves, so a truncate
+            // failure leaves this request's verify snapshot intact for `abortVerifyReq` (which
+            // re-runs this same rewind and falls back to `resetState` on repeated failure).
+            for (st.layers, 0..) |*ls, li| {
+                const r = m.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |rows| try st.rollbackOffloadComp(c, li, rows.used, v.comp_used[li] + (end / r - v.n0 / r));
+            }
             for (st.layers, 0..) |*ls, li| {
                 const r = m.ratio(li);
                 if (r == 0) continue;
@@ -1984,6 +2155,13 @@ pub fn finishVerify(m: *Model, accepted: usize) !void {
     defer sc.deinit();
     const end = v.n0 + keep;
     if (keep < v.rows) {
+        // Pre-pass: rewind SSD-offloaded layers before any `rows.used` moves, so a truncate
+        // failure propagates with every layer's `rows.used` untouched (caller drops/resets).
+        for (st.layers, 0..) |*ls, li| {
+            const r = m.ratio(li);
+            if (r == 0) continue;
+            if (ls.comp) |rows| try st.rollbackOffloadComp(&m.cfg, li, rows.used, v.comp_used[li] + (end / r - v.n0 / r));
+        }
         for (st.layers, 0..) |*ls, li| {
             const r = m.ratio(li);
             if (r == 0) continue;
@@ -2046,6 +2224,25 @@ pub fn cedFork(m: *const Model, p: *const Pass, want: Want) !?Pass {
     return .{ .st = p.st, .ids = p.ids[L - t ..], .p0 = p.p0 + L - t, .span = p.span, .rows = try gpa.alloc(u32, 0), .x = x, .cpre = pre, .sh = sh, .img = img };
 }
 
+/// Start one whole-chunk job in table order (L1, then L14) before embedding. Leave
+/// carried jobs and TP's microbatch-dependent row selection to prefetchEngram.
+fn prefetchStateEngram(m: *Model, st: *const State, ids: []const u32) !?*engram.Prefetch {
+    if (ids.len <= w_mod.NARROW_ROWS or plan_api.session.mode == .dry or
+        m.engram_ahead != null or m.engrams.len == 0 or tp.on()) return null;
+    const hs = &(m.hash orelse return null);
+    const rows = try m.gpa.alloc(u32, ids.len * hs.n_layers * hs.cols());
+    defer m.gpa.free(rows);
+    {
+        const comp = try m.gpa.alloc(u32, ids.len);
+        defer m.gpa.free(comp);
+        for (ids, comp) |id, *dst| dst.* = m.compressedId(id);
+        hs.rows(st.hist.items, comp, rows);
+    }
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+    return try engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = st.n, .len = ids.len, .ids = rows }}, hs.cols(), ids.len);
+}
+
 /// A prompt chunk whose CED decoder tail nothing reads: another chunk wider than the window follows it in the same
 /// prefill. The tail would only fill the decoder's and the DSpark stages' window rings (`window` rows), and the next
 /// chunk's tail overwrites those rows before any query reads one: its band starts at its own first row (`cedReplay`).
@@ -2060,7 +2257,14 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     if (st.verify != null or ids.len <= m.cfg.window) return error.Dsv41NoCedSplit;
     transient_peak.begin();
     defer transient_peak.end(.prefill_chunk, ids.len, null);
-    var pass = try dsv41_model.beginPassWith(m, st, ids, st.n, span, vision);
+    const early = prefetchStateEngram(m, st, ids) catch null;
+    var pass = dsv41_model.beginPassWith(m, st, ids, st.n, span, vision) catch |err| {
+        if (early) |pf| pf.finish();
+        return err;
+    };
+    // beginPassWith hashes the same committed history. Pass.deinit now owns
+    // cancellation, and prefetchEngram can still schedule the successor.
+    pass.engram_pf = early;
     defer pass.deinit(m.gpa);
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     pass.ahead = ahead;

@@ -97,6 +97,19 @@ fn qsaTiledRatioFilter(targs: []const custom.RuntimeTarg) bool {
     return ratio >= 1 and bk > 0 and @rem(bk, ratio) == 0;
 }
 
+fn qsaQsplitSlabFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const nsg = findIntTarg(targs, "NSG") orelse return false;
+    const nsgt = findIntTarg(targs, "NSGT") orelse return false;
+    const ratio = findIntTarg(targs, "RATIO") orelse return false;
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const dk = findIntTarg(targs, "DK") orelse return false;
+    const dv = findIntTarg(targs, "DV") orelse return false;
+    return nsg >= 1 and nsgt >= nsg and nsgt <= 32 and ratio >= 1 and
+        dk >= 8 and dk <= 256 and @rem(dk, 8) == 0 and
+        dv >= 8 and dv <= 256 and @rem(dv, 8) == 0 and
+        gs >= 8 and @rem(gs, 8) == 0 and @rem(dk, gs) == 0 and @rem(dv, gs) == 0;
+}
+
 fn qsaSelectFcFilter(targs: []const custom.RuntimeTarg) bool {
     const tgs = findIntTarg(targs, "TGS") orelse return false;
     const k = findIntTarg(targs, "K") orelse return false;
@@ -191,6 +204,13 @@ fn hcReadU8Filter(targs: []const custom.RuntimeTarg) bool {
         h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
         r >= 64 and @rem(r, 64) == 0 and @rem(r, gs) == 0 and
         nrows >= 1;
+}
+
+fn hcReadU8NaxFilter(targs: []const custom.RuntimeTarg) bool {
+    const h = findIntTarg(targs, "H") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    return h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
+        r >= 64 and @rem(r, 64) == 0;
 }
 
 fn int8QuantGsOk(targs: []const custom.RuntimeTarg) bool {
@@ -339,6 +359,7 @@ const hc_du_params = [_]ParamSpec{
 };
 
 pub const specs: []const KernelSpec = &.{
+    @import("qwen4_qsa_state.zig").scatter_kernel,
     // ── trunk.zig GDN step kernels (4 SIMD kernels; Qwen4 is the only Cooler GDN caller) ──
     .{
         .name = "gated_delta_step",
@@ -516,6 +537,57 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = gdnDecodeRecurFilter,
     },
     .{
+        .name = "sushi_gdn_decode_fold_slots",
+        .header = trunk.GDN_KERNEL_HEADER,
+        .source = gdn_dec.K1_FOLD_SLOTS_SOURCE,
+        .inputs = &.{
+            .{ .name = "qkv", .ty = par("T") },
+            .{ .name = "a_in", .ty = par("T") },
+            .{ .name = "b_in", .ty = par("T") },
+            .{ .name = "conv_w", .ty = par("T") },
+            .{ .name = "A_log", .ty = par("AL") },
+            .{ .name = "dt_bias", .ty = par("T") },
+            .{ .name = "q_scale", .ty = par("T"), .scalar = true },
+            .{ .name = "k_scale", .ty = par("T"), .scalar = true },
+            .{ .name = "z", .ty = par("T") },
+            .{ .name = "norm_w", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+            .{ .name = "cs0", .ty = par("T") },
+            .{ .name = "si0", .ty = par("StT") },
+            .{ .name = "cs1", .ty = par("T") },
+            .{ .name = "si1", .ty = par("StT") },
+            .{ .name = "cs2", .ty = par("T") },
+            .{ .name = "si2", .ty = par("StT") },
+            .{ .name = "cs3", .ty = par("T") },
+            .{ .name = "si3", .ty = par("StT") },
+        },
+        .outputs = &.{
+            .{ .name = "gated", .ty = par("T") },
+            .{ .name = "co0", .ty = par("T") },
+            .{ .name = "so0", .ty = par("StT") },
+            .{ .name = "co1", .ty = par("T") },
+            .{ .name = "so1", .ty = par("StT") },
+            .{ .name = "co2", .ty = par("T") },
+            .{ .name = "so2", .ty = par("StT") },
+            .{ .name = "co3", .ty = par("T") },
+            .{ .name = "so3", .ty = par("StT") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "StT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "GATE_F32", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "HK", .kind = .fc_int },
+            .{ .name = "HV", .kind = .fc_int },
+            .{ .name = "DK", .kind = .ct_int, .ints = &.{128} },
+            .{ .name = "DV", .kind = .ct_int, .ints = &.{128} },
+            .{ .name = "C", .kind = .fc_int },
+            .{ .name = "NT", .kind = .ct_int, .ints = &.{ 256, 512 } },
+            .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "AL", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+        .fc_filter = gdnDecodeRecurFilter,
+    },
+    .{
         .name = "sushi_gdn_verify_fold_nocap",
         .header = trunk.GDN_KERNEL_HEADER,
         .source = gdn_dec.K1S_FOLD_NOCAP_SOURCE,
@@ -529,6 +601,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "conv_out", .ty = par("T") },
             .{ .name = "state_out", .ty = par("StT") },
             .{ .name = "conv_in", .ty = par("T") },
+            .{ .name = "ab_out", .ty = par("T") },
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
@@ -896,6 +969,229 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = qsaRatioFilter,
     },
 
+    // ── Qwen4 SSD KV-offload 16 KiB slab kernels (7 SIMD + 2 NAX) ──
+    .{
+        .name = "sushi_qwen4_slab_append_bf16",
+        .source = qgat.SLAB_APPEND_BF16_SOURCE,
+        .inputs = &.{
+            .{ .name = "k", .ty = fix(.bfloat16) },
+            .{ .name = "v", .ty = fix(.bfloat16) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "slab", .ty = fix(.uint8) }},
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_qwen4_slab_append_qfused",
+        .source = qgat.SLAB_APPEND_QFUSED_SOURCE,
+        .inputs = &.{
+            .{ .name = "k", .ty = fix(.bfloat16) },
+            .{ .name = "v", .ty = fix(.bfloat16) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "slab", .ty = fix(.uint8) }},
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_qwen4_slab_lut_remap",
+        .source = qgat.SLAB_LUT_REMAP_SOURCE,
+        .inputs = &.{
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "page_lut", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "phys_out", .ty = fix(.int32) },
+            .{ .name = "tail_out", .ty = fix(.int32) },
+        },
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_qwen4_slab_append_q",
+        .source = qgat.SLAB_APPEND_Q_SOURCE,
+        .inputs = &.{
+            .{ .name = "kq", .ty = fix(.uint32) },
+            .{ .name = "ks", .ty = fix(.bfloat16) },
+            .{ .name = "kb", .ty = fix(.bfloat16) },
+            .{ .name = "vq", .ty = fix(.uint32) },
+            .{ .name = "vs", .ty = fix(.bfloat16) },
+            .{ .name = "vb", .ty = fix(.bfloat16) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "slab", .ty = fix(.uint8) }},
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_attn_qsa256_qsplit_slab",
+        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = attn.QSA_ATTN_Q_SLAB_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+        },
+        .fc_filter = qsaQsplitSlabFcFilter,
+    },
+    .{
+        .name = "sushi_attn_qsa256_slab",
+        .header = qgat.QSA_SLAB_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = qgat.ATTN_QSA256_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+        },
+        .fc_filter = qsaRatioFilter,
+    },
+    .{
+        .name = "sushi_attn_qsa256_packed_slab",
+        .header = qgat.QSA_SLAB_HEADER ++ qgat.QSA_PACKED_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = qgat.ATTN_QSA256_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+        },
+        .fc_filter = qsaRatioFilter,
+    },
+    .{
+        .name = "sushi_attn_qsa256_tiled_slab",
+        .header = qgat.QSA_SLAB_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = qgat.ATTN_QSA256_TILED_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "unique_blocks", .ty = fix(.int32) },
+            .{ .name = "phys_blocks", .ty = fix(.int32) },
+            .{ .name = "row_mask", .ty = fix(.uint8) },
+            .{ .name = "tile_counts", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+        },
+        .fc_filter = qsaTiledRatioFilter,
+    },
+    .{
+        .name = "sushi_attn_qsa256_tiled_packed_slab",
+        .header = qgat.QSA_SLAB_HEADER ++ qgat.QSA_PACKED_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = qgat.ATTN_QSA256_TILED_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "unique_blocks", .ty = fix(.int32) },
+            .{ .name = "phys_blocks", .ty = fix(.int32) },
+            .{ .name = "row_mask", .ty = fix(.uint8) },
+            .{ .name = "tile_counts", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+        },
+        .fc_filter = qsaTiledRatioFilter,
+    },
+    .{
+        .name = "sushi_qsa_nax_slab",
+        .nax = true,
+        .header = if (custom.is_codegen) qgat.QSA_SLAB_HEADER ++ @embedFile("../kernels/qsa_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/qsa_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .ignored },
+            .{ .name = "BK", .kind = .ignored },
+            .{ .name = "RATIO", .kind = .ignored },
+        },
+    },
+    .{
+        .name = "sushi_qsa_nax_packed_slab",
+        .nax = true,
+        .header = if (custom.is_codegen) qgat.QSA_SLAB_HEADER ++ qgat.QSA_PACKED_HEADER ++ @embedFile("../kernels/qsa_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/qsa_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "slab", .ty = fix(.uint8) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "tail_phys", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{2} },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+        },
+        .fc_filter = qsaRatioFilter,
+    },
+
     // ── qwen4_qsa_select.zig (4 SIMD select / indexer kernels) ──
     .{
         .name = "sushi_qsa_select",
@@ -951,7 +1247,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = idxQNormRopeFcFilter,
     },
 
-    // ── qwen4_hc.zig (8 SIMD kernels) ──
+    // ── qwen4_hc.zig (SIMD + NAX kernels) ──
     .{
         .name = "sushi_hc_read_n",
         .source = qhc.HC_FUSED_N_SOURCE,
@@ -1108,6 +1404,57 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NROWS", .kind = .fc_int },
         },
         .fc_filter = hcReadU8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_u8_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_read_u8_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "act_in", .ty = par("T") },
+            .{ .name = "uw_q", .ty = fix(.uint32) },
+            .{ .name = "uw_s", .ty = par("T") },
+            .{ .name = "uw_b", .ty = par("T") },
+            .{ .name = "ipart_in", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "mixed_out", .ty = par("T") },
+            .{ .name = "inj_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadU8NaxFilter,
+    },
+    .{
+        .name = "sushi_hc_read_d8_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_read_d8_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+            .{ .name = "dpart_out", .ty = fix(.float32) },
+            .{ .name = "cnt", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadU8NaxFilter,
     },
     .{
         .name = "sushi_qwen4_hc_mix_int8",

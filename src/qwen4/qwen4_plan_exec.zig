@@ -19,7 +19,7 @@ const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const Arr = mlx.mlx_array;
 
 /// Maximum concurrent request slots in MTP/verify-only fixed rings when decoupling them from the
-/// 32-row joined decode/verify ceiling; explicit `max_concurrent > 16` still scales per-slot rings to match.
+/// 64-row joined decode/verify ceiling; explicit `max_concurrent > 16` still scales per-slot rings to match.
 pub const max_mtp_joined_slots: usize = 16;
 
 pub const ids_slots = 16;
@@ -395,7 +395,7 @@ pub const Plans = struct {
         // Ungrouped multi-slot verify (`forwardRowAxisVerify` when `verifyRowsGrouped == false`, e.g. streamed
         // BF16/STQ during `warmupSpecVerify` or live planner ticks) and grouped fallback both hold up to N verify
         // logits banks simultaneously (+2 for double-buffering / in-flight penalty shift). Decouple MTP/verify-only
-        // slot counts from the 32-row joined decode ceiling (`max_mtp_joined_slots = 16`) unless `max_concurrent`
+        // slot counts from the 64-row joined decode ceiling (`max_mtp_joined_slots = 16`) unless `max_concurrent`
         // explicitly exceeds 16.
         const mtp_joined: usize = @min(p.joined, max_mtp_joined_slots);
         const v_slots: usize = if (p.has_mtp)
@@ -439,7 +439,7 @@ pub const Plans = struct {
             try fixed_ring.ensureSlice(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
-            const joined_verify_rows: c_int = @min(qwen4_common.JOIN_LMHEAD_MAX_ROWS, @max(@as(c_int, @intCast(p.joined)), verify_max));
+            const joined_verify_rows: c_int = @min(qwen4_common.joinedMaxRows(s), @max(@as(c_int, @intCast(p.joined)), verify_max));
             try fixed_ring.ensureSlice(&p.verify_joined_fixed, joined_verify_rows * vocab, .bfloat16, s);
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
@@ -503,7 +503,7 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     errdefer gs.end();
     const kind: plan.dispatch.ExecKind = if (wide) .wide else .narrow;
     const guard = try plan.dispatch.enterArena(&p.host, kind, 0);
-    xfm.arch_state.qwen4.exec_caches_owned = true;
+    ownExecCaches(xfm);
     return .{
         .guard = guard,
         .plans = p,
@@ -518,8 +518,14 @@ pub fn logExecRefusal(ex: *const Exec, rows: usize, at: usize) bool {
     return plan.dispatch.logArenaRefusal("[qwen4-plan]", rows, at, p.region_rows);
 }
 
+pub fn ownExecCaches(xfm: *Trunk) void {
+    xfm.arch_state.qwen4.exec_caches_owned = true;
+    xfm.qk_angle_cache_owned = true;
+}
+
 pub fn clearExecCaches(xfm: *Trunk) void {
     xfm.clearQkAngleCache();
+    xfm.qk_angle_cache_owned = false;
     xfm.arch_state.qwen4.qsa_pooled_rope.deinit();
     xfm.arch_state.qwen4.exec_caches_owned = false;
 }

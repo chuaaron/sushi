@@ -7,6 +7,8 @@ const exl3 = @import("expert_exl3.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const kernels = @import("expert_exl3_kernels.zig");
 const rg_kernels = @import("rate_groups_kernels.zig");
+const bn128 = @import("moe_i8_bn128.zig");
+const bm32 = @import("moe_i8_bm32.zig");
 const rg = @import("rate_groups.zig");
 const root = @import("root.zig");
 const riders = @import("riders_gated.zig");
@@ -2345,10 +2347,14 @@ fn verifySortAndWindowsCase(
         for (0..groups) |g| {
             var wi: usize = g * per_all + rb.base[g];
             const end_w: usize = wi + per_all + rb.experts_of[g];
+            const dispatched: usize = @intCast(sw.w.dispatchLen(rb.experts_of[g]));
+            try t.expectEqual(@min(n, per_all + rb.experts_of[g]), dispatched);
+            const dispatch_end = wi + dispatched;
             for (rb.base[g]..rb.base[g] + rb.experts_of[g]) |e| {
                 const cnt = counts[e];
                 var off: u32 = 0;
                 while (off < cnt) : (off += @intCast(win)) {
+                    try t.expect(wi < dispatch_end);
                     try t.expectEqual(first + off, st[wi]);
                     try t.expectEqual(@min(@as(u32, @intCast(win)), cnt - off), nl[wi]);
                     wi += 1;
@@ -2403,6 +2409,12 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
             }
             try verifySortAndWindowsCase(alloc, s, c.e, c.g, buf, c.win, !on_engine, on_engine);
         }
+
+        // Fill the last group from its first window to the compact bound, including a repeated expert.
+        var distinct: [257]u32 = undefined;
+        for (&distinct, 0..) |*id, i| id.* = @intCast(@min(256 + i, 511));
+        for ([_]usize{ 240, 256, 257 }) |n|
+            try verifySortAndWindowsCase(alloc, s, 512, 2, distinct[0..n], 64, !on_engine, on_engine);
 
         // Single-slot sentinel, all-sentinel, and all-same-expert patterns.
         try verifySortAndWindowsCase(alloc, s, 16, 2, &.{0xffffffff}, 32, !on_engine, on_engine);
@@ -3361,7 +3373,49 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
         var tm = try rg.tileMajorCopy(e, &f.rb);
         defer tm.deinit();
 
-        // Rows = 8 (128 slots) stays on SIMD decode (`rows < 9`).
+        // Rows = 1, 4, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*16=80 < 5*24=120).
+        for ([_]usize{ 1, 4, 5 }) |rows_low| {
+            try f.redraw(alloc, rows_low, 20, null, c.seed + rows_low);
+            const xb = try rg.cast(e, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            const calls0 = rg.routed_nax_calls;
+            const yl = try rg.moeDecodeClamped(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit);
+            defer _ = mlx.mlx_array_free(yl);
+            try mlx.check(mlx.mlx_array_eval(yl));
+            try t.expectEqual(calls0, rg.routed_nax_calls);
+        }
+
+        // Default INT8 regime: rows = 8 (`M_expert = 128/24 = 5.33 >= 5`) engages BM=16 INT8 NAX and matches SIMD within INT8 tolerance.
+        {
+            const prev_i8 = kernels.int8_moe_force;
+            defer kernels.int8_moe_force = prev_i8;
+            kernels.int8_moe_force = true;
+            const rows_i8: usize = 8;
+            try f.redraw(alloc, rows_i8, 20, null, c.seed + 100 + rows_i8);
+            const xb = try rg.cast(e, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            const ref_i8 = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .routed_nax_off = true });
+            defer _ = mlx.mlx_array_free(ref_i8);
+            try mlx.check(mlx.mlx_array_eval(ref_i8));
+            const ref_f32 = (mlx.mlx_array_data_float32(ref_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_i8)];
+
+            const calls0 = rg.routed_nax_calls;
+            const got_i8 = try rg.moeDecodeClamped(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, null, null, limit);
+            defer _ = mlx.mlx_array_free(got_i8);
+            try mlx.check(mlx.mlx_array_eval(got_i8));
+            const got_f32 = (mlx.mlx_array_data_float32(got_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(got_i8)];
+            try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
+            for (got_f32) |v| try t.expect(std.math.isFinite(v));
+            const err = relRms(got_f32, ref_f32);
+            errdefer std.debug.print("standalone routed-nax i8 codec={s} rows={d}: relRms={d}\n", .{ @tagName(c.dec.codebook), rows_i8, err });
+            try t.expect(err < 0.05);
+        }
+
+        // BF16 regime (`int8_moe_force = false`): rows = 8 stays on SIMD (`rows < 9`), while rows = 9, 12, 16
+        // engage sorted BF16 NAX, hold < 0.005 relRms, and compile zero new pipelines across row counts.
+        const prev_i8_bf = kernels.int8_moe_force;
+        defer kernels.int8_moe_force = prev_i8_bf;
+        kernels.int8_moe_force = false;
         {
             try f.redraw(alloc, 8, 20, null, c.seed + 8);
             const xb = try rg.cast(e, f.x, .bfloat16);
@@ -3373,8 +3427,6 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
             try t.expectEqual(calls0, rg.routed_nax_calls);
         }
 
-        // Warm once at rows = 9, then verify rows = 9, 12, 16 engage sorted BF16 NAX, hold < 0.005 relRms,
-        // and compile zero new pipelines across row counts.
         var pipes_after_9: u64 = 0;
         for ([_]usize{ 9, 12, 16 }) |rows| {
             try f.redraw(alloc, rows, 20, null, c.seed + rows);
@@ -3460,7 +3512,64 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
     var se = try sharedOf(&f);
     defer freeBank(&se.bank);
 
-    // Rows = 8 stays on SIMD decode (`rows < 9`).
+    // Rows = 1, 4, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*8=40 < 5*12=60).
+    for ([_]usize{ 1, 4, 5 }) |rows_low| {
+        try f.redraw(alloc, rows_low, 400, null, 0x9200 + rows_low);
+        const xb = try rg.cast(e, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        kernels.setDecodeParams(dec);
+        const calls0 = rg.routed_nax_calls;
+        const yl = (try rg.moeDecodeClampedSharedFused(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(yl);
+        try mlx.check(mlx.mlx_array_eval(yl));
+        try t.expectEqual(calls0, rg.routed_nax_calls);
+    }
+
+    // Default INT8 regime: rows = 8 (`M_expert = 64/12 = 5.33 >= 5`) engages BM=16 INT8 NAX routed+shared and matches INT8 prefill bit-exact.
+    {
+        const prev_i8 = kernels.int8_moe_force;
+        defer kernels.int8_moe_force = prev_i8;
+        kernels.int8_moe_force = true;
+        const rows_i8: usize = 8;
+        try f.redraw(alloc, rows_i8, 400, null, 0x9250 + rows_i8);
+        const xb = try rg.cast(e, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+        kernels.setDecodeParams(dec);
+        const ref_i8 = (try rg.moeDecodeClampedSharedFusedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit, .{ .shared_nax_off = true })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(ref_i8);
+        try mlx.check(mlx.mlx_array_eval(ref_i8));
+        const ref_f32 = (mlx.mlx_array_data_float32(ref_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(ref_i8)];
+
+        const calls0 = rg.routed_nax_calls;
+        kernels.setDecodeParams(dec);
+        const got_i8 = (try rg.moeDecodeClampedSharedFused(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, se, limit)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_i8);
+        try mlx.check(mlx.mlx_array_eval(got_i8));
+        const got_f32 = (mlx.mlx_array_data_float32(got_i8) orelse return error.Unreadable)[0..mlx.mlx_array_size(got_i8)];
+        try t.expectEqual(calls0 + 1, rg.routed_nax_calls);
+        for (got_f32) |v| try t.expect(std.math.isFinite(v));
+        const err = relRms(got_f32, ref_f32);
+        errdefer std.debug.print("fused routed-nax i8 rows={d}: relRms={d}\n", .{ rows_i8, err });
+        try t.expect(err < 0.08);
+        // Bit-exact against INT8 prefill (`BN=32` forced) so zero kernel/dispatch discrepancy can hide inside INT8 quantization noise.
+        const prev_bn64 = rg.int8_bn64_force;
+        defer rg.int8_bn64_force = prev_bn64;
+        rg.int8_bn64_force = false;
+        kernels.setDecodeParams(dec);
+        const ref_prefill_i8 = (try rg.moePrefillSharedFusedEarlyTo(e, xb, &tm, f.slots, f.scores, f.topk(), limit, se, null, .float32)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(ref_prefill_i8);
+        var cg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cg);
+        var cp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cp);
+        try t.expectEqualSlices(u8, try bytesOf(e, ref_prefill_i8, &cp), try bytesOf(e, got_i8, &cg));
+    }
+
+    // BF16 regime (`int8_moe_force = false`): rows = 8 stays on SIMD (`rows < 9`), while rows = 12, 16
+    // engage BF16 routed+shared NAX, hold < 0.005 relRms, 0 late pipelines.
+    const prev_i8_bf = kernels.int8_moe_force;
+    defer kernels.int8_moe_force = prev_i8_bf;
+    kernels.int8_moe_force = false;
     {
         try f.redraw(alloc, 8, 400, null, 0x9208);
         const xb = try rg.cast(e, f.x, .bfloat16);
@@ -3473,7 +3582,6 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
         try t.expectEqual(calls0, rg.routed_nax_calls);
     }
 
-    // Rows = 12 (96 slots) and 16 (128 slots): engage BF16 routed+shared NAX, hold < 0.005 relRms, 0 late pipelines.
     for ([_]usize{ 12, 16 }) |rows| {
         try f.redraw(alloc, rows, 400, null, 0x9200 + rows);
         const xb = try rg.cast(e, f.x, .bfloat16);
@@ -5071,6 +5179,41 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
     };
     const base = try bytesOf(s, outs[0], &c[0]);
     for (1..4) |i| try t.expectEqualSlices(u8, base, try bytesOf(s, outs[i], &c[i]));
+    if (mlx.getShape(xb)[0] == 33 and rb.inter_lo != null) {
+        const prev = bn128.moe_i8_bn128_force;
+        defer bn128.moe_i8_bn128_force = prev;
+        bn128.moe_i8_bn128_force = true;
+        kernels.int8_moe_force = true;
+        const before = bn128.calls;
+        const sliced = try int8PrefillChain(s, f, rb, shared, xb);
+        defer _ = mlx.mlx_array_free(sliced);
+        var cs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cs);
+        try t.expectEqualSlices(u8, base, try bytesOf(s, sliced, &cs));
+        try t.expectEqual(before + 3 * @as(u64, rb.count), bn128.calls);
+    }
+    // Verify register-direct BM=32 BN=64 matches BN=32, 8-SG 64x64, and BM=16 BN=128 byte-for-byte.
+    {
+        const prev_bm32 = bm32.force;
+        const prev_bn64 = rg.int8_bn64_force;
+        const prev_bn128 = bn128.moe_i8_bn128_force;
+        defer {
+            bm32.force = prev_bm32;
+            rg.int8_bn64_force = prev_bn64;
+            bn128.moe_i8_bn128_force = prev_bn128;
+        }
+        bm32.force = true;
+        rg.int8_bn64_force = null;
+        bn128.moe_i8_bn128_force = false;
+        kernels.int8_moe_force = true;
+        const before_bm32 = bm32.calls;
+        const out_bm32 = try int8PrefillChain(s, f, rb, shared, xb);
+        defer _ = mlx.mlx_array_free(out_bm32);
+        var c32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c32);
+        try t.expectEqualSlices(u8, base, try bytesOf(s, out_bm32, &c32));
+        try t.expectEqual(before_bm32 + 3 * @as(u64, rb.count), bm32.calls);
+    }
     const f16_base = try bytesOf(s, outs[4], &c[4]);
     try t.expectEqualSlices(u8, f16_base, try bytesOf(s, outs[5], &c[5]));
     try t.expect(!std.mem.eql(u8, base, f16_base));
@@ -5203,7 +5346,7 @@ test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sent
     }
 }
 
-test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4, 9, 12, 16" {
+test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4..33" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
@@ -5237,7 +5380,7 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
     const d = f.rb.views[0].down;
 
     var pipes_after_r9: u64 = 0;
-    for ([_]usize{ 4, 9, 12, 16 }) |rows| {
+    for ([_]usize{ 4, 9, 12, 16, 17, 20, 24, 32, 33 }) |rows| {
         try f.redraw(alloc, rows, 400, null, 0x9440 + rows);
         const xb = try rg.cast(e, f.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
@@ -5249,7 +5392,7 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
         defer _ = mlx.mlx_array_free(ref);
         try mlx.check(mlx.mlx_array_eval(ref));
 
-        // Default policy: rows=4 -> prepared_mid+g0; rows=9,12,16 -> prepared_mid+g2.
+        // Default policy: rows=4 -> prepared_mid+g0; rows=9..32 -> prepared_mid+g2; rows=33 -> unprepared+g0.
         kernels.prepared_mid_force = null;
         kernels.group_force = null;
         kernels.grouped_widest = 0;
@@ -5257,13 +5400,13 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
         defer _ = mlx.mlx_array_free(got);
         try mlx.check(mlx.mlx_array_eval(got));
 
-        const want_g: c_int = if (rows >= 9) 2 else 0;
+        const want_g: c_int = if (rows >= 9 and rows <= 32) 2 else 0;
         try t.expectEqual(want_g, kernels.grouped_widest);
 
         if (rows == 9) {
             pipes_after_r9 = mlx.engine.pipelinesMade().count;
-        } else if (rows > 9) {
-            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12 and 16 compile 0 new PSOs.
+        } else if (rows > 9 and rows <= 32) {
+            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12..32 compile 0 new PSOs.
             try t.expectEqual(pipes_after_r9, mlx.engine.pipelinesMade().count);
         }
 
@@ -5274,7 +5417,7 @@ test "exl3 rate groups: 2048x512 c=4 uniform prepared+g2 holds 0-ULP parity and 
     }
 }
 
-test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4, 9, 12, 16" {
+test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0 late PSOs across rows 4..33" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
@@ -5306,7 +5449,7 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
     defer tm.deinit();
 
     var pipes_after_r9: u64 = 0;
-    for ([_]usize{ 4, 9, 12, 16 }) |rows| {
+    for ([_]usize{ 4, 9, 12, 16, 17, 20, 24, 32, 33 }) |rows| {
         try f.redraw(alloc, rows, 400, null, 0x38f1 + rows);
         const xb = try rg.cast(e, f.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
@@ -5317,20 +5460,20 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
         defer _ = mlx.mlx_array_free(ref);
         try mlx.check(mlx.mlx_array_eval(ref));
 
-        // Default policy: rows=4 -> g0; rows=9,12,16 -> g2.
+        // Default policy: rows=4 -> g0; rows=9..32 -> g2; rows=33 -> g4.
         rg.group_force = null;
         kernels.grouped_widest = 0;
         const got = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, 10, .bfloat16, null, null, 0, .{ .routed_nax_off = true });
         defer _ = mlx.mlx_array_free(got);
         try mlx.check(mlx.mlx_array_eval(got));
 
-        const want_g: c_int = if (rows >= 9) 2 else 0;
+        const want_g: c_int = if (rows >= 9 and rows <= 32) 2 else if (rows > 32) 4 else 0;
         try t.expectEqual(want_g, kernels.grouped_widest);
 
         if (rows == 9) {
             pipes_after_r9 = mlx.engine.pipelinesMade().count;
-        } else if (rows > 9) {
-            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12 and 16 compile 0 new PSOs.
+        } else if (rows > 9 and rows <= 32) {
+            // Once rows=9 warms the grouped PSOs (threadgroups_per_grid.y, no NSLOTS FC), rows=12..32 compile 0 new PSOs.
             try t.expectEqual(pipes_after_r9, mlx.engine.pipelinesMade().count);
         }
 
@@ -5338,5 +5481,231 @@ test "exl3 rate groups: 2560x640 c=4 ragged prepared+g2 holds 0-ULP parity and 0
         const ref_u16 = (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..nel];
         const got_u16 = (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0..nel];
         try t.expectEqualSlices(u16, ref_u16, got_u16);
+    }
+}
+
+test "exl3 ragged verify: serial bytes through 16, Cooler INT8 and FP16 NAX at 17..64 and SIMD fallback" {
+    try checkWideVerify(true);
+}
+
+fn verifySlice(s: mlx.mlx_stream, a: mlx.mlx_array, row: c_int, count: c_int) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, a, &[_]c_int{ 0, row, 0 }, 3, &[_]c_int{ 1, row + count, mlx.getShape(a)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    return out;
+}
+
+fn verifyMoe(comptime ragged: bool, s: mlx.mlx_stream, f: *const Fixture, x: mlx.mlx_array, ids: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    if (ragged) return root.moeRagged(s, x, &f.rb, ids, sc, dec, true, null, null);
+    return root.moe(s, x, f.banks[0], ids, sc, dec, true);
+}
+
+/// Use the same synthetic banks and checks for both public entry points.
+pub fn checkWideVerify(comptime ragged: bool) !void {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+    const saved = kernels.activeDecode();
+    defer kernels.setDecodeParams(saved);
+    const calls = if (ragged) &rg.routed_nax_calls else &kernels.prefill_calls;
+    const k = if (ragged) 10 else 8;
+    const hidden = if (ragged) 2560 else 2048;
+    const row_bytes = hidden * @sizeOf(u16);
+    defer side_cache.dropAll(1);
+    for ([_]bool{ false, true }) |cooler| {
+        mlx.engine.enabled = cooler;
+        const s = if (cooler) mlx.engine.stream() else mlx.gpuStream();
+        const scope = host_side.enter(s);
+        defer scope.end();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        // Production projection dimensions and K with smaller expert pools to bound fixture memory.
+        var f = if (ragged)
+            try sharedLayer(alloc, s, hidden, 640, &.{ .{ 40, 40, 40 }, .{ 56, 56, 56 } }, &.{ 8, 8 }, k, 0x9301)
+        else
+            try sharedLayer(alloc, s, hidden, 512, &.{.{ 64, 64, 64 }}, &.{16}, k, 0x9302);
+        defer f.deinit();
+        var pack: ?rg.Ragged = null;
+        defer if (pack) |*rb| rb.deinit();
+        if (ragged and cooler) {
+            const tm = try rg.tileMajorCopy(s, &f.rb);
+            pack = f.rb;
+            f.rb = tm;
+        }
+        // The plan probes joined decode at 32 (uniform argsort <=256 slots), then verify at 40 and 64.
+        const prev_moe = kernels.int8_moe_force;
+        defer kernels.int8_moe_force = prev_moe;
+        const cases = [_]struct { rows: c_int, fallback: bool = false }{
+            .{ .rows = 16 }, .{ .rows = 32 }, .{ .rows = 40 },                   .{ .rows = 64 },
+            .{ .rows = 17 }, .{ .rows = 24 }, .{ .rows = 24, .fallback = true },
+        };
+        for (cases) |case| {
+            const rows = case.rows;
+            const fallback = case.fallback;
+            kernels.int8_moe_force = !fallback;
+            if (!cooler and (rows != 24 or fallback)) continue;
+            if (ragged and rows == 32) continue;
+            try f.redraw(alloc, @intCast(rows), 20, null, @intCast(9000 + rows));
+            const xb = try rg.cast(s, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            const x = try rg.reshaped(s, xb, &.{ 1, rows, hidden });
+            defer _ = mlx.mlx_array_free(x);
+            const ids = try rg.reshaped(s, f.slots, &.{ 1, rows, k });
+            defer _ = mlx.mlx_array_free(ids);
+            const sc = try rg.reshaped(s, f.scores, &.{ 1, rows, k });
+            defer _ = mlx.mlx_array_free(sc);
+            const before = calls.*;
+            const launches = kernels.sorted_f16_nax_calls;
+            const launches_i8 = kernels.sorted_i8_nax_calls;
+            const ref = blk: {
+                const simd = root.device.forceMatrix(false);
+                defer simd.end();
+                const y = try verifyMoe(ragged, s, &f, x, ids, sc);
+                errdefer _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_array_eval(y));
+                break :blk y;
+            };
+            defer _ = mlx.mlx_array_free(ref);
+            try t.expectEqual(before, calls.*);
+            const sorted = cooler and rows > 16 and kernels.gemmNaxOn() and !rg.routed_nax_off and !kernels.routedNaxOff() and
+                (ragged or kernels.gemmWindowAligned());
+            const use_i8 = sorted and kernels.int8MoeActive();
+            const got = blk: {
+                const seal = sorted and !fallback and (rows == 17 or rows == 24);
+                if (seal) mlx.engine.seal(true);
+                defer if (seal) mlx.engine.seal(false);
+                const late = mlx.engine.latePipelines();
+                const y = try verifyMoe(ragged, s, &f, x, ids, sc);
+                errdefer _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_array_eval(y));
+                if (seal) try t.expectEqual(late, mlx.engine.latePipelines());
+                break :blk y;
+            };
+            defer _ = mlx.mlx_array_free(got);
+            try t.expectEqual(before + @intFromBool(sorted), calls.*);
+            const expected: u64 = if (sorted) (if (ragged) 6 else 3) else 0;
+            try t.expectEqual(launches + (if (use_i8) 0 else expected), kernels.sorted_f16_nax_calls);
+            try t.expectEqual(launches_i8 + (if (use_i8) expected else 0), kernels.sorted_i8_nax_calls);
+            try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(got));
+            try t.expectEqualSlices(c_int, mlx.getShape(x), mlx.getShape(got));
+            var cg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cg);
+            var cr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cr);
+            if (sorted) {
+                const values = try toF32(s, got, &cg);
+                const reference = try toF32(s, ref, &cr);
+                for (values, reference) |a, b| try t.expect(std.math.isFinite(a) and std.math.isFinite(b));
+                const bar: f64 = if (use_i8) 0.05 else 0.005;
+                try t.expect(relRms(values, reference) < bar);
+                // These small pools need the sparse override. Warm at 40, then repeat under seal at 24.
+                if (use_i8 and (rows == 40 or rows == 24)) {
+                    const prev = bn128.moe_i8_bn128_force;
+                    defer bn128.moe_i8_bn128_force = prev;
+                    bn128.moe_i8_bn128_force = true;
+                    const late = mlx.engine.latePipelines();
+                    if (rows == 24) mlx.engine.seal(true);
+                    defer if (rows == 24) mlx.engine.seal(false);
+                    const start = bn128.calls;
+                    const wide = try verifyMoe(ragged, s, &f, x, ids, sc);
+                    defer _ = mlx.mlx_array_free(wide);
+                    var cw = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cw);
+                    var cb = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cb);
+                    const base = try bytesOf(s, got, &cb);
+                    try t.expectEqualSlices(u8, base, try bytesOf(s, wide, &cw));
+                    try t.expectEqual(start + expected, bn128.calls);
+                    if (ragged) {
+                        const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+                        const windows = kernels.pack_i8_into_windows;
+                        const packed_out = try root.moeRagged(s, x, &pack.?, ids, sc, dec, true, null, null);
+                        defer _ = mlx.mlx_array_free(packed_out);
+                        var cp = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(cp);
+                        try t.expectEqualSlices(u8, base, try bytesOf(s, packed_out, &cp));
+                        try t.expectEqual(start + 2 * expected, bn128.calls);
+                        try t.expect(kernels.pack_i8_into_windows > windows);
+                    }
+                    if (rows == 24) try t.expectEqual(late, mlx.engine.latePipelines());
+                }
+                // Reuse the same inputs and SIMD reference while INT8 MoE is forced on.
+                if (rows == 24 and !fallback and (!ragged or use_i8)) {
+                    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+                    const fp16_before = kernels.sorted_f16_nax_calls;
+                    const i8_before = kernels.sorted_i8_nax_calls;
+                    const windows_before = kernels.pack_i8_into_windows;
+                    const extra = if (ragged) blk: {
+                        try t.expect(!pack.?.tile_major);
+                        break :blk try root.moeRagged(s, x, &pack.?, ids, sc, dec, true, null, null);
+                    } else try root.moe(s, x, f.banks[0], ids, sc, dec, false);
+                    defer _ = mlx.mlx_array_free(extra);
+                    var converted = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(converted);
+                    const actual = try toF32(s, extra, &converted);
+                    try t.expectEqual(fp16_before + (if (ragged) 0 else 3), kernels.sorted_f16_nax_calls);
+                    try t.expectEqual(i8_before + (if (ragged) 6 else 0), kernels.sorted_i8_nax_calls);
+                    // Two groups, three projections, ceil(240 / 64) + 8 windows per launch.
+                    if (ragged) {
+                        try t.expectEqual(windows_before + 6 * 12, kernels.pack_i8_into_windows);
+                        // The unforced pack arm is BN32. Both forced layouts matched got above.
+                        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(actual));
+                    }
+                    try t.expect(relRms(actual, reference) < (if (ragged) 0.05 else 0.005));
+                }
+                // Verify both runtime opt-outs (`rg.routed_nax_off` and `SUSHI_EXL3_ROUTED_NAX_OFF`) stay byte-exact on SIMD.
+                if (rows == 24 and !fallback) {
+                    const c_ref = try bytesOf(s, ref, &cr);
+                    inline for (.{ "rg", "env" }) |opt| {
+                        const prev_rg = rg.routed_nax_off;
+                        const prev_env = kernels.routed_nax_off_override;
+                        if (comptime std.mem.eql(u8, opt, "rg")) rg.routed_nax_off = true else kernels.routed_nax_off_override = true;
+                        defer {
+                            rg.routed_nax_off = prev_rg;
+                            kernels.routed_nax_off_override = prev_env;
+                        }
+                        const opt_before = calls.*;
+                        const opt_launches = kernels.sorted_f16_nax_calls;
+                        const opt_i8 = kernels.sorted_i8_nax_calls;
+                        const y_opt = try verifyMoe(ragged, s, &f, x, ids, sc);
+                        defer _ = mlx.mlx_array_free(y_opt);
+                        try mlx.check(mlx.mlx_array_eval(y_opt));
+                        try t.expectEqual(opt_before, calls.*);
+                        try t.expectEqual(opt_launches, kernels.sorted_f16_nax_calls);
+                        try t.expectEqual(opt_i8, kernels.sorted_i8_nax_calls);
+                        var co = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(co);
+                        try t.expectEqualSlices(u8, c_ref, try bytesOf(s, y_opt, &co));
+                    }
+                }
+            } else {
+                const bytes = try bytesOf(s, got, &cg);
+                try t.expectEqualSlices(u8, try bytesOf(s, ref, &cr), bytes);
+                if (rows == 16) {
+                    // Compare every serial tick and every shorter joined width to the same 16-row result.
+                    for (1..16) |count| {
+                        const starts: usize = if (count == 1) 16 else 1;
+                        for (0..starts) |i| {
+                            const xi = try verifySlice(s, x, @intCast(i), @intCast(count));
+                            defer _ = mlx.mlx_array_free(xi);
+                            const ii = try verifySlice(s, ids, @intCast(i), @intCast(count));
+                            defer _ = mlx.mlx_array_free(ii);
+                            const si = try verifySlice(s, sc, @intCast(i), @intCast(count));
+                            defer _ = mlx.mlx_array_free(si);
+                            const part = try verifyMoe(ragged, s, &f, xi, ii, si);
+                            defer _ = mlx.mlx_array_free(part);
+                            var cs = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(cs);
+                            try t.expectEqualSlices(u8, bytes[i * row_bytes ..][0 .. count * row_bytes], try bytesOf(s, part, &cs));
+                        }
+                    }
+                    try t.expectEqual(before, calls.*);
+                    try t.expectEqual(launches_i8, kernels.sorted_i8_nax_calls);
+                }
+            }
+        }
     }
 }

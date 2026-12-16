@@ -4,7 +4,7 @@ How Qwen3.8-Flash-Next attends past 2048 tokens: the QSA indexer, block selectio
 width, the indexer history, and the long-context admission and load-time bills. Every mechanism here is gated by ONE
 predicate, `ModelConfig.longCtxGated()`. Read this before touching any `qsa*` function in `src/qwen4/qwen4_qsa_*.zig`, `src/attn_kernels.zig` or `src/nax_gate.zig`.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md),
 [engine-kv-cache](engine-kv-cache.md), [engine-memory-admission](engine-memory-admission.md),
 [engine-mtp](engine-mtp.md), [perf-baselines](qwen4-perf.md#qsa).
 
@@ -87,6 +87,10 @@ separate M-RoPE guard.
   in `sushi_qsa_idx_q_norm_rope` for both `HD = 128` (`qwen4_exp`) and `HD = 256` (`qwen4_moe`).
 
 ## Indexer history
+
+- Cooler can append BF16 keys for two to eight slots in one dispatch per bank. Pooling reads the old ring first,
+  then each lane shifts its own four columns before appending. The same pipeline writes both dense KV heads.
+  Shared snapshots, growth, unsupported layouts and larger groups use the existing append paths.
 
 - ONE copy per (slot ∪ entry); the newest snap holds the history's own rows at commit (`commitQsaHistoryToLatest`: a view of the
   live buffer only where it holds no more blocks than the snap keeps, else a cut copy; `handoffQsaHistoryToLatest` views

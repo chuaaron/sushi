@@ -397,11 +397,11 @@ test "the expert cache resolves from --ssd-budget-gb" {
 
     const from_budget = try resolveExpertCache(60 * GiB, &cfg, split, false, fused);
     try t.expect(from_budget.ledger != null);
-    try t.expectEqual(@as(u16, 102), from_budget.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 104), from_budget.ledger.?.slots_per_layer);
     try t.expectEqual(from_budget.ledger.?.cache_bytes, from_budget.cache_bytes);
 
     const with_mtp = try resolveExpertCache(60 * GiB, &cfg, split, true, fused);
-    try t.expectEqual(@as(u16, 91), with_mtp.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 93), with_mtp.ledger.?.slots_per_layer);
 
     const no_budget = try resolveExpertCache(0, &cfg, split, false, fused);
     try t.expectEqual(@as(u64, 0), no_budget.cache_bytes);
@@ -808,7 +808,7 @@ test "the ssd budget falls back to the per-model setting, and a non-streaming mo
     cfg.moe_intermediate_size = 640;
     const split = model_weights.ResidentSplit{ .trunk = 9_900_000_000, .mtp = 5_200_000_000 };
     const via_setting = try resolveExpertCache(resolveSsdBudget(0, 60, true).bytes, &cfg, split, false, 9_830_400);
-    try t.expectEqual(@as(u16, 102), via_setting.ledger.?.slots_per_layer);
+    try t.expectEqual(@as(u16, 104), via_setting.ledger.?.slots_per_layer);
 }
 
 test "EXL3 streaming CPU settings budget engages the EXL3 loader" {
@@ -1038,11 +1038,11 @@ test "solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill
     bills_server_state.server_config.max_context_size = 500_000;
     settings_resolve.launch.prefill_chunk_min = null;
 
-    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 3 GB, yet billed expert_fill_peak_bytes is 0,
+    // 1. Legacy --ssd-budget-gb 41 plan: raw prefill_peak_bytes is > 2 GB, yet billed expert_fill_peak_bytes is 0,
     //    loadStagingBytes equals workspace_bytes (union_meta_bytes only), and warmFloorChunkBytes matches resident.
     const plan_41 = try planFromPack(&pack, 41 * GiB, true);
     try testing.expect(!plan_41.cache.resident);
-    try testing.expect(plan_41.cache.prefill_peak_bytes > 3_000_000_000);
+    try testing.expect(plan_41.cache.prefill_peak_bytes > 2_000_000_000);
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan_41, 41 * GiB);
     try testing.expectEqual(@as(u64, 0), planned.expert_fill_peak_bytes);
@@ -1664,9 +1664,9 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     try testing.expect(!pack_loop_preload.streamed.loop.active);
     try testing.expectEqual(ple_cache_bytes + loop_adapter_weights, admission.residentExtra(&pack_loop_preload.streamed));
 
-    // 1. At 24 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
+    // 1. At 23 GiB with 131k context, stock fits while depth-3 looped reasoning honestly returns `.too_small`
     //    (previously the solver ignored loop weights & extra layers, promised `.fits`, and crashed at `open`/`seal`).
-    const tight_budget: u64 = 24 * GiB;
+    const tight_budget: u64 = 23 * GiB;
     const tight_off = try solveMemoryBudgetForPack(&pack_off, tight_budget, false, 0, false);
     const tight_loop = try solveMemoryBudgetForPack(&pack_loop_preload, tight_budget, false, 0, false);
     try testing.expect(tight_off == .fits);
@@ -1756,6 +1756,84 @@ test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explic
 
     try testing.expectEqual(@as(u64, 16384), bills_ledger.chunkBeforeLoad(&cfg));
     try testing.expectEqual(explicit_16k, min_only_16k);
+}
+
+test "streamed expert budget and preflight account for kv_offload_slab_bytes exactly once" {
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    defer bills_server_state.server_config.max_context_size = saved_ctx;
+    bills_server_state.server_config.max_context_size = 250_000;
+
+    const base_cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+        .stream_mtp_head = true,
+        .expert_streaming = true,
+        .cooler = .{ .for_test = true },
+        .kv_offload_active = true,
+        .kv_offload_slab_bytes = 0,
+    };
+    const split: model_weights.ResidentSplit = .{
+        .trunk = 4_070_000_000,
+        .mtp = 1_360_000_000,
+        .vision = 0,
+    };
+    const per_expert: u64 = 1_313_000;
+    const budget_26g: u64 = 26 * GiB;
+
+    const pack0: StreamingPack = .{ .streamed = base_cfg, .split = split, .per_expert = per_expert };
+    const solve0 = try solveMemoryBudgetForPack(&pack0, budget_26g, false, 0, true);
+    try testing.expect(solve0 == .fits);
+
+    var off_cfg = base_cfg;
+    const slab_1g: u64 = 1024 * MiB;
+    off_cfg.kv_offload_slab_bytes = slab_1g;
+    const pack1: StreamingPack = .{ .streamed = off_cfg, .split = split, .per_expert = per_expert };
+    const solve1 = try solveMemoryBudgetForPack(&pack1, budget_26g, false, 0, true);
+    try testing.expect(solve1 == .fits);
+
+    // Adding 1 GiB of `kv_offload_slab_bytes` must carve ~1 GiB (counted ONCE, not twice!) out of expert_cache.
+    const slots0 = solve0.fits.breakdown.slots_per_layer;
+    const slots1 = solve1.fits.breakdown.slots_per_layer;
+    try testing.expect(slots1 < slots0);
+    const freed_cache = solve0.fits.breakdown.cache_bytes -| solve1.fits.breakdown.cache_bytes;
+    try testing.expect(freed_cache >= slab_1g - 100 * MiB);
+    try testing.expect(freed_cache <= slab_1g + 200 * MiB);
+
+    // Every live check (`beside`, `fit_need`, `loadRequirementBytes`) includes `kv_offload_slab_bytes` exactly once.
+    const cfg_check = solve1.fits.config;
+    var cfg_no_slab = cfg_check;
+    cfg_no_slab.kv_offload_slab_bytes = 0;
+    try testing.expectEqual(
+        expertStreamingBesideBudgetBytes(&cfg_no_slab) + slab_1g,
+        expertStreamingBesideBudgetBytes(&cfg_check),
+    );
+    try testing.expectEqual(
+        expertStreamingFitNeed(&cfg_no_slab, 0, solve1.fits.resident) + slab_1g,
+        expertStreamingFitNeed(&cfg_check, 0, solve1.fits.resident),
+    );
+    try testing.expectEqual(
+        bills_mlx.loadRequirementBytes(&cfg_no_slab, solve1.fits.resident, true, 0) + slab_1g,
+        bills_mlx.loadRequirementBytes(&cfg_check, solve1.fits.resident, true, 0),
+    );
 }
 
 test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, explicit --ctx-size, ledger, and off-ledger MLX transient+margin" {

@@ -1,25 +1,38 @@
-# Quantizing Any Tensor to STQ (`sushi convert stq`)
+# Quantizing Any Tensor to STQ (`bento quant` / `verify` / `dequant`)
 
-`sushi convert stq` quantizes, verifies, and dequantizes arbitrary `.safetensors` files or sharded directories into **Sushi Trellis Quant (STQ)** format on Apple Silicon Metal — with zero model-architecture assumptions.
+`bento` (standalone zero-MLX Zig+Metal converter shipped beside `sushi`) quantizes, verifies, and dequantizes arbitrary `.safetensors` files or sharded directories into **Sushi Trellis Quant (STQ)** format on Apple Silicon Metal — with zero model-architecture assumptions.
 
 ## Quickstart
 
 ```bash
 # Quantize any .safetensors file (defaults: SPEC1 K=4.0, window 16, pair-major 16 KiB aligned)
-sushi convert stq --in weights.safetensors --out weights.stq.safetensors
+bento quant --in weights.safetensors --out weights.stq.safetensors
 
 # Quantize with PAIR1 at 2 bpw (lightest decode codec, window 16, pair-major default)
-sushi convert stq --in weights.safetensors --out weights.pair1.safetensors \
+bento quant --in weights.safetensors --out weights.pair1.safetensors \
   --codebook pair1 --k 2
 
 # Quantize a sharded model directory (rebuilds model.safetensors.index.json automatically)
-sushi convert stq --in model-bf16/ --out model-stq/ --codebook spec1 --k 4
+bento quant --in model-bf16/ --out model-stq/ --codebook spec1 --k 4
 
 # Measure per-tensor and weighted NMSE + compression ratio against the source
-sushi convert stq --verify --in weights.safetensors --stq weights.stq.safetensors
+bento verify --in weights.safetensors --stq weights.stq.safetensors
 
 # Reconstruct back to BF16 / F16 / F32 (un-pads and restores original shapes)
-sushi convert stq --dequantize --in weights.stq.safetensors --out recon.bf16.safetensors --dtype bf16
+bento dequant --in weights.stq.safetensors --out recon.bf16.safetensors --dtype bf16
+```
+
+## DeepSeek-V4.1 expert scales
+
+For a model pack with a layer-major capture, choose one [Fisher mode](encoder.md#fisher-and-target) on `bento pack`.
+Omit both flags for the default scales. These options apply only to backbone experts and require separate output directories.
+
+```bash
+# Offline gate, up and down Fishers by source expert
+bento pack --model model/ --capture calib/ --out pack-offline/ --fisher-dir fishers/
+
+# Local gate and up Fishers from routed inputs
+bento pack --model model/ --capture calib/ --out pack-local/ --fisher-swiglu
 ```
 
 ## Choosing a Codebook
@@ -27,11 +40,9 @@ sushi convert stq --dequantize --in weights.stq.safetensors --out recon.bf16.saf
 | Codebook | Supported `K` (bpw, `0.125` steps) | Window | Best For |
 |---|---|---|---|
 | `spec1` *(default)* | `1.5` – `8.0` | `16` *(default)* or `15` | Highest accuracy across all rates (dense linears, embeddings, `lm_head`, general weights) |
-| `pair1` | `1.5` – `4.0` | `16` (fixed) | Fastest Metal decode (decodes 2 weights from 1 codeword; ideal for low-bit 1.5–4 bpw weights) |
-| `std1` | `1.5` – `4.0` | `12` – `16` | Single standardized `(mult, mask)` pair across all rates |
-| `mcg` / `mul1` | `1.5` – `8.0` | `12` – `16` | Legacy EXL3 compatibility |
+| `pair1` | `1.5` – `4.0` | `16`, `18` (K2.75–4 only), or `16+18` | Fastest Metal decode (decodes 2 weights from 1 codeword; ideal for low-bit 1.5–4 bpw weights) |
 
-Prefixes (`stq-spec1`, `stq-pair1`, `stq-std1`, `exl3-mcg`, `exl3-mul1`) are also accepted.
+Prefixes (`stq-spec1`, `stq-pair1`) are also accepted. Retired codebooks (`mcg`, `mul1`, `std1`, `exl3-*`) are refused by `bento` (existing packs continue to serve in `sushi`).
 
 ### Decode Cost (Heaviest → Lightest)
 
@@ -42,7 +53,7 @@ Measured on Apple Silicon Metal GPU (Flash-Next MoE geometry: 16 experts, `2560�
 | **1 (Heaviest)** | **EXL3 `MUL1`** | **~20 ops** (`2 imul, 6 and, 4 shr, 6 add, 2 fma`) | ~10 ops/wt (~14–15 asm ops) | Extracts 2 codewords + sums all 4 bytes of `cw * mult` + FP16 FMA; does not use lane fast paths | ~1.08–1.25× slower GEMV than MCG |
 | **2** | **EXL3 `MCG`** | **8 ops** (`2 imul, 2 and, 2 xor, 2 hadd`) | 4 ops/wt | Extracts 2 codewords; `+2 and` when `w < 16` | `49.1 / 50.4 / 52.0 / 50.3 µs` (`1.00×`) |
 | **3** | **STQ `SPEC1`** | **6 ops** (`2 imul, 2 and, 2 hadd`) | 3 ops/wt | Drops MCG's `xor`; `×4096` folded into outer scale (`0` ops/wt); at `w16` (`& 0xffffu` folds free into Apple AGX `.u16` operands), `0` mask ops; per-rate `(mult, mask)` compiles as a PSO constant | `46.3 / 47.8 / 48.2 / 47.3 µs` (**−5 to −7%** vs MCG) |
-| **4 (Lightest)** | **STQ `PAIR1`** | **6 ops** (`1 imul, 1 rotl, 2 and, 2 hadd`) | **3 ops/wt, ½ the `imul`s** | **2 weights from 1 odd codeword** — halves bitstream extractions (`4` vs `8` per lane), replaces 2nd `imul` with `rotate`, always `w16` (`0` mask ops) | **`45.2 / 45.1 / 45.8 / 45.0 µs`** (**−8 to −11%** vs MCG; up to **−16%** at `K=2.625`) |
+| **4 (Lightest)** | **STQ `PAIR1`** | **6 ops** (`1 imul, 1 rotl, 2 and, 2 hadd`) | **3 ops/wt, ½ the `imul`s** | **2 weights from 1 odd codeword** — halves bitstream extractions (`4` vs `8` per lane), replaces 2nd `imul` with `rotate`, measured at `w16` (`0` mask ops) | **`45.2 / 45.1 / 45.8 / 45.0 µs`** (**−8 to −11%** vs MCG; up to **−16%** at `K=2.625`) |
 
 ### Compression & Accuracy: STQ `SPEC1` & `PAIR1` vs EXL3 (MSRE / NMSE)
 
@@ -110,12 +121,12 @@ Measured on 8,192 held-out Gaussian tiles and real weight modules against produc
 
 ## Tile Order (`pair-major` Default)
 
-By default (`--tile-order pair-major`), `sushi convert stq` writes **pair-major** trellis tensors ready for zero-copy `mmap` on Apple Silicon GPUs:
+By default (`--tile-order pair-major`), `bento quant` writes **pair-major** trellis tensors ready for zero-copy `mmap` on Apple Silicon GPUs:
 - Tensor name: `<name>.trellis_pm`, shape `[OT/2, IT, 2, n]` (2D) or `[E, OT/2, IT, 2, n]` (3D)
 - Every `.trellis_pm` tensor and the header end are aligned to **16 KiB page boundaries** using explicit zero-hole `__pad__.` U8 tensors (100% compatible with Hugging Face `safetensors.safe_open`)
 - File `__metadata__` records `"tile_order": "pair_major"`
 
-Pass `--tile-order pack` to emit legacy pack-order `.trellis` tensors (`[IT, OT, n]` or `[E, IT, OT, n]`). Both `--verify` and `--dequantize` read either layout automatically.
+Pass `--tile-order pack` to emit legacy pack-order `.trellis` tensors (`[IT, OT, n]` or `[E, IT, OT, n]`). Both `bento verify` and `bento dequant` read either layout automatically.
 
 ## Fast Data-Free (`H = I`) vs Calibrated LDLQ (`--hessians`)
 
@@ -126,7 +137,7 @@ Pass `--tile-order pack` to emit legacy pack-order `.trellis` tensors (`[IT, OT,
   - Any matching tensor/slice runs full Cholesky/LDLQ error feedback; unmatched tensors fall back to fast `H = I`.
 
 ```bash
-sushi convert stq --in model-bf16/ --hessians grams/ --out model-stq/ --codebook spec1 --k 4
+bento quant --in model-bf16/ --hessians grams/ --out model-stq/ --codebook spec1 --k 4
 ```
 
 ## Mixed-Precision Recipes (`--k-rule`, `--recipe`)
@@ -134,11 +145,11 @@ sushi convert stq --in model-bf16/ --hessians grams/ --out model-stq/ --codebook
 Each tensor's exact rate, codebook, table, and window are stored independently in `__metadata__.stq_tensors`, so a single run can mix fast low-bit `pair1` routed experts with higher-bit `spec1` dense/head matrices:
 
 - **`--k-rule <glob>=<spec>`** (repeatable, up to 32): `<spec>` is `<K>[:<codebook>[:<table>]]` or `skip`. Last matching rule wins.
-- **`--recipe <file.json>`**: JSON object with a `"rules"` array of `{"match": "<glob>", "k": <K>, "codebook": "...", "codebook_table": "...", "window": 12..16}` or `{"match": "<glob>", "skip": true}` entries. Applied before `--k-rule`, so CLI flags override a recipe file.
+- **`--recipe <file.json>`**: JSON object with a `"rules"` array of `{"match": "<glob>", "k": <K>, "codebook": "...", "codebook_table": "...", "window": 12..16}` or `{"match": "<glob>", "skip": true}` entries. PAIR1 rules can also set `"window":18` or `"window":"16+18"`. Applied before `--k-rule`, so CLI flags override a recipe file.
 
 ```bash
 # Mix K2/K3 PAIR1 routed experts with K5 SPEC1 attention/shared and K6 SPEC1 lm_head
-sushi convert stq --in model-bf16/ --out model-stq/ --hessians grams/ \
+bento quant --in model-bf16/ --out model-stq/ --hessians grams/ \
   --codebook pair1 --k 3 \
   --k-rule '*lm_head*=6:spec1' \
   --k-rule '*self_attn*=5:spec1' \
@@ -150,13 +161,13 @@ sushi convert stq --in model-bf16/ --out model-stq/ --hessians grams/ \
 ## Shapes, Orientation, and Filtering
 
 - **Dtypes:** Quantizes `F32`, `F16`, and `BF16` 2D (`[out, in]`) and 3D (`[E, out, in]`) tensors. All other tensors (1D norms/biases, integer tensors, existing STQ `.trellis`/`.trellis_pm`/`.suh`/`.svh` tensors, tensors below `--min-numel`, or excluded/skipped names) pass through verbatim.
-- **Arbitrary dimensions:** Non-multiples of 128 are zero-padded up to `alignUp(dim, 128)` for `H128` rotation and tiled encoding, then sliced back to exact `orig_shape` on `--dequantize` / `--verify`.
+- **Arbitrary dimensions:** Non-multiples of 128 are zero-padded up to `alignUp(dim, 128)` for `H128` rotation and tiled encoding, then sliced back to exact `orig_shape` on `bento dequant` / `bento verify`.
 - **Orientation:** Defaults to PyTorch/Hugging Face `[out, in]` layout (transposes to `[in, out]` on quantize and restores on dequantize). Pass `--no-transpose` if your input matrices are already `[in, out]`.
 - **Filters:** Use repeatable `--include <glob>` and `--exclude <glob>` (supports `*` and `?`) plus `--min-numel <n>` (default `16384`).
 
 ```bash
 # Quantize only MLP weights, skipping norms and lm_head
-sushi convert stq --in model/ --out model-stq/ \
+bento quant --in model/ --out model-stq/ \
   --include '*.mlp.*.weight' --exclude '*norm*' --exclude 'lm_head*' \
   --codebook pair1 --k 2.5
 ```
@@ -175,13 +186,15 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | Flag | Default | Description |
 |---|---|---|
 | `--in <file\|dir>` | required | Source `.safetensors` file or sharded directory |
-| `--out <file\|dir>` | required *(quantize / dequantize)* | Output `.safetensors` file or new directory |
-| `--stq <file\|dir>` | required *(with `--verify`)* | STQ file or directory to compare against `--in` |
+| `--out <file\|dir>` | required *(`quant` / `dequant`)* | Output `.safetensors` file or new directory |
+| `--stq <file\|dir>` | required *(`verify`)* | STQ file or directory to compare against `--in` |
 | `--k <K>` | `4` | Bits per weight (`1.5`–`8.0` in `0.125` steps; `1.5`–`4.0` for `pair1`) |
-| `--codebook <name>` | `spec1` | `spec1`, `pair1`, `std1`, `mcg`, or `mul1` |
-| `--codebook-table <name>` | auto | `spec1-w16`, `spec1-w15`, `pair1-w16-v1`, or `std1` |
-| `--window <12..16>` | `16` (`spec1`/`pair1`), `15` (others) | Trellis search window |
+| `--codebook <name>` | `spec1` | `spec1` or `pair1` (`stq-` prefix accepted) |
+| `--codebook-table <name>` | auto | `spec1-w16`, `spec1-w15`, or `pair1-w16-v1` |
+| `--window <12..16>` | `16` | Trellis search window (`pair1` defaults to `16`) |
+| `--pair1-window <16\|18\|16+18\|auto>` | `16` | With PAIR1, `16+18` (alias `auto`) selects W16 through K2.875 and W18 from K3 for each bank, including mixed rate plans. Fixed `18` requires K2.75–4.0 throughout. The packed size stays the same. Both windows use `--pair1-i8-aware` for host and Metal search. |
 | `--tile-order <order>` | `pair-major` | `pair-major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
+| `--pair1-i8-aware <mode>` | `blend` | PAIR1 search in `quant` and `pack`. Use the FP16 and INT8 midpoint (`blend`), INT8 alone (`pure`), or legacy FP16 (`off`). The pack format and decoder stay the same. |
 | `--pin-pass <16..128>` | `64` | Tail-biting search pin pass width (multiple of 16; `128` = full) |
 | `--hessians <file\|dir>` | none | Optional `.safetensors` file or per-shard directory of `[in, in]` / `[E, in, in]` Grams for LDLQ |
 | `--k-rule <glob>=<spec>` | none | Per-tensor override `<K>[:<codebook>[:<table>]]` or `skip` (repeatable, up to 32; last match wins) |
@@ -191,6 +204,4 @@ The file's `__metadata__` carries top-level provenance (`format`, `stq_version`,
 | `--min-numel <n>` | `16384` | Minimum element count to quantize |
 | `--no-transpose` | off | Treat inputs as `[in, out]` instead of PyTorch `[out, in]` |
 | `--seed <u64>` | `0` | Deterministic Hadamard sign seed |
-| `--dequantize` | off | Reconstruct STQ tensors back to dense floats |
-| `--dtype <bf16\|f16\|f32>` | `bf16` | Output dtype for `--dequantize` |
-| `--verify` | off | Report per-tensor & weighted NMSE and compression ratio |
+| `--dtype <bf16\|f16\|f32>` | `bf16` | Output dtype for `bento dequant` |

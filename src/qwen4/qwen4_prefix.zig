@@ -9,6 +9,9 @@ const pc = @import("../prefix_cache.zig");
 const log = @import("../log.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const qsa_state = @import("qwen4_qsa_state.zig");
+const qwen4_offload = @import("qwen4_offload.zig");
+const kv_disk_cache = @import("../kv_disk_cache.zig");
+const model_mod = @import("../model.zig");
 
 /// Each turn's prompt-end GDN state is the restore point the next turn takes and nothing else does: held in RAM, not
 /// written, while the conversation goes on (docs/engine-prefix-cache.md#held-points).
@@ -129,9 +132,146 @@ pub const LoopKey = struct {
     digest: u64,
 };
 
+/// Marks `DiskTier` as `points_hold_state` + `kvp_required` when SSD KV-offload is active so
+/// dense `c*.safetensors` stubs are skipped and QSA KV rides per-entry `e<id>.kvp` + `.kvi` sidecars.
+pub fn setDiskGrownSpec(_: std.mem.Allocator, config: *const model_mod.ModelConfig, tier: *kv_disk_cache.DiskTier) !void {
+    if (config.kv_offload_active) {
+        tier.points_hold_state = true;
+        tier.kvp_required = true;
+    }
+}
+
+const offload_ssm_vtable: qsa_state.OffloadVTable = .{
+    .truncate = qwen4_offload.Runtime.truncateCallback,
+    .release = qwen4_offload.Runtime.releaseCallback,
+};
+
+/// Snapshots the active Qwen4 offload slot's pages into `<tier.root>/kvp/e<entry_id>.kvp` + `.kvi`
+/// and registers the sidecar with `DiskTier.adoptSealedKvp`.
+pub fn commitKvOffloadSidecar(
+    xfm: *trunk_mod.Trunk,
+    cache: *trunk_mod.KVCache,
+    _: ?*const trunk_mod.KVCache,
+    mtp_pos: usize,
+    tier: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    limit_pos: usize,
+    s: mlx.mlx_stream,
+) void {
+    const rt = xfm.arch_state.qwen4.kv_offload orelse return;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = tier.kvpDirPath(&dir_buf) catch return;
+    const wrote = rt.snapshotSlotToKvp(
+        @intFromPtr(cache),
+        kvp_dir,
+        entry_id,
+        limit_pos,
+        if (rt.mtp_layer_ord != null and mtp_pos > 0) mtp_pos else null,
+        s,
+    ) catch |err| {
+        log.warn("  [qwen4-offload] prefix .kvp snapshot e{d} failed: {s}\n", .{ entry_id, @errorName(err) });
+        return;
+    };
+    if (!wrote) return;
+    tier.adoptSealedKvp(entry_id, null, 0, 0) catch |err| {
+        log.warn("  [qwen4-offload] prefix .kvp adopt e{d} failed: {s}\n", .{ entry_id, @errorName(err) });
+        tier.dropUnadoptedKvp(entry_id);
+    };
+}
+
+pub fn sidecarMtpTokens(cfg: *const model_mod.ModelConfig, restored: usize, mtp: usize, required: bool) ?usize {
+    return sidecarMtpTokensWithBacking(cfg, restored, mtp, required, false);
+}
+
+pub fn sidecarMtpTokensWithBacking(
+    cfg: *const model_mod.ModelConfig,
+    restored: usize,
+    mtp: usize,
+    required: bool,
+    mtp_dense_backed: bool,
+) ?usize {
+    const threshold = @as(usize, cfg.indexer_budget) + @max(cfg.indexer_compress_ratio, 1);
+    if (restored < threshold) return null;
+    if (mtp > 0 and mtp < threshold) {
+        // Dense-backed short MTP heads (e.g. multi-turn Turn 2 restored from `spec.safetensors`
+        // below the QSA threshold) stay dense until they grow past `threshold` (when
+        // `qwen4OffloadMigrateDenseToSlab` migrates them); only reject an unbacked MTP cache.
+        if (mtp_dense_backed) return 0;
+        return if (required) null else 0;
+    }
+    return mtp;
+}
+
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+    const tier: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(ctx.?));
+    tier.unpinKvpEntry(entry_id);
+}
+
+/// Restores `<tier.root>/kvp/e<entry_id>.kvp` into a freshly bound Qwen4 offload slot (staying in
+/// Zero-Event Direct LUT mode when resident pool fits, else zero-copy Two-FD SSD paging) and stamps
+/// per-layer `KVCache` offsets + `SSMCacheEntry` offload rollback/teardown bindings.
+pub fn restoreKvOffloadSidecar(
+    xfm: *trunk_mod.Trunk,
+    cache: *trunk_mod.KVCache,
+    ssm_entries: ?[]trunk_mod.SSMCacheEntry,
+    mtp_cache: ?*trunk_mod.KVCache,
+    tier: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    restored_tokens: usize,
+    mtp_tokens: usize,
+    s: mlx.mlx_stream,
+) !bool {
+    const rt = xfm.arch_state.qwen4.kv_offload orelse return false;
+    const mtp_dense_backed: bool = if (mtp_cache) |mk| blk: {
+        const li = xfm.config.num_hidden_layers;
+        break :blk li < mk.entries.len and mk.entries[li].initialized and mk.entries[li].offset >= mtp_tokens;
+    } else false;
+    const eff_mtp_tokens = sidecarMtpTokensWithBacking(&xfm.config, restored_tokens, mtp_tokens, tier.kvp_required, mtp_dense_backed) orelse return false;
+    if (eff_mtp_tokens > 0 and (mtp_cache == null or rt.mtp_layer_ord == null)) return false;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kvp_dir = try tier.kvpDirPath(&dir_buf);
+    const mtp_key = if (eff_mtp_tokens > 0) xfm.arch_state.qwen4.mtpCacheKey(mtp_cache) else 0;
+    try tier.pinKvpEntry(entry_id);
+    errdefer tier.unpinKvpEntry(entry_id);
+    const req_slot = try rt.restoreSlotFromKvp(
+        @intFromPtr(cache),
+        mtp_key,
+        kvp_dir,
+        entry_id,
+        restored_tokens,
+        eff_mtp_tokens,
+        s,
+    );
+    rt.setKvpPin(req_slot, .{ .ctx = tier, .entry_id = entry_id, .unpin_fn = unpinKvp });
+    const cfg = &xfm.config;
+    cache.step = restored_tokens;
+    for (0..@min(@as(usize, cfg.num_hidden_layers), cache.entries.len)) |l| {
+        if (qwen4_offload.trunkQsaOrdinal(cfg, @intCast(l))) |ord| {
+            cache.entries[l].offset = restored_tokens;
+            if (ssm_entries) |es| if (l < es.len) {
+                qsa_state.qsaAccel(&es[l]).bindOffload(@ptrCast(rt), &offload_ssm_vtable, req_slot, ord);
+                rt.markLayerBound(req_slot, ord);
+            };
+        }
+    }
+    if (eff_mtp_tokens > 0) {
+        const mk = mtp_cache.?;
+        const m_ord = rt.mtp_layer_ord.?;
+        if (cfg.num_hidden_layers < mk.entries.len) mk.entries[cfg.num_hidden_layers].offset = eff_mtp_tokens;
+        mk.step = eff_mtp_tokens;
+        if (xfm.arch_state.qwen4.mtp) |*m| {
+            if (mk == &m.cache) {
+                qsa_state.qsaAccel(&m.entry).bindOffload(@ptrCast(rt), &offload_ssm_vtable, req_slot, m_ord);
+                rt.markLayerBound(req_slot, m_ord);
+            }
+        }
+    }
+    return true;
+}
+
 /// The SSD namespace of a load whose state depends on expert-cache picks (`--expert-pick-tolerance`,
-/// `--expert-cache-bias`) or an active loop adapter (`LoopKey{ depth, digest }`): returns null when
-/// none of those are active so stock `T = 1` keeps its exact namespace tag.
+/// `--expert-cache-bias`), an active loop adapter (`LoopKey{ depth, digest }`), or SSD KV-offload:
+/// returns null when none of those are active so stock `T = 1` keeps its exact namespace tag.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, model_dir: []const u8, xfm: *trunk_mod.Trunk) !?[]u8 {
     _ = model_dir;
     const loop_key: ?LoopKey = if (xfm.arch_state.qwen4.loop) |lp|
@@ -141,7 +281,8 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
     const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").pick_tolerance else 0;
     const cache_bias: f32 = if (xfm.expert_stream) |e| e.cache_bias else 0;
     const tag = config.cacheLayoutNamespace() orelse "";
-    const layout = try layoutKey(allocator, tag, pick_tolerance, cache_bias, loop_key);
+    const kv_offload_on = xfm.arch_state.qwen4.kv_offload != null or config.kv_offload_active;
+    const layout = try layoutKeyWithOffload(allocator, tag, pick_tolerance, cache_bias, loop_key, kv_offload_on);
     const model = xfm.arch_state.qwen4.model orelse return layout;
     const vectors = if (model.control_vectors) |*v| v else return layout;
     defer if (layout) |key| allocator.free(key);
@@ -150,7 +291,11 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
 }
 
 pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey) !?[]u8 {
-    if (!(pick_tolerance > 0) and !(cache_bias > 0) and loop_key == null) return null;
+    return layoutKeyWithOffload(allocator, tag, pick_tolerance, cache_bias, loop_key, false);
+}
+
+pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey, kv_offload_on: bool) !?[]u8 {
+    if (!(pick_tolerance > 0) and !(cache_bias > 0) and loop_key == null and !kv_offload_on) return null;
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, tag);
@@ -159,5 +304,16 @@ pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: 
     // v2 isolates segmented extra-pass QSA K/V in `qsa.safetensors` + stripped `s<pos>` points
     // from pre-PR-657 caches whose `qsa.safetensors` lacked `.xk`/`.xv` tensors.
     if (loop_key) |lk| try key.print(allocator, "-loop-v2-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
+    // v2 isolates trunk-only `.kvp` sidecars (RAM-only local MTP) from pre-change `kvoff1`
+    // sidecars whose `.kvp` files carried an extra MTP layer.
+    if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");
     return try key.toOwnedSlice(allocator);
+}
+
+test "qwen4_prefix: layoutKeyWithOffload isolates trunk-only kvoff2 sidecars" {
+    const t = std.testing;
+    const off_key = (try layoutKeyWithOffload(t.allocator, "q4", 0, 0, null, true)).?;
+    defer t.allocator.free(off_key);
+    try t.expectEqualStrings("q4-kvoff2", off_key);
+    try t.expectEqual(@as(?[]u8, null), try layoutKeyWithOffload(t.allocator, "q4", 0, 0, null, false));
 }

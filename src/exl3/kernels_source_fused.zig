@@ -57,7 +57,7 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\  const uint sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
     \\  const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\  for (uint p = 0u; p < 4u; p++) {
-    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\    const uint2 cw = uint2(uint(merged >> sh[p * 2u]), uint(merged >> sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\    const float2 w = exl3_decode2(cw);
     \\    acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
     \\    acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
@@ -73,7 +73,7 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 =
     \\    const float in3 = float(x[xb + tk * TILE + row3]);
     \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const uint2 cw = uint2(exl3_lane_word(merged, exl3_lane_sh(N, p * 2u)), exl3_lane_word(merged, exl3_lane_sh(N, p * 2u + 1u))) & uint2(0xffffu);
+    \\      const uint2 cw = uint2(exl3_lane_word(merged, exl3_lane_sh(N, p * 2u)), exl3_lane_word(merged, exl3_lane_sh(N, p * 2u + 1u))) & uint2(EXL3_WIN_MASK_N(N));
     \\      const float2 w = exl3_decode2(cw);
     \\      acc[p * 2u] = fma(ins[p * 2u], w.x, acc[p * 2u]);
     \\      acc[p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[p * 2u + 1u]);
@@ -260,17 +260,19 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\      const float in1 = float(pp[u * SGS * TILE + row1]);
     \\      const float in2 = float(pp[u * SGS * TILE + row2]);
     \\      const float in3 = float(pp[u * SGS * TILE + row3]);
-    \\      const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+    \\      const float4 ins = float4(in0, in1, in2, in3);
     \\      #pragma clang loop unroll(full)
     \\      for (uint o = 0u; o < OTPT_CAP; o++) {
     \\        if (o >= uint(OTPT)) break;
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\          const float2 w = exl3_decode2(cw);
     \\          const uint ai = p & 2u;
-    \\          acc[o][ai] = fma(ins[p * 2u], w.x, acc[o][ai]);
-    \\          acc[o][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][ai + 1u]);
+    \\          const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
+    \\          const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
+    \\          acc[o][ai] = sum.x;
+    \\          acc[o][ai + 1u] = sum.y;
     \\        }
     \\      }
     \\    }
@@ -299,7 +301,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\    for (uint p = 0u; p < 4u; p++) {
     \\      const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
     \\      const uint funnel = uint(merged >> shv[p]);
-    \\      const uint2 cw = uint2((funnel >> frv[p]) & 0xffffu, funnel & 0xffffu);
+    \\      const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));
     \\      const float2 w = exl3_decode2(cw);
     \\      const uint ai = p & 2u;
     \\      acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
@@ -439,17 +441,19 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\        const float in1 = float(pp[u * SGS * TILE + row1]);
     \\        const float in2 = float(pp[u * SGS * TILE + row2]);
     \\        const float in3 = float(pp[u * SGS * TILE + row3]);
-    \\        const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+    \\        const float4 ins = float4(in0, in1, in2, in3);
     \\        #pragma clang loop unroll(full)
     \\        for (uint o = 0u; o < OTPT_CAP; o++) {
     \\          if (o >= uint(OTPT)) break;
     \\          #pragma clang loop unroll(full)
     \\          for (uint p = 0u; p < 4u; p++) {
-    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\            const float2 w = exl3_decode2(cw);
     \\            const uint ai = p & 2u;
-    \\            acc[o][ai] = fma(ins[p * 2u], w.x, acc[o][ai]);
-    \\            acc[o][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][ai + 1u]);
+    \\            const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
+    \\            const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
+    \\            acc[o][ai] = sum.x;
+    \\            acc[o][ai + 1u] = sum.y;
     \\          }
     \\        }
     \\      }
@@ -478,7 +482,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\      for (uint p = 0u; p < 4u; p++) {
     \\        const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
     \\        const uint funnel = uint(merged >> shv[p]);
-    \\        const uint2 cw = uint2((funnel >> frv[p]) & 0xffffu, funnel & 0xffffu);
+    \\        const uint2 cw = uint2((funnel >> frv[p]) & EXL3_WIN_MASK_N(N), funnel & EXL3_WIN_MASK_N(N));
     \\        const float2 w = exl3_decode2(cw);
     \\        const uint ai = p & 2u;
     \\        acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
@@ -627,7 +631,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
-        \\      wq[u][o][p] = exl3_decode2(uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu));
+        \\      wq[u][o][p] = exl3_decode2(uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N)));
         \\    }
         \\  }
         \\}
@@ -657,7 +661,7 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\#pragma clang loop unroll(full)
         \\for (uint u = 0u; u < 2u; u++) {
         \\
-    ++ "  half ins[" ++ mc ++ "][4];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < " ++ mc ++ "; j++) {\n    const auto q = " ++ member_ptr ++ " + u * SGS * TILE;\n" ++
+    ++ "  half4 ins[" ++ mc ++ "];\n  #pragma clang loop unroll(full)\n  for (uint j = 0u; j < " ++ mc ++ "; j++) {\n    const auto q = " ++ member_ptr ++ " + u * SGS * TILE;\n" ++
         \\    ins[j][0] = q[prow];
         \\    ins[j][1] = q[prow + 1u];
         \\    ins[j][2] = q[prow + 8u];
@@ -668,13 +672,15 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
-        \\      const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+        \\      const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
         \\      const float2 w = exl3_decode2(cw);
         \\      const uint ai = p & 2u;
         \\
     ++ "      #pragma clang loop unroll(full)\n      for (uint j = 0u; j < " ++ mc ++ "; j++) {\n" ++
-        \\        acc[j][o][ai] = fma(float(ins[j][(p * 2u) & 3u]), w.x, acc[j][o][ai]);
-        \\        acc[j][o][ai + 1u] = fma(float(ins[j][(p * 2u + 1u) & 3u]), w.y, acc[j][o][ai + 1u]);
+        \\        const float2 x = float2((p & 1u) == 0u ? ins[j].xy : ins[j].zw);
+        \\        const float2 sum = fma(x, w, float2(acc[j][o][ai], acc[j][o][ai + 1u]));
+        \\        acc[j][o][ai] = sum.x;
+        \\        acc[j][o][ai + 1u] = sum.y;
         \\      }
         \\    }
         \\  }
@@ -828,7 +834,28 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
     ;
 }
 
-fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+/// Stop before the final pointer advance so the last expert stays within its allocation
+/// for nonzero `sg` or `ot`, while keeping a single counted-loop exit on SNAX raw bodies.
+fn boundStride(comptime limit: []const u8, comptime body: []const u8) []const u8 {
+    return src_f16.metalReplaceFound(
+        body,
+        "wp += 2u * SGS * OT * PACKED_W;",
+        "wp += (tk + 2u * SGS < " ++ limit ++ ") ? (2u * SGS * OT * PACKED_W) : 0u;",
+    );
+}
+
+/// Consume one K tile before loading the next (non-SNAX grouped kernels).
+fn preparedStep(comptime size: u32, comptime mc: []const u8, comptime limit: []const u8, comptime body: []const u8) []const u8 {
+    const replace = src_f16.metalReplaceFound;
+    // The last stride can form pointers beyond one-past-end for nonzero sg or ot.
+    const bounded = replace(body, "wp += 2u * SGS", "if (tk + 2u * SGS >= " ++ limit ++ ") break; wp += 2u * SGS");
+    if (size == 2 and std.mem.eql(u8, mc, "2u")) return bounded;
+    const step = replace(bounded, "2u * SGS", "SGS");
+    const single = replace(replace(step, "u < 2u", "u < 1u"), "merged[2]", "merged[1]");
+    return if (size > GROUP_STASH_ABOVE) replace(single, "wq[2]", "wq[1]") else single;
+}
+
+fn downGroupedTemplate(comptime size: u32, comptime mc: []const u8) []const u8 {
     return "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\const device uint *wp = trellis_e + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
@@ -844,29 +871,47 @@ fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
     ++ groupEpilogue(size, mc, "y[(size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + e]", "half", false);
 }
 
-/// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
-pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
+fn downGroupedRawBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return boundStride("IT", downGroupedTemplate(size, mc));
+}
+
+fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return preparedStep(size, mc, "IT", downGroupedTemplate(size, mc));
+}
+
+fn downGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
-    \\#else
-    \\constexpr uint OTPT_CAP = uint(OTPT);
-    \\#endif
-    \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
-    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-    \\const uint first = uint(threadgroup_position_in_grid.y);
-    \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint lid = uint(thread_index_in_threadgroup);
-    \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, downGroupedBody));
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\#ifdef SUSHI_METALLIB
+        \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
+        \\#else
+        \\constexpr uint OTPT_CAP = uint(OTPT);
+        \\#endif
+        \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
+        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint lid = uint(thread_index_in_threadgroup);
+        \\
+    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, body));
+}
+
+/// `DOWN_PREPARED_SOURCE`'s lane-funnel arm, grouped to `g` members; each member reads its own lane-ordered middle.
+pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
+    return downGroupedWith(g, downGroupedBody);
+}
+
+/// Shared-NAX (`fz_down_g2_snax` / `snaxFour` base) down GEMV: keeps the two-K-tile funnel and
+/// simultaneous two-output-tile pass with the bounds-checked stride (`snaxFour` narrows `m >= 2`).
+pub fn downGroupedSnaxSource(comptime g: u32) [:0]const u8 {
+    return downGroupedWith(g, downGroupedRawBody);
 }
 
 /// A decode GEMV source reading its prepared input as one device half4 per lane and k-tile from a
@@ -1003,7 +1048,7 @@ pub const PAIR_GEMV_PREPARED_SOURCE: [:0]const u8 = blk: {
     break :blk laneQuadReads(src_f16.metalReplaceFound(src_f16.metalReplaceFound(body, "const uint xb = proj * KSPAN;", "const uint xb = proj * uint(IDIM);"), "const threadgroup half *pp", "const device half *pp"));
 };
 
-fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+fn pairPreparedGroupedTemplate(comptime size: u32, comptime mc: []const u8) []const u8 {
     return
     \\for (uint proj = 0u; proj < 2u; proj++) {
     \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
@@ -1027,8 +1072,35 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
     ;
 }
 
-/// `pairGroupedSource` on the prepared input: members read their own prepared rows.
-pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
+fn pairPreparedGroupedRawBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return boundStride("tk1", pairPreparedGroupedTemplate(size, mc));
+}
+
+fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    return preparedStep(size, mc, "tk1", pairPreparedGroupedTemplate(size, mc));
+}
+
+/// Reuse one accumulator bank across output tiles. Write each tile to its
+/// original partials before the shared barrier.
+fn pairTwoTileBody(comptime size: u32, comptime mc: []const u8) []const u8 {
+    const body = pairPreparedGroupedBody(size, mc);
+    const start = std.mem.indexOf(u8, body, "float acc[").?;
+    const end = std.mem.indexOf(u8, body, "threadgroup_barrier(").?;
+    const replace = src_f16.metalReplaceFound;
+    const tile = replace(body[start..end], "OTPT_CAP", "1u");
+    const loads = replace(tile, " + o * PACKED_W", " + tile * PACKED_W");
+    const stores = std.mem.indexOf(u8, loads, "    float clo =").?;
+    const loop = std.mem.lastIndexOf(u8, loads[0..stores], "  #pragma clang loop unroll(full)").?;
+    return body[0..start] ++
+        \\
+        \\#pragma clang loop unroll(disable)
+        \\for (uint tile = 0u; tile < uint(OTPT); tile++) {
+        \\
+    ++ loads[0..loop] ++ "  {\n    const uint o = tile;\n" ++
+        replace(loads[stores..], "acc[j][o]", "acc[j][0]") ++ "}\n" ++ body[end..];
+}
+
+fn pairPreparedGroupedWith(comptime g: u32, comptime body: fn (comptime u32, comptime []const u8) []const u8) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
         \\constexpr uint TILE = 16u;
@@ -1053,7 +1125,18 @@ pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
         \\const uint tk0 = split * tiles_per_split;
         \\const uint tk1 = min(tk0 + tiles_per_split, IT);
         \\
-    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, pairPreparedGroupedBody));
+    ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, body));
+}
+
+/// `pairGroupedSource` on the prepared input: members read their own prepared rows.
+pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
+    return pairPreparedGroupedWith(g, if (g == 2) pairTwoTileBody else pairPreparedGroupedBody);
+}
+
+/// Shared-NAX (`fz_pair_g2_snax` / `snaxFour` base) pair GEMV: keeps the two-K-tile funnel and
+/// simultaneous two-output-tile pass with the bounds-checked stride (`snaxFour` narrows `m >= 2`).
+pub fn pairPreparedGroupedSnaxSource(comptime g: u32) [:0]const u8 {
+    return pairPreparedGroupedWith(g, pairPreparedGroupedRawBody);
 }
 
 pub const CLAMPED_MIDDLE_DOWN_SOURCE: [:0]const u8 = blk: {
@@ -1183,7 +1266,7 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\      }
     \\      #pragma clang loop unroll(full)
     \\      for (uint p = 0u; p < 4u; p++) {
-    \\        const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\        const uint2 cw = uint2(exl3_lane_word(merged[u][0], sh[p * 2u]), exl3_lane_word(merged[u][0], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\        const float2 w = exl3_decode2(cw);
     \\        #pragma clang loop unroll(full)
     \\        for (uint r = 0u; r < outputs; r++) {
@@ -1198,7 +1281,7 @@ const COOP_OUTPUTS_SOURCE: [:0]const u8 =
     \\      for (uint o = 0u; o < 2u; o++) {
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+    \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(EXL3_WIN_MASK_N(N));
     \\          const float2 w = exl3_decode2(cw);
     \\          acc[o][p * 2u] = fma(ins[p * 2u], w.x, acc[o][p * 2u]);
     \\          acc[o][p * 2u + 1u] = fma(ins[p * 2u + 1u], w.y, acc[o][p * 2u + 1u]);

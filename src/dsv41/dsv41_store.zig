@@ -9,6 +9,7 @@ const fixed_ring = plan_api.fixed_ring;
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
 const exl3 = @import("sushi_exl3");
 
 pub const A = sc_mod.A;
@@ -110,6 +111,10 @@ pub const Rows = struct {
     /// `written`, evaluated) before any old one is freed, so a failure at any part frees what was built and leaves every
     /// part and `cap` as they were, never a part and `cap` that disagree.
     pub fn growTo(self: *Rows, cap: usize, s: S, written: bool) !void {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("dsv41_store.Rows.growTo: persistent row store growth refused during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
         const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned) |o| o.end();
         const Shape = struct { cols: usize, dtype: mlx.mlx_dtype };
@@ -138,6 +143,12 @@ pub const Rows = struct {
     }
 
     pub fn put(buf: *mlx_pages.InPlace, x: A, at: usize, s: S) !void {
+        if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) {
+            if (buf.array.ctx == null or !mlx.engine.isOurs(buf.array) or !(try mlx.engine.sole(buf.array))) {
+                mlx.engine.setRefusal("dsv41_store.Rows.put: buffer missing or held by another live view during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+        }
         const n = dim(x, 0);
         const cols = dim(x, 1);
         const next = blk: {
@@ -147,7 +158,12 @@ pub const Rows = struct {
         };
         _ = mlx.mlx_array_free(buf.array);
         buf.* = next;
-        if (@import("../tensor/plan/plan_api.zig").planned()) try next.landed(s);
+        if (@import("../tensor/plan/plan_api.zig").planned()) {
+            next.landed(s) catch |e| {
+                if (mlx.engine.isStream(s) and mlx.engine.arenaActive()) mlx.engine.dropPending(next.array);
+                return e;
+            };
+        }
     }
 
     /// `count` rows on MLX's page grid for every buffer that grows with these rows (`mlx_pages`), so each append writes in
@@ -558,6 +574,38 @@ pub const State = struct {
     bound_fresh: bool = false,
     /// Rank 0 restored/rolled back this state since its last forward; the next TP forward syncs Rank 1+.
     tp_sync_needed: bool = false,
+    /// SSD KV-offload runtime (model-owned) and this state's lazy slot in it; null slot allocates on first use.
+    offload_rt: ?*dsv41_offload.Runtime = null,
+    offload_slot: ?u8 = null,
+
+    pub fn ensureOffloadSlot(self: *State) !?u8 {
+        const rt = self.offload_rt orelse return null;
+        if (self.offload_slot == null) self.offload_slot = try rt.allocSlot();
+        return self.offload_slot;
+    }
+
+    /// Rolls this state's SSD-offloaded `comp` rows for layer `li` back from `old_used` to `new_used`
+    /// (DSpark verify rejection / restore rewind), releasing offload pages past the new end via
+    /// `Runtime.truncateLayer`. No-ops when nothing shrinks (`new_used >= old_used`: full accepts pay
+    /// zero flush), when the layer is not offload-backed (null runtime/slot, unpacked store, or not a
+    /// KV source), or during dry plan recordings. In Direct-LUT mode an intra-page shrink to a
+    /// non-zero end also skips the truncate: the boundary page stays pinned in `tails`/`page_lut` and
+    /// the next `appendComp` overwrites the rejected sub-rows in place on the GPU stream, so the
+    /// common c=1/c=4 DSpark rejection path pays no `flushEpoch`. Callers run this BEFORE rewinding
+    /// `rows.used` so a failure leaves every layer's `rows.used` untouched for abort/reset handling.
+    pub fn rollbackOffloadComp(self: *State, c: *const cfg_mod.Config, li: usize, old_used: usize, new_used: usize) !void {
+        if (new_used >= old_used) return;
+        const rt = self.offload_rt orelse return;
+        const slot = self.offload_slot orelse return;
+        if (plan_api.session.mode == .dry) return;
+        if (li >= self.layers.len) return;
+        const rows = self.layers[li].comp orelse return;
+        if (rows.pack == null) return;
+        const rps: usize = rt.layout.rows_per_slab;
+        if (rt.direct_lut_enabled and new_used > 0 and (new_used - 1) / rps == (old_used - 1) / rps) return;
+        const ord = dsv41_offload.kvSourceOrdinal(c, li) orelse return;
+        try rt.truncateLayer(slot, ord, new_used);
+    }
 
     /// Allocates `count` heap-owned pass window rings (`extra_rings`) for looped passes `q >= 1` using `self.gpa`.
     /// When `count == 0`, releases any existing extra rings and performs zero allocations.
@@ -634,6 +682,15 @@ pub const State = struct {
 
     /// Resets per-request state fields in place (backbone layers and `extra_rings`), keeping buffer allocations.
     pub fn reset(self: *State) void {
+        if (self.offload_slot) |slot| if (self.offload_rt) |rt| {
+            if (plan_api.session.mode != .dry) {
+                rt.freeSlot(slot);
+                self.offload_slot = null;
+            }
+            for (self.layers) |*ls| if (ls.comp) |*r| {
+                r.used = 0;
+            };
+        };
         self.dropVerify();
         self.n = 0;
         self.owner = 0;
@@ -792,6 +849,10 @@ pub const State = struct {
         fixed_ring.freeSlice(self.verify_pend_gate[0..nl]);
         fixed_ring.freeOne(&self.verify_mh);
         self.spec_undo.deinit();
+        if (self.offload_slot) |slot| {
+            if (self.offload_rt) |rt| rt.freeSlot(slot);
+            self.offload_slot = null;
+        }
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
         for (self.ds) |*r| r.deinit();
@@ -1125,7 +1186,12 @@ pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, ha
     for (st.layers, 0..) |*ls, li| {
         const goal: usize = @intCast(c.storeRows(li, reach));
         if (ls.comp) |*rows| {
-            if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
+            if (st.offload_rt != null) {
+                rows.buf = .none;
+                rows.sbuf = .none;
+                rows.cap = 0;
+                rows.goal = 0;
+            } else if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
         }
         if (ls.idx_k) |*rows| {
             if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
@@ -1380,6 +1446,15 @@ pub fn rollbackExtraSlots(st: *State, src_extra: []const Slot, on_engine: bool, 
 /// `DiskTier.beginPoint` writes into `st`'s own buffers with zero pool asks.
 pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, pos: usize, s: S) !void {
     st.reset();
+    if (st.offload_rt != null) {
+        for (st.layers) |*ls| if (ls.comp) |*r| {
+            r.buf = .none;
+            r.sbuf = .none;
+            r.cap = 0;
+            r.goal = 0;
+            r.used = 0;
+        };
+    }
     const need_reach = @max(pos, st.reach);
     try reserveState(st, c, act, has_dspark, on_engine, need_reach, s);
     // Replace any shared live rings so hostWritable writes into sole buffers.
@@ -1495,8 +1570,14 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
         const b1 = counts[4 * li + 3];
         const want_rows = if (r > 0) pos / r else 0;
         if (ls.comp) |rows| {
-            const want_s = if (rows.pack != null) want_rows else 0;
-            if (b0[0] != want_rows or b0[1] != want_s or want_rows > rows.cap) return error.Dsv41CheckpointMismatch;
+            // Offloaded: the comp rows live in the .kvp sidecar, not c*.safetensors/g*.safetensors,
+            // so both count fields stay zero (installDisk restores the sidecar right after restoreEnd).
+            if (st.offload_rt != null) {
+                if (b0[0] != 0 or b0[1] != 0) return error.Dsv41CheckpointMismatch;
+            } else {
+                const want_s = if (rows.pack != null) want_rows else 0;
+                if (b0[0] != want_rows or b0[1] != want_s or want_rows > rows.cap) return error.Dsv41CheckpointMismatch;
+            }
         } else if (b0[0] != 0 or b0[1] != 0) return error.Dsv41CheckpointMismatch;
         if (ls.idx_k) |rows| {
             const want_s = if (rows.pack != null) want_rows else 0;
@@ -1531,6 +1612,15 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
             pend_kv[li] = try headRows(ls.pend_kv_buf.?, open_want, s);
             pend_gate[li] = try headRows(ls.pend_gate_buf.?, open_want, s);
         }
+    }
+    // Offload rewind first (per layer, before any `rows.used` moves): a failure here leaves every
+    // layer's store counts untouched, so the errdefer reset in the caller stays clean. No-op when
+    // `st` is not offload-backed or the restore grows/keeps rows (snapshot restores rewrite via
+    // `writeRowsHost` before this point).
+    for (st.layers, 0..) |*ls, li| {
+        const r = c.ratios[li];
+        const want_rows = if (r > 0) pos / r else 0;
+        if (ls.comp) |rows| try st.rollbackOffloadComp(c, li, rows.used, want_rows);
     }
     for (st.layers, 0..) |*ls, li| {
         const r = c.ratios[li];

@@ -22,6 +22,7 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_EXL3_WIN_ALIGN",
     "SUSHI_EXL3_MOE_SHAPE_GRID",
     "SUSHI_EXL3_SWIGLU_MAXABS",
+    "SUSHI_EXL3_ROUTED_NAX_OFF",
     "SUSHI_FORCE_GPU_FAMILY_FALLBACK",
     "MLX_METAL_GPU_ARCH",
     "MLX_ENABLE_TF32",
@@ -32,6 +33,7 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     d.addInt("int8_prefill", @intFromBool(@import("sushi_exl3").kernels.int8PrefillActive()));
     d.addInt("int8_moe", @intFromBool(@import("sushi_exl3").kernels.int8MoeActive()));
+    d.addInt("routed_nax_off", @intFromBool(@import("sushi_exl3").kernels.routedNaxOff()));
 }
 
 /// Adds the KV quantization triple (`scheme`, `bits`, `group_size`) to a pipeline scope or warm-marker digest.
@@ -232,6 +234,9 @@ pub const ActivePlan = struct {
     from_path: bool,
     key: manifest.Key,
     trusted_warm: bool,
+    plan_identity: ?manifest.Key = null,
+    previous: ?manifest.Key = null,
+    missing_manifest: bool = false,
     settled_gen: u64 = 0,
     in_flight: bool = true,
     dirty: bool = false,
@@ -243,6 +248,8 @@ pub const Plan = struct {
     root: ?std.Io.Dir,
     key: manifest.Key,
     key_ms: u64,
+    plan_engine: ?[]const u8 = null,
+    plan_identity: ?manifest.Key = null,
     found: manifest.Lookup,
     case: Case,
     why: []const u8 = "",
@@ -298,6 +305,16 @@ pub const Plan = struct {
             p.owns_root = false;
             p.root = null;
         }
+    }
+
+    pub fn bindPlanPack(p: *Plan, cat: *const @import("../checkpoint_catalog.zig").CheckpointCatalog) void {
+        p.plan_identity = null;
+        const engine = p.plan_engine orelse return;
+        if (p.root == null) return;
+        const profile = device.current();
+        var buf: [64]u8 = undefined;
+        const pack = manifest.planPack(p.a, p.io, cat) catch return;
+        p.plan_identity = manifest.planIdentity(p.key, engine, device.archName(&buf), profile, pack) catch null;
     }
 
     /// Launches pipeline creation on worker threads without blocking, so weight I/O can overlap with Metal pipeline loading.
@@ -557,10 +574,17 @@ pub const LoadPipelines = struct {
     pub fn beginFor(self: *LoadPipelines, a: std.mem.Allocator, io: std.Io, config: *const @import("../model.zig").ModelConfig) ?Plan {
         const tag = @import("config.zig").tagOf(config) orelse return null;
         return switch (tag) {
-            inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f|
-                self.beginScopeForArch(a, io, @tagName(t), f(config))
-            else
-                null,
+            inline else => |t| if (comptime @import("registry.zig").Mod(t).billing_traits.cooler_pipeline_scope) |f| blk: {
+                var p = self.beginScopeForArch(a, io, @tagName(t), f(config));
+                const mod = @import("registry.zig").Mod(t);
+                if (comptime @hasDecl(mod, "host_sized_plan") and mod.host_sized_plan) {
+                    const ed = @import("engine_digest");
+                    for (ed.arch_names, ed.plan_digests) |name, digest| {
+                        if (std.mem.eql(u8, name, @tagName(t))) p.plan_engine = digest;
+                    }
+                }
+                break :blk p;
+            } else null,
         };
     }
 
@@ -578,6 +602,7 @@ pub const LoadPipelines = struct {
         p.active_seq = 0;
         // Every way out settles the markers: this manifest's if it is trusted, and none of an earlier load's.
         var trusted = false;
+        var previous: ?manifest.Key = null;
         const recipes: []const manifest.Recipe = switch (p.found) {
             .same, .other => |l| l.recipes,
             else => &.{},
@@ -628,6 +653,9 @@ pub const LoadPipelines = struct {
                 .from_path = p.from_path,
                 .key = p.key,
                 .trusted_warm = trusted and p.root != null,
+                .plan_identity = p.plan_identity,
+                .previous = previous,
+                .missing_manifest = p.case == .none or p.case == .other_build,
                 .settled_gen = p.settled_gen,
                 .in_flight = true,
                 .dirty = false,
@@ -658,6 +686,10 @@ pub const LoadPipelines = struct {
                 return false;
             }
             trusted = p.case == .same;
+            // lookup checked the embedded directory name against the same-scope directory.
+            if (p.case == .other_build and p.plan_identity != null) {
+                previous = .{ .scope = p.key.scope, .build = p.found.other.key[17..][0..16].* };
+            }
             var missed_buf: [64]u8 = undefined;
             const from: []const u8 = if (!archive_used) "" else if (report.archive_missed == 0) " (binary archive)" else std.fmt.bufPrint(&missed_buf, " (binary archive, {d} not in it)", .{report.archive_missed}) catch " (binary archive)";
             if (p.case == .same) {
@@ -809,12 +841,16 @@ pub const LoadPipelines = struct {
     /// Returns null on cold loads, `SUSHI_VERIFY_PLAN=1`, default test builds, missing files, or any corruption/mismatch.
     pub fn loadPlanEnvelope(self: *const LoadPipelines, a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8) ?manifest.LoadedPlanEnvelope {
         if (!self.planEnvelopeReadAllowed()) return null;
+        return self.readEnvelope(a, arch, envelope_key, self.active.?.key);
+    }
+
+    fn readEnvelope(self: *const LoadPipelines, a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8, directory: manifest.Key) ?manifest.LoadedPlanEnvelope {
         const act = self.active orelse return null;
         const active_root = act.root orelse return null;
         const opened: ?OpenedRoot = if (act.from_path) reopenRoot(act.io) else .{ .dir = active_root, .owned = false };
         const root = opened orelse return null;
         defer if (root.owned) root.dir.close(act.io);
-        return manifest.readPlanEnvelope(a, act.io, root.dir, act.key, arch, envelope_key) catch null;
+        return manifest.readPlanEnvelope(a, act.io, root.dir, directory, arch, envelope_key) catch null;
     }
 
     /// Atomically writes `env` beside the active manifest. Failures are warnings, never fatal load errors.
@@ -982,6 +1018,25 @@ pub fn activeManifestKey() ?manifest.Key {
     return state.activeManifestKey();
 }
 
+pub fn hostPlanKey() ?manifest.Key {
+    const act = state.active orelse return null;
+    if (act.root == null) return null;
+    return act.plan_identity;
+}
+
+/// Prior-build reads never grant pipeline trust. The caller saves the hit forward before pruning.
+pub fn loadHostPlan(a: std.mem.Allocator, arch: []const u8, key: ?[32]u8) ?manifest.LoadedPlanEnvelope {
+    const ek = key orelse return null;
+    const act = state.active orelse return null;
+    if (!act.missing_manifest) return loadPlanEnvelope(a, arch, ek);
+    if (act.plan_identity == null) return null;
+    if (verifyPlanEnabled() or (builtin.is_test and !plan_envelope_for_test)) return null;
+    // planBuild atomically publishes the envelope before warm forwards publish the
+    // manifest. A retry can recover it by full host digest without trusting any PSOs.
+    if (state.readEnvelope(a, arch, ek, act.key)) |hit| return hit;
+    return state.readEnvelope(a, arch, ek, act.previous orelse return null);
+}
+
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
 /// not set, and outside `builtin.is_test` unless explicitly opted in).
 pub fn planEnvelopeReadAllowed() bool {
@@ -1106,6 +1161,28 @@ pub const EnvelopeStreaming = struct {
             .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
             .resident_layer_hash = res_hash,
         };
+    }
+};
+
+/// SSD KV-offload state hashed into every Cooler architecture's plan-envelope key (beside `EnvelopeStreaming`): offload
+/// changes the tap/indirection kernels an arch plans, so a `.plan.bin` or `MTLBinaryArchive` made with offload off must
+/// never be restored under offload on (or under a different page size, policy or slab pool). Value-typed and
+/// zero-default (`enabled = false` hashes identically for every load that never offloads); an arch embeds it in its
+/// `EnvelopeKeyInput` as `kv_offload: cooler_pipelines.EnvelopeKvOffload = .{}`.
+pub const EnvelopeKvOffload = struct {
+    enabled: bool = false,
+    /// Bytes per KV page (`kv_offload.PageGeometry.page_bytes`); 0 when off.
+    page_bytes: u32 = 0,
+    /// `@intFromEnum(kv_offload.Policy)`; 0 when off.
+    policy: u8 = 0,
+    /// Slabs in the pool the plan's indirection tables are sized for; 0 when off.
+    slab_count: u32 = 0,
+
+    /// The off value, spelled out so call sites read as intent.
+    pub const off: EnvelopeKvOffload = .{};
+
+    pub fn on(page_bytes: u32, policy: u8, slab_count: u32) EnvelopeKvOffload {
+        return .{ .enabled = true, .page_bytes = page_bytes, .policy = policy, .slab_count = slab_count };
     }
 };
 
@@ -1475,6 +1552,51 @@ test "pipelines: failed store write does not publish writtenKey, and empty same 
         has_early = true;
     };
     try t.expect(has_early);
+}
+
+test "pipelines: plan survives interrupted warm with no matching manifest" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const current: manifest.Key = .{ .scope = @splat('a'), .build = @splat('b') };
+    const prior: manifest.Key = .{ .scope = current.scope, .build = @splat('c') };
+    const digest: [32]u8 = @splat(1);
+    try manifest.writePlanEnvelope(t.allocator, t.io, tmp.dir, current, .{
+        .arch = "test_arch",
+        .key = digest,
+        .narrow = .{ .scratch = 8192, .host = 1024 },
+        .encode = .{ .scratch = 0, .host = 0 },
+    });
+    const saved = state.active;
+    defer state.active = saved;
+    state.active = .{
+        .seq = 1,
+        .io = t.io,
+        .root = tmp.dir,
+        .from_path = false,
+        .key = current,
+        .trusted_warm = false,
+        .plan_identity = current,
+        .missing_manifest = true,
+    };
+    plan_envelope_for_test = true;
+    defer plan_envelope_for_test = false;
+    try t.expect(loadHostPlan(t.allocator, "test_arch", @as([32]u8, @splat(2))) == null);
+    try t.expect(loadHostPlan(t.allocator, "wrong_arch", digest) == null);
+    verify_plan_for_test = true;
+    defer verify_plan_for_test = false;
+    try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
+    verify_plan_for_test = false;
+    var hit = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
+    defer hit.deinit(t.allocator);
+    try t.expectEqual(8192, hit.narrow.scratch);
+    try t.expect(!planEnvelopeReadAllowed());
+    state.active.?.previous = prior;
+    var retry = loadHostPlan(t.allocator, "test_arch", digest) orelse return error.ExpectedEnvelopeHit;
+    defer retry.deinit(t.allocator);
+    try t.expectEqual(8192, retry.narrow.scratch);
+    state.active.?.plan_identity = null;
+    try t.expect(loadHostPlan(t.allocator, "test_arch", digest) == null);
 }
 
 test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, verify-plan bypass, and corrupt fallback" {
@@ -1853,6 +1975,7 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
     const SampleInput = struct {
         kv: kv_cfg = kv_cfg.dense,
         streaming: EnvelopeStreaming = .{},
+        kv_offload: EnvelopeKvOffload = .{},
         opt_val: ?u32 = null,
         mode: SubMode = .off,
         rates: [4]u8 = .{ '0', '1', '2', '3' },
@@ -1894,6 +2017,21 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
     var s_per_res = base;
     s_per_res.streaming.resident_layer_hash = 0xdeadbeef;
     try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_per_res)));
+
+    // SSD KV-offload state keys the plan: on vs off, page size, policy and slab count each distinguish it.
+    var s_off = base;
+    s_off.kv_offload = EnvelopeKvOffload.off;
+    try t.expectEqualSlices(u8, &h0, &digestOf(key, s_off));
+    var s_kvo = base;
+    s_kvo.kv_offload = EnvelopeKvOffload.on(16384, 1, 4096);
+    const h_kvo = digestOf(key, s_kvo);
+    try t.expect(!std.mem.eql(u8, &h0, &h_kvo));
+    s_kvo.kv_offload.page_bytes = 32768;
+    try t.expect(!std.mem.eql(u8, &h_kvo, &digestOf(key, s_kvo)));
+    s_kvo.kv_offload = EnvelopeKvOffload.on(16384, 2, 4096);
+    try t.expect(!std.mem.eql(u8, &h_kvo, &digestOf(key, s_kvo)));
+    s_kvo.kv_offload = EnvelopeKvOffload.on(16384, 1, 8192);
+    try t.expect(!std.mem.eql(u8, &h_kvo, &digestOf(key, s_kvo)));
 
     var s_opt = base;
     s_opt.opt_val = 0; // null vs Some(0) must differ
@@ -2054,4 +2192,26 @@ test "pipelines: takeWarmMarker, recordWarmMarker, vision markers, and addCommon
     var d_drop: manifest.Digest = .{};
     addCommonWarmScope(&d_drop, "scope", scope, 1, kv8, null, &cfg_drop);
     try t.expect(!std.mem.eql(u8, &h0, &d_drop.hex()));
+}
+
+test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
+    const t = std.testing;
+    const kernels = @import("sushi_exl3").kernels;
+    const prev = kernels.routed_nax_off_override;
+    defer kernels.routed_nax_off_override = prev;
+
+    kernels.routed_nax_off_override = false;
+    var d_on: manifest.Digest = .{};
+    addRecipeEnv(&d_on);
+    const h_on = d_on.hex();
+
+    kernels.routed_nax_off_override = true;
+    var d_off: manifest.Digest = .{};
+    addRecipeEnv(&d_off);
+    try t.expect(!std.mem.eql(u8, &h_on, &d_off.hex()));
+
+    try t.expect(!kernels.routedNaxOffFor(null));
+    try t.expect(!kernels.routedNaxOffFor("0"));
+    try t.expect(kernels.routedNaxOffFor("1"));
+    try t.expect(kernels.routedNaxOffFor("true"));
 }

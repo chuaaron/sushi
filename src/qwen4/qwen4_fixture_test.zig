@@ -3414,6 +3414,7 @@ test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both releas
     var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
     xfm.s = mlx.engine.stream();
     xfm.qk_angle_cache = @splat(.{});
+    xfm.qk_angle_cache_owned = false;
     xfm.arch_state = .{ .qwen4 = .{ .plans = &plans } };
     try sample_plan.makeTokens(&xfm, &plans.sample);
 
@@ -3469,8 +3470,9 @@ fn checkCoolerRow32OnFixture(comptime fixture_env: [:0]const u8, comptime verify
             try ld.loadServedWith(dir, verify_cap);
             defer _ = ld.close();
 
-            try testing.expectEqual(@as(?usize, 32), arch_sched.rowCap(&ld.config));
-            try testing.expectEqual(@as(usize, 32), arch_sched.coolerRows(&ld.config).rows);
+            const cap = arch_sched.hwJoinedRowsMax();
+            try testing.expectEqual(@as(?usize, cap), arch_sched.rowCap(&ld.config));
+            try testing.expectEqual(cap, arch_sched.coolerRows(&ld.config).rows);
 
             const turn = arch_handle.turnFor(ld.h, &ld.config);
             defer turn.end();

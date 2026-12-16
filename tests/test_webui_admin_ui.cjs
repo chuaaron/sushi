@@ -73,6 +73,7 @@ function makeServer(opts = {}) {
       wired_margin_gib: { file: null, flag: null, default: 0, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
       max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
       ban_script: { file: null, flag: null, default: 'off', choices: ['off', 'cjk'], source: 'default', locked: false, applies: "applies at each model's next load" },
+      kv_offload: { file: null, flag: null, default: 'off', choices: ['off', 'on'], source: 'default', locked: false, applies: "applies at each model's next load; a running offload keeps its slab pool and directory" },
       max_request_mb: { file: null, default: 128, min: 1, max: 1024, source: 'default', locked: false, applies: 'applies at once to new requests; uploads already in progress keep their limit' },
     },
     cache: {
@@ -86,7 +87,7 @@ function makeServer(opts = {}) {
   };
   const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
     state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
@@ -124,6 +125,17 @@ function makeServer(opts = {}) {
       case '/v1/prefix-cache': return route.fulfill(json(state.cache));
       case '/v1/prefix-cache/clear': {
         if (body.scope === 'namespace') { const n = state.cache.namespaces.find((x) => x.id === body.id); state.cache.namespaces = state.cache.namespaces.filter((x) => x !== n); return route.fulfill(json({ stale_namespaces_removed: 1, stale_freed_bytes: n.bytes, skipped_live_namespaces: 0, refused_symlinks: 0 })); }
+        if (body.scope === 'kvp') {
+          const freed = state.cache.namespaces.filter((n) => !n.held_by_other_process).reduce((a, n) => a + (n.kvp_bytes || 0), 0);
+          for (const n of state.cache.namespaces) {
+            if (n.held_by_other_process) continue;
+            n.bytes -= (n.kvp_bytes || 0);
+            n.kvp_bytes = 0;
+          }
+          state.cache.total_bytes -= freed;
+          state.cache.total_kvp_bytes = (state.cache.total_kvp_bytes || 0) - freed;
+          return route.fulfill(json({ freed_bytes: freed }));
+        }
         const freed = body.scope === 'stale' ? state.cache.namespaces.filter((n) => n.stale).reduce((a, n) => a + n.bytes, 0) : 123;
         if (body.scope === 'stale') state.cache.namespaces = state.cache.namespaces.filter((n) => !n.stale);
         return route.fulfill(json({ freed_bytes: freed }));
@@ -719,6 +731,18 @@ async function main() {
     };
     const dialogOpen = (page) => page.evaluate(() => document.getElementById('confirmDialog').open);
     const plainModel = (id) => ({ id, state: 'unloaded', bytes_on_disk: 10 * GiB, context_length: 131072, input_modalities: ['text'], keys: BASE_KEYS, settings: allKeys() });
+
+    await scenario('SSD context advice follows an explicit limit and its removal', { path: '/models#Qwen-A', setup: (s) => {
+      Object.assign(s.state.server.kv_offload, { file: 'on', avail_bytes: 512 * 2 ** 20 });
+      s.state.models[0].kv_offload = { supported: true, bytes_per_token: { '8': 16384 } };
+    } }, async ({ page }) => {
+      const ctx = page.locator(row('ctx_size'));
+      await ctx.locator('input').waitFor();
+      assert.match(await ctx.textContent(), /load will be refused/);
+      await ctx.locator('input').fill('');
+      assert.match(await ctx.textContent(), /auto-cap/i);
+      assert.doesNotMatch(await ctx.textContent(), /load will be refused|Not enough free SSD/);
+    });
 
     await scenario('hash change with unsaved edits: Keep editing holds the model', { path: '/models#Qwen-A' }, async ({ page }) => {
       await page.waitForSelector(`${row('ctx_size')} input`);
@@ -1488,6 +1512,37 @@ async function main() {
       await page.waitForSelector('.detail >> text=Clear this model', { timeout: 3000 });
       assert.match(await page.textContent('.detail'), /41\.2 GiB/);
       assert.ok(server.count('/v1/prefix-cache', 'GET') >= 1);
+    });
+    await scenario('KV-offload .kvp sidecars show in Settings and Models, and clear with scope kvp', { path: '/settings', setup: (s) => {
+      s.state.cache.namespaces[0].kvp_bytes = Math.round(3.5 * GiB);
+      s.state.cache.namespaces[1].kvp_bytes = Math.round(1.25 * GiB);
+      s.state.cache.total_kvp_bytes = Math.round(4.75 * GiB);
+    } }, async ({ page, server }) => {
+      await page.waitForSelector('#clearKvp:not([disabled])');
+      assert.match(await page.textContent('#cacheKv'), /KV-offload \(\.kvp\)/, 'Settings names the KV-offload footprint');
+      assert.match(await page.textContent('#cacheKv'), /4\.75 GiB across 2 caches/);
+      assert.match(await page.textContent('#cacheRows'), /3\.50 GiB \.kvp/, 'the per-cache size cell carries its .kvp footprint');
+      assert.match(await page.textContent('#clearKvp'), /Clear \.kvp sidecars \(4\.75 GiB\)/, 'the bulk button carries the clearable .kvp size');
+      await page.click('#clearKvp');
+      assert.equal(await page.evaluate(() => document.getElementById('confirmDialog').open), true);
+      assert.match(await page.textContent('#confirmDialog'), /Clear \.kvp sidecars\?/);
+      assert.match(await page.textContent('#confirmDialog'), /4\.75 GiB/);
+      await page.click('#confirmDialog button.danger-fill');
+      await page.waitForFunction(() => /Freed 4\.75 GiB/.test(document.getElementById('toastHost').textContent));
+      assert.deepEqual(server.calls.find((c) => c.path === '/v1/prefix-cache/clear').body, { scope: 'kvp' });
+      await settle(page, 12_000);
+      assert.equal(await page.isVisible('#clearKvp'), false, 'with 0 .kvp bytes left the button hides');
+      assert.equal(server.state.cache.total_kvp_bytes, 0);
+      assert.equal(server.state.cache.namespaces[0].kvp_bytes, 0);
+      assert.equal(server.state.cache.namespaces[1].kvp_bytes, 0);
+    });
+    await scenario('the Models Prompt Cache meter names the model\'s .kvp footprint', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.cache.namespaces[0].kvp_bytes = Math.round(3.5 * GiB);
+      s.state.cache.total_kvp_bytes = Math.round(3.5 * GiB);
+    } }, async ({ page }) => {
+      await page.waitForSelector('.detail >> text=Clear this model', { timeout: 3000 });
+      assert.match(await page.textContent('.detail'), /3\.50 GiB \.kvp/, 'the Prompt Cache meter caption shows the .kvp footprint');
+      assert.match(await page.textContent('.domain-cache-box'), /entries · 3\.50 GiB \.kvp · last used/, 'the .kvp size sits between entries and last used');
     });
     await scenario('About shows the version as soon as /props answers', { path: '/settings', setup: (s) => {
       s.state.hooks['/props'] = async () => { await new Promise((resolve) => { s.releaseProps = resolve; }); return null; };
@@ -2424,6 +2479,31 @@ async function main() {
       assert.equal(await page.getAttribute('.set[data-key="ban_script"] button[data-value="cjk"]', 'aria-pressed'), 'true');
       assert.match(await page.textContent('.set[data-key="ban_script"] .help'), /--ban-script cjk/);
     });
+    await scenario('SSD KV offload lives under Settings Advanced, saves on/off/default, and locks under --kv-offload', { path: '/settings' }, async ({ page, server }) => {
+      await page.waitForSelector('#aboutCard:not([hidden])');
+      assert.equal(await page.isVisible('#kvOffloadCard'), false, 'hidden in Compact mode');
+      await page.click('#modeToggle button[data-mode="advanced"]');
+      await page.waitForSelector('#kvOffloadCard:visible');
+      assert.equal(await page.textContent('#kvOffloadCard .card-h .ui-pill'), 'Experimental');
+      assert.match(await page.textContent('.set[data-key="kv_offload"] .help'), /\(Experimental\)/);
+      assert.equal(await page.isVisible('#secAdvanced'), true);
+      assert.equal(await page.getAttribute('.set[data-key="kv_offload"] button[data-value="null"]', 'aria-pressed'), 'true');
+      assert.equal(await page.isVisible('.set[data-key="kv_offload_ram_gb"]'), false, 'no pool-size setting');
+      await page.click('.set[data-key="kv_offload"] button[data-value="on"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="kv_offload"] button[data-value="on"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { kv_offload: 'on' } });
+      await page.click('.set[data-key="kv_offload"] button[data-value="null"]');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="kv_offload"] button[data-value="null"]')?.getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { server: { kv_offload: null } });
+    });
+    await scenario('--kv-offload launch flag locks SSD KV offload on Settings Advanced', { path: '/settings', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.server.kv_offload = { file: null, flag: 'on', default: 'off', choices: ['off', 'on'], source: 'flag', locked: true, applies: 'set by --kv-offload* flags until a start without them' };
+    } }, async ({ page }) => {
+      await page.waitForSelector('#kvOffloadCard:visible');
+      assert.equal(await page.isDisabled('.set[data-key="kv_offload"] button[data-value="on"]'), true);
+      assert.equal(await page.getAttribute('.set[data-key="kv_offload"] button[data-value="on"]', 'aria-pressed'), 'true');
+      assert.match(await page.textContent('.set[data-key="kv_offload"] .help'), /--kv-offload on/);
+    });
     await scenario('Looped reasoning section stays hidden for unsupported arches and shows inline download panel when supported without /loop', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
       s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
       s.state.models[0].limits = { loop: { disabled: true, why: 'This model does not support looped reasoning.' } };
@@ -2439,8 +2519,21 @@ async function main() {
       await page.goto(`${ORIGIN}/models#Deep-C`);
       await page.waitForSelector('.grp[data-group="loop"] .loop-dl');
       assert.equal(await page.locator(row('loop')).count(), 0, 'loop controls stay hidden until /loop is installed or active');
-      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /Looped-DeepSeek-V4\.1-Flash/);
+      const dlText = await page.textContent('.grp[data-group="loop"] .loop-dl');
+      assert.match(dlText, /Looped-DeepSeek-V4\.1-Flash/);
+      assert.doesNotMatch(dlText, /null/i, 'null children must never stringify into the loop panel');
       assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
+    });
+    await scenario('Looped reasoning section stays hidden when supported checkpoint has no /loop and no cataloged official adapter (e.g. DS4.1 1214)', { path: '/models#Deep-C', mode: 'advanced', setup: (s) => {
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: null, download_bytes: 0, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: null, update_available: false,
+      };
+    } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'uncataloged checkpoint without /loop must not show loop adapter panel');
+      assert.equal(await page.locator(row('loop')).count(), 0);
     });
     await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];

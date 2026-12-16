@@ -30,6 +30,7 @@ const qwen4_encode_plan = @import("qwen4_encode_plan.zig");
 const qwen_vision = @import("qwen_vision.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const exl3 = @import("sushi_exl3");
 
 const Trunk = trunk_mod.Trunk;
 const KVCache = kv_cache.KVCache;
@@ -148,9 +149,15 @@ const DrySlot = struct {
         sl.gpa.destroy(sl);
     }
 
+    fn localMtpCap(xfm: *const Trunk) ?usize {
+        const rt = xfm.arch_state.qwen4.kv_offload orelse return null;
+        if (rt.mtp_layer_ord != null) return null;
+        return if (xfm.config.indexer_budget > 0) @as(usize, xfm.config.indexer_budget) else 2048;
+    }
+
     /// Initializes persistent fixed buffers (once per slot) & resets/reseeds KV/QSA/SSM/PLE metadata
     /// to logical depth `n` inside an isolated dry state pass (`0 MB` Metal memory).
-    fn seedAt(sl: *DrySlot, xfm: *Trunk, reach: usize, n: usize) !void {
+    fn seedAt(sl: *DrySlot, xfm: *Trunk, reach: usize, n: usize, probe_rows: usize) !void {
         if (!sl.reserved) {
             try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, reach, if (sl.head != null) &sl.head_live else null);
             sl.reserved = true;
@@ -301,8 +308,9 @@ const DrySlot = struct {
             hqa.key_rows = 0;
             hqa.pooled_blocks = 0;
             hqa.score_blocks = 0;
-            if (n > 0) {
-                const hl = @max(n, 1);
+            const head_n = if (localMtpCap(xfm)) |cap| @min(n, cap -| probe_rows) else n;
+            if (head_n > 0) {
+                const hl = @max(head_n, 1);
                 h.seq_offset = hl;
                 h.pos_base = 0;
                 h.cache.step = hl;
@@ -465,13 +473,13 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         defer prep_driver.deinit();
         try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &rec);
         defer core.endRecording() catch {};
-        xfm.arch_state.qwen4.exec_caches_owned = true;
+        qwen4_plan_exec.ownExecCaches(xfm);
         defer clearExecCaches(xfm);
 
         for (0..n_slots) |i| {
             slots[i] = try DrySlot.init(xfm, gpa, p.kv, p.has_mtp);
             made_slots += 1;
-            try slots[i].seedAt(xfm, p.reach, probe.n);
+            try slots[i].seedAt(xfm, p.reach, probe.n, probe.rows);
         }
         if (probe.kind == .decode_padded) {
             const ml = xfm.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
@@ -535,7 +543,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
-        xfm.arch_state.qwen4.exec_caches_owned = true;
+        qwen4_plan_exec.ownExecCaches(xfm);
         defer clearExecCaches(xfm);
         const gs = try @import("sushi_exl3").linear.GemmScope.begin();
         defer gs.end();
@@ -813,6 +821,86 @@ fn execDryProbeBody(
     }
 }
 
+// Keep arena measurement and pipeline discovery on the same wide verify shapes.
+// Five tokens across eight slots exercises a partial tile and the joined lm_head.
+fn wideVerifyProbes(cap: usize, reach: usize, mtp_bn: usize) [4]?Probe {
+    var probes: [4]?Probe = @splat(null);
+    // Two full sparse launches, including on SIMD plans capped at 16 or 32 rows.
+    if (cap >= 16 and mtp_bn >= 8 and reach >= 2) {
+        probes[3] = .{ .kind = .verify_rows, .rows = 2, .batch_n = 8, .n = reach - 2 };
+    }
+    for ([_]usize{ 4, 5, 8 }, 0..) |rows, i| {
+        if (rows > reach or rows > mtp_mod.MAX_DEPTH + 1) continue;
+        const bn = @min(cap / rows, if (rows == 5) @min(8, mtp_bn) else mtp_bn);
+        if (rows * bn <= @as(usize, qwen4_common.SIMD_JOINED_MAX_ROWS)) continue;
+        probes[i] = .{ .kind = .verify_rows, .rows = rows, .batch_n = bn, .n = reach - rows };
+    }
+    return probes;
+}
+
+test "wide verify probes cover full and partial tiles within joined and slot caps" {
+    const probes = wideVerifyProbes(64, 128, 16);
+    try std.testing.expectEqual(@as(usize, 64), probes[0].?.rows * probes[0].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 124), probes[0].?.n);
+    try std.testing.expectEqual(@as(usize, 40), probes[1].?.rows * probes[1].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 123), probes[1].?.n);
+    try std.testing.expectEqual(@as(usize, 64), probes[2].?.rows * probes[2].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 120), probes[2].?.n);
+    try std.testing.expectEqual(@as(usize, 2), probes[3].?.rows);
+    try std.testing.expectEqual(@as(usize, 8), probes[3].?.batch_n);
+    try std.testing.expectEqual(@as(usize, 126), probes[3].?.n);
+    for ([_]usize{ 16, 32, 64 }) |cap| {
+        const pair = wideVerifyProbes(cap, 4, 8);
+        for (pair[0..3]) |probe| try std.testing.expect(probe == null);
+        try std.testing.expectEqual(@as(usize, 8), pair[3].?.batch_n);
+        try std.testing.expectEqual(@as(usize, 2), pair[3].?.rows);
+        try std.testing.expectEqual(@as(usize, 2), pair[3].?.n);
+    }
+    try std.testing.expect(wideVerifyProbes(16, 2, 7)[3] == null);
+    try std.testing.expect(wideVerifyProbes(16, 1, 8)[3] == null);
+    for (wideVerifyProbes(15, 128, 16)) |probe| try std.testing.expect(probe == null);
+}
+
+test "joinedMaxRows gates 64 on NAX Cooler, 32 on SIMD Cooler, and 16 on legacy MLX" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const test_support = @import("../test_support.zig");
+    try t.expectEqual(qwen4_common.MLX_JOINED_MAX_ROWS, qwen4_common.joinedMaxRows(mlx.gpuStream()));
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const vocab: usize = 128;
+    for ([_]struct { nax: bool, want_rows: c_int }{
+        .{ .nax = true, .want_rows = qwen4_common.JOIN_LMHEAD_MAX_ROWS },
+        .{ .nax = false, .want_rows = qwen4_common.SIMD_JOINED_MAX_ROWS },
+    }) |c| {
+        const mode = device.forceMatrix(c.nax);
+        defer mode.end();
+        try t.expectEqual(c.want_rows, qwen4_common.joinedMaxRows(es));
+
+        var xfm = test_support.testTrunk("qwen4_exp");
+        xfm.s = es;
+        xfm.config.vocab_size = vocab;
+        xfm.config.hidden_size = 64;
+        xfm.config.hc_count = 4;
+        xfm.config.max_concurrent = 4;
+        const p = try t.allocator.create(Plans);
+        p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 64, .has_mtp = true };
+        defer {
+            p.deinit();
+            t.allocator.destroy(p);
+        }
+        try p.makePassFixed(&xfm);
+        try t.expectEqual(@as(usize, @intCast(c.want_rows)) * vocab, mlx.mlx_array_size(p.verify_joined_fixed[0].?));
+        try t.expectEqual(@as(usize, @intCast(c.want_rows)) * vocab, mlx.mlx_array_size(p.verify_joined_fixed[1].?));
+    }
+}
+
 /// Reusable dry-mode PSO-discovery session for Qwen4 Cooler loads: allocates dry fixed blocks and
 /// `DrySlot`s ONCE per sweep, drives every `plan.choose` branch via the centralized `plan.DryStage`
 /// without `rec.end()` `PlanEscape` overhead, and restores all real fixed blocks on `deinit()`.
@@ -857,7 +945,7 @@ const DryWarmSession = struct {
         defer prep_driver.deinit();
         try self.prep_stage.recordOne(&prep_driver, .zeros, InitCtx{ .xfm = xfm, .p = p, .max_rows = max_rows }, struct {
             fn f(c: InitCtx) !void {
-                c.xfm.arch_state.qwen4.exec_caches_owned = true;
+                qwen4_plan_exec.ownExecCaches(c.xfm);
                 defer clearExecCaches(c.xfm);
                 c.p.wide_rows_cap = @max(c.p.wide_rows_cap, @as(c_int, @intCast(@max(c.max_rows, 1))));
                 try c.p.makeLogitsBlocks(c.xfm);
@@ -892,7 +980,14 @@ const DryWarmSession = struct {
         @import("../forward_diag.zig").moe_dump_warmup_depth -= 1;
     }
 
-    fn runProbe(self: *DryWarmSession, probe: Probe) !void {
+    fn runProbe(self: *DryWarmSession, probe_in: Probe) !void {
+        var probe = probe_in;
+        if (DrySlot.localMtpCap(self.xfm)) |cap| {
+            if ((probe.kind == .mtp_history or probe.kind == .mtp_head) and probe.rows > cap) {
+                probe.rows = cap;
+                probe.n = @min(probe.n, cap -| probe.rows);
+            }
+        }
         const cfg = &self.xfm.config;
         const need_ids = @max(probe.rows, 1);
         if (self.id_data_buf.len < need_ids) {
@@ -978,7 +1073,7 @@ const DryWarmSession = struct {
                     const pl = sess.p;
                     const pr = st.probe;
                     const cfg = &tr.config;
-                    tr.arch_state.qwen4.exec_caches_owned = true;
+                    qwen4_plan_exec.ownExecCaches(tr);
                     defer clearExecCaches(tr);
                     tr.moe_seq_offset = pr.n;
 
@@ -987,7 +1082,7 @@ const DryWarmSession = struct {
                             sess.slots[i] = try DrySlot.init(tr, sess.gpa, pl.kv, pl.has_mtp);
                             sess.slots_made = i + 1;
                         }
-                        try sess.slots[i].seedAt(tr, pl.reach, pr.n);
+                        try sess.slots[i].seedAt(tr, pl.reach, pr.n, pr.rows);
                     }
                     if (pr.kind == .decode_padded) {
                         const ml = tr.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
@@ -1053,7 +1148,7 @@ const DryWarmSession = struct {
         }, struct {
             fn exec(es: ExecState) !void {
                 es.xfm.moe_seq_offset = es.probe.n;
-                es.xfm.arch_state.qwen4.exec_caches_owned = true;
+                qwen4_plan_exec.ownExecCaches(es.xfm);
                 defer clearExecCaches(es.xfm);
                 const gs = try @import("sushi_exl3").linear.GemmScope.begin();
                 defer gs.end();
@@ -1479,9 +1574,20 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     //    active INT8/EXL3 cliffs, `beside`, and `wide_chunk`, plus QSA gather ceilings & MTP history.
     const wctx = wideProbeContext(xfm, wide_chunk, p.reach);
     var cliffs_buf: [9]usize = undefined;
-    const cliffs = wideProbeWidths(wctx.r_use, wctx.span_lm, wctx.no_cadence, wctx.nax_avail, wctx.affine_on, wctx.fp8_block_on, wctx.mxfp8_on, &cliffs_buf);
+    const cliffs = wideProbeWidthsFor(xfm, wide_chunk, p.reach, &cliffs_buf);
     var wide_buf: [18]usize = undefined;
-    const wide_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
+    const base_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
+    var wide_all: [20]usize = undefined;
+    var wide_len: usize = base_widths.len;
+    @memcpy(wide_all[0..wide_len], base_widths);
+    const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, cfg.num_experts, @intCast(cfg.num_experts_per_tok), exl3.device.current().class);
+    for (moe_cut) |rw| {
+        if (rw <= narrow_cap or rw > wide_chunk) continue;
+        if (std.mem.indexOfScalar(usize, wide_all[0..wide_len], rw) != null) continue;
+        wide_all[wide_len] = rw;
+        wide_len += 1;
+    }
+    const wide_widths = wide_all[0..wide_len];
     for (wide_widths) |rw| {
         const is_chunk_or_beside = rw == wide_chunk or (beside_use > 0 and rw == beside_use);
         try session.runProbe(.{
@@ -1641,6 +1747,10 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
                     try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .mixed_last_row });
                     try session.runProbe(.{ .kind = .mtp_batch, .rows = 1, .batch_n = 2, .n = n_dense, .mtp_project = .last_row });
                 }
+                const verify_cap: usize = @min(p.joined, @as(usize, @intCast(qwen4_common.joinedMaxRows(xfm.s))));
+                for (wideVerifyProbes(verify_cap, p.reach, mtp_bn)) |maybe_probe| {
+                    if (maybe_probe) |probe| try session.runProbe(probe);
+                }
                 // Ensure grouped verify (`forwardQwen4VerifyRows`) is covered even when `warmSpecVerifyDry` skipped.
                 const vr_max: usize = @min(@as(usize, 3), p.reach);
                 const vr_bn_max: usize = @min(p.joined, @as(usize, 3));
@@ -1775,7 +1885,14 @@ pub fn recordChecked(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Prob
     };
 }
 
-fn measureProbe(xfm: *Trunk, p: *Plans, target: *plan.region.Need, probe: Probe) !void {
+fn measureProbe(xfm: *Trunk, p: *Plans, target: *plan.region.Need, probe_in: Probe) !void {
+    var probe = probe_in;
+    if (DrySlot.localMtpCap(xfm)) |cap| {
+        if ((probe.kind == .mtp_history or probe.kind == .mtp_head) and probe.rows > cap) {
+            probe.rows = cap;
+            probe.n = @min(probe.n, cap -| probe.rows);
+        }
+    }
     var passes = try recordChecked(xfm, p, p.gpa, probe);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, target, &passes, p.alignment, p.guard);
@@ -1923,7 +2040,11 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     try warmLinearDims(xfm);
     const vr_cap: usize = mtp_mod.MAX_DEPTH + 1;
     const j_cap: usize = @min(joined, MAX_BATCH_ROWS);
-    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
+    // Cooler `swiglu` allocates its own scalar via `mlx.newInt(ni)` rather than `side_cache.ints`,
+    // so keep `warmMlpRows` bounded at 1..32 to avoid evicting active kernel dim scalars from the
+    // 256-slot process-wide `side_cache.ints` LRU.
+    for (1..33) |rows| try warmMlpRows(cfg, &.{rows});
+    try warmMlpRows(cfg, &.{ mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
 }
 
 fn dimHint(d: u32) ?u32 {
@@ -2072,6 +2193,10 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        if (xfm.arch_state.qwen4.kv_offload) |rt| {
+            try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, kv);
+            if (rt.mtp_layer_ord != null and xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        }
         try qhc.settleHcFused8D(xfm);
     }
     const p = try gpa.create(Plans);
@@ -2191,7 +2316,10 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         // so `p.narrow` covers BF16 k-split partials, joined-MoE `>16` scratch (even with `--no-mtp`),
         // and `p.joined` `projectRowsI8` scratch.
         const decode_bns = decodeProbeWidths(p.joined, cfg.num_experts, cfg.num_experts_per_tok);
+        var probed_slots_bn = false;
+        const slots_bn: usize = @min(p.joined, @import("../attn_kernels.zig").QSA_ATTN_SLOTS_MAX);
         for (decode_bns.vals[0..decode_bns.len]) |bn| {
+            if (bn == slots_bn) probed_slots_bn = true;
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep, .capture_hidden = true });
             probes += 1;
             if (p.has_mtp and (bn == 2 or bn == mtp_bn)) {
@@ -2202,22 +2330,50 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
                 probes += 3;
             }
         }
+        // Cover worst-case slot-batched QSA split-K `pacc` storage (`bn <= QSA_ATTN_SLOTS_MAX`) on decode.
+        if (!probed_slots_bn and slots_bn >= 2) {
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = slots_bn, .n = deep, .capture_hidden = true });
+            probes += 1;
+        }
+        if (p.has_mtp and mtp_bn == 16) {
+            // Exercise `mtpCoarseNax`'s `m < 16` zero-pad branch (`naxPadTo16Mult`) in `record()` / `recordChecked`
+            // even when `p.joined >= 16` (where `bn == 2` declines NAX and `bn == 16` skips padding).
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .mixed_last_row });
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .last_row });
+            probes += 2;
+        }
         if (p.has_mtp) {
             const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
+            // Cover worst-case slot-batched QSA verify `pacc` (`bn in {3, 4}`, `bn * rows <= joinedMaxRows`).
+            const verify_joined_cap: usize = @min(p.joined, @as(usize, @intCast(qwen4_common.joinedMaxRows(xfm.s))));
+            for (wideVerifyProbes(verify_joined_cap, reach, mtp_bn)) |maybe_probe| {
+                const probe = maybe_probe orelse continue;
+                try measureProbe(xfm, p, &p.narrow, probe);
+                probes += 1;
+            }
+            for ([_]usize{ 3, 4 }) |sbn| {
+                if (verify_joined_cap >= sbn * 2) {
+                    const srows: usize = @min(v_row_cap, verify_joined_cap / sbn);
+                    if (srows >= 2) {
+                        try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = srows, .batch_n = sbn, .n = deep -| srows });
+                        probes += 1;
+                    }
+                }
+            }
             // Joined lm_head (`row.seq <= 6` and `total <= p.joined`) and narrow `rows == 2` / `rows == 4` joined verify
             // (covering `CAP == 2` GDN nocap fold and up to 32-row joined projections) are not all reached at `v_row_cap == 9`.
             const join_rows: usize = @min(6, v_row_cap);
             if (join_rows >= 2 and join_rows < v_row_cap) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = 2, .n = deep -| join_rows });
                 probes += 1;
-                const wide_join_bn: usize = @min(p.joined / join_rows, mtp_bn);
+                const wide_join_bn: usize = @min(verify_joined_cap / join_rows, mtp_bn);
                 if (wide_join_bn > 2) {
                     try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = join_rows, .batch_n = wide_join_bn, .n = deep -| join_rows });
                     probes += 1;
                 }
             }
             if (v_row_cap >= 4 and p.joined >= 4) {
-                const four_bn: usize = @min(p.joined / 4, mtp_bn);
+                const four_bn: usize = @min(verify_joined_cap / 4, mtp_bn, 8);
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = 4, .batch_n = 4, .n = deep -| 4 });
                 probes += 1;
                 if (four_bn > 4) {
@@ -2410,6 +2566,7 @@ const WideProbeContext = struct {
     affine_on: bool,
     fp8_block_on: bool,
     mxfp8_on: bool,
+    moe_bm32_tail: usize,
 };
 
 fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeContext {
@@ -2431,12 +2588,24 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
         .affine_on = affine_on,
         .fp8_block_on = !fp8_ref and fp8_int8.blockEnabled() and trunkHasFp8Block(xfm),
         .mxfp8_on = !fp8_ref and fp8_int8.mxfp8Enabled() and trunkHasMxfp8(xfm),
+        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRowsFor(r_use, xfm.config.num_experts, @intCast(xfm.config.num_experts_per_tok), exl3.device.current().class),
     };
 }
 
 fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[9]usize) []const usize {
     const ctx = wideProbeContext(xfm, rows, reach);
-    return wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, buf);
+    var pre_buf: [3]usize = .{ 0, 0, 0 };
+    const pre = preThresholdWidths(ctx.r_use, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &pre_buf);
+    var pre_fixed: [3]usize = .{ 0, 0, 0 };
+    for (pre, 0..) |v, i| pre_fixed[i] = v;
+    return plan.cliffs.wideCliffWidths(.{
+        .rows = ctx.r_use,
+        .span_lm = ctx.span_lm,
+        .extra = ctx.no_cadence,
+        .nax_avail = ctx.nax_avail,
+        .pre_thresholds = pre_fixed,
+        .moe_bm32_tail = ctx.moe_bm32_tail,
+    }, buf);
 }
 
 fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
@@ -2464,7 +2633,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
     var widths_buf: [9]usize = undefined;
-    const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
+    const widths = wideProbeWidthsFor(xfm, rows, p.reach, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
     for (widths) |r| {
@@ -2748,6 +2917,7 @@ pub const EnvelopeKeyInput = struct {
     ple_conv_kernel: u32 = 0,
     image_token_id: u32 = 0,
     streaming: cooler_pipelines.EnvelopeStreaming = .{},
+    kv_offload: cooler_pipelines.EnvelopeKvOffload = .{},
     dflash_loaded: bool = false,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
@@ -2781,6 +2951,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     norm.ids_cap = @max(in.ids_cap, 0);
     norm.logits_rows = @max(in.logits_rows, 0);
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, MAX_BATCH_ROWS);
+    d.addInt("joined verify max rows", @intCast(qwen4_common.JOIN_LMHEAD_MAX_ROWS));
     d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
     if (norm.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
     cooler_pipelines.hashStruct(&d, norm);
@@ -2805,6 +2976,20 @@ pub fn envelopeKeyFor(
     tower: ?*const qwen_vision.QwenVision,
     max_patches: u64,
     has_suppress: bool,
+) [32]u8 {
+    return envelopeKeyForOffload(manifest_key, xfm, reach, kv, joined, tower, max_patches, has_suppress, .off);
+}
+
+pub fn envelopeKeyForOffload(
+    manifest_key: manifest.Key,
+    xfm: *const Trunk,
+    reach: usize,
+    kv: KVQuantConfig,
+    joined: usize,
+    tower: ?*const qwen_vision.QwenVision,
+    max_patches: u64,
+    has_suppress: bool,
+    offload: cooler_pipelines.EnvelopeKvOffload,
 ) [32]u8 {
     const cfg = &xfm.config;
     const has_mtp = xfm.arch_state.qwen4.mtp != null;
@@ -2864,6 +3049,7 @@ pub fn envelopeKeyFor(
         .ple_conv_kernel = cfg.ple_conv_kernel,
         .image_token_id = cfg.image_token_id,
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(cfg.expert_streaming, xfm.expert_stream),
+        .kv_offload = offload,
         .dflash_loaded = cfg.dflash.loaded,
         .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
@@ -2907,6 +3093,10 @@ pub fn restoreFromEnvelope(
         defer scope.end();
         try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
         if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        if (xfm.arch_state.qwen4.kv_offload) |rt| {
+            try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, kv);
+            if (rt.mtp_layer_ord != null and xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnSlabWidth(xfm.s, cfg, qwen4_common.qwen4MtpHeadKvConfig(kv));
+        }
         try qhc.settleHcFused8D(xfm);
     }
     const p = try gpa.create(Plans);
@@ -3090,18 +3280,19 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     try t.expect(!std.mem.eql(u8, &envelopeKey(base_key), &envelopeKey(ref_key)));
 }
 
-const DecodeProbeWidths = struct { vals: [5]usize = @splat(0), len: usize = 0 };
+const DecodeProbeWidths = struct { vals: [6]usize = @splat(0), len: usize = 0 };
 
 fn decodeProbeWidths(joined: usize, num_experts: u32, top_k: u32) DecodeProbeWidths {
     var out: DecodeProbeWidths = .{};
     if (joined < 2) return out;
     const simd_bn: usize = @min(joined, plan.cliffs.project_rows_max);
     const mtp_bn: usize = @min(joined, qwen4_plan_exec.max_mtp_joined_slots);
+    const prep_bn: usize = @min(joined, @as(usize, @intCast(exl3.policy.PREPARED_GROUPED_ROWS_MAX)));
     const max_joined_moe: usize = if (num_experts > 0 and top_k > 0)
         @min(joined, (4 * @as(usize, num_experts) -| 1) / @as(usize, top_k))
     else
         joined;
-    for ([_]usize{ 2, simd_bn, mtp_bn, max_joined_moe, joined }) |bn| {
+    for ([_]usize{ 2, simd_bn, mtp_bn, prep_bn, max_joined_moe, joined }) |bn| {
         if (bn < 2) continue;
         var dup = false;
         for (out.vals[0..out.len]) |prev| if (prev == bn) {
@@ -3122,7 +3313,10 @@ test "qwen4 plan: decodeProbeWidths covers SIMD (8), BF16 NAX/SMAT (16), joined-
     try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32 }, q38.vals[0..q38.len]);
     // 64-expert top-8 model on M5 NAX: includes bn=31 right below the solo-fallback cliff at 32.
     const tiny64 = decodeProbeWidths(32, 64, 8);
-    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 31, 32 }, tiny64.vals[0..tiny64.len]);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32, 31 }, tiny64.vals[0..tiny64.len]);
+    // 64-row NAX cap on 256-expert top-8: covers the 32-row prepared-grouped cliff before 64.
+    const wide64 = decodeProbeWidths(64, 256, 8);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32, 64 }, wide64.vals[0..wide64.len]);
     // Non-NAX SIMD joined=16: probes scalar ceiling (8) and ROWS_SMAT ceiling (16).
     const simd16 = decodeProbeWidths(16, 512, 10);
     try t.expectEqualSlices(usize, &.{ 2, 8, 16 }, simd16.vals[0..simd16.len]);
@@ -3685,7 +3879,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     const sl = try DrySlot.init(xfm, t.allocator, kv, false);
     defer sl.deinit();
     const n0: usize = reach - trial_rows;
-    try sl.seedAt(xfm, reach, n0);
+    try sl.seedAt(xfm, reach, n0, trial_rows);
     sl.ctx.skip_lm_head = true;
 
     const mrope_total: usize = reach;
@@ -3726,7 +3920,7 @@ test "851 qwen4 plan: wide region sized with M-RoPE covers live multimodal prefi
     //    must route to `.wide` rather than overflowing `.narrow`, and run with zero pool refusals.
     sl.ctx.vision_embeddings = null;
     sl.ctx.skip_lm_head = false;
-    try sl.seedAt(xfm, reach, reach - 2);
+    try sl.seedAt(xfm, reach, reach - 2, 2);
     const suffix_arr = (try idsInput(xfm, &[_]i32{ 5, 9 })) orelse return error.ExpectedIdsInput;
     defer _ = mlx.mlx_array_free(suffix_arr);
     const suffix_out = try qwen4_forward.forwardQwen4With(xfm, &sl.ctx, suffix_arr);

@@ -1,11 +1,11 @@
 # Pack format — the consumer contract
 
 What this engine reads out of an EXL3 pack, and what `src/encoder/` writes back.
-`sushi convert exl3` ([encoder](encoder.md)) writes a whole pack; the numerical core and the shard writer are
+`bento pack` ([encoder](encoder.md)) writes a whole pack; the numerical core and the shard writer are
 [engine-exl3-encoder](engine-exl3-encoder.md).
 A change to any line here is a format change.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related:
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related:
 [encoder](encoder.md), [engine-exl3-experts](engine-exl3-experts.md), [quality-kld](quality-kld.md),
 [qwen4-arch](qwen4-arch.md), [mimo2-arch](mimo2-arch.md).
 
@@ -30,7 +30,7 @@ gather kernel indexes it directly. Per MoE layer `L` and projection `P` in
 layout; only the routed banks are EXL3.
 
 `n` is the packed halfwords per 256-weight tile and it, not an integer K, is
-what every reader keys on: weight `t`'s codeword is the 16-bit window ending at
+what every reader keys on: weight `t`'s codeword is the configured window ending at
 `((t+1)*n)>>4`. Even `n` in `[16, 128]` is admitted (K1 to K8) — 24 = K1.5, 36 = K2.25, 48 = K3,
 64 = K4. `k` printed anywhere reads 2.25, never 36. The per-tensor rate is read
 from the trellis shape, so a shard at or below the config's rate is over-billed
@@ -206,9 +206,9 @@ stacked bank per projection with its own rate, read from its own trellis shape.
   a config carrying the global pair as `beta_multiplier` and `beta_mask` is `Exl3CodebookTableLegacyConfig` too: sashimi's
   `codebook_table_migrate.py` rewrites them (the global pair to `std1`). The window-15 partial table (`s1-w15-partial`) was removed and is an unknown
   table (`Exl3CodebookTableUnknown`): such a pack is reconverted;
-  `pair1` (`dd1` before) is the pair-wise codec at window 16: weight t reads the window of weight `t | 1`, and one product decodes
+  `pair1` (`dd1` before) is the pair-wise codec at window 16 or 18. Weight t reads the window of weight `t | 1`, and one product decodes
   both weights of the pair with its rate's row (`pair1Pair`). The config names its table (`pair1-w16-v1`)
-  and digest and only holds at window 16. An unknown table, a digest, window (PAIR1) or codebook mismatch, a legacy `cantona_constants` or `beta_multiplier` config or a
+  and digest at both widths. An unknown table, a digest, window (PAIR1) or codebook mismatch, a legacy `cantona_constants` or `beta_multiplier` config or a
   bank at a rate the table has no row for is refused by name (`Exl3CodebookTable*`; `src/exl3/codebook_tables.zig`);
   any other name is `ExpertLayoutUnsupported` (in a shard
   stamp, `Exl3ShardStampMismatch`). The codebook and window follow the MODEL: `exl3.moe` sets them
@@ -217,7 +217,12 @@ stacked bank per projection with its own rate, read from its own trellis shape.
   inlines its `exl3_pairh`.
 - `tile_order` — `pair_major` when the routed trellises are stored `trellis_pm` ([tile order](#tile-order)); absent
   for the pack order. Any other value is `Exl3TileOrderUnsupported`.
-- `window` — the codeword width the search hashed, 8..16. **Absent means 16.**
+- `window` — the codeword width the search hashed, 8..16 or 18 for PAIR1 at even n = 44..64. **Absent means 16.**
+  PAIR1 also accepts `"window":"16+18"` across the full table. Each bank uses 16 bits at even n = 24..46
+  and 18 bits at even n = 48..64. A shard holding both widths stamps `16+18` and its widest K.
+  A single-width shard can stamp the physical width matching its K.
+  Re-encode older `16+18` packs that used W18 at n44 or n46 before loading them. A mixed stamp
+  records only the widest K and cannot distinguish the old cutoff from the current one.
   The same bitstream decodes to different weights at each width, so a window
   this build cannot decode is `Exl3WindowUnsupported`, never a fallback to 16.
 
@@ -242,7 +247,7 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
 | `std1` | `std1` | any 8..16 | 24..64 | `c5dba171` |
 | `spec1-w15` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `37f72431` |
 | `spec1-w16` | `spec1` | any 8..16 | 16..128 (K1 to K8) | `a8acacfc` |
-| `pair1-w16-v1` | `pair1` | 16 only | 24..64 | `c089b4eb` |
+| `pair1-w16-v1` | `pair1` | 16, 18 or `16+18` | 24..64 (16 or mixed), 44..64 (18) | `c089b4eb` |
 
 - A table holds one row of constants per even n of its own range; a bank at a rate outside it is
   `Exl3CodebookTableRateMissing`. The digest is the first 8 hex digits of sha256 over one text line per row, ascending
@@ -252,8 +257,7 @@ under, as for `exl3`, and must itself be a rate the table has a row for.
   `0x8FFE8FD0` at every rate. The table's window is where its rows were tuned and nothing more: these two decode at
   any window, masked as for MCG.
 - `pair1` decodes the pair of weights 2j and 2j+1 from the window of weight 2j+1 with its rate's row
-  `(mult, rot, mask0, mask1)`; it reads the whole 16-bit window, so it holds at window 16 only
-  (`Exl3CodebookTableWindowMismatch` otherwise).
+  `(mult, rot, mask0, mask1)`; it hashes the low 16 or 18 bits of the circular stream without adding tile padding.
 - Refused by name at load: `Exl3CodebookTableUnknown` (no table, or a name this build does not hold),
   `Exl3CodebookTableDigestMismatch`, `Exl3CodebookTableWindowMismatch`, `Exl3CodebookTableCodebookMismatch` (the table
   is for another codebook), `Exl3CodebookTableRateMissing`, `Exl3CodebookTableUndecodable` (a PAIR1 table whose
@@ -317,7 +321,7 @@ A pack without `trunk_quant` is read exactly as before.
 <a id="hy4-stq"></a>
 ### Hy4-Flash STQ packs (`hy_v4_flash`)
 
-Written by `sushi convert exl3` ([encoder](encoder.md#hy4-flash)) and loaded by `src/hy4flash/hy4_load.zig`, `hy4_census.zig`, `hy4_stq.zig`, `hy4_model.zig`, and `hy4_vision.zig`. Every tensor keeps the release's own name unless a line below renames it.
+Written by `bento pack` ([encoder](encoder.md#hy4-flash)) and loaded by `src/hy4flash/hy4_load.zig`, `hy4_census.zig`, `hy4_stq.zig`, `hy4_model.zig`, and `hy4_vision.zig`. Every tensor keeps the release's own name unless a line below renames it.
 - **Routed experts**, `model-layer-LL.safetensors` per MoE layer: rate groups under the routed nesting,
   `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pair-major `[E_g, OT/2, IT, 2, n]`; `hy4_census.zig` refuses pack-order `.trellis`), `expert_quant` an STQ PAIR1 block
   (`pair1-w16-v1`, window 16). The fused `mlp.experts.gate_up_proj` `[E, 2I, L]` is split: gate is rows `0..I`, up rows
@@ -356,7 +360,7 @@ Written by `sushi convert exl3` ([encoder](encoder.md#hy4-flash)) and loaded by 
 <a id="hy4-vision-affine8"></a>
 #### Hy4-Flash vision tower at affine 8
 
-Written by `sushi convert vision-affine8 --model <pack> --out <dir>` over an encoded pack ([encoder](encoder.md#hy4-flash)).
+Written by `bento vision --pack <pack> --out <dir>` over an encoded pack ([encoder](encoder.md#hy4-flash)).
 - **`model-vision.safetensors`** holds every `vit.*` tensor; the shard that held them (`model-globals`) is written again
   without them, its stamp and other tensors' bytes unchanged, and every other file is the pack's, cloned.
 - **Affine matrices** (`hy4_census.visionAffine`): each block's `self_attn.{q,k,v,o}_proj` and `mlp.dense_h_to_4h`,
@@ -381,11 +385,11 @@ Written by `sushi convert vision-affine8 --model <pack> --out <dir>` over an enc
 <a id="step5-stq"></a>
 ### Step-5 STQ packs (`step5_vl` / `step5`)
 
-Written by `sushi convert exl3` ([encoder](encoder.md#step5)) and `sushi convert vision-affine8`, and loaded by `src/step5/{step5_load,step5_census,step5_stq,step5_model,step5_mtp,step5_vision}.zig`.
+Written by `bento pack` ([encoder](encoder.md#step5)) and `bento vision`, and loaded by `src/step5/{step5_load,step5_census,step5_stq,step5_model,step5_mtp,step5_vision}.zig`.
 - **Routed experts** (`model-layer-LL.safetensors`, MoE layers `3..90`, skipping dense prefix `0..2` and trailing dense `91`): `pair_major`-only PAIR1 (or SPEC1) rate groups under `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pack-order `.trellis` is refused by name). Source 3D `bf16_split` banks (`model.layers.{L}.moe.{gate,up,down}_proj.weight`) are split into group order with `moe.gate.weight` and `moe.router_bias` rows permuted to match. Uses post-SiLU clamped SwiGLU (`limit = 7`, `min(silu(g), 7) * clamp(u, -7, 7)`).
 - **Trunk banks** (`trunk_quant` SPEC1 `spec1-w15`): large 128-grid trunk projections (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are stored at `--trunk stq --trunk-k N` (default K6, or K5/K4) in `model-trunk-LL.safetensors`; `lm_head` and `model.embed_tokens` stay at K6 (`n = 96`) in `model-globals.safetensors`, with `trunk_quant.k` stamped to the ceiling `max(trunk_k, head_k)`.
 - **Kept BF16 / F32 & optional MTP-3**: `self_attn.{k,v}_proj`, all DSA indexer tensors (`sparse_indexer_{q,k,z}` BF16, `sparse_indexer_w` and `sparse_indexer_{q,k}_norm` F32), `self_attn.g_proj`, `moe.gate`, `moe.router_bias`, `ssmax_s`, off-grid trunk linears, and all norms stay as stored. When MTP-3 layers (`92..94`) are present, each layer is written into `model-mtp-LL.safetensors` (`eh_proj`, `self_attn.{q,o}_proj`, and `mlp.{gate,up,down}_proj` as STQ at `trunk_rate`, untied `shared_head.output` at K6, and `k/v/g_proj` + norms kept BF16/F32) and loaded when `--mtp` is enabled.
-- **Vision tower at affine 8**: `sushi convert vision-affine8 --model <pack> --out <dir>` moves `vision_model.*` and `vit_large_projector.weight` into `model-vision.safetensors`, quantizing all 191 affine-eligible matrices (47×4 resblock linears, 2 3×3 downsamplers flattened `[out, C*9]`, and projector) at group `visionGroup(width)` (`128` on release, `0` matrices kept BF16; `conv1`, positional embedding, norms, biases, and LayerScale gammas stay BF16) and stamping `vision_quant` in `config.json`.
+- **Vision tower at affine 8**: `bento vision --pack <pack> --out <dir>` moves `vision_model.*` and `vit_large_projector.weight` into `model-vision.safetensors`, quantizing all 191 affine-eligible matrices (47×4 resblock linears, 2 3×3 downsamplers flattened `[out, C*9]`, and projector) at group `visionGroup(width)` (`128` on release, `0` matrices kept BF16; `conv1`, positional embedding, norms, biases, and LayerScale gammas stay BF16) and stamping `vision_quant` in `config.json`.
 
 ### Stored-affine trunk linears (`mimo_v2`)
 
@@ -461,7 +465,7 @@ string, because that is all safetensors stores. The engine reads these keys:
 | `tile_order` | `pair_major` on a shard holding `trellis_pm` tensors ([tile order](#tile-order)); absent otherwise |
 
 A converter adds its own provenance keys beside them; the engine reads none of
-those. `sushi convert exl3` writes `encoder`, `quantizer`, `global_scale_search`, `calib_sha256` (generic driver), `calib_tokens` and
+those. `bento pack` writes `encoder`, `quantizer`, `global_scale_search`, `calib_sha256` (generic driver), `calib_tokens` and
 `hessian_min_rows` (own-writer STQ drivers like Hy4-Flash and Step-5 stamp `pack_revision`, `hessian`, `synthetic`, `pin_pass`, `calib_tokens`, `hessian_min_rows`, and `quantizer`; [encoder](encoder.md#what-is-written)).
 
 A stored-affine trunk shard stamps `format: affine` with its `bits` and

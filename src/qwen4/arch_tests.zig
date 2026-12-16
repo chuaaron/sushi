@@ -25,6 +25,7 @@ pub const tests = .{
     @import("qwen4_qsa_test.zig"),
     @import("qwen4_state.zig"),
     @import("qwen4_ssm_group.zig"),
+    @import("qwen4_prefix.zig"),
     @import("qwen4_prefix_cache_test.zig"),
     @import("qwen4_disk_qsa.zig"),
     @import("qwen4_exp.zig"),
@@ -46,6 +47,7 @@ pub const tests = .{
     @import("qwen4_plan.zig"),
     @import("qwen4_cache_bias_test.zig"),
     @import("qwen4_loop_test.zig"),
+    @import("qwen4_offload_test.zig"),
     @import("qwen4_mtp.zig"),
 };
 
@@ -55,4 +57,5 @@ pub const host_tests = .{
     @import("qwen4_chat.zig"),
     @import("qwen4_hc_pick.zig"),
     @import("qwen4_loop.zig"),
+    @import("qwen4_slab_layout.zig"),
 };

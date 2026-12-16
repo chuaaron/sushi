@@ -26,7 +26,8 @@ const Readout = Model.Readout;
 const Drafter = step5_mtp.Drafter;
 
 const joined_rows_max: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
-pub const max_group_templates: usize = 48;
+// At 64 rows, 16 slots admit 3 uniform, 3 × 15 mixed and 4 two-tier templates.
+pub const max_group_templates: usize = 64;
 
 // Compile-time single-source pins: `step5_bill.zig` stays strictly MLX-free (host tier), so every shared
 // bill/storage constant is locked to its storage/prefix/sched definition here.
@@ -579,6 +580,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         .rows = rows,
         .span_lm = span,
         .nax_avail = exl3.kernels.gemmNaxOn(),
+        .moe_bm32_tail = exl3.policy.moeI8Bm32WarmRowsFor(rows, m.config.moe_num_experts, @intCast(m.config.moe_top_k), exl3.device.current().class),
     }, &widths_buf);
     var most: plan.region.Need = .{};
     const rsize: usize = if (m.config.sparse_config.enabled) m.config.sparse_config.region_block_size else 8;
@@ -776,8 +778,9 @@ pub fn coveringProbes(
         try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = reach - 1, .readout = .last, .keep_hidden = false });
     }
 
-    // 4. Wide prefill widths (unaligned tails, DECODED_MIN_ROWS, beside, chunk).
+    // 4. Wide prefill widths (unaligned tails, DECODED_MIN_ROWS, Class.d MoE INT8 cutover, beside, chunk).
     const decoded_min: usize = @intCast(exl3.trunk_gemm.DECODED_MIN_ROWS);
+    const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.moe_num_experts, @intCast(c.moe_top_k), exl3.device.current().class);
     const wide_cands = [_]usize{
         narrow_cap + 1,
         64,
@@ -790,6 +793,8 @@ pub fn coveringProbes(
         805,
         decoded_min,
         decoded_min + 1,
+        moe_cut[0],
+        moe_cut[1],
         beside,
         wide_chunk -| 1,
         wide_chunk,
@@ -1282,6 +1287,9 @@ pub const EnvelopeKeyInput = struct {
     alignment: u64 = plan.region.default_alignment,
     guard: u64 = plan.region.test_guard,
     streaming: cooler_pipelines.EnvelopeStreaming = .{},
+    /// SSD KV-offload state: an offloaded load plans slab-indirect sparse attention and tail packing kernels, so its
+    /// `.plan.bin` / `MTLBinaryArchive` key never collides with an all-RAM run (`EnvelopeKvOffload.off` hashes as before).
+    kv_offload: cooler_pipelines.EnvelopeKvOffload = .{},
     embed_gpu: bool = false,
     lm_head_stq: bool = false,
     trunk_stq: bool = false,
@@ -1349,7 +1357,25 @@ pub fn envelopeKeyFor(
     joined: usize,
     has_suppress: bool,
 ) [32]u8 {
+    return envelopeKeyForOffload(manifest_key, m, reach, drafter, kv, has_encode, max_patches, joined, has_suppress, .off);
+}
+
+/// `envelopeKeyFor` for a load that may offload KV to the SSD: `offload` is `.off` for an all-RAM run (keys unchanged)
+/// and `EnvelopeKvOffload.on(page_bytes, policy, slab_count)` for an offloaded one.
+pub fn envelopeKeyForOffload(
+    manifest_key: manifest.Key,
+    m: *const Model,
+    reach: usize,
+    drafter: ?*const Drafter,
+    kv: KVQuantConfig,
+    has_encode: bool,
+    max_patches: u64,
+    joined: usize,
+    has_suppress: bool,
+    offload: cooler_pipelines.EnvelopeKvOffload,
+) [32]u8 {
     return envelopeKey(.{
+        .kv_offload = offload,
         .manifest_key = manifest_key,
         .reach = reach,
         .joined = joined,
@@ -1444,8 +1470,9 @@ test "step5 plan: joined-groups verify templates and batched draft widths stay b
             var templates: [max_group_templates][joined_rows_max]u16 = undefined;
             const cnt = groupWidthTemplates(drafts, joined, sl, &templates);
             try t.expect(cnt > 0 and cnt < max_group_templates);
-            try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
-            try t.expect(groupDraftWidth(drafts, joined, sl) <= drafts);
+            if (joined == 64 and sl == 16) try t.expectEqual(52, cnt);
+            const width = groupDraftWidth(drafts, joined, sl);
+            try t.expect(width > 0 and width <= drafts);
             for (templates[0..cnt]) |row| {
                 var sum: usize = 0;
                 for (row[0..sl]) |w| {
@@ -1523,6 +1550,25 @@ test "step5 plan: envelopeKey normalizes joined and float zeros and separates op
     var no_enc = base;
     no_enc.encode = null;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(no_enc)));
+
+    // SSD KV-offload: an offloaded plan never restores an all-RAM `.plan.bin` (and vice versa), and its page size,
+    // policy and slab count each separate keys; the explicit `off` value keeps every pre-offload key unchanged.
+    var off = base;
+    off.kv_offload = .off;
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(off));
+    var on = base;
+    on.kv_offload = cooler_pipelines.EnvelopeKvOffload.on(16384, 1, 4096);
+    const k_on = envelopeKey(on);
+    try t.expect(!std.mem.eql(u8, &k0, &k_on));
+    var on_page = on;
+    on_page.kv_offload.page_bytes = 32768;
+    try t.expect(!std.mem.eql(u8, &k_on, &envelopeKey(on_page)));
+    var on_slabs = on;
+    on_slabs.kv_offload.slab_count = 8192;
+    try t.expect(!std.mem.eql(u8, &k_on, &envelopeKey(on_slabs)));
+    var on_policy = on;
+    on_policy.kv_offload.policy = 2;
+    try t.expect(!std.mem.eql(u8, &k_on, &envelopeKey(on_policy)));
 }
 
 test "step5 plan: dry arch warm discovers kernels and joined/grouped pipelines with zero late PSOs under seal" {

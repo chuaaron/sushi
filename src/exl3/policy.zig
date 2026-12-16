@@ -8,6 +8,10 @@ const device = @import("sushi_device");
 
 /// Maximum rows routed to the decode GEMV chain before switching to the prefill GEMM arm.
 pub const DECODE_ROWS_MAX: usize = 16;
+/// Maximum rows served by the widened prepared-grouped `g2_2` decode window (`17..32` joined rows on
+/// uniform `2048x512` and ragged `2560x640` `.none`); gated-rider / shared-fused chains stay capped
+/// at `DECODE_ROWS_MAX`.
+pub const PREPARED_GROUPED_ROWS_MAX: c_int = 32;
 /// Maximum rows a single SIMD multi-row dense projection serves.
 pub const PROJECT_ROWS_MAX: c_int = 8;
 /// Maximum rows a single legacy BF16 NAX 16-row MMA tile serves (`ROWS_NAX_SOURCE`).
@@ -18,10 +22,92 @@ pub const ROWS_SMAT_MAX: c_int = ROWS_NAX_BF16_MAX;
 /// fallback, `33..64` as 2-4 chunks of the same arms; mlx-serve #1673 64-slot port). Non-NAX keeps `ROWS_SMAT_MAX`.
 pub const NAX_ROWS_MAX: c_int = 64;
 /// Minimum rows for redirecting narrow ragged MoE decode onto the sorted BF16 NAX GEMM arm
-/// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row verify blocks keep SIMD decode exactness).
+/// (strictly above `PROJECT_ROWS_MAX` so `1..8`-row BF16 verify blocks keep SIMD decode exactness).
 pub const ROUTED_NAX_MIN_ROWS: c_int = PROJECT_ROWS_MAX + 1;
 /// Minimum flat slots (`rows * topk`) where sorted BF16 NAX beats `group = 2` SIMD decode on matrix-unit GPUs.
 pub const ROUTED_NAX_MIN_SLOTS: c_int = 96;
+/// Minimum rows for redirecting narrow ragged MoE decode onto the sorted `BM=16` INT8 NAX arm
+/// (strictly above 4 rows so `M = 1..4` decode / MTP-3 keep FP GEMV with zero regression).
+pub const ROUTED_NAX_I8_MIN_ROWS: c_int = 5;
+/// Minimum flat slots (`rows * topk`) where sorted `BM=16` INT8 NAX beats FP GEMV on matrix-unit GPUs
+/// (covers DSv4.1 `M=5..8, topk=8` and `M=7..8, topk=6`; small-E MoE also qualifies at `nslots >= 4 * experts`).
+pub const ROUTED_NAX_I8_MIN_SLOTS: c_int = 40;
+
+/// Routed MoE INT8 NAX kernel schedule selected by per-expert token count `M_expert` and silicon class.
+pub const MoeI8Schedule = enum {
+    /// Register-direct `BM=16, BN=128` (`16x32x32`, 4 SGs, 0 B TG): `M_expert <= 16` & sparse verify.
+    bm16_bn128,
+    /// Register-direct `BM=32, BN=64` (`32x16x32`, 4 SGs, 0 B TG): `M_expert in [17..24]` (non-Ultra).
+    bm32_bn64,
+    /// 4-SG (`128`t) pair-major `BM=64, BN=64`: wide 80-core M5 Ultra (`Class.d`) prefill where 8-SG (`256`t)
+    /// and `BM=16 BN=128` regress prefill throughput by `-16.5%` on real DSv4.1 prompts.
+    bm64_bn64_4sg,
+    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert > 24` on M5 Max (`Class.c`).
+    bm64_bn64_8sg,
+    /// Fallback `BM=64, BN=32` (`16x32x32`, 4 SGs, 8 KB TG) when `out_dim` is not a multiple of 64 (or `.pack` on `Class.d`).
+    bm64_bn32,
+};
+
+/// Selects the routed MoE INT8 NAX schedule strictly monotonically from `(rows, experts, topk)` for `class`:
+/// - `Class.d` (M5 Ultra, 80-core GPU): `nslots <= 16 * experts` (and `rows <= 16`) -> `.bm16_bn128`
+///   (`+10.8%..+14.1%` on `rows/expert <= 16`); heavy prefill `> 16 * experts` -> `.bm64_bn64_4sg`
+///   (`.tile_major`) or `.bm64_bn32` (`.pack`), preserving M5 Ultra `5.36–5.62k tok/s` prefill without BM32 dips.
+/// - Non-`Class.d` (e.g. M5 Max `Class.c`): 3-tier M-schedule (`<=16 -> .bm16_bn128`, `17..24 -> .bm32_bn64`,
+///   `>24 -> .bm64_bn64_8sg`).
+pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool, class: device.Class) MoeI8Schedule {
+    if (rows <= 0 or experts == 0 or topk <= 0) return .bm64_bn32;
+    if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) return .bm16_bn128;
+    const nslots: i64 = @as(i64, rows) * @as(i64, topk);
+    const exp: i64 = experts;
+    if (nslots <= 16 * exp) return .bm16_bn128;
+    if (class == .d) return if (tile_major) .bm64_bn64_4sg else .bm64_bn32;
+    if (nslots <= 24 * exp) return .bm32_bn64;
+    return .bm64_bn64_8sg;
+}
+
+/// Default non-Ultra (`Class.c` / M5 Max) 3-tier schedule helper.
+pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, tile_major: bool) MoeI8Schedule {
+    return moeI8ScheduleFor(rows, experts, topk, tile_major, .c);
+}
+
+/// Representative mid-tier `rows` width in `[17 .. max_rows - 1]` that exercises `.bm32_bn64`
+/// whenever `max_rows` crosses past `.bm32_bn64` into `.bm64_bn64_8sg` on `class`.
+/// Returns `0` on `Class.d` (which skips `.bm32_bn64`) or when `max_rows` does not enter `.bm64_bn64_8sg`.
+pub fn moeI8Bm32WarmRowsFor(max_rows: usize, experts: u32, topk: c_int, class: device.Class) usize {
+    if (class == .d) return 0;
+    return moeI8Bm32WarmRows(max_rows, experts, topk);
+}
+
+pub fn moeI8Bm32WarmRows(max_rows: usize, experts: u32, topk: c_int) usize {
+    if (max_rows <= 17 or experts == 0 or topk <= 0) return 0;
+    const max_c: c_int = @intCast(@min(max_rows, std.math.maxInt(c_int)));
+    if (moeI8Schedule(max_c, experts, topk, true) != .bm64_bn64_8sg) return 0;
+    const k: u64 = @intCast(topk);
+    const e: u64 = experts;
+    const lo: u64 = @max(@as(u64, 17), (16 * e) / k + 1);
+    const hi: u64 = (24 * e) / k;
+    if (lo > hi or lo >= max_rows) return 0;
+    return @intCast(lo);
+}
+
+/// Boundary prefill row widths `{ cut, cut + 1 }` on either side of `Class.d`'s `16 * experts`
+/// schedule crossover (`0` when unused) whenever `max_rows` crosses from `.bm16_bn128` into
+/// `.bm64_bn64_4sg` / `.bm64_bn32`:
+/// - `cut = (16 * experts) / topk`: widest `.bm16_bn128` width (covers `grid_yx = false` / `WIN = 64`
+///   on large-E banks such as 512-expert Qwen4 when `nwin * 64 >= 32768`).
+/// - `cut + 1`: narrowest `.bm64_bn64_4sg` / `.bm64_bn32` width (covers `grid_yx = true` / `WIN = 65600`
+///   on narrowing gate/up projections when `beside`/`wide_chunk` only hit `grid_yx = false` / `WIN = 64`).
+pub fn moeI8CutoverWarmRowsFor(max_rows: usize, experts: u32, topk: c_int, class: device.Class) [2]usize {
+    if (class != .d or max_rows <= DECODE_ROWS_MAX + 1 or experts == 0 or topk <= 0) return .{ 0, 0 };
+    const max_c: c_int = @intCast(@min(max_rows, std.math.maxInt(c_int)));
+    if (moeI8ScheduleFor(max_c, experts, topk, true, .d) != .bm64_bn64_4sg) return .{ 0, 0 };
+    const k: u64 = @intCast(topk);
+    const e: u64 = experts;
+    const cut: u64 = (16 * e) / k;
+    const lo: usize = if (cut > DECODE_ROWS_MAX and cut < max_rows) @intCast(cut) else 0;
+    const hi: usize = if (cut + 1 > DECODE_ROWS_MAX and cut + 1 < max_rows) @intCast(cut + 1) else 0;
+    return .{ lo, hi };
+}
 /// Maximum rows served by the gated shared-expert rider chain.
 pub const GATED_FOLD_MAX_ROWS: c_int = ROWS_NAX_BF16_MAX;
 /// Maximum top-k per row held by the finish-reduce threadgroup (one simdgroup per slot).
@@ -89,7 +175,7 @@ pub const Overrides = struct {
     pair_selfprep: bool = false,
     /// Disables multi-row NAX shared expert.
     shared_nax_off: bool = false,
-    /// Disables `9..32`-row sorted NAX routing (preserves one-row SIMD decode sum order).
+    /// Disables `9..64`-row sorted NAX routing (preserves one-row SIMD decode sum order).
     routed_nax_off: bool = false,
     /// Runtime NAX compile/launch failure latch.
     gemm_nax_failed: bool = false,
@@ -122,9 +208,9 @@ pub const DecodePolicy = struct {
     pair_base_layout: GemvLayout,
     /// Down GEMV `(funnel, tiles)` before group adjustment (`hidden / 16` output tiles).
     down_base_layout: GemvLayout,
-    /// Pair GEMV `(funnel, tiles)` after `groupedLayout(..., group)`.
+    /// Pair GEMV `(funnel, tiles)` after member grouping.
     pair_layout: GemvLayout,
-    /// Down GEMV `(funnel, tiles)` after `groupedLayout(..., group)`.
+    /// Down GEMV `(funnel, tiles)` after member grouping.
     down_layout: GemvLayout,
     /// H128-aligned K-split count for self-preparing / split pair kernels.
     pair_nsplit: u32,
@@ -138,8 +224,10 @@ pub const DecodePolicy = struct {
     shared_rows_span: c_int,
     /// Whether fused stages place the shared part's threadgroups ahead of the routed part's.
     shared_first: bool,
-    /// Whether `9..16`-row (`.ungated_fused`) or `9..32`-row (`.none`) routed decode redirects to the sorted NAX prefill chain.
+    /// Whether `9..16`-row (`.ungated_fused`) or `9..64`-row (`.none`) routed decode redirects to the sorted BF16 NAX prefill chain.
     routed_nax_prefill: bool,
+    /// Whether `5..16`-row (`.ungated_fused`) or `5..64`-row (`.none`) routed decode redirects to the sorted `BM=16` INT8 NAX arm when INT8 MoE serves the bank.
+    routed_nax_i8: bool = false,
 };
 
 /// Resolved decode/verify/prefill policy for a uniform-rate EXL3 MoE bank.
@@ -158,7 +246,7 @@ pub const UniformDecodePolicy = struct {
     down_layout: GemvLayout,
     /// Pair K-split count.
     pair_nsplit: u32,
-    /// Whether `rows > DECODE_ROWS_MAX` routes to the prefill GEMM arm.
+    /// Whether non-verify `rows > DECODE_ROWS_MAX` routes to the prefill GEMM arm (`root.zig:238`).
     uses_prefill_arm: bool,
     /// Whether GPU window metadata and inverse-indexed finish engage on the prefill arm.
     gpu_window_prefill: bool,
@@ -413,6 +501,16 @@ pub fn groupedMinRows(geo: Geometry) c_int {
         2;
 }
 
+/// Whether `(geo, rows)` falls inside the widened prepared-grouped `g2_2` window: uniform-rate
+/// `2048x512` at `2..32` rows (prepared-mid) or ragged `2560x640` `.none` at `9..32` rows.
+/// Gated-rider and shared-fused chains never enter this window (capped at `DECODE_ROWS_MAX`),
+/// and the wide `5120x*` `17..32` fallback keeps `group = 4`.
+pub fn preparedGroupedWindowOn(geo: Geometry, rows: c_int) bool {
+    if (isNarrow2048Geometry(geo.hidden, geo.inter)) return rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
+    if (isNarrowGatedGeometry(geo.hidden, geo.inter)) return rows >= ROUTED_NAX_MIN_ROWS and rows <= PREPARED_GROUPED_ROWS_MAX;
+    return false;
+}
+
 // ---- Ragged MoE & shared-expert decode policy ----
 
 /// Whether `.ungated_fused` prepared decode engages (and `.gated_rider` defers).
@@ -440,14 +538,17 @@ pub fn gatedFoldMode(geo: Geometry, rows: c_int, overrides: Overrides) GatedFold
 }
 
 /// Expert-grouping bucket for a prepared ragged decode chain (`.none` and `.ungated_fused`).
-/// `2..16` rows keep `group = 2` (`OTPT = 2`, zero `1..16` regression); `17..32` fallback rows
-/// widen to `group = 4` (`OTPT = 1`) so `m >= 3` expert hits coalesce on non-NAX / SIMD paths.
+/// `2..16` rows keep `group = 2` (`OTPT = 2`, zero `1..16` regression); the narrow `2560x640`
+/// `.none` window keeps `group = 2` (`OTPT = 2`) through `17..32` rows instead of `group = 4`
+/// (`OTPT = 1`); other `17..32` fallback rows widen to `group = 4` (`OTPT = 1`) so `m >= 3` expert
+/// hits coalesce on non-NAX / SIMD paths.
 pub fn raggedGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, overrides: Overrides) c_int {
     if (!prepared) return 0;
     if (rows < 2 or nslots < 0 or nslots > DECODE_GROUP_MAX_SLOTS or overrides.funnel_off) return 0;
     if (overrides.group) |g| return g;
     if (rows < groupedMinRows(geo)) return 0;
-    if (rows > @as(c_int, @intCast(DECODE_ROWS_MAX))) return GROUP_BUCKETS[1];
+    if (rows > PREPARED_GROUPED_ROWS_MAX) return GROUP_BUCKETS[1];
+    if (rows > @as(c_int, @intCast(DECODE_ROWS_MAX)) and !preparedGroupedWindowOn(geo, rows)) return GROUP_BUCKETS[1];
     return GROUP_BUCKETS[0];
 }
 
@@ -486,7 +587,7 @@ pub fn sharedRowsSpan(rows: c_int) c_int {
 }
 
 /// Whether a ragged MoE decode call (`rows >= 9`, `nslots >= 96`) should redirect onto the
-/// sorted NAX prefill chain (BF16 on `9..16`, INT8/BF16 on `17..32` `.none`) instead of SIMD decode.
+/// sorted NAX prefill chain (BF16 on `9..16`, INT8/BF16 on `17..64` `.none`) instead of SIMD decode.
 ///
 /// Requires matrix-unit hardware (`matrix_g17`), 128-aligned `(hidden, inter)`, GPU counting-sort
 /// expert capacity (`1..GPU_WINDOW_MAX_EXPERTS`), valid `topk`, and no exactness/test overrides
@@ -521,13 +622,50 @@ pub fn routedNaxPrefillOn(
     return true;
 }
 
+/// Whether a ragged MoE decode call (`rows >= 5`, strictly above `M = 1..4` FP GEMV) should redirect
+/// onto the sorted `BM=16` INT8 NAX prefill chain when INT8 MoE serves the bank and codec.
+/// Preserves zero regression at `M = 1..4` and all hardware, alignment, capacity, and exactness guards.
+pub fn routedNaxI8PrefillOn(
+    mode: SharedMode,
+    geo: Geometry,
+    rows: c_int,
+    nslots: c_int,
+    profile: device.Profile,
+    overrides: Overrides,
+) bool {
+    if (mode == .gated_rider) return false;
+    if (!naxAvailable(profile, overrides)) return false;
+    if (overrides.routed_nax_off or overrides.funnel_off or overrides.prepared != null or overrides.group != null) return false;
+    if (mode == .ungated_fused and overrides.shared_nax_off) return false;
+    if (geo.prefill_only or !tileMajorAdmitted(geo, overrides.funnel_off)) return false;
+    const max_rows: c_int = switch (mode) {
+        .none => NAX_ROWS_MAX,
+        .ungated_fused => @intCast(DECODE_ROWS_MAX),
+        .gated_rider => unreachable,
+    };
+    if (rows < ROUTED_NAX_I8_MIN_ROWS or rows > max_rows) return false;
+    // Preserve Class.d (M5 Ultra) sparse-pool guard (`E >= 384`, `rows <= 16`, `nslots < 128`).
+    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.experts >= 384 and nslots < 128) return false;
+    if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
+    if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
+    if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
+    // At decode widths (`5..16`), redirect onto BM=16 INT8 NAX strictly when per-expert occupancy
+    // crosses the FP-GEMV/FP16-NAX -> BM=16 INT8 NAX crossover (`M_expert >= 5`, i.e. `nslots >= 5 * experts`).
+    // Sparse `E=256..384` at `rows=5..8` stays on FP GEMV, and sparse `rows=9..16` (`M_expert < 5`,
+    // memory-bandwidth bound) stays on `routedNaxPrefillOn` FP16 NAX with zero extra quantize overhead.
+    if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) {
+        return @as(i64, nslots) >= 5 * @as(i64, geo.experts);
+    }
+    return nslots >= ROUTED_NAX_MIN_SLOTS;
+}
+
 /// Dispatch arm and inverse-indexed epilogue selected for standalone `.none` ragged decode (`moeDecodeClampedWith`).
 pub const RaggedDecodeArm = enum {
     /// Sorted NAX prefill chain (`finishSortedInverse`, `shared == null, expand == null`).
     sorted_nax,
-    /// Sorted NAX prefill chain with fused shared add (`finishSortedInverseShared`, `17..32` rows).
+    /// Sorted NAX prefill chain with fused shared add (`finishSortedInverseShared`, `17..64` rows).
     sorted_nax_shared,
-    /// Sorted NAX prefill chain with fused shared add + 4-copy HC stream expand (`finishSortedInverseSharedExpand`, `17..32` rows).
+    /// Sorted NAX prefill chain with fused shared add + 4-copy HC stream expand (`finishSortedInverseSharedExpand`, `17..64` rows).
     sorted_nax_shared_expand,
     /// SIMD decode chain (prepared grouped/ungrouped or fused) + `downFinishReduce*`.
     simd_decode,
@@ -537,7 +675,7 @@ pub const RaggedDecodeArm = enum {
 /// (and which inverse-indexed epilogue it launches) vs staying on the SIMD decode chain.
 ///
 /// `9..16` rows keep the original `shared == null, expand == null` guard (zero `1..16` regression);
-/// `17..32` rows (`rows > DECODE_ROWS_MAX`) unlock sorted NAX for standalone, `shared != null`, and `shared + expand`.
+/// `17..64` rows (`rows > DECODE_ROWS_MAX`) unlock sorted NAX for standalone, `shared != null`, and `shared + expand`.
 pub fn raggedDecodeArm(
     dp: DecodePolicy,
     rows: c_int,
@@ -551,7 +689,27 @@ pub fn raggedDecodeArm(
     x_is_f16_or_bf16: bool,
     shared_dtypes_ok: bool,
 ) RaggedDecodeArm {
-    if (!dp.routed_nax_prefill or has_gate or limit < 0 or nslots != rows * topk or !slots_is_u32 or !x_is_f16_or_bf16 or !shared_dtypes_ok) {
+    return raggedDecodeArmFor(dp, rows, nslots, topk, limit, has_shared, has_gate, has_expand, slots_is_u32, x_is_f16_or_bf16, shared_dtypes_ok, false);
+}
+
+/// `raggedDecodeArm`, using `dp.routed_nax_i8` (`rows >= 5`, `BM=16` INT8 NAX crossover) when `use_i8` is true,
+/// or `dp.routed_nax_prefill` (`rows >= 9`, BF16 NAX crossover) when `use_i8` is false.
+pub fn raggedDecodeArmFor(
+    dp: DecodePolicy,
+    rows: c_int,
+    nslots: c_int,
+    topk: c_int,
+    limit: c_int,
+    has_shared: bool,
+    has_gate: bool,
+    has_expand: bool,
+    slots_is_u32: bool,
+    x_is_f16_or_bf16: bool,
+    shared_dtypes_ok: bool,
+    use_i8: bool,
+) RaggedDecodeArm {
+    const routed_on = if (use_i8) dp.routed_nax_i8 else dp.routed_nax_prefill;
+    if (!routed_on or has_gate or limit < 0 or nslots != rows * topk or !slots_is_u32 or !x_is_f16_or_bf16 or !shared_dtypes_ok) {
         return .simd_decode;
     }
     if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) {
@@ -599,6 +757,7 @@ pub fn decodePolicy(
     var shared_nax: bool = false;
     var shared_first: bool = false;
     var routed_nax_prefill: bool = false;
+    var routed_nax_i8: bool = false;
 
     switch (mode) {
         .none => {
@@ -608,6 +767,7 @@ pub fn decodePolicy(
             down_kind = if (prepared) .prepared else .fused;
             group = if (eligible) raggedGroup(geo, rows, nslots, prepared, overrides) else 0;
             routed_nax_prefill = eligible and routedNaxPrefillOn(.none, geo, rows, nslots, profile, overrides);
+            routed_nax_i8 = eligible and routedNaxI8PrefillOn(.none, geo, rows, nslots, profile, overrides);
         },
         .ungated_fused => {
             eligible = bank_admitted and rows >= 1 and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX));
@@ -618,6 +778,7 @@ pub fn decodePolicy(
             shared_nax = eligible and sharedNaxActive(geo, rows, profile, has_shared_scales, overrides);
             shared_first = overrides.shared_first orelse true;
             routed_nax_prefill = eligible and routedNaxPrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
+            routed_nax_i8 = eligible and routedNaxI8PrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
         },
         .gated_rider => {
             eligible = bank_admitted and rows >= 1 and rows <= GATED_FOLD_MAX_ROWS;
@@ -635,13 +796,16 @@ pub fn decodePolicy(
         },
     }
 
+    // The wide SNAX ladder keeps both output tiles even for a lone leader.
+    const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
+        geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     return .{
         .eligible = eligible,
         .prepared = prepared,
         .pair_kind = pair_kind,
         .down_kind = down_kind,
         .gated_mode = gated_mode,
-        .group = group,
+        .group = if (wide_snax) 4 else group,
         .pair_base_layout = pair_base,
         .down_base_layout = down_base,
         .pair_layout = groupedLayout(pair_base, group),
@@ -653,6 +817,7 @@ pub fn decodePolicy(
         .shared_rows_span = sharedRowsSpan(rows),
         .shared_first = shared_first,
         .routed_nax_prefill = routed_nax_prefill,
+        .routed_nax_i8 = routed_nax_i8,
     };
 }
 
@@ -671,13 +836,13 @@ pub fn decodePolicyCurrent(
 // ---- Uniform-rate MoE decode & prefill policy ----
 
 /// Whether uniform-rate decode prepares the SwiGLU mid once per slot (`4096x2048` rows 1..8,
-/// `2560x640` rows 2..9, `2048x512` rows 2..16, bf16).
+/// `2560x640` rows 2..9, `2048x512` rows 2..32 in the widened prepared grouped window, bf16).
 pub fn uniformPreparedMid(geo: Geometry, rows: c_int, is_bf16: bool, overrides: Overrides) bool {
     if (overrides.prepared_mid) |v| return v;
     if (!is_bf16) return false;
     const wide_4096 = geo.hidden == 4096 and geo.inter == 2048 and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 1 and rows <= 8;
     const narrow_2560 = geo.hidden == 2560 and geo.inter == 640 and geo.experts > 0 and geo.experts <= 512 and geo.topk == 10 and rows >= 2 and rows <= 9;
-    const narrow_2048 = isNarrow2048Geometry(geo.hidden, geo.inter) and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 2 and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX));
+    const narrow_2048 = isNarrow2048Geometry(geo.hidden, geo.inter) and geo.experts > 0 and geo.experts <= 256 and geo.topk == 8 and rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
     return wide_4096 or narrow_2560 or narrow_2048;
 }
 
@@ -943,8 +1108,12 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
                 try t.expectEqual(if (want_none_prep) PairKind.prepared else PairKind.fused, p_none.pair_kind);
                 try t.expectEqual(if (want_none_prep) DownKind.prepared else DownKind.fused, p_none.down_kind);
                 const group_min: c_int = if (c.want_group_ok) 2 else ROUTED_NAX_MIN_ROWS;
+                // Widened prepared-grouped window: the narrow `2560x640` `.none` chain keeps
+                // `group = 2` through `17..32` rows (detail below); every other `17..32` wide
+                // fallback widens to `group = 4`, and `rows > PREPARED_GROUPED_ROWS_MAX` stays 4.
+                const wide = preparedGroupedWindowOn(c.geo, rows);
                 const want_none_group: c_int = if (want_none_prep and rows >= group_min and nslots <= DECODE_GROUP_MAX_SLOTS)
-                    (if (rows > 16) 4 else 2)
+                    (if (rows > 16 and !wide) 4 else 2)
                 else
                     0;
                 try t.expectEqual(want_none_group, p_none.group);
@@ -1157,17 +1326,63 @@ test "exl3 policy: uniform decode, prepared-mid, prefill routing, splits, layout
         try t.expectEqual(if (want_mid and rows >= ROUTED_NAX_MIN_ROWS) @as(c_int, 2) else 0, p.group);
         try t.expect(p.gpu_window_prefill);
     }
-    // 2048x512 (Qwen4-35B): prepared_mid rows 2..16 (bf16), group=0 for rows 2..8, group=2 for rows 9..16; gpuWindowPrefillOn false.
+    // 2048x512 (Qwen4-35B): prepared_mid rows 2..32 in the widened prepared-grouped window (bf16),
+    // group=0 for rows 2..8, group=2 (OTPT=2) for rows 9..32; uses_prefill_arm matches root.zig:238
+    // (non-verify `rows > DECODE_ROWS_MAX`); gpuWindowPrefillOn false.
     const g_2048: Geometry = .{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 8 };
-    for ([_]c_int{ 1, 2, 4, 8, 9, 12, 16, 17 }) |rows| {
+    for ([_]c_int{ 1, 2, 4, 8, 9, 12, 16, 17, 20, 24, 32, 33 }) |rows| {
         const p = uniformDecodePolicy(g_2048, rows, rows * 8, true, true, .{});
-        const want_mid = rows >= 2 and rows <= 16;
+        const want_mid = rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
         try t.expectEqual(want_mid, p.prepared_mid);
         try t.expectEqual(want_mid, p.pair_prepared);
-        try t.expectEqual(if (want_mid and rows >= ROUTED_NAX_MIN_ROWS) @as(c_int, 2) else 0, p.group);
-        try t.expectEqual(rows > 16, p.uses_prefill_arm);
+        const want_g: c_int = if (want_mid and rows >= ROUTED_NAX_MIN_ROWS) 2 else 0;
+        try t.expectEqual(want_g, p.group);
+        if (want_g == 2) {
+            try t.expectEqual(@as(c_int, 2), p.pair_layout.tiles);
+            try t.expectEqual(@as(c_int, 2), p.down_layout.tiles);
+        }
+        try t.expectEqual(rows > @as(c_int, @intCast(DECODE_ROWS_MAX)), p.uses_prefill_arm);
         try t.expect(!p.gpu_window_prefill);
     }
+    // Prepared-grouped window predicates: uniform `2048x512` joins at 2..32, ragged `2560x640`
+    // joins at 9..32, and the wide `5120x*` fallback never joins (keeps `group = 4` at 17..32);
+    // non-bf16, `experts > 256`, and `topk != 8` stay outside the uniform `2048x512` window.
+    try t.expect(preparedGroupedWindowOn(g_2048, 2));
+    try t.expect(preparedGroupedWindowOn(g_2048, 17));
+    try t.expect(preparedGroupedWindowOn(g_2048, 32));
+    try t.expect(!preparedGroupedWindowOn(g_2048, 1));
+    try t.expect(!preparedGroupedWindowOn(g_2048, 33));
+    try t.expect(preparedGroupedWindowOn(g_2560, 9));
+    try t.expect(preparedGroupedWindowOn(g_2560, 20));
+    try t.expect(preparedGroupedWindowOn(g_2560, 32));
+    try t.expect(!preparedGroupedWindowOn(g_2560, 8));
+    try t.expect(!preparedGroupedWindowOn(g_2560, 33));
+    try t.expect(!preparedGroupedWindowOn(g_5120, 20));
+    try t.expect(!uniformPreparedMid(g_2048, 20, false, .{}));
+    try t.expect(!uniformDecodePolicy(.{ .hidden = 2048, .inter = 512, .experts = 300, .topk = 8 }, 20, 160, true, true, .{}).prepared_mid);
+    try t.expect(!uniformDecodePolicy(.{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 4 }, 20, 80, true, true, .{}).prepared_mid);
+    // Ragged `2560x640` `.none`: `group = 2` (OTPT=2) through the widened window on both NAX
+    // (explicit `routed_nax_off`) and non-NAX SIMD, `group = 4` (OTPT=1) past 32;
+    // `.ungated_fused` and `.gated_rider` stay capped at `DECODE_ROWS_MAX` (never widened).
+    const dp20 = decodePolicy(.none, g_2560, 20, 200, prof_m5_max, false, .{ .routed_nax_off = true });
+    try t.expectEqual(@as(c_int, 2), dp20.group);
+    try t.expectEqual(@as(c_int, 2), dp20.pair_layout.tiles);
+    try t.expectEqual(@as(c_int, 2), dp20.down_layout.tiles);
+    try t.expect(!dp20.routed_nax_prefill);
+    try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArm(dp20, 20, 200, 10, 0, false, false, false, true, true, true));
+    const dp32 = decodePolicy(.none, g_2560, 32, 320, prof_m4_max, false, .{});
+    try t.expectEqual(@as(c_int, 2), dp32.group);
+    try t.expectEqual(@as(c_int, 2), dp32.pair_layout.tiles);
+    try t.expectEqual(@as(c_int, 2), dp32.down_layout.tiles);
+    const dp33 = decodePolicy(.none, g_2560, 33, 330, prof_m5_max, false, .{ .routed_nax_off = true });
+    try t.expectEqual(@as(c_int, 4), dp33.group);
+    try t.expectEqual(@as(c_int, 1), dp33.pair_layout.tiles);
+    try t.expectEqual(@as(c_int, 1), dp33.down_layout.tiles);
+    try t.expectEqual(@as(c_int, 4), decodePolicy(.none, g_5120, 20, 160, prof_m5_max, false, .{}).group);
+    try t.expectEqual(@as(c_int, 0), decodePolicy(.none, g_2560, 20, DECODE_GROUP_MAX_SLOTS + 1, prof_m5_max, false, .{ .routed_nax_off = true }).group);
+    try t.expect(!decodePolicy(.gated_rider, g_2560, 20, 200, prof_m5_max, false, .{}).eligible);
+    try t.expect(!decodePolicy(.ungated_fused, g_2560, 20, 200, prof_m5_max, true, .{ .prepared = true }).eligible);
+    try t.expect(!decodePolicy(.ungated_fused, g_5120, 20, 160, prof_m5_max, true, .{}).eligible);
     try t.expect(!uniformDecodePolicy(g_2048, 9, 72, false, true, .{}).prepared_mid);
     try t.expect(!uniformDecodePolicy(g_2048, 9, 72, true, false, .{}).prepared_mid);
     try t.expectEqual(@as(c_int, 0), uniformDecodePolicy(g_2048, 9, 72, true, true, .{ .grouped_off = true }).group);
@@ -1385,6 +1600,21 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
     try t.expect(routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 32 }, 16, 512, prof_m5_ultra, .{}));
 }
 
+test "exl3 policy: narrow M5 Ultra standalone and shared arms at 16 and 17 rows" {
+    for ([_]Geometry{
+        .{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 8 },
+        .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 },
+    }) |geo| {
+        for ([_]c_int{ 16, 17 }) |rows| {
+            const slots = rows * geo.topk;
+            const dp = decodePolicy(.none, geo, rows, slots, prof_m5_ultra, false, .{});
+            try std.testing.expectEqual(RaggedDecodeArm.sorted_nax, raggedDecodeArm(dp, rows, slots, geo.topk, 0, false, false, false, true, true, true));
+            const shared: RaggedDecodeArm = if (rows == 16) .simd_decode else .sorted_nax_shared;
+            try std.testing.expectEqual(shared, raggedDecodeArm(dp, rows, slots, geo.topk, 0, true, false, false, true, true, true));
+        }
+    }
+}
+
 test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on NAX and group=4 fallback on SIMD" {
     const t = std.testing;
     const g_wide6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
@@ -1451,19 +1681,28 @@ test "exl3 policy: 17..32 joined rows unlock sorted NAX (with shared+expand) on 
         try t.expectEqual(if (rows == 16) RaggedDecodeArm.sorted_nax else RaggedDecodeArm.simd_decode, raggedDecodeArm(dp_max, rows, nslots, 6, 7, false, false, false, true, true, true));
     }
 
+    for ([_]c_int{ 1, 4, 8 }) |rows| {
+        const short = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{});
+        try t.expectEqual(@as(c_int, if (rows == 1) 0 else 2), short.group);
+    }
     // 9..16 rows on .ungated_fused unlock shared_nax when shared_nax_off is false (stochastic joined serving),
     // and lock it back off when shared_nax_off is true (exact/greedy serving).
     for ([_]c_int{ 9, 12, 16 }) |rows| {
         const dp_nax = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = false });
         try t.expect(dp_nax.eligible);
         try t.expect(dp_nax.shared_nax);
-        try t.expectEqual(@as(c_int, 2), dp_nax.group);
+        try t.expectEqual(@as(c_int, 4), dp_nax.group);
+        try t.expectEqual(@as(c_int, 2), dp_nax.pair_layout.tiles);
+        try t.expectEqual(@as(c_int, 2), dp_nax.down_layout.tiles);
         try t.expect(!dp_nax.routed_nax_prefill);
         const dp_max = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_max, true, .{ .shared_nax_off = false });
         try t.expectEqual(rows == 16, dp_max.routed_nax_prefill);
+        try t.expectEqual(@as(c_int, 2), dp_max.group);
+        try t.expectEqual(@as(c_int, 2), decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .group = 2 }).group);
         const dp_exact = decodePolicy(.ungated_fused, g_wide6, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = true });
         try t.expect(dp_exact.eligible);
         try t.expect(!dp_exact.shared_nax);
+        try t.expectEqual(@as(c_int, 2), dp_exact.group);
         try t.expect(!dp_exact.routed_nax_prefill);
     }
 }
@@ -1499,6 +1738,186 @@ test "exl3 policy: NAX_TUNED hidden=2048 trunk splits engage on M5 Max, guard M5
             try t.expect(g_sh.nax);
             try t.expectEqual(@as(c_int, 1), g_sh.kph);
             try t.expect(g_sh.nsplit >= 2);
+        }
+    }
+}
+
+test "exl3 policy: joined verify admits both routed geometries through 64 rows" {
+    const t = std.testing;
+    for ([_]Geometry{
+        .{ .hidden = 2560, .inter = 640, .experts = 512, .topk = 10 },
+        .{ .hidden = 2048, .inter = 512, .experts = 256, .topk = 8 },
+    }) |geo| {
+        for (17..65) |width| {
+            const rows: c_int = @intCast(width);
+            const slots = rows * geo.topk;
+            for ([_]device.Profile{ prof_m5_max, prof_m5_ultra }) |prof| {
+                try t.expect(routedNaxPrefillOn(.none, geo, rows, slots, prof, .{}));
+                try t.expect(!routedNaxPrefillOn(.none, geo, rows, slots, prof, .{ .routed_nax_off = true }));
+                const dp = decodePolicy(.none, geo, rows, slots, prof, false, .{});
+                try t.expectEqual(RaggedDecodeArm.sorted_nax, raggedDecodeArm(dp, rows, slots, geo.topk, 0, false, false, false, true, true, true));
+            }
+            try t.expect(!routedNaxPrefillOn(.none, geo, rows, slots, prof_m4_max, .{}));
+        }
+        try t.expect(!routedNaxPrefillOn(.none, geo, 65, 65 * geo.topk, prof_m5_max, .{}));
+        try t.expect(!routedNaxPrefillOn(.none, geo, 65, 65 * geo.topk, prof_m5_ultra, .{}));
+    }
+}
+
+test "exl3 policy: moeI8Schedule 3-tier M crossovers (BM=16, BM=32, 8-SG 64x64) are strictly monotonic and moeI8Bm32WarmRows covers sealed prefill" {
+    const t = std.testing;
+    // Low-M (1..16): always BM=16 BN=128 regardless of pool size or layout.
+    for ([_]c_int{ 1, 4, 5, 7, 8, 16 }) |rows| {
+        for ([_]bool{ false, true }) |pm| {
+            try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(rows, 256, 8, pm));
+            try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(rows, 384, 6, pm));
+            try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(rows, 8, 8, pm));
+        }
+    }
+    // Exact monotonic tier boundaries across DSv4.1 (256x8, 384x6), checkWideVerify (16x8), and dense (8x8):
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(512, 256, 8, true)); // M_expert=16
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(513, 256, 8, true)); // M_expert>16
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(768, 256, 8, true)); // M_expert=24
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(769, 256, 8, true)); // M_expert>24
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(17, 16, 8, true)); // M_expert=8.5
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8Schedule(32, 16, 8, true)); // M_expert=16
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(33, 16, 8, true)); // M_expert=16.5
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(48, 16, 8, false)); // M_expert=24
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(49, 16, 8, false)); // M_expert=24.5
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(64, 16, 8, false)); // M_expert=32
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_8sg, moeI8Schedule(128, 8, 8, false)); // M_expert=128
+
+    // Strict monotonicity across rows = 1..5000 (no rows=64 -> 65 drop-back cliff for any E/k!).
+    for ([_]struct { e: u32, k: c_int }{
+        .{ .e = 8, .k = 8 },
+        .{ .e = 16, .k = 8 },
+        .{ .e = 64, .k = 8 },
+        .{ .e = 256, .k = 8 },
+        .{ .e = 384, .k = 6 },
+        .{ .e = 512, .k = 10 },
+    }) |cfg| {
+        var prev = moeI8Schedule(1, cfg.e, cfg.k, true);
+        var r: c_int = 2;
+        while (r <= 4500) : (r += 1) {
+            const cur = moeI8Schedule(r, cfg.e, cfg.k, true);
+            try t.expect(@backingInt(prev) <= @backingInt(cur));
+            prev = cur;
+        }
+    }
+
+    // moeI8Bm32WarmRows picks a valid .bm32_bn64 width whenever max_rows enters .bm64_bn64_8sg.
+    try t.expectEqual(@as(usize, 0), moeI8Bm32WarmRows(768, 256, 8)); // stays in .bm32_bn64
+    const w_dsv8 = moeI8Bm32WarmRows(4096, 256, 8);
+    try t.expect(w_dsv8 > 16 and w_dsv8 < 4096);
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_dsv8), 256, 8, true));
+    const w_dsv6 = moeI8Bm32WarmRows(8192, 384, 6);
+    try t.expect(w_dsv6 > 16 and w_dsv6 < 8192);
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_dsv6), 384, 6, true));
+    const w_qwen = moeI8Bm32WarmRows(8192, 512, 10);
+    try t.expect(w_qwen > 16 and w_qwen < 8192);
+    try t.expectEqual(MoeI8Schedule.bm32_bn64, moeI8Schedule(@intCast(w_qwen), 512, 10, true));
+
+    // Class.d (M5 Ultra) routes nslots <= 16*experts (including rows <= 16) to .bm16_bn128 (+11..14% on M5U)
+    // and heavy prefill (> 16*experts) directly to .bm64_bn64_4sg (.tile_major) or .bm64_bn32 (.pack),
+    // skipping .bm32_bn64 with zero bm32 warm rows.
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8ScheduleFor(16, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8ScheduleFor(128, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8ScheduleFor(768, 384, 8, true, .d)); // 16*384/8 = 768
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_4sg, moeI8ScheduleFor(769, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn32, moeI8ScheduleFor(769, 384, 8, false, .d));
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8ScheduleFor(512, 256, 8, true, .d)); // 16*256/8 = 512
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_4sg, moeI8ScheduleFor(513, 256, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_4sg, moeI8ScheduleFor(8192, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn32, moeI8ScheduleFor(8192, 384, 8, false, .d));
+    try t.expectEqual(MoeI8Schedule.bm16_bn128, moeI8ScheduleFor(128, 384, 8, false, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn32, moeI8ScheduleFor(0, 384, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn32, moeI8ScheduleFor(128, 0, 8, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn32, moeI8ScheduleFor(128, 384, 0, true, .d));
+    try t.expectEqual(MoeI8Schedule.bm64_bn64_4sg, moeI8ScheduleFor(std.math.maxInt(c_int), std.math.maxInt(u32), std.math.maxInt(c_int), true, .d));
+    try t.expectEqual(@as(usize, 0), moeI8Bm32WarmRowsFor(8192, 384, 8, .d));
+    try t.expectEqual(w_dsv6, moeI8Bm32WarmRowsFor(8192, 384, 6, .c));
+
+    // Class.d pre-seal cutover warmup covers both sides of 16*experts (WIN=64 on bm16_bn128, WIN=65600 on bm64_bn64_4sg).
+    try t.expectEqual([2]usize{ 0, 0 }, moeI8CutoverWarmRowsFor(4096, 384, 6, .c));
+    try t.expectEqual([2]usize{ 0, 0 }, moeI8CutoverWarmRowsFor(1024, 384, 6, .d));
+    try t.expectEqual([2]usize{ 1024, 0 }, moeI8CutoverWarmRowsFor(1025, 384, 6, .d));
+    try t.expectEqual([2]usize{ 1024, 1025 }, moeI8CutoverWarmRowsFor(4096, 384, 6, .d));
+    try t.expectEqual([2]usize{ 768, 769 }, moeI8CutoverWarmRowsFor(4096, 384, 8, .d));
+    try t.expectEqual([2]usize{ 512, 513 }, moeI8CutoverWarmRowsFor(4096, 256, 8, .d));
+    try t.expectEqual([2]usize{ 819, 820 }, moeI8CutoverWarmRowsFor(4096, 512, 10, .d));
+    try t.expectEqual([2]usize{ 0, 17 }, moeI8CutoverWarmRowsFor(64, 8, 8, .d));
+}
+
+test "exl3 policy: routedNaxI8PrefillOn engages BM=16 INT8 NAX at M_expert>=5 or rows=9..16 with zero M=1..4 or sparse M=5..8 regression" {
+    const t = std.testing;
+    const g_dsv8: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 256, .topk = 8 };
+    const g_dsv6: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6 };
+    const g_small: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 8, .topk = 8 };
+    const g_mid12: Geometry = .{ .hidden = 5120, .inter = 512, .experts = 12, .topk = 8 };
+
+    // M = 1..4 NEVER engages routed INT8 NAX (preserves FP GEMV 0-regression invariant).
+    for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+        for ([_]Geometry{ g_dsv8, g_dsv6, g_small, g_mid12 }) |g| {
+            try t.expect(!routedNaxI8PrefillOn(.none, g, rows, rows * g.topk, prof_m5_max, .{}));
+            try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g, rows, rows * g.topk, prof_m5_max, .{}));
+            const dp = decodePolicy(.none, g, rows, rows * g.topk, prof_m5_max, false, .{});
+            try t.expect(!dp.routed_nax_i8);
+            try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArmFor(dp, rows, rows * g.topk, g.topk, 10, false, false, false, true, true, true, true));
+        }
+    }
+
+    // Sparse E=256..384 at M=5..8 (`M_expert ~ 1.1..2`): stays on fast FP GEMV (zero sparse regression!).
+    for ([_]c_int{ 5, 6, 7, 8 }) |rows| {
+        try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv8, rows, rows * 8, prof_m5_max, .{}));
+        try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv6, rows, rows * 6, prof_m5_max, .{}));
+    }
+    // Sparse 9..16 routed-NAX widths (`M_expert < 5`) stay on fast FP16 NAX (`routedNaxPrefillOn`),
+    // NOT INT8 (zero extra quantize overhead at 1 token/expert!), while preserving Class.d's guard!
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv8, 12, 96, prof_m5_max, .{}));
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_max, .{}));
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_ultra, .{}));
+    try t.expect(routedNaxPrefillOn(.ungated_fused, g_dsv6, 16, 96, prof_m5_max, .{}));
+
+    // Dense / high-reuse M_expert >= 5 (`nslots >= 5 * E`) at M=5..8 engages BM=16 INT8 NAX!
+    try t.expect(routedNaxI8PrefillOn(.none, g_small, 5, 40, prof_m5_max, .{}));
+    try t.expect(routedNaxI8PrefillOn(.ungated_fused, g_small, 8, 64, prof_m5_max, .{}));
+    try t.expect(routedNaxI8PrefillOn(.ungated_fused, g_small, 5, 40, prof_m5_ultra, .{}));
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_mid12, 5, 40, prof_m5_max, .{})); // 40 < 60 (M_exp=3.33)
+    try t.expect(routedNaxI8PrefillOn(.ungated_fused, g_mid12, 8, 64, prof_m5_max, .{})); // 64 >= 60 (M_exp=5.33)
+
+    // raggedDecodeArmFor distinguishes use_i8=true (M=8 dense -> sorted_nax) vs use_i8=false (M=8 -> simd_decode).
+    const dp8 = decodePolicy(.none, g_small, 8, 64, prof_m5_max, false, .{});
+    try t.expect(dp8.routed_nax_i8);
+    try t.expect(!dp8.routed_nax_prefill);
+    try t.expectEqual(RaggedDecodeArm.sorted_nax, raggedDecodeArmFor(dp8, 8, 64, 8, 10, false, false, false, true, true, true, true));
+    try t.expectEqual(RaggedDecodeArm.simd_decode, raggedDecodeArmFor(dp8, 8, 64, 8, 10, false, false, false, true, true, true, false));
+
+    // Hardware (Apple7/8/9 M1..M4), OS (< 26.2), and exactness/mode guards reject cleanly.
+    try t.expect(!routedNaxI8PrefillOn(.none, g_small, 8, 64, prof_m4_max, .{}));
+    try t.expect(!routedNaxI8PrefillOn(.none, g_small, 8, 64, prof_m1_max, .{}));
+    try t.expect(!routedNaxI8PrefillOn(.none, g_small, 8, 64, device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 1 }, false), .{}));
+    try t.expect(!routedNaxI8PrefillOn(.none, g_small, 8, 64, prof_m5_max, .{ .routed_nax_off = true }));
+    try t.expect(!routedNaxI8PrefillOn(.ungated_fused, g_small, 8, 64, prof_m5_max, .{ .shared_nax_off = true }));
+    try t.expect(!routedNaxI8PrefillOn(.gated_rider, g_small, 8, 64, prof_m5_max, .{}));
+}
+
+test "exl3 policy: PAIR1 Ultra 5120x1536 prepared decode grid" {
+    const t = std.testing;
+    const geo: Geometry = .{ .hidden = 5120, .inter = 1536, .experts = 256, .topk = 8, .tile_major = true };
+    for ([_]SharedMode{ .none, .ungated_fused }) |mode| {
+        for (1..9) |m| {
+            const rows: c_int = @intCast(m);
+            const p = decodePolicy(mode, geo, rows, rows * geo.topk, prof_m5_ultra, true, .{});
+            try t.expect(p.eligible and p.prepared and !p.routed_nax_prefill);
+            try t.expectEqual(PairKind.prepared, p.pair_kind);
+            try t.expectEqual(DownKind.prepared, p.down_kind);
+            try t.expectEqual(@as(c_int, if (m == 1) 0 else 2), p.group);
+            try t.expectEqual(@as(u32, 2), p.pair_nsplit);
+            // Per row before leader filtering. Only pair splits K and projects gate/up separately.
+            const pair_x = @divExact(geo.inter, 16 * p.pair_layout.tiles);
+            const down_x = @divExact(geo.hidden, 16 * p.down_layout.tiles);
+            try t.expectEqual(1536, pair_x * geo.topk * 2 * @as(c_int, @intCast(p.pair_nsplit)));
+            try t.expectEqual(1280, down_x * geo.topk);
         }
     }
 }

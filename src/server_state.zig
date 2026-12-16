@@ -13,6 +13,7 @@ const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
 const script_ban = @import("text/script_ban.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -337,6 +338,17 @@ pub fn boardDefaultMaxTurns() u16 {
     return if (v == board_unset_u16) model_settings.default_board_max_turns else v;
 }
 
+pub const default_thinking_watchdog_chars = @import("mcp/sse_client.zig").MAX_THINKING_CHARS_PER_TURN;
+const worker_types = @import("mcp/worker_types.zig");
+
+pub fn setBoardThinkingWatchdogChars(chars: ?usize) void {
+    worker_types.thinking_watchdog_chars.store(chars orelse default_thinking_watchdog_chars, .monotonic);
+}
+
+pub fn boardThinkingWatchdogChars() usize {
+    return worker_types.thinking_watchdog_chars.load(.monotonic);
+}
+
 pub fn setBoardDefaultAccess(access: ?model_settings.BoardAccess) void {
     board_access_file.store(if (access) |a| @backingInt(a) else board_unset_u8, .monotonic);
 }
@@ -377,6 +389,7 @@ pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
     setBoardFastModelFile(io, board.fast_model);
     setBoardDefaultCompactPct(board.default_compact_pct);
     setBoardDefaultMaxTurns(board.default_max_turns);
+    setBoardThinkingWatchdogChars(board.thinking_watchdog_chars);
     setBoardDefaultAccess(board.default_access);
 }
 
@@ -496,6 +509,78 @@ pub fn banScriptFile() ?script_ban.Script {
 
 pub fn activeBanScript() setting_source.Setting(script_ban.Script) {
     return model_settings.banScript(ban_script_flag, banScriptFile());
+}
+
+/// `--kv-offload` as given; null = not passed, so `server.kv_offload`, else `off` decides.
+pub var kv_offload_flag: ?kv_offload_types.Mode = null;
+/// `--kv-offload-dir` as given (borrows argv); null = not passed.
+pub var kv_offload_dir_flag: ?[]const u8 = null;
+
+const no_kv_offload_file: u8 = std.math.maxInt(u8);
+var kv_offload_file = std.atomic.Value(u8).init(no_kv_offload_file);
+var kv_offload_dir_mu: std.Io.Mutex = .init;
+var kv_offload_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+var kv_offload_dir_len: usize = 0;
+
+/// The saved `server.kv_offload`, read at each model load; the settings API updates it while serving.
+pub fn setKvOffloadFile(m: ?kv_offload_types.Mode) void {
+    kv_offload_file.store(if (m) |v| @backingInt(v) else no_kv_offload_file, .monotonic);
+}
+
+pub fn kvOffloadFile() ?kv_offload_types.Mode {
+    const raw = kv_offload_file.load(.monotonic);
+    if (raw == no_kv_offload_file) return null;
+    return std.enums.fromInt(kv_offload_types.Mode, raw);
+}
+
+/// The saved `server.kv_offload_dir` (absolute path); null clears it. Paths past `max_path_bytes` are dropped.
+pub fn setKvOffloadDirFile(io: std.Io, dir: ?[]const u8) void {
+    kv_offload_dir_mu.lockUncancelable(io);
+    defer kv_offload_dir_mu.unlock(io);
+    kv_offload_dir_len = 0;
+    if (dir) |d| if (d.len <= kv_offload_dir_buf.len) {
+        @memcpy(kv_offload_dir_buf[0..d.len], d);
+        kv_offload_dir_len = d.len;
+    };
+}
+
+/// Copies the saved `server.kv_offload_dir` into `out_buf`; null when unset.
+pub fn kvOffloadDirFile(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    kv_offload_dir_mu.lockUncancelable(io);
+    defer kv_offload_dir_mu.unlock(io);
+    if (kv_offload_dir_len == 0) return null;
+    @memcpy(out_buf[0..kv_offload_dir_len], kv_offload_dir_buf[0..kv_offload_dir_len]);
+    return out_buf[0..kv_offload_dir_len];
+}
+
+pub fn activeKvOffloadMode() setting_source.Setting(kv_offload_types.Mode) {
+    return model_settings.kvOffloadMode(kv_offload_flag, kvOffloadFile());
+}
+
+/// Internal benchmark knob, never a user flag: `SUSHI_KV_OFFLOAD_RAM_MB=<n>` pins the offload slab pool to `n` MiB
+/// (still raised to the static admission minimum). 0 = unset: D97 sizes the pool (`kv_offload_types.autoSlabPoolBytes`).
+pub fn kvOffloadRamOverrideBytes() u64 {
+    const raw = std.c.getenv("SUSHI_KV_OFFLOAD_RAM_MB") orelse return 0;
+    const mb = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return 0;
+    return @as(u64, mb) << 20;
+}
+
+/// `kvOffloadRamOverrideBytes` in tenths of GiB, for callers that still ask in that unit (0 = unset).
+pub fn activeKvOffloadRamTenths() setting_source.Setting(u32) {
+    const bytes = kvOffloadRamOverrideBytes();
+    const tenths: u32 = @intCast(@min(bytes * 10 / (1 << 30), std.math.maxInt(u32)));
+    return .{ .value = tenths, .source = if (bytes != 0) .flag else .default };
+}
+
+/// Effective offload directory (`--kv-offload-dir` > `server.kv_offload_dir`); null = default placement.
+pub fn activeKvOffloadDir(io: std.Io, out_buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (kv_offload_dir_flag) |d| return d;
+    return kvOffloadDirFile(io, out_buf);
+}
+
+/// The resolved offload `Config` for a load; `dir` borrows from `dir_buf` or argv.
+pub fn activeKvOffloadConfig(io: std.Io, dir_buf: *[std.fs.max_path_bytes]u8) kv_offload_types.Config {
+    return model_settings.kvOffloadConfig(activeKvOffloadMode().value, activeKvOffloadDir(io, dir_buf));
 }
 
 /// Extra headroom kept unplanned under the enforced wired limit (default `0 GiB` = auto: leave `GPU_FLOOR_SLACK_BYTES`
@@ -1053,4 +1138,23 @@ test "mcp workspace root: resolution priority, ~/.sushi/workspace auto-create, f
     try t.expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", "/Users/\xff"));
     try t.expectEqualStrings("", settings_schema.defaultWorkspaceRootForHome(&exp_buf, "/Users/\xff"));
     try t.expectError(error.HomeNotSet, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", null));
+}
+
+test "board settings: validate and apply the live thinking watchdog" {
+    const t = std.testing;
+    const watchdog = model_settings.findKey(&model_settings.board_keys, "thinking_watchdog_chars") orelse return error.MissingWatchdog;
+    for ([_]i64{ 0, 64_000, 131072, 524288 }) |v| try model_settings.validate(watchdog, .{ .integer = v });
+    for ([_]i64{ -1, 524289 }) |v| try t.expectError(error.InvalidSetting, model_settings.validate(watchdog, .{ .integer = v }));
+
+    defer applyBoardSettings(t.io, .{});
+    var settings = try model_settings.parse(t.allocator,
+        \\{"server":{"board":{"thinking_watchdog_chars":131072}}}
+    );
+    defer settings.deinit();
+    applyBoardSettings(t.io, model_settings.server(&settings).board);
+    try t.expectEqual(@as(usize, 131072), boardThinkingWatchdogChars());
+    applyBoardSettings(t.io, .{ .thinking_watchdog_chars = 0 });
+    try t.expectEqual(@as(usize, 0), boardThinkingWatchdogChars());
+    applyBoardSettings(t.io, .{});
+    try t.expectEqual(@as(usize, 64_000), boardThinkingWatchdogChars());
 }

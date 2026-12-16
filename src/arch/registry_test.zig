@@ -31,6 +31,7 @@ test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTrait
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_follow != null);
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_stamp_identity != null);
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_capture != null);
+        try testing.expectEqual(bt.supports_adaptive, rt.adaptive_park_all != null);
         try testing.expectEqual(bt.supports_adaptive, rt.adaptive_attach != null);
 
         const has_plan = rt.plan_build != null;
@@ -59,6 +60,7 @@ test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTrait
         try testing.expectEqual(rt.serve_install != null, rt.serve_uninstall != null);
         try testing.expectEqual(rt.serve_enter_vision != null, rt.serve_leave_vision != null);
         try testing.expectEqual(rt.moe_router_logits != null, rt.moe_bias_routing != null);
+        try testing.expectEqual(rt.macro_prefill_chunk_max != null, rt.forward_macro_prefill_ids != null);
 
         try testing.expectEqual(PT.CacheState != void, M.prefix_traits.live_record != null);
 

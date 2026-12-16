@@ -17,28 +17,21 @@ pub fn validPinPass(pin_pass: u32) bool {
     return pin_pass >= 16 and pin_pass <= full_pin_pass and pin_pass % 16 == 0;
 }
 
-/// How a codeword decodes in the search: MCG and MUL1 by their own expressions, the hash-mask codebooks (alpha, and
-/// STD1 and SPEC1 through their table's row for the rate) by their pair. PAIR1's pair codec reads two weights from one
-/// window, which the search's one-codeword-per-weight trellis does not model.
+/// How a codeword decodes in the scalar search: SPEC1 through its table's row for the rate (`HashMask`).
+/// PAIR1's pair codec (`pair_search.zig`) reads two weights from one window, which the scalar trellis does not model.
 pub const Code = union(enum) {
-    mcg,
-    mul1,
     hash_mask: format.HashMask,
 
     pub fn of(dec: format.Decode, rate: format.Rate) ?Code {
         return switch (dec.codebook) {
-            .mcg => .mcg,
-            .mul1 => .mul1,
-            .alpha, .spec1, .std1 => if (dec.hashMask(rate)) |hm| .{ .hash_mask = hm } else null,
-            .pair1 => null,
+            .spec1 => if (dec.hashMask(rate)) |hm| .{ .hash_mask = hm } else null,
+            .pair1, .mcg, .mul1, .std1, .alpha => null,
         };
     }
 
     /// The weight a codeword decodes to, as F16 bits: the host decoders the engine's kernels are held to.
     pub fn value(self: Code, cw: u16) u16 {
         return switch (self) {
-            .mcg => format.decodeCodeword(cw, .mcg),
-            .mul1 => format.decodeCodeword(cw, .mul1),
             .hash_mask => |hm| format.decodeHashMask(cw, hm),
         };
     }
@@ -46,12 +39,12 @@ pub const Code = union(enum) {
 
 /// Whether the codebook's pair comes from a named table the pack must carry.
 pub fn needsTable(cb: format.Codebook) bool {
-    return cb.tabledHashMask();
+    return cb == .spec1;
 }
 
-/// A table the search can encode against: one of a searchable codebook's, never PAIR1's pair codec.
+/// A table the scalar search can encode against: SPEC1 only (never PAIR1's pair codec or retired STD1).
 pub fn tableSearchable(t: *const codebook_tables.Table) bool {
-    return needsTable(t.codebook);
+    return t.codebook == .spec1;
 }
 
 /// The rates the GPU search and the shard writer run: `--experts-k`'s range in steps of one eighth of a bit.
@@ -59,19 +52,23 @@ pub fn runnableRate(rate: format.Rate) bool {
     return rate.n % 2 == 0 and rate.n >= 24 and rate.n <= format.Rate.max_n;
 }
 
-/// The codebooks the encoder searches: every scalar decode, STD1 and SPEC1 only at a rate their table has a row for,
-/// PAIR1 (`pair_search`) at window 16 and a rate its table has a row for.
+/// The codebooks the encoder searches: SPEC1 at a rate its table has a row for,
+/// and PAIR1 (`pair_search`) at window 16 or at window 18 from K2.75 to K4.
 pub fn searchable(dec: format.Decode, rate: format.Rate) bool {
+    if ((dec.window == .w18 or dec.window == .w16_18) and dec.codebook != .pair1) return false;
     return Code.of(dec, rate) != null or pairSearchable(dec, rate);
 }
 
-pub fn pairSearchable(dec: format.Decode, rate: format.Rate) bool {
-    return dec.codebook == .pair1 and dec.window == .w16 and format.pair1Pair(rate) != null;
+pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {
+    const dec = policy.effectiveForRate(rate);
+    if (dec.codebook != .pair1 or (dec.window != .w16 and !(dec.window == .w18 and rate.n >= 44))) return false;
+    if (dec.table) |tid| if (codebook_tables.tableAt(tid, .pair1) == null) return false;
+    return format.pair1Pair(rate) != null;
 }
 
-/// A table the search can encode against: a scalar codebook's, or PAIR1's (it names the pair rows the search uses).
+/// A table the search can encode against: SPEC1 or PAIR1.
 pub fn tableSearchableAny(t: *const codebook_tables.Table) bool {
-    return tableSearchable(t) or t.codebook == .pair1;
+    return t.codebook == .spec1 or t.codebook == .pair1;
 }
 
 pub const Work = struct {
@@ -228,11 +225,13 @@ pub const Encoder = struct {
     }
 
     pub fn initPinned(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
-        if (dec.codebook == .pair1) return initPair(allocator, rate, dec, pin_pass);
-        const code = Code.of(dec, rate) orelse return error.CodebookUnsupported;
+        if (dec.codebook == .pair1) return initPair(allocator, rate, dec.effectiveForRate(rate), pin_pass);
+        if (dec.window == .w16_18) return error.WindowUnsupported;
+        if (dec.codebook != .spec1) return error.CodebookUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (dec.window.bits() < 12 or dec.window.bits() > 16) return error.WindowUnsupported;
         if (!validPinPass(pin_pass)) return error.PinPassUnsupported;
+        const code = Code.of(dec, rate) orelse return error.CodebookUnsupported;
         const w: u5 = @intCast(dec.window.bits());
         var self: Encoder = undefined;
         self.allocator = allocator;
@@ -265,18 +264,18 @@ pub const Encoder = struct {
     }
 
     fn initPair(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
-        if (dec.window != .w16) return error.WindowUnsupported;
+        if (dec.window != .w16 and dec.window != .w18) return error.WindowUnsupported;
         if (!pairSearchable(dec, rate)) return error.RateUnsupported;
         if (!validPinPass(pin_pass)) return error.PinPassUnsupported;
         const search = try allocator.create(pair_search.Search);
         errdefer allocator.destroy(search);
-        search.* = pair_search.Search.init(allocator, rate) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+        search.* = pair_search.Search.initWindow(allocator, rate, dec.window) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
         var self: Encoder = undefined;
         self.allocator = allocator;
         self.rate = rate;
         self.dec = dec;
         self.pin_pass = pin_pass;
-        self.w = 16;
+        self.w = @intCast(dec.window.bits());
         self.stride = 0;
         self.table = &.{};
         self.costs = .{ &.{}, &.{} };
@@ -289,12 +288,14 @@ pub const Encoder = struct {
 
     fn encodePairTile(self: *Encoder, search: *pair_search.Search, packed_out: []u16, recon: ?*[tile_len]f32) f64 {
         var cws: [pair_search.pairs]u16 = undefined;
-        search.run(&self.x, self.pin_pass / 2, &cws);
+        var wide: [pair_search.pairs]u32 = undefined;
+        search.runWide(&self.x, self.pin_pass / 2, &wide);
+        for (&cws, wide) |*dst, cw| dst.* = @truncate(cw);
         var ks: [tile_len]u8 = undefined;
         pair_search.expandScalar(self.rate, &cws, &self.path, &ks);
         self.pack(packed_out);
         var sse: f64 = 0;
-        for (cws, 0..) |cw, j| {
+        for (wide, 0..) |cw, j| {
             const v = [2]f32{ search.w0[cw], search.w1[cw] };
             for (0..2) |h| {
                 const d = @as(f64, self.x[2 * j + h]) - @as(f64, v[h]);
@@ -580,14 +581,16 @@ fn testTile(prng: *std.Random.DefaultPrng, tile: *[tile_len]f32) void {
 test "encode: every code the search writes decodes to the values it scored" {
     const t = std.testing;
     const Case = struct { dec: format.Decode, n: u32 };
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    const spec1_w16: format.Decode = .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") };
     const cases = [_]Case{
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 36 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40 },
-        .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 52 },
-        .{ .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 44 },
-        .{ .dec = .{ .codebook = .mul1, .window = .w15 }, .n = 48 },
-        .{ .dec = .{ .codebook = .mul1, .window = .w16 }, .n = 64 },
+        .{ .dec = spec1_w15, .n = 24 },
+        .{ .dec = spec1_w15, .n = 36 },
+        .{ .dec = spec1_w15, .n = 40 },
+        .{ .dec = spec1_w15, .n = 64 },
+        .{ .dec = spec1_w16, .n = 32 },
+        .{ .dec = spec1_w16, .n = 48 },
+        .{ .dec = spec1_w16, .n = 64 },
     };
     var errs: [cases.len]?anyerror = @splat(null);
     const Ctx = struct {
@@ -712,8 +715,10 @@ test "encode: the pinned pass equals brute force over every tail-biting path" {
 test "encode: the half-tile warm-up pin reaches the exact tail-biting optimum on narrow windows" {
     const t = std.testing;
     var prng = std.Random.DefaultPrng.init(23);
+    const spec1_dec: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    const hm = spec1_dec.hashMask(.{ .n = 40 }).?;
     var table: [512]f64 = undefined;
-    for (&table, 0..) |*v, cw| v.* = format.f16BitsToF32(format.decodeCodeword(@intCast(cw), .mcg));
+    for (&table, 0..) |*v, cw| v.* = format.f16BitsToF32(format.decodeHashMask(@intCast(cw), hm));
     var all_tiles: [4][4][tile_len]f32 = undefined;
     for (0..4) |n| {
         for (0..4) |ti| {
@@ -797,106 +802,21 @@ test "encode: the half-tile warm-up pin reaches the exact tail-biting optimum on
     }
 }
 
-const tile_fixture_configs = [_]struct { name: []const u8, dec: format.Decode, n: u32 }{
-    .{ .name = "mcg_n24_w12", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24 },
-    .{ .name = "mcg_n32_w12", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32 },
-    .{ .name = "mcg_n40_w15", .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40 },
-    .{ .name = "mcg_n40_w16", .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 40 },
-    .{ .name = "mcg_n48_w12", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 48 },
-    .{ .name = "mcg_n56_w15", .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 56 },
-    .{ .name = "mcg_n64_w16", .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 64 },
-    .{ .name = "mcg_n36_w12", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 36 },
-    .{ .name = "mul1_n24_w15", .dec = .{ .codebook = .mul1, .window = .w15 }, .n = 24 },
-    .{ .name = "mul1_n32_w12", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 32 },
-    .{ .name = "mul1_n40_w16", .dec = .{ .codebook = .mul1, .window = .w16 }, .n = 40 },
-    .{ .name = "mul1_n44_w12", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 44 },
-    .{ .name = "mul1_n64_w15", .dec = .{ .codebook = .mul1, .window = .w15 }, .n = 64 },
-};
-
 fn fixtureSlice(comptime T: type, view: st.TensorView) []const T {
     return st.slice(T, view);
 }
 
-test "encode: packed codes match the reference search code for code" {
-    const t = std.testing;
-    var file = try st.parse(t.allocator, st.tiles);
-    defer file.deinit(t.allocator);
-    const map = file.tensors;
-
-    const Worker = struct {
-        fn run(allocator: std.mem.Allocator, tensors_map: @TypeOf(map), ci: usize, err: *?anyerror) void {
-            const c = tile_fixture_configs[ci];
-            var key: [64]u8 = undefined;
-            const xs = fixtureSlice(f32, tensors_map.get(std.fmt.bufPrint(&key, "{s}.x", .{c.name}) catch |e| {
-                err.* = e;
-                return;
-            }).?);
-            const want = fixtureSlice(u16, tensors_map.get(std.fmt.bufPrint(&key, "{s}.packed", .{c.name}) catch |e| {
-                err.* = e;
-                return;
-            }).?);
-            const costs = fixtureSlice(f64, tensors_map.get(std.fmt.bufPrint(&key, "{s}.cost", .{c.name}) catch |e| {
-                err.* = e;
-                return;
-            }).?);
-            const rate = format.Rate{ .n = c.n };
-            var enc = Encoder.init(allocator, rate, c.dec) catch |e| {
-                err.* = e;
-                return;
-            };
-            defer enc.deinit();
-            for (costs, 0..) |want_cost, i| {
-                var packed_out: [64]u16 = undefined;
-                const cost = enc.encodeTile(xs[i * tile_len ..][0..tile_len], packed_out[0..c.n], null) catch |e| {
-                    err.* = e;
-                    return;
-                };
-                std.testing.expectEqualSlices(u16, want[i * c.n ..][0..c.n], packed_out[0..c.n]) catch |e| {
-                    err.* = e;
-                    return;
-                };
-                std.testing.expectApproxEqRel(want_cost, cost, 1e-12) catch |e| {
-                    err.* = e;
-                    return;
-                };
-            }
-        }
-    };
-
-    const cases = [_]usize{ 0, 2, 6, 8, 10 };
-    var errs: [cases.len]?anyerror = @splat(null);
-    var threads: [cases.len - 1]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (cases[1..], 1..) |ci, k| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ t.allocator, map, ci, &errs[k] }) catch {
-            Worker.run(t.allocator, map, ci, &errs[k]);
-            continue;
-        };
-        spawned += 1;
-    }
-    Worker.run(t.allocator, map, cases[0], &errs[0]);
-    for (threads[0..spawned]) |th| th.join();
-    for (errs) |maybe_err| if (maybe_err) |e| return e;
-}
-
 pub const PinCase = struct { dec: format.Decode, n: u32, pin_pass: u32 };
 
-/// Every search plan the reference's shortened pin pass was dumped for: MCG and the STD1 and SPEC1 tables at K1.5, K2 and K3.
+/// Every SPEC1 search plan the reference's shortened pin pass was dumped for (K1.5, K2 and K3 at a=32, 64).
 pub const pin_cases = blk: {
-    const books = [_]format.Decode{
-        .{ .codebook = .mcg, .window = .w15 },
-        .{ .codebook = .std1, .window = .w15, .table = codebook_tables.indexOf("std1") },
-        .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
-    };
-    var out: [21]PinCase = undefined;
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    var out: [6]PinCase = undefined;
     var i: usize = 0;
-    for (books) |dec| for ([_]u32{ 24, 32, 48 }) |n| for ([_]u32{ 32, 64 }) |a| {
-        out[i] = .{ .dec = dec, .n = n, .pin_pass = a };
+    for ([_]u32{ 24, 32, 48 }) |n| for ([_]u32{ 32, 64 }) |a| {
+        out[i] = .{ .dec = spec1_w15, .n = n, .pin_pass = a };
         i += 1;
     };
-    out[i] = .{ .dec = books[0], .n = 32, .pin_pass = 16 };
-    out[i + 1] = .{ .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32, .pin_pass = 64 };
-    out[i + 2] = .{ .dec = .{ .codebook = .mcg, .window = .w16 }, .n = 40, .pin_pass = 64 };
     break :blk out;
 };
 
@@ -987,7 +907,7 @@ test "encode: a shortened pin pass picks the reference search's codes, code for 
         }
     };
 
-    const cases = [_]usize{ 0, 9, 17, 18, 20 };
+    const cases = [_]usize{ 0, 1, 2, 3, 4, 5 };
     var errs: [cases.len]?anyerror = @splat(null);
     var threads: [cases.len - 1]std.Thread = undefined;
     var spawned: usize = 0;
@@ -1005,27 +925,40 @@ test "encode: a shortened pin pass picks the reference search's codes, code for 
 
 test "encode: a pin pass that is not a multiple of 16 in 16..128 is refused by name" {
     const t = std.testing;
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     for ([_]u32{ 0, 8, 24, 129, 144, 256 }) |a| {
-        try t.expectError(error.PinPassUnsupported, Encoder.initPinned(t.allocator, .{ .n = 32 }, .mcg, a));
+        try t.expectError(error.PinPassUnsupported, Encoder.initPinned(t.allocator, .{ .n = 32 }, spec1_w15, a));
     }
     for ([_]u32{ 16, 32, 64, 112, 128 }) |a| {
-        var enc = try Encoder.initPinned(t.allocator, .{ .n = 32 }, .mcg, a);
+        var enc = try Encoder.initPinned(t.allocator, .{ .n = 32 }, spec1_w15, a);
         enc.deinit();
     }
 }
 
-test "encode: a rate or window the trellis cannot carry is refused" {
+test "encode: a rate, window, or retired codebook the encoder does not support is refused" {
     const t = std.testing;
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 41 }, .mcg));
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 8 }, .mcg));
-    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 128 }, .{ .codebook = .mcg, .window = .w8 }));
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 41 }, spec1_w15));
+    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 8 }, spec1_w15));
+    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 128 }, .{ .codebook = .spec1, .window = .w8, .table = codebook_tables.indexOf("spec1-w15") }));
+    // Retired EXL3/STD1 codebooks are refused by the encoder (serving decoders in src/exl3 stay intact).
+    for ([_]format.Decode{
+        .{ .codebook = .mcg, .window = .w15 },
+        .{ .codebook = .mul1, .window = .w15 },
+        .{ .codebook = .std1, .window = .w15, .table = codebook_tables.indexOf("std1") },
+        .{ .codebook = .alpha, .window = .w15 },
+    }) |retired| {
+        try t.expect(!searchable(retired, .{ .n = 32 }));
+        try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, retired));
+    }
 }
 
 test "encode: a short packed slice or a window outside 12..16 is refused" {
     const t = std.testing;
-    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }));
-    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 15 }, .mcg));
-    var enc = try Encoder.init(t.allocator, .{ .n = 24 }, .mcg);
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+    try t.expectError(error.WindowUnsupported, Encoder.init(t.allocator, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = codebook_tables.indexOf("spec1-w15") }));
+    try t.expectError(error.RateUnsupported, Encoder.init(t.allocator, .{ .n = 15 }, spec1_w15));
+    var enc = try Encoder.init(t.allocator, .{ .n = 24 }, spec1_w15);
     defer enc.deinit();
     var tile: [tile_len]f32 = undefined;
     @memset(&tile, 0);
@@ -1074,14 +1007,14 @@ test "encode: the PAIR1 encoder writes the host pair search's codewords, which d
     };
 }
 
-test "encode: SPEC1 on spec1-w15 is searchable at every rate from K1 to K8, STD1 on std1 at K1.5 to K4" {
+test "encode: SPEC1 on spec1-w15 is searchable at every rate from K1 to K8, and retired STD1 is refused" {
     const t = std.testing;
     const spec1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     const std1: format.Decode = .{ .codebook = .std1, .window = .w15, .table = codebook_tables.indexOf("std1") };
     var n: u32 = format.Rate.min_n;
     while (n <= format.Rate.max_n) : (n += 2) {
         try t.expect(searchable(spec1, .{ .n = n }));
-        try t.expectEqual(n >= 24 and n <= 64, searchable(std1, .{ .n = n }));
+        try t.expect(!searchable(std1, .{ .n = n }));
     }
 }
 
@@ -1205,5 +1138,145 @@ test "encode: vectorized DP steps, argminF16Below, and viterbiPass match scalar 
             }
             try t.expectEqual(want, argminF16Below(buf, h_inf));
         }
+    }
+}
+
+test "encode: Code.of and pairSearchable reject mismatched table codebooks and out-of-bounds table indices" {
+    const t = std.testing;
+    const rate: format.Rate = .{ .n = 32 };
+    const std1_tid = codebook_tables.indexOf("std1");
+    const pair1_tid = codebook_tables.indexOf("pair1-w16-v1");
+    const spec1_tid = codebook_tables.indexOf("spec1-w15");
+
+    // 1. A spec1 Decode carrying the retired std1 table index must be refused (never silently encode STD1).
+    const spec1_with_std1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = std1_tid };
+    try t.expect(Code.of(spec1_with_std1, rate) == null);
+    try t.expect(!searchable(spec1_with_std1, rate));
+    try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_std1));
+
+    // 2. A spec1 Decode carrying pair1-w16-v1 must be refused (never reinterpret pair1.rot as hashMask.mask!).
+    const spec1_with_pair1: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = pair1_tid };
+    try t.expect(Code.of(spec1_with_pair1, rate) == null);
+    try t.expect(!searchable(spec1_with_pair1, rate));
+    try t.expectError(error.CodebookUnsupported, Encoder.init(t.allocator, rate, spec1_with_pair1));
+
+    // 3. An out-of-bounds table index must return null / CodebookUnsupported, never panic.
+    const spec1_oob: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = 255 };
+    try t.expect(Code.of(spec1_oob, rate) == null);
+    try t.expect(spec1_oob.hashMask(rate) == null);
+    try t.expect(codebook_tables.tabledPair(255, rate) == null);
+    try t.expect(codebook_tables.tabledPair(pair1_tid, rate) == null);
+
+    // 4. A pair1 Decode carrying a mismatched or out-of-bounds table index is refused too.
+    try t.expect(!pairSearchable(.{ .codebook = .pair1, .window = .w16, .table = spec1_tid }, rate));
+    try t.expect(!pairSearchable(.{ .codebook = .pair1, .window = .w16, .table = 255 }, rate));
+}
+
+test "pair1 window 18 pinned search packs exactly the reconstructed tile" {
+    const t = std.testing;
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w16-v1") };
+    try t.expect(!searchable(dec, .{ .n = 42 }));
+    var rng = std.Random.DefaultPrng.init(18);
+    for ([_]u32{ 44, 48, 56, 64 }) |n| {
+        const rate: format.Rate = .{ .n = n };
+        var enc = try Encoder.initPinned(t.allocator, rate, dec, default_pin_pass);
+        defer enc.deinit();
+        var tile: [tile_len]f32 = undefined;
+        testTile(&rng, &tile);
+        var packed_words: [64]u16 = undefined;
+        var recon: [tile_len]f32 = undefined;
+        _ = try enc.encodeTile(&tile, packed_words[0..n], &recon);
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(packed_words[0..n], rate, dec, &got);
+        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
+    }
+}
+
+test "pair1 window 18 lane funnels and int8 bounds at every admitted rate" {
+    const t = std.testing;
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w18 };
+    var rng = std.Random.DefaultPrng.init(44);
+    var perm: [tile_len]usize = undefined;
+    format.tensorCorePerm(&perm);
+    for (22..33) |w| {
+        const rate: format.Rate = .{ .n = @intCast(2 * w) };
+        const pair = format.pair1Pair(rate).?;
+        var words: [32]u32 = undefined;
+        rng.random().bytes(std.mem.sliceAsBytes(words[0..w]));
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(words[0..w])), rate, dec, &got);
+        for (0..32) |lane| {
+            const end = (lane + 1) * w;
+            const last = (end - 1) / 32;
+            const s = (last + 1) * 32 - end;
+            const prev = (last + w - 1) % w;
+            const curr = (@as(u64, words[prev]) << 32) | words[last];
+            const prior = (@as(u64, words[(prev + w - 1) % w]) << 32) | words[prev];
+            const low: u32 = @truncate(curr >> @intCast(s));
+            const high: u32 = if (w == 32) words[prev] else @truncate(if (s + w < 32) curr >> @intCast(s + w) else prior >> @intCast(s + w - 32));
+            const bits = @as(u64, low) | (@as(u64, high >> @intCast(32 - w)) << 32);
+            for (0..4) |j| {
+                const sh = w - rate.bitEnd(2 * j + 1);
+                const cw: u32 = @truncate((bits >> @intCast(sh)) & 0x3ffff);
+                const v = format.decodePair(cw, pair);
+                for (0..2) |h| try t.expectEqual(v[h], got[perm[8 * lane + 2 * j + h]]);
+            }
+        }
+        // NAX distributes two pairs from each of two adjacent groups to one
+        // lane. The last aligned window is shared by the two group reads.
+        for (0..32) |lane| {
+            const group = ((lane & 16) >> 1) + (lane & 7);
+            const b = (lane >> 3) & 1;
+            const end = group * 2 * w + w + rate.bitEnd(2 * b + 5);
+            const last = (end - 1) / 32;
+            try t.expect(last >= 1 and last < w);
+            const s = (last + 1) * 32 - end;
+            const d = rate.bitEnd(2 * b + 5) - rate.bitEnd(2 * b + 1);
+            try t.expect(s + w + d + 18 <= 96);
+            const hi = (@as(u64, words[last - 1]) << 32) | words[last];
+            const lo = (@as(u64, words[(last + w - 2) % w]) << 32) | words[last - 1];
+            const bottom = (hi >> @intCast(s)) & 0xffffffff;
+            const top = lo >> @intCast(s);
+            const earlier = (bottom >> @intCast(w)) | (top << @intCast(32 - w));
+            const later = bottom | (top << 32);
+            for ([_]u64{ earlier, later }, 0..) |bits, h| {
+                for ([_]usize{ d, 0 }, 0..) |sh, j| {
+                    const cw: u32 = @truncate((bits >> @intCast(sh)) & 0x3ffff);
+                    const v = format.decodePair(cw, pair);
+                    const slot = 16 * group + 8 * h + 2 * b + 4 * j;
+                    for (0..2) |k| try t.expectEqual(v[k], got[perm[slot + k]]);
+                }
+            }
+        }
+        const mx = format.maxAbsWeight(dec, rate).?;
+        // Independent scalar enumeration of both masked halves over 2^18 codes.
+        const expected: f32 = switch (rate.n) {
+            44...54 => 3.53515625,
+            56 => 3.5078125,
+            58 => 3.775390625,
+            else => 3.71875,
+        };
+        try t.expectEqual(expected, mx);
+        const sc = format.int8WeightScale(dec, rate).?;
+        try t.expect(mx * format.f16BitsToF32(sc.inv_sw_h_bits) < 127.5);
+    }
+}
+test "pair1 window 16+18 mixed search packs exactly the reconstructed tile" {
+    const t = std.testing;
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w16_18, .table = codebook_tables.indexOf("pair1-w16-v1") };
+    var rng = std.Random.DefaultPrng.init(18);
+    for ([_]u32{ 28, 48 }) |n| {
+        const rate: format.Rate = .{ .n = n };
+        var enc = try Encoder.initPinned(t.allocator, rate, dec, default_pin_pass);
+        defer enc.deinit();
+        try t.expectEqual(@as(u5, if (n == 28) 16 else 18), enc.w);
+        var tile: [tile_len]f32 = undefined;
+        testTile(&rng, &tile);
+        var packed_words: [64]u16 = undefined;
+        var recon: [tile_len]f32 = undefined;
+        _ = try enc.encodeTile(&tile, packed_words[0..n], &recon);
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(packed_words[0..n], rate, dec, &got);
+        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
     }
 }

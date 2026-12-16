@@ -396,6 +396,8 @@ const prefix_hooks: prefix_ops.PrefixHooks = .{
     .close_request = PrefixBridge.closeRequest,
     .publish_model_reserved = PrefixBridge.publishModelReserved,
     .mark_live_unflushed = PrefixBridge.markLiveUnflushed,
+    .commit_kv_offload_sidecar = arch_prefix.commitKvOffloadSidecar,
+    .restore_kv_offload_sidecar = arch_prefix.restoreKvOffloadSidecar,
 };
 
 const PrefillBridge = struct {
@@ -940,7 +942,7 @@ pub const Scheduler = struct {
         errdefer self.releaseStartupPin();
 
         const ctx = ThreadCtx{ .scheduler = self, .params = params };
-        self.inference_thread = try std.Thread.spawn(.{}, inferenceLoop, .{ctx});
+        self.inference_thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, inferenceLoop, .{ctx});
 
         self.startup.mu.lockUncancelable(io);
         while (!self.startup.started.load(.acquire) and !self.startup.prechecked) {

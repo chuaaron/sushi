@@ -21,6 +21,7 @@ const quantized = @import("quantized.zig");
 const gather_mm = @import("gather_mm.zig");
 pub const attention = @import("attention.zig");
 
+pub const enable_mlx = core.enable_mlx;
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const V = mlx.mlx_vector_array;
@@ -32,8 +33,9 @@ const gpa = std.heap.c_allocator;
 // `scope-state`): a span that moves one gives back what it found (`Scope`, `Makers`, `Turn`, `Seal`), on every path.
 
 /// Read once: the engine exists in this process. Off, no call is ever routed here and no kernel is recorded. On from
-/// the first load that is the engine's (`enable`, `hold`), for the life of the process.
-pub var enabled: bool = false;
+/// the first load that is the engine's (`enable`, `hold`), for the life of the process. Always on when MLX is
+/// compiled out (`!enable_mlx`).
+pub var enabled: bool = !enable_mlx;
 
 pub fn enable() void {
     enabled = true;
@@ -111,7 +113,9 @@ pub var mlx_at_rest: MlxAtRest = .{};
 pub fn hold() void {
     // A hold is the engine's own load: the engine exists from the first one on.
     enabled = true;
-    if (holds == 0) mlx.restAllocator(&mlx_at_rest, true);
+    if (holds == 0) {
+        if (comptime enable_mlx) mlx.restAllocator(&mlx_at_rest, true) else mlx_at_rest.on.store(true, .release);
+    }
     holds += 1;
     active = true;
 }
@@ -123,7 +127,7 @@ pub fn unhold() void {
     // A seal is a load's: with no load of the engine's left, the next one's pipelines are its own warm, not late.
     core.sealed = false;
     mlx_at_rest.on.store(false, .release);
-    mlx.payOwed();
+    if (comptime enable_mlx) mlx.payOwed();
 }
 
 pub fn holding() bool {
@@ -200,6 +204,16 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
         core.resetSuspendedForTest();
         left = true;
     }
+    if (core.isKvOffloadActive()) {
+        w.writeAll(" kv_offload_active left set;") catch {};
+        core.resetKvOffloadForTest();
+        left = true;
+    }
+    if (core.hasExternalEventAbort()) {
+        w.writeAll(" an external event abort hook left registered;") catch {};
+        core.setExternalEventAbort(null);
+        left = true;
+    }
     if (core.takeLateUnallowed()) |late| {
         w.print(" {d} pipeline(s) compiled after the seal, the first {s} (a warm that misses it, or `allowLatePipelines`);", .{ late.count, late.first() }) catch {};
         left = true;
@@ -254,10 +268,10 @@ pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
     active = own;
     if (own == was.rest) return was;
     if (own) {
-        mlx.restAllocator(&mlx_at_rest, false);
+        if (comptime enable_mlx) mlx.restAllocator(&mlx_at_rest, false) else mlx_at_rest.on.store(true, .release);
     } else {
         mlx_at_rest.on.store(false, .release);
-        mlx.payOwed();
+        if (comptime enable_mlx) mlx.payOwed();
     }
     return was;
 }
@@ -312,9 +326,12 @@ pub const Turn = struct {
         if (depth > 0) installCap(found.found);
         active = self.active;
         if (self.rest == mlx_at_rest.on.load(.acquire)) return;
-        if (self.rest) return mlx.restAllocator(&mlx_at_rest, false);
+        if (self.rest) {
+            if (comptime enable_mlx) mlx.restAllocator(&mlx_at_rest, false) else mlx_at_rest.on.store(true, .release);
+            return;
+        }
         mlx_at_rest.on.store(false, .release);
-        mlx.payOwed();
+        if (comptime enable_mlx) mlx.payOwed();
     }
 };
 
@@ -438,13 +455,22 @@ pub fn lendsOnce(a: A) bool {
 fn lendOf(a: A) core.Error!A {
     const was_once = storage.lendsOnce(core.of(a));
     const t = try core.ready(a);
-    if (t.twin.ctx == null and (t.offset != 0 or !t.rowContiguous())) core.adopt(t, try ops.contiguousCopy(t));
+    if (t.twin.ctx == null) {
+        // Check `core.lend` refusal preconditions before `contiguousCopy`/`adopt` so a failed
+        // lend never moves a persistent tensor onto an active arena store.
+        if (core.planActive()) return core.refusing("a tensor lent to MLX inside a recording", error.TensorUnsupported);
+        if (t.store.escaped) return core.refusing("an arena store its execution left alive, lent to MLX", error.PlanEscape);
+        if (t.store.origin == .arena) return core.refusing("an arena store lent to MLX: its bytes are an execution's", error.TensorUnsupported);
+        if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
+        if (t.offset != 0 or !t.rowContiguous()) core.adopt(t, try ops.contiguousCopy(t));
+    }
     std.debug.assert(was_once == (t.store.origin == .mapped and t.twin.ctx == null));
     return core.lend(t);
 }
 
 /// An MLX vector of `items`, each tensor of ours lent.
 pub fn lentVector(items: []const A) V {
+    if (comptime !enable_mlx) return .{};
     var stack: [16]A = undefined;
     const lent = if (items.len <= stack.len) stack[0..items.len] else gpa.alloc(A, items.len) catch return .{};
     defer if (items.len > stack.len) gpa.free(lent);
@@ -547,6 +573,7 @@ pub fn mlx_array_free(a: A) c_int {
         core.release(core.of(a));
         return 0;
     }
+    if (comptime !enable_mlx) return 0;
     return mlx.raw.mlx_array_free(a);
 }
 
@@ -555,6 +582,10 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
         if (core.isOurs(dst.*)) {
             core.release(core.of(dst.*));
             dst.ctx = null;
+        }
+        if (comptime !enable_mlx) {
+            if (src.ctx == null) return 0;
+            return fail("array_set", error.MlxAtRest);
         }
         return mlx.raw.mlx_array_set(dst, src);
     }
@@ -652,6 +683,7 @@ pub fn mlx_array_itemsize(a: A) usize {
 pub fn arrayShape(a: A) []const c_int {
     if (a.ctx == null) return &.{};
     if (core.isOurs(a)) return core.of(a).dims();
+    if (comptime !enable_mlx) return &.{};
     return mlx.getShape(a);
 }
 
@@ -659,6 +691,7 @@ pub fn arrayShape(a: A) []const c_int {
 pub fn arrayDtype(a: A) mlx.mlx_dtype {
     if (a.ctx == null) return .float32;
     if (core.isOurs(a)) return core.of(a).dtype;
+    if (comptime !enable_mlx) return .float32;
     return mlx.mlx_array_dtype(a);
 }
 
@@ -666,6 +699,7 @@ pub fn arrayDtype(a: A) mlx.mlx_dtype {
 pub fn arraySize(a: A) usize {
     if (a.ctx == null) return 0;
     if (core.isOurs(a)) return core.of(a).size();
+    if (comptime !enable_mlx) return 0;
     return mlx.mlx_array_size(a);
 }
 
@@ -765,6 +799,11 @@ pub fn settleNow(a: A) !void {
     _ = try core.ready(a);
 }
 
+/// Drops any pending slice update on `a`, releasing its update tensor without applying it.
+pub fn dropPending(a: A) void {
+    if (a.ctx != null and core.isOurs(a)) core.dropPending(core.of(a));
+}
+
 pub const dryOn = core.dryOn;
 pub const planActive = core.planActive;
 pub const arenaActive = core.arenaActive;
@@ -786,6 +825,7 @@ pub fn hostWritable(a: A) ![]u8 {
 /// its own arrays).
 pub fn sole(a: A) !bool {
     if (!core.isOurs(a)) {
+        if (comptime !enable_mlx) return false;
         var only = false;
         try mlx.check(mlx._mlx_array_is_donatable(&only, a));
         return only;
@@ -835,6 +875,31 @@ pub fn refusedBudget() @TypeOf(core.refused_budget) {
 }
 pub const mappedTotal = core.mappedTotal;
 pub const aliasedMappedTotal = core.aliasedMappedTotal;
+pub const externalSlabTotal = core.externalSlabTotal;
+pub const ExternalSlab = core.ExternalSlab;
+pub const ExternalEventAbort = core.ExternalEventAbort;
+pub const SharedEvent = core.SharedEvent;
+pub const SharedEventListener = core.SharedEventListener;
+pub const WaitOutcome = core.WaitOutcome;
+pub const newSharedEvent = core.newSharedEvent;
+pub const maxBufferLength = core.maxBufferLength;
+pub const setKvOffloadActive = core.setKvOffloadActive;
+pub const resetKvOffloadForTest = core.resetKvOffloadForTest;
+pub const isKvOffloadActive = core.isKvOffloadActive;
+pub const setExternalEventAbort = core.setExternalEventAbort;
+pub const encodeExternalSignal = core.encodeExternalSignal;
+pub const flushEncoderAndWaitEvent = core.flushEncoderAndWaitEvent;
+pub const waitExternalEvent = core.waitExternalEvent;
+pub const allocExternalSlab = core.allocExternalSlab;
+pub const freeExternalSlab = core.freeExternalSlab;
+
+pub fn wrapExternalSlab(slab: *ExternalSlab, offset: usize, dims: []const c_int, dtype: mlx.mlx_dtype) A {
+    const t = core.wrapExternalSlabTensor(slab, offset, dtype, dims) catch |e| {
+        _ = fail("wrap_external_slab", e);
+        return .{};
+    };
+    return core.handle(t);
+}
 pub const arenaTotal = core.arenaTotal;
 pub const wideArenaTotal = core.wideArenaTotal;
 pub const narrowArenaTotal = core.narrowArenaTotal;
@@ -1053,7 +1118,7 @@ fn putVec(comptime what: []const u8, res: *V, tensors: []const *Tensor) c_int {
         return fail(what, error.OutOfMemory);
     };
     for (tensors) |t| v.items.appendAssumeCapacity(core.handle(t));
-    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else mlx.raw.mlx_vector_array_free(res.*);
+    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else if (comptime enable_mlx) mlx.raw.mlx_vector_array_free(res.*) else 0;
     res.* = vecHandle(v);
     return 0;
 }
@@ -1111,7 +1176,7 @@ pub fn mlx_vector_array_append_value(v: V, a: A) c_int {
 
 /// The arrays of a vector of either kind as tensors, of any count as MLX takes: the caller gives them to `releaseAll`.
 fn takeAll(v: V) core.Error![]*Tensor {
-    const count = if (isVec(v)) vecOf(v).items.items.len else mlx.raw.mlx_vector_array_size(v);
+    const count = if (isVec(v)) vecOf(v).items.items.len else if (comptime enable_mlx) mlx.raw.mlx_vector_array_size(v) else return error.MlxAtRest;
     const out = try gpa.alloc(*Tensor, count);
     errdefer gpa.free(out);
     var n: usize = 0;
@@ -1121,7 +1186,7 @@ fn takeAll(v: V) core.Error![]*Tensor {
             out[n] = try core.take(a);
             n += 1;
         }
-    } else {
+    } else if (comptime enable_mlx) {
         for (0..count) |i| {
             var a = mlx.raw.mlx_array_new();
             defer _ = mlx.raw.mlx_array_free(a);
@@ -1129,7 +1194,7 @@ fn takeAll(v: V) core.Error![]*Tensor {
             out[n] = try core.import(a);
             n += 1;
         }
-    }
+    } else unreachable;
     return out;
 }
 
@@ -1146,6 +1211,8 @@ pub fn mlx_eval(v: V) c_int {
         for (vecOf(v).items.items) |a| {
             if (core.isOurs(a)) {
                 _ = core.ready(a) catch |e| return fail("eval", e);
+            } else if (comptime !enable_mlx) {
+                return fail("eval", error.MlxAtRest);
             } else if (mlx.raw.mlx_array_eval(a) != 0) return 1;
         }
     }
@@ -1162,16 +1229,20 @@ pub fn mlx_async_eval(v: V) c_int {
         for (vecOf(v).items.items) |a| {
             if (core.isOurs(a)) {
                 _ = core.ready(a) catch |e| return fail("async_eval", e);
+            } else if (comptime !enable_mlx) {
+                return fail("async_eval", error.MlxAtRest);
             } else {
                 if (n == theirs.len) return fail("async_eval", error.TensorShape);
                 theirs[n] = a;
                 n += 1;
             }
         }
-        if (n > 0) {
-            const raw_vec = mlx.raw.mlx_vector_array_new_data(&theirs, n);
-            defer _ = mlx.raw.mlx_vector_array_free(raw_vec);
-            if (mlx.raw.mlx_async_eval(raw_vec) != 0) return 1;
+        if (comptime enable_mlx) {
+            if (n > 0) {
+                const raw_vec = mlx.raw.mlx_vector_array_new_data(&theirs, n);
+                defer _ = mlx.raw.mlx_vector_array_free(raw_vec);
+                if (mlx.raw.mlx_async_eval(raw_vec) != 0) return 1;
+            }
         }
     }
     core.submit() catch |e| return fail("async_eval", e);
@@ -1631,7 +1702,10 @@ pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int)
     };
     _ = mlx.mlx_array_free(dst.*);
     dst.* = up;
-    try settleNow(dst.*);
+    settleNow(dst.*) catch |e| {
+        if (core.arenaActive()) dropPending(dst.*);
+        return e;
+    };
 }
 
 /// `matmul(a, b)` into `dst` (`matmul.matmulInto`).
@@ -1924,8 +1998,8 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
         const typed = if (mask_type == .bool_) mask_in else try c.keep(mlx_astype(c.slot(), mask_in, dtype, s));
         mask = try c.keep(mlx_broadcast_to(c.slot(), typed, &[_]c_int{ b, heads, q_len, k_len }, 4, s));
     }
-    const scale_f = mlx.mlx_array_new_float(scale);
-    defer _ = mlx.mlx_array_free(scale_f);
+    const scale_f = mlx_array_new_float(scale);
+    defer _ = mlx_array_free(scale_f);
     const scale_t = try c.keep(mlx_astype(c.slot(), scale_f, dtype, s));
     var q = try c.keep(mlx_multiply(c.slot(), scale_t, qkv[0], s));
     var k = qkv[1];
@@ -1955,8 +2029,8 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
             m = try c.keep(mlx_reshape(c.slot(), m, &[_]c_int{ b, kv_heads, repeats, q_len, k_len }, 5, s));
         }
         if (keep_rows) {
-            const low_f = mlx.mlx_array_new_float(lowest(dtype));
-            defer _ = mlx.mlx_array_free(low_f);
+            const low_f = mlx_array_new_float(lowest(dtype));
+            defer _ = mlx_array_free(low_f);
             const low = try c.keep(mlx_astype(c.slot(), low_f, dtype, s));
             scores = try c.keep(mlx_where(c.slot(), m, scores, low, s));
         } else {
@@ -2264,6 +2338,7 @@ fn names(v: mlx.mlx_vector_string, out: [][]const u8) ?usize {
         for (items, 0..) |text, i| out[i] = text;
         return items.len;
     }
+    if (comptime !enable_mlx) return null;
     const n = mlx.mlx_vector_string_size(v);
     if (n > out.len) return null;
     for (0..n) |i| {

@@ -156,7 +156,7 @@ const ROWS_NAX_FOLD_HALF: []const u8 =
     \\  for (uint r = sg; r < h_rows; r += SGS) {
     \\    float4 v = 0.0f;
     \\    for (uint k = 0u; k < KPARTS; k++) {
-    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + (lane ^ ((r & 3u) << 3u));
     \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
     \\    }
     \\    v = exl3_h128(v, lane);
@@ -174,7 +174,7 @@ const ROWS_NAX_FOLD_HALF_ROPE: []const u8 =
     \\  for (uint r = sg; r < h_rows; r += SGS) {
     \\    float4 v = 0.0f;
     \\    for (uint k = 0u; k < KPARTS; k++) {
-    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + lane;
+    \\      const threadgroup float *pr = tgm + (r * KPARTS + k) * 128u + (lane ^ ((r & 3u) << 3u));
     \\      v += float4(pr[0], pr[32], pr[64], pr[96]);
     \\    }
     \\    v = exl3_h128(v, lane);
@@ -291,7 +291,7 @@ fn rowsKLoop() []const u8 {
             \\      float2 wd[2][4];
             \\      for (uint o = 0u; o < 2u; o++) {
             \\        for (uint p = 0u; p < 4u; p++) {
-            \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
+            \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u]));
             \\          wd[o][p] = exl3_decode2(cw);
             \\        }
             \\      }
@@ -302,7 +302,8 @@ fn rowsKLoop() []const u8 {
             s = s ++ std.fmt.comptimePrint(
                 \\      if constexpr (uint(ROWS) > {0d}u) {{
                 \\        constexpr uint RN = uint(ROWS) - {0d}u < {1d}u ? uint(ROWS) - {0d}u : {1d}u;
-                \\        for (uint r = 0u; r < RN; r++) {{
+                \\        #pragma clang loop unroll(full)
+                \\        for (uint r = 0u; r < {1d}u; r++) if (r < RN) {{
                 \\          const float4 xr = float4(*((const threadgroup half4 *)(pp + ({0d}u + r) * uint(CHUNK) + u * uint(KPH) * TILE)));
                 \\          for (uint o = 0u; o < 2u; o++) {{
                 \\            for (uint p = 0u; p < 4u; p++) {{
@@ -345,7 +346,10 @@ pub const ROWS_BODY: [:0]const u8 =
 ++ ROWS_K_LOOP ++
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for (uint r = 0u; r < uint(ROWS); r++) {
+    \\// Both the K loop and this reduction need constant acc indices for register promotion.
+    \\// The metallib sizes acc by row capacity while ROWS selects the active prefix.
+    \\#pragma clang loop unroll(full)
+    \\for (uint r = 0u; r < sizeof(acc) / sizeof(acc[0]); r++) if (r < uint(ROWS)) {
     \\  for (uint o = 0u; o < 2u; o++) {
     \\    float lo = acc[r][o][0];
     \\    float hi = acc[r][o][1];
@@ -443,7 +447,7 @@ const ROWS_SMAT_BODY: [:0]const u8 =
     \\        SMAT_UNROLL for (uint t = 0u; t < 2u; t++) {
     \\          simdgroup_matrix<half, 8, 8> a[2][2];
     \\          SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
-    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][t], sh[2u * j]), exl3_lane_word(merged[u][t], sh[2u * j + 1u])) & uint2(0xffffu);
+    \\            const uint2 cw = uint2(exl3_lane_word(merged[u][t], sh[2u * j]), exl3_lane_word(merged[u][t], sh[2u * j + 1u]));
     \\            const half2 w = exl3_mma_pairh(cw);
     \\            a[j >> 1u][j & 1u].thread_elements()[0] = w.x;
     \\            a[j >> 1u][j & 1u].thread_elements()[1] = w.y;
@@ -600,9 +604,12 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\  const uint row = uint(origin.y) + 8u * h;
     \\  if (row < uint(ROWS)) {
     \\    if constexpr (FOLD || KPARTS > 1u) {
-    \\      threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u + uint(origin.x));
-    \\      tp[0] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
-    \\      tp[4] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
+    \\      // Spread each eight-lane store across 32 banks. XOR within each 32-column
+    \\      // block keeps the fold reads contiguous as a set and preserves float4 alignment.
+    \\      const uint slot = (uint(origin.x) >> 2u) ^ ((uint(origin.y) & 3u) << 1u);
+    \\      threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u);
+    \\      tp[slot] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
+    \\      tp[slot ^ 4u] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
     \\    } else {
     \\      for (uint ct = 0u; ct < 2u; ct++) {
     \\        for (uint c = 0u; c < 4u; c++) {
@@ -627,7 +634,7 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      const uint r = i / 128u;
     \\      const uint c = i - r * 128u;
     \\      float sum = 0.0f;
-    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + c];
+    \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + (c ^ ((r & 3u) << 3u))];
     \\      exl3_store(y + (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, exl3_out(sum));
     \\    }
     \\  }

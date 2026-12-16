@@ -4,7 +4,7 @@ What each HTTP surface promises its clients: the OpenAI chat/completions/Respons
 streaming and usage chunks, seeds and sampling, reasoning budgets and constrained JSON, plus the agent
 launcher. Read this before touching `src/server.zig`, `src/http.zig`, `src/http_conn.zig`, `src/request_fields.zig`, `src/request_parse.zig`, `src/request_arm.zig`, `src/request_policy.zig`, `src/request_media.zig`, `src/request_admission.zig`, `src/web_tools.zig`, `src/chat_completions.zig`, `src/anthropic.zig`, `src/responses_api.zig`, `src/completions.zig`, `src/gemini.zig`, `src/gemini_api.zig`, `src/generation_stream.zig`, `src/responses.zig`, `src/launch.zig` or the sampler.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](server-tool-calling.md),
 [server-lifecycle](server-lifecycle.md), [engine-mtp](engine-mtp.md).
 
 ## Surfaces
@@ -222,6 +222,8 @@ A `--model` boot listens once the load has passed its refusals ([server-lifecycl
 answers while the weights load:
 - **`/health` reports the boot** (`boot_gate.healthFor`): 503 `{"status":"loading"}` during the load, 200
   `{"status":"ok"}` once the model is ready and its boot is done, 503 `{"status":"error"}` while a failed boot exits.
+  A stalled Metal queue overrides readiness with 503 `{"status":"error","reason":"metal_queue_stalled"}` until recovery.
+  If both replacement probes fail, the process stays unhealthy until restart.
   A readiness poll (the `run` REPL, `tests/lib/boot.sh`, scripts, load balancers) thus waits for the model as it did
   when the port opened only after the load; a liveness probe reads any answer. Headless boots answer 200 at once.
 - The page (`/`, `/chat`, `/dashboard`, `/models`, `/settings`, `/downloads`), `/v1/models` (the launch model's row has
@@ -1171,7 +1173,7 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 
 ### Adaptive Cooler endpoints
 
-The router reads `server_version`, `pack_identity`, `settings_key` and `cache_transfer` from `GET /props` before moving a session between Sushi peers. Use the same `X-Session-Key` on generation and import. HTTP import accepts a length-framed `SUSHICACHE01` binary body at `POST /v1/cache/import`. Export accepts a JSON object with `session_key` at `POST /v1/cache/export`. Transfer uses its own bearer key. The RDMA routes under `/v1/cache/rdma/` support info, offer, accept, pull, offer cleanup and quiesce.
+The router reads `server_version`, `pack_identity`, `settings_key` and `cache_transfer` from `GET /props` before moving a session between Sushi peers. Use the same `X-Session-Key` on generation and import. HTTP import accepts a length-framed `SUSHICACHE01` binary body at `POST /v1/cache/import`. Export accepts a JSON object with `session_key` at `POST /v1/cache/export`. Transfer uses its own bearer key. The RDMA routes under `/v1/cache/rdma/` support info, offer, accept, pull, offer cleanup and quiesce. When the default adaptive model unloads or is evicted, parked Cooler sessions are archived to an unlinked temp file on SSD (up to 4 GiB) so peers can still pull them via `/v1/cache/export` or `/v1/cache/rdma/offer` while the box is unloaded or serving a non-adaptive sidecar; `GET /props` keeps `pack_identity: null` while unloaded so routers do not target the box for imports, and reloading the model or another adaptive model releases the archive.
 
 With the internal bearer key, poll `GET /v1/internal/mode` or `/v1/internal/health`. The router uses POST for `drain`, `form`, `tp4`, `join`, `tp1` and `abort` under that prefix. Generation receives HTTP 503 while admission is closed. Disabled transfer and internal endpoints return 404.
 

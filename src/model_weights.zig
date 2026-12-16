@@ -554,8 +554,11 @@ pub fn loadWeightsSingleFile(allocator: std.mem.Allocator, abs_path: []const u8)
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+    const use_engine_stream = mlx.engine.own_weights or comptime !mlx.enable_mlx;
+    const s = if (use_engine_stream) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
+    defer if (!use_engine_stream) {
+        _ = mlx.mlx_stream_free(s);
+    };
 
     const pathz = try allocator.dupeSentinel(u8, abs_path, 0);
     defer allocator.free(pathz);
@@ -604,8 +607,9 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
     // A checkpoint's tensors are reshaped as they load (a norm's +1, a fused conv's axes): on a load whose weights are the
     // engine's own (`arch_cooler.LoadScope`), the engine does it, as it runs every op of that load.
     const own = mlx.engine.own_weights;
-    const s = if (own) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
-    defer if (!own) {
+    const use_engine_stream = own or comptime !mlx.enable_mlx;
+    const s = if (use_engine_stream) mlx.engine.stream() else mlx.mlx_default_cpu_stream_new();
+    defer if (!use_engine_stream) {
         _ = mlx.mlx_stream_free(s);
     };
 
@@ -853,9 +857,18 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
     return false;
 }
 
+/// Only grouped banks are copied into ragged storage. A plain gate_proj stays live.
+pub fn isGroupedSwitchSource(key_str: []const u8) bool {
+    const marker = ".mlp.switch_mlp.";
+    const at = std.mem.indexOf(u8, key_str, marker) orelse return false;
+    const name = @import("sushi_exl3").group_layout.Name.parse(key_str[at + marker.len ..]) catch return false;
+    return name.grouped;
+}
+
 fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtype, fused_streaming: bool) bool {
     if (narrowsLoadedF16(key_str, ndim, dtype)) return true;
     if (isStackedStqProjection(key_str)) return true;
+    if (isGroupedSwitchSource(key_str)) return true;
     if (!std.mem.startsWith(u8, key_str, "mtp.") and std.mem.indexOf(u8, key_str, ".mtp.") == null and
         (std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.weight") or
             std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.scales") or
@@ -1446,8 +1459,10 @@ fn wrapRegion(region: *MappedRegion, shape: []const c_int, dtype: mlx.mlx_dtype)
     };
     const array = if (mlx.engine.own_weights)
         mlx.engine.wrapMapped(ptr, shape, dtype, region, unmapRegion)
-    else
-        mlx.mlx_array_new_data_managed_payload(ptr, shape.ptr, @intCast(shape.len), dtype, region, unmapRegion);
+    else if (comptime !mlx.enable_mlx) {
+        unmapRegion(region);
+        return error.CoolerRequired;
+    } else mlx.mlx_array_new_data_managed_payload(ptr, shape.ptr, @intCast(shape.len), dtype, region, unmapRegion);
     if (array.ctx == null) {
         // Neither maker has adopted the mapping when it fails (MLX throws before it does, and its copy branch runs
         // the deleter last), so this is the region's only release.
@@ -1507,6 +1522,8 @@ pub fn wrapFilledRegion(region: *MappedRegion, len: usize, shape: []const c_int,
 pub fn wrapSmallHostBytes(host: []const u8, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
     const array = if (mlx.engine.own_weights)
         mlx.made(mlx.engine.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), dtype)) catch return error.EngineWeightWrap
+    else if (comptime !mlx.enable_mlx)
+        return error.CoolerRequired
     else
         mlx.newData(host.ptr, shape, dtype) catch return error.OutOfMemory;
     errdefer _ = mlx.mlx_array_free(array);
@@ -1723,4 +1740,14 @@ fn loadSafetensorsFileMode(
 pub fn shouldKeepWeightKey(key: []const u8, load_vision: bool) bool {
     if (load_vision) return true;
     return !(std.mem.startsWith(u8, key, "vision_tower.") or std.mem.startsWith(u8, key, "model.visual."));
+}
+
+test "grouped switch sources bypass WeightArena even for small scales" {
+    const t = std.testing;
+    try t.expect(WeightArena.packsSize(65536));
+    try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.up_proj.g0.trellis", 4, .uint16, false));
+    try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.down_proj.g12.svh", 2, .float16, false));
+    try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.g1.suh", 2, .float16, false));
+    try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.trellis", 4, .uint16, false));
+    try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.weight", 2, .uint32, false));
 }

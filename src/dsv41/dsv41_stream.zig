@@ -350,25 +350,24 @@ pub const StqStream = struct {
             const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
             const extra_rows = [_]usize{ exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
             const adaptive_max = if (m.adaptive_tp) @min(@max(exl3.kernels.DECODE_ROWS_MAX, m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS) else exl3.kernels.DECODE_ROWS_MAX;
-            var adaptive_rows: [w_mod.JOINED_NARROW_ROWS + 1]usize = undefined;
-            for (adaptive_rows[0..adaptive_max], 1..) |*row, i| row.* = i;
-            adaptive_rows[adaptive_max] = 64;
-            const widths: []const usize = if (m.adaptive_tp)
-                adaptive_rows[0 .. adaptive_max + 1]
-            else if (!warmed_first)
+            const widths: []const usize = if (!warmed_first)
                 (if (warm_joined17) first_rows[0..4] else first_rows[0..3])
             else if (warm_joined17)
                 extra_rows[0..2]
             else
                 extra_rows[0..1];
             warmed_first = true;
-            for (widths) |rows| {
+            const count = if (m.adaptive_tp) adaptive_max + 1 else widths.len;
+            for (0..count) |i_probe| {
+                const probe = if (m.adaptive_tp) moe_mod.adaptiveWarmProbe(i_probe, adaptive_max) else null;
+                const rows = if (probe) |p| p.rows else widths[i_probe];
+                const joined = if (probe) |p| p.joined else rows > exl3.kernels.DECODE_ROWS_MAX;
                 var sc = Scope.plain(engine.allocator, mlx.engine.stream());
                 defer sc.deinit();
                 // Adaptive TP serves joined `.rows` passes at `17..servedJoinedRows()` via `joinedDecodeMoeRow`
                 // and `dsv41_moe_act(N)` on sharded TP2/TP4 views; set `.rows` so those sharded PSOs precompile
                 // before `core.seal()`. Keep `1..16` on `Scope.plain` (`exact = false`) so NAX shared warms too.
-                if (rows > exl3.kernels.DECODE_ROWS_MAX and rows <= w_mod.JOINED_NARROW_ROWS) {
+                if (joined) {
                     sc.rows = m.rowsOf(.rows);
                 }
                 const host = mlx.engine.enter(sc.s);
@@ -542,7 +541,7 @@ pub const StqStream = struct {
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -593,6 +592,11 @@ pub const StqStream = struct {
         if (!(self.engine.cache_bias > 0) or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const st = &self.engine.layers[layer];
         return st.active and !st.borrowed and st.resident_map.ctx == null and !self.engine.plan.resident;
+    }
+
+    fn tightResidencyOpaque(ctx: *anyopaque) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return moe_mod.isTightResidency(self.engine.plan.slots_per_layer, self.engine.geometry.experts);
     }
 
     fn allResident(ctx: *anyopaque) bool {
@@ -669,7 +673,7 @@ pub const StqStream = struct {
         } else blk: {
             if (self.engine.prefetcher) |pf| {
                 self.settles +%= 1;
-                if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped for lack of credit) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
+                if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped, {d} stale-dropped, {d} detached, {d} fast-hit, {d} joined [{d} parked]) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), pf.jobs_stale_dropped.load(.monotonic), pf.claims_detached_encode.load(.monotonic), pf.claims_fast_hit.load(.monotonic), pf.claims_hit_inflight.load(.monotonic), pf.claims_parked_harvest.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
             if (self.engine.tryConfirmSpecHit(@intCast(layer), host, map)) return null;
@@ -2287,7 +2291,7 @@ test "dsv41 prefetch: the read-rate probe leaves the caches and the engine's cou
     try testing.expectEqual(plain.engine.fill_bytes_total, probed.engine.fill_bytes_total);
 }
 
-test "dsv41 prefetch: one-row decode steps ask for nothing and keep the bytes (DSV41_STQ_TINY)" {
+test "dsv41 prefetch: one-row decode steps follow row-1 prefetch policy and keep exact bytes (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
     var fx = try model_test.loadFixture(dir, "fixture_noqat.safetensors");
@@ -2313,7 +2317,12 @@ test "dsv41 prefetch: one-row decode steps ask for nothing and keep the bytes (D
         try expectSameBits(&sc, a, b);
         at += n;
     }
-    try testing.expectEqual(@as(u64, 0), armed.engine.prefetcher.?.jobs_queued.load(.monotonic));
+    const tight = moe_mod.isTightResidency(armed.engine.plan.slots_per_layer, armed.engine.geometry.experts);
+    if (moe_mod.prefetchRow1OnFor(armed.engine.cache_bias > 0, tight)) {
+        try testing.expect(armed.engine.prefetcher.?.jobs_queued.load(.monotonic) > 0);
+    } else {
+        try testing.expectEqual(@as(u64, 0), armed.engine.prefetcher.?.jobs_queued.load(.monotonic));
+    }
 }
 
 test "dsv41 prefetch: candidates the pool already holds queue no job, the rest queue one (DSV41_STQ_TINY)" {
@@ -3457,7 +3466,9 @@ test "dsv41 stq: default INT8 NAX prefill holds per-layer trace, streaming bit-i
     defer sc.deinit();
     const ids = try model_test.tokens(&sc, &fx);
     defer testing.allocator.free(ids);
-    try testing.expect(ids.len > exl3.project_rows.NAX_ROWS_MAX);
+    // Ordinary prefill uses the default projection mode, independent of the joined verify ceiling.
+    try testing.expect(ids.len > exl3.project_rows.rowsMax(.{}) and ids.len > exl3.kernels.DECODE_ROWS_MAX);
+    try testing.expect(ids.len > exl3.project_rows.ROW32_I8_MAX);
 
     var tt: w_mod.Trace = .{ .gpa = testing.allocator };
     defer tt.deinit();

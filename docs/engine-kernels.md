@@ -8,7 +8,7 @@ precompiled at build time into `sushi.metallib`; runtime `mlx_fast_metal_kernel`
 legacy MLX-side paths (`glm5`, `mimo2`, and `1.x` opt-outs/gaps until MLX removal in Sushi 2.0) and `ubench`. Read
 this before adding or changing any Cooler kernel spec, legacy `mlx_fast_metal_kernel` source, or eligibility predicate.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-mlx-gotchas](engine-mlx-gotchas.md), [qwen4-qsa-long-context](qwen4-qsa-long-context.md),
 [engine-kv-cache](engine-kv-cache.md), [perf-baselines](perf-baselines.md).
 
@@ -421,7 +421,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 ## Verify lanes
 
-- `vqmmLaneFor`: split-K M 2–7 / wide tile N≥100K / NAX m16 M 8–16; parity = fp32-dequant per width, never vs
+- `vqmmLaneFor`: split-K M 2–7 / wide tile N≥100K / NAX m16 M 8–64 (multi-M-tile `grid.z = ceil(M/16)`); parity = fp32-dequant per width, never vs
   stock's worst element (`VerifyQmmParity`); a verify lane is never byte-identical to stock. Sub-4-bit weights fall
   outside it (a 4/5/6-bit specialisation).
 - **STQ row-32 INT8 NAX dense projection (`sushi_exl3_dense_row32_i8`, Stage 2 wired for `NAX_ROWS_MAX = 32`)**: `DENSE_ROW32_I8_SOURCE`
@@ -649,4 +649,4 @@ parameters rather than `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib
 - On a box another GPU job holds (`--contended`), a link-chain floor timed per sample adds its own noise to every sample
   (negative times); subtract one per-rung median link, read the min and the per-round paired ratio, and call nothing
   under ~5% ([engine-exl3-experts](engine-exl3-experts.md#nax-rows-walk)).
-- Every timing run takes the GPU lock and restores QoS ([CLAUDE.md, Team process](../CLAUDE.md#team-process)).
+- Every timing run takes the GPU lock and restores QoS ([AGENTS.md, Team process](../AGENTS.md#team-process)).

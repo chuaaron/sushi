@@ -510,6 +510,158 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
     row.h = with_ple;
 }
 
+/// Batched `addVerifyPle` for every live verify/decode row: ONE wait for all slots' ids,
+/// ONE `NgramTable` gather fan-out (`BatchPool.runNarrow` when `<= MAX_ROWS`, `runWide` /
+/// chunked pool rounds when `> MAX_ROWS`) across all slots' hashed rows, then each slot's
+/// own state commit + `pleForwardFromEmb` + `h += add` in slot order (bit-identical to the
+/// serial loop).
+/// Eager-only: if any slot uses inherit-and-defer PLE (`lazy_ids` off-engine and per-row
+/// `pleDeferrable`) or falls outside the stack-staged bounds (`rows.len > MAX_BATCH_ROWS` or
+/// `seq` not in `1..16`), falls back to the serial loop.
+/// Rollback: entries are never mutated before the per-row commit loop (after `mlx.newData`),
+/// so any host-read, allocation, or gather failure leaves all entries untouched, and a
+/// mid-loop fault on row `i` leaves rows `i+1..rows.len-1` untouched (matching serial).
+pub fn addVerifyPleBatch(self: *Trunk, rows: anytype, pw: *const PleWeights, layer: usize) !void {
+    if (rows.len == 0) return;
+    if (rows.len == 1) {
+        self.fwd_gen = rows[0].generation;
+        try addVerifyPle(self, &rows[0], pw, layer, 0);
+        return;
+    }
+    const st = self.arch_state.qwen4.model orelse {
+        for (rows, 0..) |*row, i| {
+            self.fwd_gen = row.generation;
+            try addVerifyPle(self, row, pw, layer, i);
+        }
+        return;
+    };
+    const is_engine = mlx.engine.isStream(self.s);
+    if (rows.len > MAX_BATCH_ROWS) {
+        for (rows, 0..) |*r2, i| {
+            self.fwd_gen = r2.generation;
+            try addVerifyPle(self, r2, pw, layer, i);
+        }
+        return;
+    }
+    var total_n: usize = 0;
+    for (rows) |row| {
+        if (row.seq <= 0 or row.seq > 16 or (row.ctx.lazy_ids and !is_engine and pleDeferrable(&self.config, @intCast(row.seq)))) {
+            for (rows, 0..) |*r2, i| {
+                self.fwd_gen = r2.generation;
+                try addVerifyPle(self, r2, pw, layer, i);
+            }
+            return;
+        }
+        total_n += @intCast(row.seq);
+    }
+    const nh: usize = st.hash.n_heads;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    const emb_dim: usize = st.table.dim * nh;
+    for (rows) |*row| {
+        self.fwd_gen = row.generation;
+        try hcFlush(self, &row.h, 1, row.seq, &row.pending);
+    }
+    const ids_c = try self.allocator.alloc(mlx.mlx_array, rows.len);
+    defer self.allocator.free(ids_c);
+    var n_prep: usize = 0;
+    defer for (ids_c[0..n_prep]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (rows, 0..) |row, i| {
+        self.fwd_gen = row.generation;
+        ids_c[i] = try plePrepareIds(self, row.tokens);
+        n_prep += 1;
+    }
+    var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    if (is_engine) {
+        // On SSD-backed PLE tables, hand Layer 0 (and any prior encoded ops) to the GPU
+        // immediately so it runs in parallel with waiting for token IDs and reading PLE rows.
+        // Skip the extra handover when the table is RAM-backed (mmap/inline) to avoid splitting CBs.
+        if (hc_d8_plan_api.session.mode != .dry and !st.table.isRamBacked() and mlx.engine.openDispatches() > 0) {
+            try mlx.engine.submit();
+        }
+        for (ids_c[0..n_prep]) |a| {
+            if (mlx.engine.isOurs(a)) {
+                try mlx.engine.waitWritten(a);
+            } else {
+                try mlx.check(mlx.mlx_array_eval(a));
+            }
+        }
+    } else {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (ids_c[0..n_prep]) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
+        try mlx.check(mlx.mlx_eval(vec));
+    }
+    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
+    const RowPle = struct {
+        prev: [8]u32,
+        ids: [16]u32,
+        n: usize,
+        tok_off: usize,
+    };
+    var meta: [MAX_BATCH_ROWS]RowPle = undefined;
+    const vocab_bound: ?u32 = if (self.config.vocab_size > 0) @intCast(self.config.vocab_size) else null;
+    var tok_off: usize = 0;
+    for (rows, 0..) |row, i| {
+        const entry = &row.entries[layer];
+        var prev: [8]u32 = @splat(st.hash.eos);
+        if (entry.ple_prev_valid) prev = entry.ple_prev;
+        const n: usize = @intCast(row.seq);
+        const src = try mlx.hostResult(i32, ids_c[i], vocab_bound);
+        std.debug.assert(src.len == n);
+        var ids: [16]u32 = undefined;
+        for (0..n) |j| ids[j] = @intCast(src[j]);
+        meta[i] = .{ .prev = prev, .ids = ids, .n = n, .tok_off = tok_off };
+        tok_off += n;
+    }
+    const all_rows = try self.allocator.alloc(i64, total_n * nh);
+    defer self.allocator.free(all_rows);
+    for (rows, 0..) |_, i| {
+        const m = &meta[i];
+        st.hash.rowIds(m.prev[0..ctx_len], m.ids[0..m.n], all_rows[m.tok_off * nh ..][0 .. m.n * nh]);
+    }
+    const all_pk = try self.allocator.alloc(u16, total_n * emb_dim);
+    defer self.allocator.free(all_pk);
+    const raw_bf16 = st.table.bits == 16;
+    const direct_quant_bf16 = st.table.bf16 == null and st.table.bits < 16;
+    const need_host = !raw_bf16 and !direct_quant_bf16;
+    const host: []f32 = if (need_host) try self.allocator.alloc(f32, total_n * emb_dim) else &.{};
+    defer if (need_host) self.allocator.free(host);
+    if (raw_bf16) {
+        try st.table.gatherBf16Checked(self.allocator, all_rows, all_pk);
+    } else if (direct_quant_bf16) {
+        try st.table.gatherQuantToBf16Checked(all_rows, all_pk);
+    } else {
+        try st.table.gatherChecked(all_rows, host);
+    }
+    if (need_host) f32SliceToBf16Rne(host, all_pk);
+    for (rows, 0..) |*row, i| {
+        self.fwd_gen = row.generation;
+        const entry = &row.entries[layer];
+        const m = &meta[i];
+        const pk_i = all_pk[m.tok_off * emb_dim ..][0 .. m.n * emb_dim];
+        const emb = try mlx.newData(pk_i.ptr, &.{ 1, @as(c_int, @intCast(m.n)), @intCast(emb_dim) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(emb);
+        const capture = pleClaimSpecCapture(self, entry, m.n);
+        if (capture) {
+            fillPleSpecTokens(entry, m.prev[0..ctx_len], m.ids[0..m.n]);
+            entry.spec_ple_len = @intCast(ctx_len + m.n);
+        }
+        advancePlePrev(entry, m.prev, m.ids[0..m.n], ctx_len);
+        const add = try pleForwardFromEmb(self, row.ctx, row.h, emb, pw, entry, layer, 1, row.seq);
+        defer _ = mlx.mlx_array_free(add);
+        var with_ple = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(with_ple);
+        if (comptime @import("builtin").is_test) {
+            if (qwen4_common.verify_fault_after_ple_row == i) mlx.fault.arm(1);
+        }
+        try mlx.check(mlx.mlx_add(&with_ple, row.h, add, self.s));
+        _ = mlx.mlx_array_free(row.h);
+        row.h = with_ple;
+    }
+}
+
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
     if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or rows.len < 2 or rows.len > @as(usize, @intCast(hcFusedMaxRows(self.s)))) return null;
     const has_pending = rows[0].pending != null;
@@ -866,6 +1018,17 @@ pub fn pleGate(self: *Trunk, gate: mlx.mlx_array, hidden: c_int) !mlx.mlx_array 
 }
 
 pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+    const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
+    defer _ = mlx.mlx_array_free(emb);
+    return pleForwardFromEmb(self, ctx, stream, emb, pw, entry, layer, batch, seq_len);
+}
+
+/// `pleForward` with the embedding already gathered: everything after `emb` creation
+/// (key/value projections, gate, dilated conv, aux/spec state writes) is shared verbatim.
+/// The caller owns `emb` and frees it.
+pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, emb: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+    _ = ctx;
+    _ = layer;
     const cfg = &self.config;
     const hc: c_int = @intCast(cfg.hc_count);
     const hidden: c_int = @intCast(cfg.hidden_size);
@@ -874,8 +1037,6 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     // Scope each wide `[B, S, hc*H]` stage tightly so dead 80 MB intermediates release before the next stage allocates.
     const gv = blk_gv: {
         const value = blk_val: {
-            const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
-            defer _ = mlx.mlx_array_free(emb);
             if (qwen4_common.qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_emb, emb);
 
             const total_rows: usize = if (batch > 0 and seq_len > 0) @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)) else 0;
@@ -984,12 +1145,20 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
                     entry.aux_state = .{ .ctx = null };
                     entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
                 } else {
+                    if (mlx.engine.isStream(self.s) and mlx.engine.arenaActive()) {
+                        mlx.engine.setRefusal("qwen4_hc.pleForward: ple_fixed missing during an active arena execution");
+                        return error.FixedBlocksHeld;
+                    }
                     const owned = try materializedOwnedCopy(self.s, view);
                     if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
                     entry.aux_state = owned;
                 }
             }
             if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
+                if (entry.spec_ple_fixed == null and mlx.engine.isStream(self.s) and mlx.engine.arenaActive()) {
+                    mlx.engine.setRefusal("qwen4_hc.pleForward: spec_ple_fixed missing during an active arena execution");
+                    return error.FixedBlocksHeld;
+                }
                 if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
                 entry.spec_ple_input = .{ .ctx = null };
                 if (entry.spec_ple_fixed != null) {
@@ -2154,18 +2323,33 @@ pub const HC_FUSED8_U_SOURCE =
     \\#endif
 ;
 
-pub const HcFusedKey = struct { cooler: bool = false, hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };
+pub const HcFusedKey = struct { cooler: bool = false, hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int, u8_nax: bool = false, d8_nax: bool = false };
 
 pub const HcD8Variant = hc_d8_pick.HcD8Variant;
 
 pub var hc_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 pub var hc_fused8_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 pub var hc_fused8_d_nu_kernel: ?mlx.mlx_fast_metal_kernel = null;
+pub var hc_fused8_u_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+pub var hc_fused8_d_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub fn hcFused8Eligible(hc: c_int, hidden: c_int, r: c_int, bits: u32, gs: c_int) bool {
     return hc == 4 and bits == 8 and hidden >= 512 and hidden <= 4096 and @rem(hidden, 512) == 0 and
         r >= 64 and @rem(r, 64) == 0 and @as(i64, r) * 16 >= @as(i64, hidden) and
         gs >= 16 and @rem(gs, 16) == 0 and @rem(4 * hidden, gs) == 0 and @rem(r, gs) == 0;
+}
+
+fn hcNaxAvailable() bool {
+    return nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
+}
+
+fn hcD8NaxFits(r: c_int, rows: c_int) bool {
+    const tiles: usize = @intCast(@divExact(r, 16) * @divTrunc(rows + 15, 16));
+    return mlx.engine.enabled and tiles <= mlx.engine.counter_words;
+}
+
+pub fn hcFused8U8NaxEligible(hc: c_int, hidden: c_int, r: c_int, bits: u32, gs: c_int, xd: mlx.mlx_dtype) bool {
+    return xd == .bfloat16 and gs == 64 and hcFused8Eligible(hc, hidden, r, bits, gs) and hcNaxAvailable();
 }
 
 pub fn getHcFused8Kernel(which: usize) !mlx.mlx_fast_metal_kernel {
@@ -2209,6 +2393,50 @@ pub fn getHcFused8Kernel(which: usize) !mlx.mlx_fast_metal_kernel {
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     hc_fused8_kernels[which] = kernel;
+    return kernel;
+}
+
+pub fn getHcFused8UNaxKernel() !mlx.mlx_fast_metal_kernel {
+    if (hc_fused8_u_nax_kernel) |k| return k;
+    const u_inputs = [_][*:0]const u8{ "xn_in", "act_in", "uw_q", "uw_s", "uw_b", "ipart_in" };
+    const u_outputs = [_][*:0]const u8{ "mixed_out", "inj_out" };
+    const in_vec = mlx.mlx_vector_string_new_data(&u_inputs, u_inputs.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&u_outputs, u_outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_hc_read_u8_nax",
+        in_vec,
+        out_vec,
+        @embedFile("../kernels/hc_read_u8_nax.metal"),
+        @embedFile("../kernels/hc_prefill_nax_header.metal"),
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_fused8_u_nax_kernel = kernel;
+    return kernel;
+}
+
+pub fn getHcFused8DNaxKernel() !mlx.mlx_fast_metal_kernel {
+    if (hc_fused8_d_nax_kernel) |k| return k;
+    const d_inputs = [_][*:0]const u8{ "xn_in", "dw_q", "dw_s", "dw_b", "iw" };
+    const d_outputs = [_][*:0]const u8{ "act_out", "ipart_out", "dpart_out", "cnt" };
+    const in_vec = mlx.mlx_vector_string_new_data(&d_inputs, d_inputs.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&d_outputs, d_outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_hc_read_d8_nax",
+        in_vec,
+        out_vec,
+        @embedFile("../kernels/hc_read_d8_nax.metal"),
+        @embedFile("../kernels/hc_prefill_nax_header.metal"),
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    hc_fused8_d_nax_kernel = kernel;
     return kernel;
 }
 
@@ -2511,6 +2739,47 @@ fn warmHcD8CoolerPso(
     var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
     for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
     _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+}
+
+/// Pre-warms both `sushi_hc_read_u8_nax` and `sushi_hc_read_d8_nax` Cooler PSOs for `(hidden, r, inj, dtype)`.
+fn warmHcU8NaxCoolerPso(hidden: c_int, r: c_int, inj: c_int, dtype: mlx.mlx_dtype) !void {
+    if (hc_d8_core.sealed or hc_d8_core.dryNoPipeline() or hc_d8_stock.noting != null) return;
+    const cat_dt = hcD8CatalogDtype(dtype) orelse return;
+    const u_in = [_]hc_d8_catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = cat_dt },
+        .{ .name = "act_in", .dtype = cat_dt },
+        .{ .name = "uw_q", .dtype = .uint32 },
+        .{ .name = "uw_s", .dtype = cat_dt },
+        .{ .name = "uw_b", .dtype = cat_dt },
+        .{ .name = "ipart_in", .dtype = .float32 },
+    };
+    const u_out = [_]hc_d8_catalog.Dtype{ cat_dt, cat_dt };
+    const targs = [_]hc_d8_catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = cat_dt } },
+        .{ .name = "H", .value = .{ .int = hidden } },
+        .{ .name = "R", .value = .{ .int = r } },
+        .{ .name = "INJ", .value = .{ .int = inj } },
+    };
+    var res: hc_d8_catalog.Resolved = .{};
+    if (hc_d8_catalog.resolve("sushi_hc_read_u8_nax", &u_in, &u_out, &targs, &res)) {
+        var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+        _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+    }
+    const d_in = [_]hc_d8_catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = cat_dt },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = cat_dt },
+        .{ .name = "dw_b", .dtype = cat_dt },
+        .{ .name = "iw", .dtype = cat_dt },
+    };
+    const d_out = [_]hc_d8_catalog.Dtype{ cat_dt, .float32, .float32, .uint32 };
+    res = .{};
+    if (hc_d8_catalog.resolve("sushi_hc_read_d8_nax", &d_in, &d_out, &targs, &res)) {
+        var ints: [hc_d8_catalog.max_fc_ints]hc_d8_metal.IntConstant = undefined;
+        for (res.intSlice(), 0..) |ci, i| ints[i] = .{ .index = ci.index, .value = ci.value };
+        _ = try hc_d8_stock.kernelConstantsMade(res.fnName(), res.hashKey(), &.{}, ints[0..res.n_ints]);
+    }
 }
 
 fn readHcD8Pick(
@@ -2923,13 +3192,21 @@ pub fn settleHcFused8D(xfm: *Trunk) !void {
     }
 
     for (shapes[0..n_shapes]) |sh| {
+        if (hcFused8U8NaxEligible(hc, hidden, sh.r, 8, sh.gs, sh.dt)) {
+            try warmHcU8NaxCoolerPso(hidden, sh.r, sh.inj, sh.dt);
+            if (hcD8NaxFits(sh.r, HC_FUSED_MAX_ROWS)) {
+                _ = std.c.pthread_mutex_lock(&hc_d8_mu);
+                defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+                if (hc_d8_forced_variant == null) continue;
+            }
+        }
         var chosen_by_rp: [HC_ROW_GROUP + 1]HcD8Variant = @splat(.unroll_full);
         var rows_per: c_int = 2;
         while (rows_per <= HC_ROW_GROUP) : (rows_per += 1) {
             chosen_by_rp[@intCast(rows_per)] = try chooseHcFused8DVariant(xfm.s, hidden, sh.r, sh.gs, sh.inj, sh.dt, rows_per);
         }
         var nrows: c_int = 2;
-        while (nrows <= HC_FUSED_MAX_ROWS) : (nrows += 1) {
+        while (nrows <= HC_FUSED_SIMD_MAX_ROWS) : (nrows += 1) {
             const groups = @divTrunc(nrows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
             const rp = @divTrunc(nrows + groups - 1, groups);
             try warmHcD8CoolerPso(chosen_by_rp[@intCast(rp)], hidden, sh.r, sh.gs, sh.inj, sh.dt, rp, nrows);
@@ -2971,25 +3248,26 @@ pub const HcPending = struct {
 
 /// Fused decode-width hyper-connection read over `batch*seq` rows (1..
 /// HC_FUSED_MAX_ROWS: decode, verify widths, batched slots — rows are
-/// independent, the grid carries groups of up to HC_ROW_GROUP rows, and each
-/// weight word is read once per group).
+/// independent, tiled by 16 on NAX or grouped by HC_ROW_GROUP on SIMD).
 /// `x` holds `batch*seq*hc*hidden` elements; `iw` is the row-major dense
 /// `[hc*hidden, hc]` inject weight or null-ctx (mixer). With `pend`, the read
 /// first applies that pending write and returns the written stream in
 /// `.stream` (null-ctx otherwise). Returns `mixed [B,S,hidden]` +
 /// `inj [B,S,hc,1]`, or null when the geometry/quant is outside the kernel
 /// (caller keeps the chain).
-pub const HC_FUSED_MAX_ROWS: c_int = 32;
+pub const HC_FUSED_MAX_ROWS: c_int = 64;
+pub const HC_FUSED_SIMD_MAX_ROWS: c_int = 32;
 
-/// Joined-row ceiling for fused HC reads: 32 on Sushi Cooler, 16 on legacy MLX.
+/// Above the SIMD ceiling both projections must also qualify for NAX.
 pub inline fn hcFusedMaxRows(s: mlx.mlx_stream) c_int {
-    return if (mlx.engine.isStream(s)) HC_FUSED_MAX_ROWS else qwen4_common.MLX_JOINED_MAX_ROWS;
+    if (!mlx.engine.isStream(s)) return qwen4_common.MLX_JOINED_MAX_ROWS;
+    return if (hcNaxAvailable()) HC_FUSED_MAX_ROWS else HC_FUSED_SIMD_MAX_ROWS;
 }
 
 pub const HcPrepared = struct {
     // Mutable tensors stay explicit inputs so the cached graph can outlive a model.
-    const Key = struct { width: c_int, eps: f32, hidden: c_int, lowrank: c_int, pending: bool };
-    key: Key = .{ .width = 0, .eps = 0, .hidden = 0, .lowrank = 0, .pending = false },
+    const Key = struct { width: c_int, eps: f32, hidden: c_int, lowrank: c_int, pending: bool, u8_nax: bool = false };
+    key: Key = .{ .width = 0, .eps = 0, .hidden = 0, .lowrank = 0, .pending = false, .u8_nax = false },
     stream: mlx.mlx_stream = .{},
     closure: mlx.mlx_closure = .{},
     traces: usize = 0,
@@ -3061,7 +3339,14 @@ pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, wi
         if (pd.out.ctx == null or pd.inj.ctx == null or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16 or
             !std.mem.eql(c_int, mlx.getShape(pd.out), &.{ 1, width, hidden }) or !std.mem.eql(c_int, mlx.getShape(pd.inj), &.{ 1, width, 4, 1 })) return null;
     }
-    const key = HcPrepared.Key{ .width = width, .eps = eps, .hidden = hidden, .lowrank = R, .pending = pending != null };
+    const key = HcPrepared.Key{
+        .width = width,
+        .eps = eps,
+        .hidden = hidden,
+        .lowrank = R,
+        .pending = pending != null,
+        .u8_nax = hcFused8U8NaxEligible(4, hidden, R, 8, 64, .bfloat16),
+    };
     var chosen: ?*HcPrepared = null;
     var victim = &hc_prepared_entries[0];
     for (&hc_prepared_entries) |*entry| {
@@ -3110,7 +3395,7 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
 
 /// Variable-width joined hyper-connection read across `inputs[0..N]` (`widths[i] >= 1`,
 /// `sum(widths) <= hcFusedMaxRows(s)`): runs ONE fused kernel over all slots (supporting mixed
-/// plain `seq=1` + verify `seq=2..9` batches up to 32 rows on Cooler) and slices each slot back.
+/// plain `seq=1` + verify `seq=2..9` batches up to 64 rows on NAX Cooler) and slices each slot back.
 pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, widths: []const c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
     const max_rows = hcFusedMaxRows(s);
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len != widths.len or inputs.len > @as(usize, @intCast(max_rows))) return null;
@@ -3253,26 +3538,34 @@ pub fn hcReadFused(
     const is_cooler = mlx.engine.isStream(s);
     const side: u1 = @intFromBool(is_cooler);
     const fast8 = hcFused8Eligible(hc, hidden, R, bits, gsi);
-    const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows };
+    const use_u8_nax = fast8 and hcFused8U8NaxEligible(hc, hidden, R, bits, gsi, xd);
+    const d8_nax_eligible = use_u8_nax and is_cooler and hcD8NaxFits(R, rows);
     const groups = @divTrunc(rows + HC_ROW_GROUP - 1, HC_ROW_GROUP);
     const rows_per = @divTrunc(rows + groups - 1, groups);
     const slot = &hc_fused_slots[side][@intCast(rows)][@intCast(inj)][@intCast(wr)];
     const active_slot: HcFusedSlot = blk_slot: {
+        var use_d8_nax = false;
         {
             _ = std.c.pthread_mutex_lock(&hc_d8_mu);
             defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
+            use_d8_nax = d8_nax_eligible and hc_d8_forced_variant == null;
+            if (rows > HC_FUSED_SIMD_MAX_ROWS and !use_d8_nax) return null;
+            const hit_key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax, .d8_nax = use_d8_nax };
             if (slot.*) |existing| {
-                if (std.meta.eql(existing.key, key)) break :blk_slot existing;
+                if (std.meta.eql(existing.key, hit_key)) break :blk_slot existing;
             }
         }
-        var d8_variant: HcD8Variant = if (fast8)
+        var d8_variant: HcD8Variant = if (fast8 and !use_d8_nax)
             try chooseHcFused8DVariantImpl(s, hidden, R, gsi, inj, xd, rows_per, false)
         else
             .unroll_full;
 
         _ = std.c.pthread_mutex_lock(&hc_d8_mu);
         defer _ = std.c.pthread_mutex_unlock(&hc_d8_mu);
-        if (fast8 and rows_per > 1) {
+        use_d8_nax = d8_nax_eligible and hc_d8_forced_variant == null;
+        if (rows > HC_FUSED_SIMD_MAX_ROWS and !use_d8_nax) return null;
+        const key = HcFusedKey{ .cooler = is_cooler, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = group_size, .dtype = xd, .rows = rows, .u8_nax = use_u8_nax, .d8_nax = use_d8_nax };
+        if (fast8 and !use_d8_nax and rows_per > 1) {
             if (hc_d8_forced_variant) |forced| {
                 d8_variant = forced;
             } else {
@@ -3316,31 +3609,55 @@ pub fn hcReadFused(
 
             const cd = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cd);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 128, if (rows == 1) @divExact(R, 2) else R, groups));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 128, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
+            if (use_d8_nax) {
+                const dpart_shape = [_]c_int{rows * 4 * R};
+                const cnt_shape = [_]c_int{mlx.engine.counter_page_words};
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &dpart_shape, 1, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &cnt_shape, 1, .uint32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 256 * @divExact(R, 16), 4, @divTrunc(rows + 15, 16)));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 256, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &act_shape, 1, xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cd, &ipart_shape, 1, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cd, 128, if (rows == 1) @divExact(R, 2) else R, groups));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cd, 128, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cd, "T", xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "GS", gsi));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "H", hidden));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "R", R));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "INJ", inj));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "ROWS", rows_per));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cd, "NROWS", rows));
+            }
 
             const cu = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cu);
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &mixed_shape, 1, xd));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cu, &inj_shape, 1, xd));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 32, @divExact(hidden, 4), groups));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 32, 4, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "GS", gsi));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "INJ", inj));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
+            if (use_u8_nax) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 128 * @divExact(hidden, 16), @divTrunc(rows + 15, 16), 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 128, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "INJ", inj));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cu, 32, @divExact(hidden, 4), groups));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cu, 32, 4, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cu, "T", xd));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "GS", gsi));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "H", hidden));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "R", R));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "INJ", inj));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "ROWS", rows_per));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cu, "NROWS", rows));
+            }
 
             slot.* = .{ .key = key, .cfgs = .{ cn, cd, cu }, .d8_variant = d8_variant };
         } else {
@@ -3416,6 +3733,27 @@ pub fn hcReadFused(
         }
     }.f;
 
+    const applyKCounted = struct {
+        fn f(st: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, n_out: usize, outs: []mlx.mlx_array) !void {
+            const vec = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var res = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(res);
+            const rc = mlx.kernelApplyCounted(&res, kern, vec, cfg, st) orelse return error.MetalKernelCompileFailed;
+            try mlx.check(rc);
+            if (mlx.mlx_vector_array_size(res) != n_out) return error.MetalKernelBadOutputCount;
+            var got: usize = 0;
+            errdefer {
+                for (outs[0..got]) |a| _ = mlx.mlx_array_free(a);
+            }
+            for (0..n_out) |i| {
+                outs[i] = mlx.mlx_array_new();
+                got = i + 1;
+                try mlx.check(mlx.mlx_vector_array_get(&outs[i], res, i));
+            }
+        }
+    }.f;
+
     const wo = if (pend) |pd| pd.out else nw;
     const wi = if (pend) |pd| pd.inj else nw;
     const iw_in = if (inj == 1) iw else nw;
@@ -3450,14 +3788,30 @@ pub fn hcReadFused(
             _ = mlx.mlx_array_free(stream_out);
             stream_out = shaped;
         }
-        var d_out: [2]mlx.mlx_array = undefined;
-        try applyK(s, try getHcFused8DKernel(active_slot.d8_variant), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 2, &d_out);
-        const act = d_out[0];
-        defer _ = mlx.mlx_array_free(act);
-        const ipart = d_out[1];
-        defer _ = mlx.mlx_array_free(ipart);
+        var act: mlx.mlx_array = .{ .ctx = null };
+        defer if (act.ctx != null) {
+            _ = mlx.mlx_array_free(act);
+        };
+        var ipart: mlx.mlx_array = .{ .ctx = null };
+        defer if (ipart.ctx != null) {
+            _ = mlx.mlx_array_free(ipart);
+        };
+        if (active_slot.key.d8_nax) {
+            var d_out: [4]mlx.mlx_array = undefined;
+            try applyKCounted(s, try getHcFused8DNaxKernel(), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 4, &d_out);
+            act = d_out[0];
+            ipart = d_out[1];
+            _ = mlx.mlx_array_free(d_out[2]);
+            _ = mlx.mlx_array_free(d_out[3]);
+        } else {
+            var d_out: [2]mlx.mlx_array = undefined;
+            try applyK(s, try getHcFused8DKernel(active_slot.d8_variant), cfgs[1], &.{ xn, dw, ds, db, iw_in }, 2, &d_out);
+            act = d_out[0];
+            ipart = d_out[1];
+        }
         var u_out: [2]mlx.mlx_array = undefined;
-        try applyK(s, try getHcFused8Kernel(2), cfgs[2], &.{ xn, act, uw, us, ub, ipart }, 2, &u_out);
+        const u_kern = if (active_slot.key.u8_nax) try getHcFused8UNaxKernel() else try getHcFused8Kernel(2);
+        try applyK(s, u_kern, cfgs[2], &.{ xn, act, uw, us, ub, ipart }, 2, &u_out);
         mixed_flat = u_out[0];
         inj_flat = u_out[1];
     } else {
@@ -3621,7 +3975,13 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     // On the engine, wait only on the pass that wrote `ids_c`: `mlx_array_eval` also runs
     // `evalPoint()`, which drains the entire open pass (Layer 0) whenever the arena is active.
+    // For SSD-backed PLE tables, submit open Layer-0 ops first so GPU executes Layer 0 in parallel
+    // with SSD PLE reads; for RAM-backed tables (mmap/inline), keep Layer 0 open without an extra handover.
+    const unmapped_ple = if (self.arch_state.qwen4.model) |st| !st.table.isRamBacked() else false;
     if (mlx.engine.isStream(self.s) and mlx.engine.isOurs(ids_c)) {
+        if (hc_d8_plan_api.session.mode != .dry and unmapped_ple and mlx.engine.openDispatches() > 0) {
+            try mlx.engine.submit();
+        }
         try mlx.engine.waitWritten(ids_c);
     } else {
         try mlx.check(mlx.mlx_array_eval(ids_c));
@@ -3639,6 +3999,61 @@ pub fn handOverIdsWriter(s: mlx.mlx_stream, token_ids: mlx.mlx_array) !void {
     var ready = false;
     try mlx.check(mlx._mlx_array_is_available(&ready, token_ids));
     if (!ready) try mlx.engine.submit();
+}
+
+/// Batched counterpart to `handOverIdsWriter`: hands the pass writing any not-yet-ready
+/// row's token IDs (e.g. `concat(t1, drafts)` after `mtp_draft`) to the GPU BEFORE Layer 0
+/// encodes on top of it, so Layer 1's `waitWritten` wakes as soon as token IDs are ready
+/// while Layer 0 runs on the GPU in parallel with SSD PLE reads.
+pub fn handOverIdsWriterBatch(s: mlx.mlx_stream, token_rows: []const mlx.mlx_array) !void {
+    if (!mlx.engine.isStream(s)) return;
+    for (token_rows) |tok| {
+        var ready = false;
+        try mlx.check(mlx._mlx_array_is_available(&ready, tok));
+        if (!ready) {
+            try mlx.engine.submit();
+            return;
+        }
+    }
+}
+
+/// Non-blocking async PLE warm for known tokens (`t1` + any prompt-lookup drafts) right after
+/// GPU `mtp_draft` launches, overlapping their SSD `pread`s behind the 4-7 ms MTP draft pass.
+pub fn warmDraftPle(self: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []const u32) void {
+    if (ctxs.len == 0 or ctxs.len != tokens.len or hc_d8_plan_api.session.mode == .dry) return;
+    const st = self.arch_state.qwen4.model orelse return;
+    if (st.table.bits != 16 or st.table.isRamBacked() or st.table.warm_rows == null) return;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    if (st.hash.ngram_size < 2 or st.hash.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) return;
+    if (st.hash.n_heads == 0 or st.hash.n_heads > qwen4_exp.MAX_HEADS) return;
+    if (st.hash.heads_per_ngram == 0 or st.hash.n_heads != (st.hash.ngram_size - 1) * st.hash.heads_per_ngram) return;
+    const ml = self.moe_layers orelse return;
+    var ple_layer: ?usize = null;
+    for (ml, 0..) |lw, li| {
+        if (lw.ple != null) {
+            ple_layer = li;
+            break;
+        }
+    }
+    const li = ple_layer orelse return;
+    const nh: usize = st.hash.n_heads;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    var warm_ids: [qwen4_exp.NgramTable.MAX_WARM_ROWS]i64 = undefined;
+    var n_warm: usize = 0;
+    for (ctxs, tokens) |ctx, toks| {
+        if (toks.len == 0 or ctx.arch_ctx.qwen4.skip_ple) continue;
+        const entries = ctx.ssm_entries orelse continue;
+        if (li >= entries.len) continue;
+        const entry = &entries[li];
+        var prev: [8]u32 = @splat(st.hash.eos);
+        if (entry.ple_prev_valid) prev = entry.ple_prev;
+        const avail_toks = (warm_ids.len - n_warm) / nh;
+        if (avail_toks == 0) break;
+        const take = @min(toks.len, avail_toks);
+        st.hash.rowIds(prev[0..ctx_len], toks[0..take], warm_ids[n_warm..][0 .. take * nh]);
+        n_warm += take * nh;
+    }
+    if (n_warm > 0) _ = st.table.warmRowsAsync(warm_ids[0..n_warm]);
 }
 
 pub fn plePrepareIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
@@ -4676,7 +5091,29 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
             };
             a.free(joined);
         }
-        // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically.
+        if (hcFusedMaxRows(s) == 64) {
+            var wide_inputs: [16]mlx.mlx_array = undefined;
+            var wide_pending: [16]HcPending = undefined;
+            for (&wide_inputs, &wide_pending, 0..) |*x, *p, i| {
+                x.* = inputs[i % inputs.len];
+                p.* = pending[i % pending.len];
+            }
+            const wide = (try hcReadJoined(a, s, &wide_inputs, w, width, 1e-6, &wide_pending)) orelse return error.JoinedRead64Declined;
+            defer {
+                for (wide) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    _ = mlx.mlx_array_free(@field(r, name));
+                };
+                a.free(wide);
+            }
+            inline for (.{ "mixed", "inj", "stream" }) |name| {
+                try qkvExpectBitsEqual(s, @field(joined[7], name), @field(wide[15], name));
+            }
+            forceHcD8VariantForTest(.unroll_full);
+            defer forceHcD8VariantForTest(null);
+            try testing.expect((try hcReadJoined(a, s, &wide_inputs, w, width, 1e-6, &wide_pending)) == null);
+        }
+        // Verify off-NAX (`forceMatrix(false)`) also engages pure-SIMD `hcReadJoined` bit-identically
+        // against per-slot SIMD `hcReadFused`, while NAX matches SIMD (`stream` bit-exact, `mixed`/`inj` tight BF16 parity).
         {
             const simd = sushi_exl3.device.forceMatrix(false);
             defer simd.end();
@@ -4688,8 +5125,15 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
                 a.free(joined_simd);
             }
             for ([_]usize{ 0, 7 }) |idx| {
+                try testing.expect((try attn256MaxDiff(joined[idx].inj, joined_simd[idx].inj, s)) <= 0.01);
+                try qkvExpectBitsEqual(s, joined[idx].stream, joined_simd[idx].stream);
+                try testing.expect((try attn256MaxDiff(joined[idx].mixed, joined_simd[idx].mixed, s)) <= 0.02);
+                const want_simd = (try hcReadFused(s, inputs[idx], 1, width, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, pending[idx])) orelse return error.HcFusedDeclined;
+                defer inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    if (@field(want_simd, name).ctx != null) _ = mlx.mlx_array_free(@field(want_simd, name));
+                };
                 inline for (.{ "mixed", "inj", "stream" }) |name| {
-                    try qkvExpectBitsEqual(s, @field(joined[idx], name), @field(joined_simd[idx], name));
+                    try qkvExpectBitsEqual(s, @field(want_simd, name), @field(joined_simd[idx], name));
                 }
             }
         }
@@ -4768,6 +5212,7 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
         const up = try Make.quant8(a, &owned, rnd, s, 10240, 320);
         const norm_w = try Make.bf16(a, &owned, rnd, s, &.{ 4, 2560 }, 1);
         const inj_w = try Make.bf16(a, &owned, rnd, s, &.{ 10240, 4 }, 0.05);
+        try testing.expectEqual(@as(c_int, 16), hcFusedMaxRows(s));
         const x17 = try Make.bf16(a, &owned, rnd, s, &.{ 1, 17, 10240 }, 1);
         try testing.expect((try hcReadFused(s, x17, 1, 17, norm_w, down[0], down[1], down[2], up[0], up[1], up[2], inj_w, 1e-6, 4, 2560, 8, 64, null)) == null);
     }
@@ -4975,6 +5420,106 @@ test "qwen4 metallib FC bounds: resolver rejects OOB static TG/register paramete
         .{ .name = "ROWS", .value = .{ .int = 1 } },
         .{ .name = "NROWS", .value = .{ .int = 1 } },
     }, &res));
+
+    // sushi_hc_read_u8_nax: bf16 only, H in [512, 4096] step 512, R >= 64 step 64, INJ in {0, 1}.
+    try testing.expect(catalog.resolve("sushi_hc_read_u8_nax", &u8_in, &u8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(catalog.resolve("sushi_hc_read_u8_nax", &u8_in, &u8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2048 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 0 } },
+    }, &res));
+    const u8_f16_in = [_]catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = .float16 },
+        .{ .name = "act_in", .dtype = .float16 },
+        .{ .name = "uw_q", .dtype = .uint32 },
+        .{ .name = "uw_s", .dtype = .float16 },
+        .{ .name = "uw_b", .dtype = .float16 },
+        .{ .name = "ipart_in", .dtype = .float32 },
+    };
+    const u8_f16_out = [_]catalog.Dtype{ .float16, .float16 };
+    try testing.expect(!catalog.resolve("sushi_hc_read_u8_nax", &u8_f16_in, &u8_f16_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .float16 } }, // bf16 only
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_u8_nax", &u8_in, &u8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 768 } }, // H % 512 != 0
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_u8_nax", &u8_in, &u8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 96 } }, // R % 64 != 0
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_u8_nax", &u8_in, &u8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 2 } }, // INJ in {0, 1}
+    }, &res));
+
+    // sushi_hc_read_d8_nax: bf16 only, H in [512, 4096] step 512, R >= 64 step 64, INJ in {0, 1}, counted 4-output signature.
+    const d8_nax_out = [_]catalog.Dtype{ .bfloat16, .float32, .float32, .uint32 };
+    try testing.expect(catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2048 } },
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 0 } },
+    }, &res));
+    const d8_f16_in = [_]catalog.RuntimeInput{
+        .{ .name = "xn_in", .dtype = .float16 },
+        .{ .name = "dw_q", .dtype = .uint32 },
+        .{ .name = "dw_s", .dtype = .float16 },
+        .{ .name = "dw_b", .dtype = .float16 },
+        .{ .name = "iw", .dtype = .float16 },
+    };
+    const d8_nax_f16_out = [_]catalog.Dtype{ .float16, .float32, .float32, .uint32 };
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_f16_in, &d8_nax_f16_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .float16 } }, // bf16 only
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 768 } }, // H % 512 != 0
+        .{ .name = "R", .value = .{ .int = 256 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 96 } }, // R % 64 != 0
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_nax_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 2 } }, // INJ in {0, 1}
+    }, &res));
+    try testing.expect(!catalog.resolve("sushi_hc_read_d8_nax", &d8_in, &d8_out, &.{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "H", .value = .{ .int = 2560 } },
+        .{ .name = "R", .value = .{ .int = 320 } },
+        .{ .name = "INJ", .value = .{ .int = 1 } },
+    }, &res)); // rejects uncounted 2-output signature
 
     // sushi_attn_qsa256_packed: NSG in 1..8, BITS in {2,3,4,6,8}, GS in {32,64,128}, RATIO >= 1.
     const qp_in = [_]catalog.RuntimeInput{
@@ -6368,4 +6913,978 @@ test "qwen4 hc: hcReadFusedFor declines cleanly at B=32 S=1 when scalars.rms_eps
     };
     try testing.expect(got == null);
     try testing.expect((try hc_prefill.norm(s, stream, nw, iw, .{ .ctx = null }, 32, 1, null)) == null);
+}
+
+test "addVerifyPleBatch: 4-slot mixed-seq narrow and wide parity vs serial addVerifyPle" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const engram_store = @import("../engram_store.zig");
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const head_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    // ngram_size=3, heads_per_ngram=4 => nh=8 heads/token, emb_dim=32.
+    const hash = try qwen4_exp.NgramHash.init(64, 3, 4, 8, 8, 13, 0, 1);
+    const emb_dim: c_int = @intCast(@as(usize, @intCast(head_dim)) * hash.n_heads);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(head_dim)) * 2);
+    defer a.free(raw_bytes);
+    var prng = std.Random.DefaultPrng.init(0x5EED_B47C);
+    const rnd = prng.random();
+    for (0..rows_u * @as(usize, @intCast(head_dim))) |idx| {
+        // Non-zero finite bf16 values in ~[-0.5, 0.5].
+        const f: f32 = (rnd.float(f32) - 0.5);
+        const u: u32 = @bitCast(f);
+        const bf: u16 = @intCast(u >> 16);
+        std.mem.writeInt(u16, raw_bytes[idx * 2 ..][0..2], bf, .little);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fname = "ple_table_bf16.bin";
+    {
+        const f = try tmp.dir.createFile(testing.io, fname, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, raw_bytes);
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const path = try std.fs.path.joinZ(a, &.{ tmp_root, fname });
+    defer a.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    const pool = try engram_store.BatchPool.create(a);
+
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .fd = fd,
+            .pool = pool,
+            .rows = hash.total_rows,
+            .dim = @intCast(head_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 64;
+    xfm.config.ngram_size = 3;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.spec_capture_ssm = true;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    const rand = test_support.attn256RandBf16;
+    const key_w = try rand(rnd, &.{ emb_dim, flat_dim }, s);
+    defer _ = mlx.mlx_array_free(key_w);
+    const val_w = try rand(rnd, &.{ emb_dim, hidden }, s);
+    defer _ = mlx.mlx_array_free(val_w);
+    const norm_k = try rand(rnd, &.{ hc, hidden }, s);
+    defer _ = mlx.mlx_array_free(norm_k);
+    const norm_q = try rand(rnd, &.{ hc, hidden }, s);
+    defer _ = mlx.mlx_array_free(norm_q);
+    const norm_c = try rand(rnd, &.{ hc, hidden }, s);
+    defer _ = mlx.mlx_array_free(norm_c);
+    const conv_w = try rand(rnd, &.{ flat_dim, k_dim, 1 }, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_k,
+        .norm_query = norm_q,
+        .norm_conv = norm_c,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    const Row = struct {
+        ctx: *ForwardCtx,
+        entries: []SSMCacheEntry,
+        h: mlx.mlx_array,
+        pending: ?HcPending,
+        tokens: mlx.mlx_array,
+        seq: c_int,
+        generation: u64,
+    };
+
+    // Subcase A (narrow: 8 tokens * 8 heads = 64 rows == MAX_ROWS) &
+    // Subcase B (wide: 12 tokens * 8 heads = 96 rows > MAX_ROWS => runWideBf16).
+    const cases = [_][4]c_int{
+        .{ 1, 2, 3, 2 },
+        .{ 3, 4, 2, 3 },
+    };
+    for (cases, 0..) |seqs, case_idx| {
+        var kv_s = try KVCache.init(a, 1);
+        defer kv_s.deinit();
+        var kv_b = try KVCache.init(a, 1);
+        defer kv_b.deinit();
+        var off_s: usize = 0;
+        var off_b: usize = 0;
+
+        var entries_s: [4][1]SSMCacheEntry = undefined;
+        var entries_b: [4][1]SSMCacheEntry = undefined;
+        var ctxs_s: [4]ForwardCtx = undefined;
+        var ctxs_b: [4]ForwardCtx = undefined;
+        var rows_s: [4]Row = undefined;
+        var rows_b: [4]Row = undefined;
+        var n_init: usize = 0;
+        defer for (0..n_init) |i| {
+            _ = mlx.mlx_array_free(rows_s[i].h);
+            _ = mlx.mlx_array_free(rows_s[i].tokens);
+            _ = mlx.mlx_array_free(rows_b[i].h);
+            _ = mlx.mlx_array_free(rows_b[i].tokens);
+            ssmFreeQsaState(&entries_s[i][0]);
+            ssmFreeQsaState(&entries_b[i][0]);
+            if (entries_s[i][0].aux_state.ctx != null) _ = mlx.mlx_array_free(entries_s[i][0].aux_state);
+            if (entries_s[i][0].spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entries_s[i][0].spec_ple_input);
+            if (entries_b[i][0].aux_state.ctx != null) _ = mlx.mlx_array_free(entries_b[i][0].aux_state);
+            if (entries_b[i][0].spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entries_b[i][0].spec_ple_input);
+        };
+
+        for (0..4) |i| {
+            const seq = seqs[i];
+            const h_in = try rand(rnd, &.{ 1, seq, flat_dim }, s);
+            var h_dup = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&h_dup, h_in));
+            var tok_vals: [4]i32 = undefined;
+            for (0..@intCast(seq)) |j| tok_vals[j] = @intCast((i * 11 + j * 5 + case_idx * 7 + 3) % 60);
+            const tok_s = try mlx.newData(&tok_vals, &.{ 1, seq }, .int32);
+            const tok_b = try mlx.newData(&tok_vals, &.{ 1, seq }, .int32);
+
+            entries_s[i][0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            entries_b[i][0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            if (i % 2 == 1) {
+                entries_s[i][0].ple_prev_valid = true;
+                entries_s[i][0].ple_prev = .{ @intCast(10 + i), @intCast(20 + i), 0, 0, 0, 0, 0, 0 };
+                entries_b[i][0].ple_prev_valid = true;
+                entries_b[i][0].ple_prev = entries_s[i][0].ple_prev;
+            }
+            ctxs_s[i] = .{ .cache = &kv_s, .moe_seq_offset = &off_s, .ssm_entries = entries_s[i][0..1], .vision_embeddings = null, .capture_hidden = null, .arch_ctx = .{} };
+            ctxs_b[i] = .{ .cache = &kv_b, .moe_seq_offset = &off_b, .ssm_entries = entries_b[i][0..1], .vision_embeddings = null, .capture_hidden = null, .arch_ctx = .{} };
+            rows_s[i] = .{ .ctx = &ctxs_s[i], .entries = entries_s[i][0..1], .h = h_in, .pending = null, .tokens = tok_s, .seq = seq, .generation = 100 + i };
+            rows_b[i] = .{ .ctx = &ctxs_b[i], .entries = entries_b[i][0..1], .h = h_dup, .pending = null, .tokens = tok_b, .seq = seq, .generation = 100 + i };
+            n_init += 1;
+        }
+
+        const runs_before_serial = pool.runs.load(.monotonic);
+        for (&rows_s, 0..) |*row, i| {
+            xfm.fwd_gen = row.generation;
+            try addVerifyPle(&xfm, row, &pw, 0, i);
+        }
+        const runs_after_serial = pool.runs.load(.monotonic);
+        try testing.expectEqual(runs_before_serial + 4, runs_after_serial);
+
+        const wide_before_batch = pool.wide_preads.load(.monotonic);
+        xfm.fwd_gen = 0;
+        try addVerifyPleBatch(&xfm, &rows_b, &pw, 0);
+        const runs_after_batch = pool.runs.load(.monotonic);
+        try testing.expectEqual(runs_after_serial + 1, runs_after_batch);
+        if (case_idx == 1) {
+            try testing.expect(pool.wide_preads.load(.monotonic) > wide_before_batch);
+        }
+        try testing.expectEqual(@as(u64, 103), xfm.fwd_gen);
+
+        for (0..4) |i| {
+            try test_support.qkvExpectBitsEqual(s, rows_b[i].h, rows_s[i].h);
+            try testing.expectEqual(entries_s[i][0].ple_prev_valid, entries_b[i][0].ple_prev_valid);
+            try testing.expectEqualSlices(u32, &entries_s[i][0].ple_prev, &entries_b[i][0].ple_prev);
+            try testing.expectEqual(entries_s[i][0].spec_ple_len, entries_b[i][0].spec_ple_len);
+            try testing.expectEqualSlices(u32, entries_s[i][0].spec_ple_tokens[0..entries_s[i][0].spec_ple_len], entries_b[i][0].spec_ple_tokens[0..entries_b[i][0].spec_ple_len]);
+            try test_support.qkvExpectBitsEqual(s, entries_b[i][0].aux_state, entries_s[i][0].aux_state);
+            try test_support.qkvExpectBitsEqual(s, entries_b[i][0].spec_ple_input, entries_s[i][0].spec_ple_input);
+        }
+    }
+}
+
+test "addVerifyPleBatch: gather failure and verify_fault_after_ple_row never half-mutate untouched slots" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const qwen4_exp = @import("qwen4_exp.zig");
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const head_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    const hash = try qwen4_exp.NgramHash.init(32, 2, 1, 8, 8, 7, 0, 1);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(head_dim)) * 2);
+    defer a.free(raw_bytes);
+    @memset(raw_bytes, 0);
+
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .inline_bytes = raw_bytes,
+            .rows = hash.total_rows,
+            .dim = @intCast(head_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 32;
+    xfm.config.ngram_size = 2;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.spec_capture_ssm = true;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    var key_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key_w);
+    try mlx.check(mlx.mlx_zeros(&key_w, &[_]c_int{ head_dim, flat_dim }, 2, .bfloat16, s));
+    var val_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(val_w);
+    try mlx.check(mlx.mlx_zeros(&val_w, &[_]c_int{ head_dim, hidden }, 2, .bfloat16, s));
+    var norm_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_w);
+    try mlx.check(mlx.mlx_ones(&norm_w, &[_]c_int{ hc, hidden }, 2, .bfloat16, s));
+    var conv_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_w);
+    try mlx.check(mlx.mlx_zeros(&conv_w, &[_]c_int{ flat_dim, k_dim, 1 }, 3, .bfloat16, s));
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_w,
+        .norm_query = norm_w,
+        .norm_conv = norm_w,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    const Row = struct {
+        ctx: *ForwardCtx,
+        entries: []SSMCacheEntry,
+        h: mlx.mlx_array,
+        pending: ?HcPending,
+        tokens: mlx.mlx_array,
+        seq: c_int,
+        generation: u64,
+    };
+
+    var kv = try KVCache.init(a, 1);
+    defer kv.deinit();
+    var off: usize = 0;
+    var entries: [4][1]SSMCacheEntry = undefined;
+    var ctxs: [4]ForwardCtx = undefined;
+    var rows: [4]Row = undefined;
+    var n_init: usize = 0;
+    defer for (0..n_init) |i| {
+        _ = mlx.mlx_array_free(rows[i].h);
+        _ = mlx.mlx_array_free(rows[i].tokens);
+        if (entries[i][0].aux_state.ctx != null) _ = mlx.mlx_array_free(entries[i][0].aux_state);
+        if (entries[i][0].spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entries[i][0].spec_ple_input);
+    };
+    for (0..4) |i| {
+        var h_in = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&h_in, &[_]c_int{ 1, 2, flat_dim }, 3, .bfloat16, s));
+        const tok_vals = [_]i32{ @intCast(i + 2), @intCast(i + 6) };
+        const tok = try mlx.newData(&tok_vals, &.{ 1, 2 }, .int32);
+        entries[i][0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        ctxs[i] = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = entries[i][0..1], .vision_embeddings = null, .capture_hidden = null, .arch_ctx = .{} };
+        rows[i] = .{ .ctx = &ctxs[i], .entries = entries[i][0..1], .h = h_in, .pending = null, .tokens = tok, .seq = 2, .generation = 10 + i };
+        n_init += 1;
+    }
+
+    // Subcase A: gather failure (truncated inline_bytes) must leave ALL 4 entries untouched.
+    qstate.table.inline_bytes = raw_bytes[0..0];
+    try testing.expectError(error.NgramReadFailed, addVerifyPleBatch(&xfm, &rows, &pw, 0));
+    for (0..4) |i| {
+        try testing.expect(!entries[i][0].ple_prev_valid);
+        try testing.expectEqual(@as(u8, 0), entries[i][0].spec_ple_len);
+        try testing.expect(entries[i][0].aux_state.ctx == null);
+    }
+
+    // Subcase B: verify_fault_after_ple_row = 1 must leave rows 2..3 completely untouched.
+    qstate.table.inline_bytes = raw_bytes;
+    qwen4_common.verify_fault_after_ple_row = 1;
+    defer {
+        qwen4_common.verify_fault_after_ple_row = null;
+        mlx.fault.disarm();
+    }
+    try testing.expect(if (addVerifyPleBatch(&xfm, &rows, &pw, 0)) false else |_| true);
+    try testing.expect(entries[0][0].ple_prev_valid);
+    try testing.expect(entries[0][0].spec_ple_len > 0);
+    for (2..4) |i| {
+        try testing.expect(!entries[i][0].ple_prev_valid);
+        try testing.expectEqual(@as(u8, 0), entries[i][0].spec_ple_len);
+        try testing.expect(entries[i][0].aux_state.ctx == null);
+    }
+}
+
+test "qwen4 hc: sushi_hc_read_u8_nax Cooler multi-tile (rows=1,16,17) 0-ULP width-invariant, SIMD parity, and sealed zero-late" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    const was_sealed = hc_d8_core.sealed;
+    mlx.engine.enabled = true;
+    defer {
+        hc_d8_core.sealed = was_sealed;
+        test_support.restoreEngine(was);
+    }
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var prng = std.Random.DefaultPrng.init(0x5538_4E41);
+    const rnd = prng.random();
+    const HC: c_int = 4;
+    const H: c_int = 2560;
+    const K: c_int = HC * H;
+    const R: c_int = 256;
+    const gs: u32 = 64;
+    const eps: f32 = 1e-6;
+    const N: c_int = 17;
+
+    const x_all = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, N, K }, 2.0, s);
+    defer _ = mlx.mlx_array_free(x_all);
+    const nw = try test_support.attn256RandBf16Scaled(rnd, &.{ HC, H }, 1.0, s);
+    defer _ = mlx.mlx_array_free(nw);
+    const iw = try test_support.attn256RandBf16Scaled(rnd, &.{ K, HC }, 0.1, s);
+    defer _ = mlx.mlx_array_free(iw);
+    const down = try quantizedHc(s, rnd, R, K, 8);
+    defer for (down) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const up = try quantizedHc(s, rnd, K, R, 8);
+    defer for (up) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try mlx.check(mlx.mlx_array_eval(x_all));
+    try mlx.check(mlx.mlx_array_eval(nw));
+    try mlx.check(mlx.mlx_array_eval(iw));
+    for (down) |a| try mlx.check(mlx.mlx_array_eval(a));
+    for (up) |a| try mlx.check(mlx.mlx_array_eval(a));
+
+    // Pre-warm n8 (via nr=1 only; n8 is NROWS-independent) plus d8_nax & u8_nax PSOs before sealing Cooler.
+    // Deliberately do NOT warm SIMD d8 for rows=16/17 so any silent fallback to SIMD d8 trips latePipelines() under seal.
+    hc_d8_core.sealed = false;
+    for ([_]c_int{ 0, 1 }) |inj| {
+        try warmHcU8NaxCoolerPso(H, R, inj, .bfloat16);
+        const simd_warm = sushi_exl3.device.forceMatrix(false);
+        defer simd_warm.end();
+        var x_sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_sub);
+        try mlx.check(mlx.mlx_slice(&x_sub, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, 1, K }, 3, &.{ 1, 1, 1 }, 3, s));
+        const ow = (try hcReadFused(s, x_sub, 1, 1, nw, down[0], down[1], down[2], up[0], up[1], up[2], if (inj == 1) iw else .{ .ctx = null }, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+        _ = mlx.mlx_array_free(ow.mixed);
+        if (ow.inj.ctx != null) _ = mlx.mlx_array_free(ow.inj);
+        if (ow.stream.ctx != null) _ = mlx.mlx_array_free(ow.stream);
+    }
+
+    for ([_]bool{ false, true }) |use_inj| {
+        const inj_idx: usize = @intFromBool(use_inj);
+        const iw_arg: mlx.mlx_array = if (use_inj) iw else .{ .ctx = null };
+
+        // Seal Cooler strictly around NAX hcReadFused calls (rows=17, 16, 1) so helper casts stay outside the sealed window.
+        hc_d8_core.sealed = true;
+        const late0 = mlx.engine.latePipelines();
+
+        const d17 = mlx.engine.stats().dispatches;
+        const o17 = (try hcReadFused(s, x_all, 1, N, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+        defer {
+            _ = mlx.mlx_array_free(o17.mixed);
+            if (o17.inj.ctx != null) _ = mlx.mlx_array_free(o17.inj);
+            if (o17.stream.ctx != null) _ = mlx.mlx_array_free(o17.stream);
+        }
+        try testing.expectEqual(@as(u64, 3), mlx.engine.stats().dispatches - d17);
+        try testing.expect(hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
+        try mlx.check(mlx.mlx_array_eval(o17.mixed));
+        if (use_inj) try mlx.check(mlx.mlx_array_eval(o17.inj));
+        {
+            const ctr = try hc_d8_core.counterPage();
+            defer hc_d8_core.release(ctr);
+            for (std.mem.bytesAsSlice(u32, try hc_d8_core.hostBytes(ctr))[0..mlx.engine.counter_words]) |w| {
+                try testing.expectEqual(@as(u32, 0), w);
+            }
+        }
+
+        // Exact full-tile check (rows=16): 3 dispatches and 0-ULP identical to rows 0..15 of o17.
+        var x16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x16);
+        try mlx.check(mlx.mlx_slice(&x16, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, 16, K }, 3, &.{ 1, 1, 1 }, 3, s));
+        const d16 = mlx.engine.stats().dispatches;
+        const o16 = (try hcReadFused(s, x16, 1, 16, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+        defer {
+            _ = mlx.mlx_array_free(o16.mixed);
+            if (o16.inj.ctx != null) _ = mlx.mlx_array_free(o16.inj);
+            if (o16.stream.ctx != null) _ = mlx.mlx_array_free(o16.stream);
+        }
+        try testing.expectEqual(@as(u64, 3), mlx.engine.stats().dispatches - d16);
+        try testing.expect(hc_fused_slots[1][16][inj_idx][0].?.key.d8_nax);
+        try mlx.check(mlx.mlx_array_eval(o16.mixed));
+        if (use_inj) try mlx.check(mlx.mlx_array_eval(o16.inj));
+
+        const mix17_bytes = mlx.mlx_array_data_uint8(o17.mixed).?[0..@intCast(N * H * 2)];
+        const inj17_bytes = if (use_inj) mlx.mlx_array_data_uint8(o17.inj).?[0..@intCast(N * HC * 2)] else &[_]u8{};
+        try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(o16.mixed).?[0..@intCast(16 * H * 2)], mix17_bytes[0..@intCast(16 * H * 2)]);
+        if (use_inj) {
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(o16.inj).?[0..@intCast(16 * HC * 2)], inj17_bytes[0..@intCast(16 * HC * 2)]);
+        }
+
+        // Spot-check row 0 (tile 0), row 15 (tile 0 tail), and row 16 (tile 1 partial row) for 0-ULP width invariance vs rows=1.
+        for ([_]c_int{ 0, 15, 16 }) |rc| {
+            var xr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xr);
+            try mlx.check(mlx.mlx_slice(&xr, x_all, &.{ 0, rc, 0 }, 3, &.{ 1, rc + 1, K }, 3, &.{ 1, 1, 1 }, 3, s));
+            const o1 = (try hcReadFused(s, xr, 1, 1, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+            defer {
+                _ = mlx.mlx_array_free(o1.mixed);
+                if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
+                if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
+            }
+            try testing.expect(hc_fused_slots[1][1][inj_idx][0].?.key.d8_nax);
+            try mlx.check(mlx.mlx_array_eval(o1.mixed));
+            const row_off: usize = @intCast(rc * H * 2);
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(o1.mixed).?[0..@intCast(H * 2)], mix17_bytes[row_off..][0..@intCast(H * 2)]);
+            if (use_inj) {
+                try mlx.check(mlx.mlx_array_eval(o1.inj));
+                const inj_off: usize = @intCast(rc * HC * 2);
+                try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(o1.inj).?[0..@intCast(HC * 2)], inj17_bytes[inj_off..][0..@intCast(HC * 2)]);
+            }
+        }
+        {
+            const ctr = try hc_d8_core.counterPage();
+            defer hc_d8_core.release(ctr);
+            for (std.mem.bytesAsSlice(u32, try hc_d8_core.hostBytes(ctr))[0..mlx.engine.counter_words]) |w| {
+                try testing.expectEqual(@as(u32, 0), w);
+            }
+        }
+        try testing.expectEqual(late0, mlx.engine.latePipelines());
+
+        // Unseal before GPU astype comparison helpers so cast_bf16_v cannot register as a late pipeline.
+        hc_d8_core.sealed = false;
+        {
+            forceHcD8VariantForTest(.unroll_full);
+            defer forceHcD8VariantForTest(null);
+            const o17_forced = (try hcReadFused(s, x_all, 1, N, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+            defer {
+                _ = mlx.mlx_array_free(o17_forced.mixed);
+                if (o17_forced.inj.ctx != null) _ = mlx.mlx_array_free(o17_forced.inj);
+                if (o17_forced.stream.ctx != null) _ = mlx.mlx_array_free(o17_forced.stream);
+            }
+            try testing.expect(!hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
+            try testing.expect((try attn256MaxDiff(o17.mixed, o17_forced.mixed, s)) <= 0.02);
+            if (use_inj) try testing.expect((try attn256MaxDiff(o17.inj, o17_forced.inj, s)) <= 0.01);
+        }
+        const simd = sushi_exl3.device.forceMatrix(false);
+        defer simd.end();
+        const o17_simd = (try hcReadFused(s, x_all, 1, N, nw, down[0], down[1], down[2], up[0], up[1], up[2], iw_arg, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+        defer {
+            _ = mlx.mlx_array_free(o17_simd.mixed);
+            if (o17_simd.inj.ctx != null) _ = mlx.mlx_array_free(o17_simd.inj);
+            if (o17_simd.stream.ctx != null) _ = mlx.mlx_array_free(o17_simd.stream);
+        }
+        try testing.expect(!hc_fused_slots[1][@intCast(N)][inj_idx][0].?.key.d8_nax);
+        try testing.expect((try attn256MaxDiff(o17.mixed, o17_simd.mixed, s)) <= 0.02);
+        if (use_inj) try testing.expect((try attn256MaxDiff(o17.inj, o17_simd.inj, s)) <= 0.01);
+    }
+}
+
+test "qwen4 hc: sealed Cooler NAX reads at 33, 48 and 64 rows match single rows exactly" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    const was_sealed = hc_d8_core.sealed;
+    mlx.engine.enabled = true;
+    defer {
+        hc_d8_core.sealed = was_sealed;
+        test_support.restoreEngine(was);
+    }
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    try testing.expectEqual(@as(c_int, 64), hcFusedMaxRows(s));
+
+    var prng = std.Random.DefaultPrng.init(0x4843_0064);
+    const rnd = prng.random();
+    const spots = [_]c_int{ 0, 15, 16, 32, 47, 63 };
+    for ([_]c_int{ 2560, 2048 }) |h| {
+        hc_d8_core.sealed = false;
+        const k = 4 * h;
+        const r = @divExact(h, 8);
+        const x = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, 64, k }, 2.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const nw = try test_support.attn256RandBf16Scaled(rnd, &.{ 4, h }, 1.0, s);
+        defer _ = mlx.mlx_array_free(nw);
+        const iw = try test_support.attn256RandBf16Scaled(rnd, &.{ k, 4 }, 0.1, s);
+        defer _ = mlx.mlx_array_free(iw);
+        const down = try quantizedHc(s, rnd, r, k, 8);
+        defer for (down) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const up = try quantizedHc(s, rnd, k, r, 8);
+        defer for (up) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for ([_]mlx.mlx_array{ x, nw, iw }) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for (down) |a| try mlx.check(mlx.mlx_array_eval(a));
+        for (up) |a| try mlx.check(mlx.mlx_array_eval(a));
+
+        for ([_]mlx.mlx_array{ .{ .ctx = null }, iw }, 0..) |inject, inj| {
+            hc_d8_core.sealed = false;
+            try warmHcU8NaxCoolerPso(h, r, @intCast(inj), .bfloat16);
+            const late = mlx.engine.latePipelines();
+            var mixed_ref: [spots.len][2560]u16 = undefined;
+            var inj_ref: [spots.len][4]u16 = undefined;
+            // The first single row warms N8. Reuse each single-row reference at all applicable widths.
+            const singles: [spots.len]c_int = @splat(1);
+            for (singles ++ [_]c_int{ 33, 48, 64 }, 0..) |rows, i| {
+                const start = if (rows == 1) spots[i] else 0;
+                var sub = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sub);
+                try mlx.check(mlx.mlx_slice(&sub, x, &.{ 0, start, 0 }, 3, &.{ 1, start + rows, k }, 3, &.{ 1, 1, 1 }, 3, s));
+                if (rows == 33 and inj == 0) {
+                    const simd = sushi_exl3.device.forceMatrix(false);
+                    defer simd.end();
+                    try testing.expectEqual(@as(c_int, 32), hcFusedMaxRows(s));
+                    try testing.expect((try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) == null);
+                }
+                hc_d8_core.sealed = i != 0;
+                const before = mlx.engine.stats().dispatches;
+                const out = (try hcReadFused(s, sub, 1, rows, nw, down[0], down[1], down[2], up[0], up[1], up[2], inject, 1e-6, 4, h, 8, 64, null)) orelse return error.HcFusedDeclined;
+                defer {
+                    _ = mlx.mlx_array_free(out.mixed);
+                    if (out.inj.ctx != null) _ = mlx.mlx_array_free(out.inj);
+                }
+                try testing.expectEqual(@as(u64, 3), mlx.engine.stats().dispatches - before);
+                const key = hc_fused_slots[1][@intCast(rows)][inj][0].?.key;
+                try testing.expect(key.d8_nax and key.u8_nax);
+                try testing.expectEqual(inj == 1, out.inj.ctx != null);
+                inline for (.{ out.mixed, out.inj }, .{ &mixed_ref, &inj_ref }, .{ h, 4 }) |value, refs, width| {
+                    if (value.ctx != null) {
+                        try mlx.check(mlx.mlx_array_eval(value));
+                        const data = mlx.mlx_array_data_bfloat16(value) orelse return error.MlxArrayDataNull;
+                        const n: usize = @intCast(width);
+                        if (rows == 1) {
+                            @memcpy(refs[i][0..n], data[0..n]);
+                        } else {
+                            for (spots, 0..) |row, j| {
+                                if (row >= rows) break;
+                                const off = @as(usize, @intCast(row)) * n;
+                                try testing.expectEqualSlices(u16, refs[j][0..n], data[off..][0..n]);
+                            }
+                        }
+                    }
+                }
+            }
+            try testing.expectEqual(late, mlx.engine.latePipelines());
+            const ctr = try hc_d8_core.counterPage();
+            defer hc_d8_core.release(ctr);
+            for (std.mem.bytesAsSlice(u32, try hc_d8_core.hostBytes(ctr))[0..mlx.engine.counter_words]) |word| {
+                try testing.expectEqual(@as(u32, 0), word);
+            }
+        }
+    }
+}
+
+test "handOverIdsWriterBatch: submits only for unsettled engine rows and is a no-op on non-engine stream" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const vals = [_]f32{ 0.5, 3.0, -1.0, 2.0 };
+    const host = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(host);
+    var settled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(settled);
+    try mlx.check(mlx.mlx_argmax_axis(&settled, host, -1, false, es));
+    try mlx.check(mlx.mlx_array_eval(settled));
+
+    // Settled rows do not trigger a handover.
+    const h0 = mlx.engine.stats().handovers;
+    try handOverIdsWriterBatch(es, &.{settled});
+    try testing.expectEqual(h0, mlx.engine.stats().handovers);
+
+    // An unsettled row in a mixed batch submits once and drains openDispatches.
+    var unsettled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unsettled);
+    try mlx.check(mlx.mlx_argmax_axis(&unsettled, host, -1, false, es));
+    try testing.expect(mlx.engine.openDispatches() > 0);
+    const h1 = mlx.engine.stats().handovers;
+    try handOverIdsWriterBatch(es, &.{ settled, unsettled });
+    try testing.expectEqual(h1 + 1, mlx.engine.stats().handovers);
+    try testing.expectEqual(@as(usize, 0), mlx.engine.openDispatches());
+    try mlx.engine.waitWritten(unsettled);
+
+    // Non-engine stream is a no-op even with open engine dispatches.
+    var extra = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(extra);
+    try mlx.check(mlx.mlx_argmax_axis(&extra, host, -1, false, es));
+    const open_before = mlx.engine.openDispatches();
+    try testing.expect(open_before > 0);
+    try handOverIdsWriterBatch(mlx.gpuStream(), &.{extra});
+    try testing.expectEqual(open_before, mlx.engine.openDispatches());
+    try mlx.check(mlx.mlx_array_eval(extra));
+}
+
+test "addVerifyPleBatch on engine stream: submits open Layer-0 only for unmapped PLE tables and preserves parity" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const engram_store = @import("../engram_store.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const hc: c_int = 2;
+    const hidden: c_int = 8;
+    const flat_dim: c_int = hc * hidden;
+    const head_dim: c_int = 4;
+    const k_dim: c_int = 2;
+
+    const hash = try qwen4_exp.NgramHash.init(64, 3, 2, 8, 8, 17, 0, 1);
+    const emb_dim: c_int = @intCast(@as(usize, @intCast(head_dim)) * hash.n_heads);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * @as(usize, @intCast(head_dim)) * 2);
+    defer a.free(raw_bytes);
+    var prng = std.Random.DefaultPrng.init(0x5EED_E461);
+    const rnd = prng.random();
+    for (0..rows_u * @as(usize, @intCast(head_dim))) |idx| {
+        const f: f32 = rnd.float(f32) - 0.5;
+        const u: u32 = @bitCast(f);
+        std.mem.writeInt(u16, raw_bytes[idx * 2 ..][0..2], @intCast(u >> 16), .little);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fname = "ple_engine_bf16.bin";
+    {
+        const f = try tmp.dir.createFile(testing.io, fname, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, raw_bytes);
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const path = try std.fs.path.joinZ(a, &.{ tmp_root, fname });
+    defer a.free(path);
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .rows = hash.total_rows,
+            .dim = @intCast(head_dim),
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    qstate.table.fd = fd;
+    qstate.table.pool = try engram_store.BatchPool.create(a);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = es;
+    xfm.config.hc_count = @intCast(hc);
+    xfm.config.hidden_size = @intCast(hidden);
+    xfm.config.vocab_size = 64;
+    xfm.config.ngram_size = 3;
+    xfm.config.ple_conv_kernel = @intCast(k_dim);
+    xfm.config.rms_norm_eps = 1e-6;
+    xfm.arch_state.qwen4.model = &qstate;
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, es));
+    xfm.arch_state.qwen4.ones_hidden = ones_h;
+
+    const rand = test_support.attn256RandBf16;
+    const key_w = try rand(rnd, &.{ emb_dim, flat_dim }, es);
+    defer _ = mlx.mlx_array_free(key_w);
+    const val_w = try rand(rnd, &.{ emb_dim, hidden }, es);
+    defer _ = mlx.mlx_array_free(val_w);
+    const norm_k = try rand(rnd, &.{ hc, hidden }, es);
+    defer _ = mlx.mlx_array_free(norm_k);
+    const norm_q = try rand(rnd, &.{ hc, hidden }, es);
+    defer _ = mlx.mlx_array_free(norm_q);
+    const norm_c = try rand(rnd, &.{ hc, hidden }, es);
+    defer _ = mlx.mlx_array_free(norm_c);
+    const conv_w = try rand(rnd, &.{ flat_dim, k_dim, 1 }, es);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const pw: PleWeights = .{
+        .key_w = key_w,
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = val_w,
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = norm_k,
+        .norm_query = norm_q,
+        .norm_conv = norm_c,
+        .conv_w = conv_w,
+        .key = .{ .dense = key_w },
+        .value = .{ .dense = val_w },
+    };
+
+    const h_in = try rand(rnd, &.{ 1, 2, flat_dim }, es);
+    defer _ = mlx.mlx_array_free(h_in);
+    const tok_vals = [_]i32{ 5, 11 };
+    const tok_host = mlx.mlx_array_new_data(&tok_vals, &[_]c_int{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(tok_host);
+    // Produce an engine-owned token array in pass P and hand it over before Layer 0.
+    var tok_eng = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tok_eng);
+    try mlx.check(mlx.mlx_contiguous(&tok_eng, tok_host, false, es));
+    try handOverIdsWriterBatch(es, &.{tok_eng});
+
+    // Encode a dummy Layer-0 op into the active pass.
+    var layer0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(layer0);
+    try mlx.check(mlx.mlx_add(&layer0, h_in, h_in, es));
+    try testing.expect(mlx.engine.openDispatches() > 0);
+
+    const Row = struct {
+        ctx: *ForwardCtx,
+        entries: []SSMCacheEntry,
+        h: mlx.mlx_array,
+        pending: ?HcPending,
+        tokens: mlx.mlx_array,
+        seq: c_int,
+        generation: u64,
+    };
+
+    var kv0 = try KVCache.init(a, 0);
+    defer kv0.deinit();
+    var kv1 = try KVCache.init(a, 0);
+    defer kv1.deinit();
+    var moe_off0: usize = 0;
+    var moe_off1: usize = 0;
+    var entries0 = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer if (entries0[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries0[0].aux_state);
+    };
+    var entries1 = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer if (entries1[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries1[0].aux_state);
+    };
+    var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &moe_off0, .ssm_entries = &entries0, .capture_hidden = null, .vision_embeddings = null };
+    var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &moe_off1, .ssm_entries = &entries1, .capture_hidden = null, .vision_embeddings = null };
+
+    var rows = [_]Row{
+        .{ .ctx = &ctx0, .entries = &entries0, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 1 },
+        .{ .ctx = &ctx1, .entries = &entries1, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 2 },
+    };
+    defer for (&rows) |*r| {
+        if (r.h.ctx != null) _ = mlx.mlx_array_free(r.h);
+    };
+    try mlx.check(mlx.mlx_copy(&rows[0].h, h_in, es));
+    try mlx.check(mlx.mlx_copy(&rows[1].h, h_in, es));
+
+    // Unmapped SSD-backed table triggers handover before waitWritten.
+    const h_before_unmapped = mlx.engine.stats().handovers;
+    try addVerifyPleBatch(&xfm, &rows, &pw, 0);
+    try testing.expect(mlx.engine.stats().handovers > h_before_unmapped);
+    try mlx.check(mlx.mlx_array_eval(rows[0].h));
+    try mlx.check(mlx.mlx_array_eval(rows[1].h));
+    try mlx.check(mlx.mlx_array_eval(layer0));
+
+    // Inline RAM-backed table skips the extra mid-forward handover even with open Layer-0 dispatches.
+    qstate.table.inline_bytes = raw_bytes;
+    defer qstate.table.inline_bytes = &.{};
+    entries0[0].ple_prev_valid = false;
+    entries1[0].ple_prev_valid = false;
+    if (entries0[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries0[0].aux_state);
+        entries0[0].aux_state = .{ .ctx = null };
+    }
+    if (entries1[0].aux_state.ctx != null) {
+        _ = mlx.mlx_array_free(entries1[0].aux_state);
+        entries1[0].aux_state = .{ .ctx = null };
+    }
+    var layer0_ram = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(layer0_ram);
+    try mlx.check(mlx.mlx_add(&layer0_ram, h_in, h_in, es));
+    try testing.expect(mlx.engine.openDispatches() > 0);
+    var rows_ram = [_]Row{
+        .{ .ctx = &ctx0, .entries = &entries0, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 3 },
+        .{ .ctx = &ctx1, .entries = &entries1, .h = mlx.mlx_array_new(), .pending = null, .tokens = tok_eng, .seq = 2, .generation = 4 },
+    };
+    defer for (&rows_ram) |*r| {
+        if (r.h.ctx != null) _ = mlx.mlx_array_free(r.h);
+    };
+    try mlx.check(mlx.mlx_copy(&rows_ram[0].h, h_in, es));
+    try mlx.check(mlx.mlx_copy(&rows_ram[1].h, h_in, es));
+    const h_before_ram = mlx.engine.stats().handovers;
+    try addVerifyPleBatch(&xfm, &rows_ram, &pw, 0);
+    try testing.expectEqual(h_before_ram, mlx.engine.stats().handovers);
+    try testing.expect(mlx.engine.openDispatches() > 0);
+    try mlx.check(mlx.mlx_array_eval(rows_ram[0].h));
+    try mlx.check(mlx.mlx_array_eval(rows_ram[1].h));
+    try mlx.check(mlx.mlx_array_eval(layer0_ram));
+    try qkvExpectBitsEqual(es, rows[0].h, rows_ram[0].h);
+    try qkvExpectBitsEqual(es, rows[1].h, rows_ram[1].h);
+}
+
+test "warmDraftPle and arch_handle.warmDraftTokens: guards, skip_ple, ple_prev_valid, and MAX_WARM_ROWS clamping" {
+    const a = testing.allocator;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const engram_store = @import("../engram_store.zig");
+    const arch_handle = @import("../arch/handle.zig");
+
+    const head_dim: u32 = 4;
+    const hash = try qwen4_exp.NgramHash.init(64, 3, 2, 8, 8, 19, 0, 1);
+    const rows_u: usize = @intCast(hash.total_rows);
+    const raw_bytes = try a.alloc(u8, rows_u * head_dim * 2);
+    defer a.free(raw_bytes);
+    @memset(raw_bytes, 0x3f);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fname = "ple_warm_draft.bin";
+    {
+        const f = try tmp.dir.createFile(testing.io, fname, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, raw_bytes);
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = tmp_buf[0..try tmp.dir.realPath(testing.io, &tmp_buf)];
+    const path = try std.fs.path.joinZ(a, &.{ tmp_root, fname });
+    defer a.free(path);
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .rows = hash.total_rows,
+            .dim = head_dim,
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = 0,
+            .scols = 0,
+        },
+    };
+    defer qstate.deinit();
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    qstate.table.fd = fd;
+    qstate.table.pool = try engram_store.BatchPool.create(a);
+    const warm_slot = try qwen4_exp.NgramTable.WarmRowsSlot.create(a);
+    qstate.table.warm_rows = warm_slot;
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.arch_state.qwen4.model = &qstate;
+    const dummy_ple: PleWeights = .{
+        .key_w = .{ .ctx = null },
+        .key_s = .{ .ctx = null },
+        .key_b = .{ .ctx = null },
+        .value_w = .{ .ctx = null },
+        .value_s = .{ .ctx = null },
+        .value_b = .{ .ctx = null },
+        .norm_key = .{ .ctx = null },
+        .norm_query = .{ .ctx = null },
+        .norm_conv = .{ .ctx = null },
+        .conv_w = .{ .ctx = null },
+        .key = .{ .dense = .{ .ctx = null } },
+        .value = .{ .dense = .{ .ctx = null } },
+    };
+    const LayerT = @TypeOf(xfm.moe_layers.?[0]);
+    var layers: [2]LayerT = undefined;
+    layers[0].ple = null;
+    layers[1].ple = dummy_ple;
+    xfm.moe_layers = &layers;
+
+    var kv = try KVCache.init(a, 0);
+    defer kv.deinit();
+    var moe_off: usize = 0;
+
+    // 1. skip_ple (with valid ssm_entries), null ssm_entries, and short ssm_entries produce no warm job.
+    var short_entries = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    var full_entries = [_]SSMCacheEntry{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .ple_prev_valid = true, .ple_prev = .{ 7, 8, 0, 0, 0, 0, 0, 0 } },
+    };
+    var ctx_skip = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &full_entries, .capture_hidden = null, .vision_embeddings = null };
+    ctx_skip.arch_ctx.qwen4.skip_ple = true;
+    var ctx_null = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var ctx_short = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &short_entries, .capture_hidden = null, .vision_embeddings = null };
+    const t3 = [_]u32{ 3, 4, 5 };
+    arch_handle.warmDraftTokens(&xfm, &.{ &ctx_skip, &ctx_null, &ctx_short }, &.{ &t3, &t3, &t3 });
+    try testing.expectEqual(@as(u64, 0), warm_slot.starts.load(.monotonic));
+
+    // 2. Degenerate hash bounds (including ngram_size > MAX_NGRAM_SIZE) are safely ignored without panic.
+    const saved_hash = qstate.hash;
+    var ctx_ok = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &full_entries, .capture_hidden = null, .vision_embeddings = null };
+    qstate.hash.ngram_size = 1;
+    warmDraftPle(&xfm, &.{&ctx_ok}, &.{&t3});
+    qstate.hash.ngram_size = qwen4_exp.MAX_NGRAM_SIZE + 1;
+    warmDraftPle(&xfm, &.{&ctx_ok}, &.{&t3});
+    try testing.expectEqual(@as(u64, 0), warm_slot.starts.load(.monotonic));
+    qstate.hash = saved_hash;
+
+    // 3. Valid call via arch_handle.warmDraftTokens exercises both ple_prev_valid=false (ctx_cold first)
+    //    and ple_prev_valid=true + MAX_WARM_ROWS clamping (ctx_ok with big_toks).
+    var big_toks: [100]u32 = undefined;
+    for (&big_toks, 0..) |*v, idx| v.* = @intCast(idx % 60);
+    var entries_cold = [_]SSMCacheEntry{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .ple_prev_valid = false },
+    };
+    var ctx_cold = ForwardCtx{ .cache = &kv, .moe_seq_offset = &moe_off, .ssm_entries = &entries_cold, .capture_hidden = null, .vision_embeddings = null };
+    arch_handle.warmDraftTokens(&xfm, &.{ &ctx_cold, &ctx_ok }, &.{ &t3, &big_toks });
+    try testing.expectEqual(@as(u64, 1), warm_slot.starts.load(.monotonic));
+    qstate.table.drainWarmRows();
 }

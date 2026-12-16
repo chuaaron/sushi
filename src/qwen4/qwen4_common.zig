@@ -28,13 +28,15 @@ const scalarOf = trunk_mod.scalarOf;
 const verifyJoinedProjection = trunk_mod.verifyJoinedProjection;
 
 /// Maximum summed decode/verify tokens eligible for joined projections and a single joined lm_head projection
-/// on Sushi Cooler (32 on M5 NAX). Legacy MLX (`--qwen-mlx-engine`) stays capped at `MLX_JOINED_MAX_ROWS` (16).
-pub const JOIN_LMHEAD_MAX_ROWS: c_int = 32;
+/// on Sushi Cooler (64 on M5 NAX, 32 on SIMD). Legacy MLX (`--qwen-mlx-engine`) stays capped at `MLX_JOINED_MAX_ROWS` (16).
+pub const JOIN_LMHEAD_MAX_ROWS: c_int = 64;
+pub const SIMD_JOINED_MAX_ROWS: c_int = 32;
 pub const MLX_JOINED_MAX_ROWS: c_int = 16;
 
-/// Joined-row ceiling for `s`: 32 on Sushi Cooler, 16 on legacy MLX.
+/// Joined-row ceiling for `s`: 64 on NAX Cooler, 32 on SIMD Cooler, 16 on legacy MLX.
 pub inline fn joinedMaxRows(s: mlx.mlx_stream) c_int {
-    return if (mlx.engine.isStream(s)) JOIN_LMHEAD_MAX_ROWS else MLX_JOINED_MAX_ROWS;
+    if (!mlx.engine.isStream(s)) return MLX_JOINED_MAX_ROWS;
+    return if (sushi_exl3.device.current().has(.matrix_g17)) JOIN_LMHEAD_MAX_ROWS else SIMD_JOINED_MAX_ROWS;
 }
 
 // ── Shared instrumentation counters & test seams ──
@@ -128,7 +130,7 @@ pub fn applyClosure(compiled: ?mlx.mlx_closure, inputs: []const mlx.mlx_array) !
 pub fn beginMropeChunk(self: *Trunk, ctx: *ForwardCtx, offset: usize, seq_len: usize, dtype: mlx.mlx_dtype) !void {
     const q = &ctx.arch_ctx.qwen4;
     const positions = q.mrope() orelse return;
-    if (seq_len <= 1 or offset + seq_len > positions.total) return;
+    if (seq_len <= 1 or positions.base + offset + seq_len > positions.total) return;
     const cs = try self.mropeCosSinAt(positions, offset, 1, seq_len, dtype);
     q.mrope_cos_cur = cs.cos;
     q.mrope_sin_cur = cs.sin;
@@ -227,7 +229,7 @@ pub fn yarnScaleRotated(self: *Trunk, q: *mlx.mlx_array, rope_dims: c_int) !void
 
 /// The angle row for `offset` in the given rope family, rebuilt when the
 /// offset moves (per decode token: 38-of-40 layers hit the cache).
-pub fn qkAngleFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, mscale: f32) !mlx.mlx_array {
+pub fn qkAngleFor(self: *Trunk, family: usize, rd: c_int, base: mlx.mlx_optional_float, freqs: mlx.mlx_array, offset: c_int, mscale: f32) !@import("../trunk_ops.zig").AngleRows {
     return self.qkAngleRowsFor(family, rd, base, freqs, offset, 1, mscale);
 }
 

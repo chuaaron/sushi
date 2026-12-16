@@ -522,7 +522,7 @@ pub fn makeCopiesAhead() Error!void {
         _ = try elemKernel("copy", .{ .flat = 0 }, &.{d}, d);
         _ = try copyIntoKernel(d, d);
         const bw = spec.ByteWidth.of(try specDtype(d));
-        inline for (concat_widths) |k| _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
+        try warmConcat(bw);
     }
 }
 
@@ -793,12 +793,24 @@ pub fn settle(t: *Tensor) Error!void {
     // An update from or into an execution's store that ended with it alive reads/writes another execution's bytes.
     if (p.update.store.escaped) return core.refusing("a slice update owed from an arena store its execution left alive", error.PlanEscape);
     if (t.store.escaped) return core.refusing("a slice update into an arena store its execution left alive", error.PlanEscape);
-    // Off while the ops below read `t`; a write that fails leaves the update owed, for the next read to make.
+    // Off while the ops below read `t`; a write that fails leaves the update owed outside an arena,
+    // but never leaves a persistent store holding a pending arena update past a failed settle.
     t.pending = null;
-    errdefer t.pending = p;
+    errdefer {
+        if (core.arenaActive() and t.store.origin != .arena) {
+            core.freePending(p);
+        } else {
+            t.pending = p;
+        }
+    }
     // Through a broadcast axis one write would land on every element that axis reads.
     const in_place = !t.repeats() and try core.sole(t.store);
-    if (!in_place) core.adopt(t, try contiguousCopy(t));
+    if (!in_place) {
+        if (core.arenaActive() and t.store.origin != .arena) {
+            return core.refusing("in-place write onto a non-sole or repeated persistent store during an active arena execution", error.PlanEscape);
+        }
+        core.adopt(t, try contiguousCopy(t));
+    }
     var ones: [max_dims]c_int = @splat(1);
     const window = try slice(t, p.start[0..t.ndim], p.stop[0..t.ndim], ones[0..t.ndim]);
     defer core.release(window);
@@ -808,7 +820,7 @@ pub fn settle(t: *Tensor) Error!void {
 }
 
 /// Writes `src` over the bytes `dst` views; the two have one shape.
-fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
+pub fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     const pipeline = try copyIntoKernel(src.dtype, dst.dtype);
     const g = Grid.of(dst.dims());
     if (dst.size() == 0) return;
@@ -833,6 +845,15 @@ fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     core.dispatch(p, disp.size, disp.groupFor(pipeline));
 }
 
+const packed_copy = @import("packed_copy.zig");
+
+fn warmConcat(bw: spec.ByteWidth) Error!void {
+    inline for (concat_widths) |k| {
+        _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
+        if (bw == .w2) _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = .w8 } });
+    }
+}
+
 pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
     if (parts.len == 0) return error.TensorShape;
     const first = parts[0];
@@ -850,39 +871,104 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
         shape[axis] = std.math.add(c_int, shape[axis], part.shape[axis]) catch return error.TensorShape;
         dtype = promoteTypes(dtype, part.dtype);
     }
+    // Zero-copy coalescing: when 2+ row-contiguous parts are adjacent slices of the same transient
+    // GPU scratch store with unit outer dims (`shape[0..axis] == 1`), return a direct view over
+    // `[parts[0].offset .. end]` with zero GPU dispatch and zero scratch allocation.
+    var has_zero = false;
+    for (shape[0..first.ndim]) |d| if (d == 0) {
+        has_zero = true;
+        break;
+    };
+    var total_elems: usize = if (has_zero) 0 else 1;
+    if (!has_zero) {
+        for (shape[0..first.ndim]) |d| {
+            total_elems = std.math.mul(usize, total_elems, @intCast(d)) catch return error.TensorShape;
+        }
+    }
+    if (parts.len >= 2 and total_elems > 0) {
+        var outer_is_one = true;
+        for (shape[0..axis]) |d| if (d != 1) {
+            outer_is_one = false;
+            break;
+        };
+        if (outer_is_one) {
+            var expect_off = first.offset;
+            var adjacent = true;
+            for (parts) |part| {
+                if (part.dtype != dtype or part.pending != null or !part.rowContiguous() or
+                    part.shape[axis] <= 0 or part.store != first.store or part.offset != expect_off)
+                {
+                    adjacent = false;
+                    break;
+                }
+                expect_off = std.math.add(usize, expect_off, part.nbytes()) catch {
+                    adjacent = false;
+                    break;
+                };
+            }
+            const full_span = first.offset == 0 and expect_off == first.store.len;
+            if (adjacent and expect_off <= first.store.len and core.canCoalesceStore(first.store, full_span)) {
+                if (spec.Dtype.fromInt(@backingInt(dtype))) |sd| {
+                    // Keep concat/copyInto pipelines pre-warmed before seal so post-seal non-contiguous joins never trigger late PSOs.
+                    if (!core.sealed) {
+                        if (parts.len <= 16 and total_elems <= std.math.maxInt(u32)) {
+                            const bw = spec.ByteWidth.of(sd);
+                            try warmConcat(bw);
+                        } else {
+                            _ = try copyIntoKernel(dtype, dtype);
+                        }
+                    }
+                    const v = try core.share(first);
+                    @memcpy(v.shape[0..first.ndim], shape[0..first.ndim]);
+                    var stride: usize = 1;
+                    var d: usize = first.ndim;
+                    while (d > 0) {
+                        d -= 1;
+                        v.strides[d] = stride;
+                        stride *= @intCast(shape[d]);
+                    }
+                    v.refreshRowContiguous();
+                    return v;
+                }
+            }
+        }
+    }
     const out = try core.fresh(dtype, shape[0..first.ndim]);
     errdefer core.release(out);
-    if (out.size() == 0) return out;
-    var joinable = parts.len >= 2 and parts.len <= 16 and out.size() <= std.math.maxInt(u32);
+    if (total_elems == 0) {
+        if (!core.sealed and parts.len >= 2 and parts.len <= 16) try warmConcat(spec.ByteWidth.of(try specDtype(dtype)));
+        return out;
+    }
+    var joinable = parts.len >= 2 and parts.len <= 16 and total_elems <= std.math.maxInt(u32);
     for (parts) |part| joinable = joinable and part.dtype == dtype and part.rowContiguous();
     if (joinable) {
-        // Two to four row-contiguous parts in one dispatch: each element copied from the part its axis position falls in.
+        // Fold the axis into each contiguous span so last-axis joins can pack too.
         var inner: u32 = 1;
         for (first.dims()[axis + 1 ..]) |d| inner *= @intCast(d);
         // Until the seal, a dtype's first concatenate makes every part count's kernel: a verify's joins take the count
         // its row groups have, which the warm's widths do not all reach.
         const bw = spec.ByteWidth.of(try specDtype(dtype));
-        if (!core.sealed) inline for (concat_widths) |k| {
-            _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
-        };
+        if (!core.sealed) try warmConcat(bw);
         const width = switch (parts.len) {
             2...4 => parts.len,
             5...8 => 8,
             else => 16,
         };
-        const pipeline = try widthSpecialKernel(.{ .concat = .{ .k = width, .width = bw } });
+        const wide = packed_copy.concatWide(parts, out, axis, inner);
+        const pipeline = try widthSpecialKernel(.{ .concat = .{ .k = width, .width = if (wide) .w8 else bw } });
         const p = try core.pass();
         p.pipeline(pipeline);
         var extents: [16]u32 = @splat(0);
         for (parts, 0..) |part, i| {
             core.bind(p, part, i);
             extents[i] = @intCast(part.shape[axis]);
+            if (wide) extents[i] = extents[i] * inner / 4;
         }
         // The pipeline is built for 8 or 16 parts: the slots past `parts.len` hold zero rows, bound to any buffer.
         for (parts.len..width) |i| core.bind(p, first, i);
         core.bindOut(p, out, width);
-        const n: u32 = @intCast(out.size());
-        p.constant(inner, width + 1);
+        const n: u32 = @intCast(if (wide) out.size() / 4 else out.size());
+        p.constant(if (wide) @as(u32, 1) else inner, width + 1);
         p.bytes(std.mem.sliceAsBytes(extents[0..width]), width + 2);
         p.constant(n, width + 3);
         const max_tg = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 256) else 256;
@@ -905,6 +991,14 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
 }
 
 const concat_widths = spec.concat_widths;
+
+// takeAlong shares take's pipeline and can be the only gather during warmup.
+fn takeKernel(dtype: Dtype, index: Dtype, wide: bool) Error!metal.Pipeline {
+    if (!core.sealed and (core.itemSize(dtype) == 2 or core.itemSize(dtype) == 4)) {
+        _ = try indexedKernel(false, if (wide) dtype else .uint64, index);
+    }
+    return indexedKernel(false, if (wide) .uint64 else dtype, index);
+}
 
 /// `t[indices]` along `axis`: the result has `indices`' shape in that axis's place.
 pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
@@ -930,11 +1024,13 @@ pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
         shape[n] = t.shape[i];
         n += 1;
     }
-    const pipeline = try indexedKernel(false, t.dtype, indices.dtype);
-    const g = Grid.of(shape[0..n]);
+    var g = Grid.of(shape[0..n]);
     const out = try core.fresh(t.dtype, shape[0..n]);
     errdefer core.release(out);
-    if (out.size() == 0) return out;
+    if (out.size() == 0) {
+        if (!core.sealed) _ = try takeKernel(t.dtype, indices.dtype, false);
+        return out;
+    }
     if (t.shape[axis] == 0) return error.TensorShape;
     const lead = g.ndim - n;
     var st: [max_dims]i64 = @splat(0);
@@ -942,6 +1038,16 @@ pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     for (0..axis) |i| st[lead + i] = @intCast(t.strides[i]);
     for (0..indices.ndim) |i| si[lead + axis + i] = @intCast(indices.strides[i]);
     for (axis + 1..t.ndim) |i| st[lead + indices.ndim + i - 1] = @intCast(t.strides[i]);
+    const lanes = packed_copy.takeLanes(t, out, axis);
+    const wide = lanes > 1;
+    const pipeline = try takeKernel(t.dtype, indices.dtype, wide);
+    var axis_stride = t.strides[axis];
+    if (wide) {
+        g.size.x /= lanes;
+        g.shape[g.ndim - 1] = @intCast(g.size.x);
+        for (st[0 .. g.ndim - 1]) |*stride| stride.* = @divExact(stride.*, @as(i64, @intCast(lanes)));
+        axis_stride /= lanes;
+    }
     const p = try core.pass();
     p.pipeline(pipeline);
     core.bind(p, t, 0);
@@ -951,7 +1057,7 @@ pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     core.bindOut(p, out, 4);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), 5);
     p.constant(@as(c_int, @intCast(g.ndim)), 6);
-    p.constant(@as(i64, @intCast(t.strides[axis])), 7);
+    p.constant(@as(i64, @intCast(axis_stride)), 7);
     p.constant(t.shape[axis], 8);
     core.dispatch(p, g.size, g.groupFor(pipeline));
     return out;
@@ -1274,7 +1380,7 @@ pub fn takeAlong(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     for (0..t.ndim) |i| {
         if (i != axis and t.shape[i] != indices.shape[i]) return error.TensorShape;
     }
-    const pipeline = try indexedKernel(false, t.dtype, indices.dtype);
+    const pipeline = try takeKernel(t.dtype, indices.dtype, false);
     const g = Grid.of(indices.dims());
     const out = try core.fresh(t.dtype, indices.dims());
     errdefer core.release(out);

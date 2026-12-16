@@ -1128,6 +1128,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         try checkQsplitTgMem(dev, l, &res, 16384);
 
         const qsplit_slots_ins = comptime blk: {
+            @setEvalBranchQuota(12000);
             var ins: [28]catalog.RuntimeInput = undefined;
             ins[0..3].* = .{
                 .{ .name = "q", .dtype = .bfloat16 },
@@ -1144,6 +1145,95 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
         };
         try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit_slots", &qsplit_slots_ins, &.{ .float32, .float32 }, &qsplit_ok, &res));
         try checkQsplitTgMem(dev, l, &res, 8192);
+
+        const qsplit_bf16_slots_ins = comptime blk: {
+            @setEvalBranchQuota(20000);
+            var ins: [20]catalog.RuntimeInput = undefined;
+            ins[0..3].* = .{
+                .{ .name = "q", .dtype = .bfloat16 },
+                .{ .name = "scl", .dtype = .float32 },
+                .{ .name = "blocks", .dtype = .int32 },
+            };
+            const kv_pair = [_][]const u8{ "k", "v" };
+            for (0..16) |i| {
+                const nm = std.fmt.comptimePrint("{s}{d}", .{ kv_pair[i % 2], i / 2 });
+                ins[3 + i] = .{ .name = nm, .dtype = .bfloat16 };
+            }
+            ins[19] = .{ .name = "meta", .dtype = .int32 };
+            break :blk ins;
+        };
+        try testing.expect(catalog.resolve("sushi_attn_qsa256_qsplit_bf16_slots", &qsplit_bf16_slots_ins, &.{ .float32, .float32 }, &qsplit_dense_ok, &res));
+        try checkQsplitTgMem(dev, l, &res, 8192);
+
+        // 5b. sushi_qmv_rows (f16/bf16, BITS 3/4/8, RPT 2/4), mtp_coarse_pairs (RPT 2/4), and verify_expert_reduce PSO checks.
+        for ([_]@import("metallib_spec.zig").Dtype{ .bfloat16, .float16 }) |dt| {
+            const qmv_rows_ins = [_]catalog.RuntimeInput{
+                .{ .name = "x", .dtype = dt },
+                .{ .name = "w_q", .dtype = .uint32 },
+                .{ .name = "scales", .dtype = dt },
+                .{ .name = "biases", .dtype = dt },
+                .{ .name = "K_size", .dtype = .int32, .scalar = true },
+                .{ .name = "N_size", .dtype = .int32, .scalar = true },
+            };
+            for ([_]i32{ 3, 4, 8 }) |bits| {
+                for ([_]i32{ 2, 4 }) |rpt| {
+                    const targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "GS", .value = .{ .int = 64 } },
+                        .{ .name = "RPT", .value = .{ .int = rpt } },
+                    };
+                    try testing.expect(catalog.resolve("sushi_qmv_rows", &qmv_rows_ins, &.{dt}, &targs, &res));
+                    try checkPso(&pso_batch, &res, min_narrow);
+                }
+                for ([_]i32{ 1, 3 }) |bad_rpt| {
+                    const bad_targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "T", .value = .{ .dtype = dt } },
+                        .{ .name = "BITS", .value = .{ .int = bits } },
+                        .{ .name = "GS", .value = .{ .int = 64 } },
+                        .{ .name = "RPT", .value = .{ .int = bad_rpt } },
+                    };
+                    try testing.expect(!catalog.resolve("sushi_qmv_rows", &qmv_rows_ins, &.{dt}, &bad_targs, &res));
+                }
+                const omit_rpt = [_]catalog.RuntimeTarg{
+                    .{ .name = "T", .value = .{ .dtype = dt } },
+                    .{ .name = "BITS", .value = .{ .int = bits } },
+                    .{ .name = "GS", .value = .{ .int = 64 } },
+                };
+                try testing.expect(!catalog.resolve("sushi_qmv_rows", &qmv_rows_ins, &.{dt}, &omit_rpt, &res));
+            }
+        }
+        const mtp_coarse_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "w", .dtype = .uint32 },
+            .{ .name = "sc", .dtype = .bfloat16 },
+            .{ .name = "bi", .dtype = .bfloat16 },
+            .{ .name = "K_size", .dtype = .int32, .scalar = true },
+            .{ .name = "N_size", .dtype = .int32, .scalar = true },
+        };
+        for ([_]i32{ 2, 4 }) |rpt| {
+            const targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "RPT", .value = .{ .int = rpt } },
+            };
+            try testing.expect(catalog.resolve("mtp_coarse_pairs", &mtp_coarse_ins, &.{.bfloat16}, &targs, &res));
+            try checkPso(&pso_batch, &res, min_narrow);
+        }
+        for ([_]i32{ 1, 3 }) |bad_rpt| {
+            const bad_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "RPT", .value = .{ .int = bad_rpt } },
+            };
+            try testing.expect(!catalog.resolve("mtp_coarse_pairs", &mtp_coarse_ins, &.{.bfloat16}, &bad_targs, &res));
+        }
+        try testing.expect(!catalog.resolve("mtp_coarse_pairs", &mtp_coarse_ins, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, &res));
+        const ver_ins = [_]catalog.RuntimeInput{
+            .{ .name = "down", .dtype = .bfloat16 },
+            .{ .name = "inverse", .dtype = .uint32 },
+            .{ .name = "scores", .dtype = .bfloat16 },
+        };
+        try testing.expect(catalog.resolve("verify_expert_reduce", &ver_ins, &.{.bfloat16}, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, &res));
+        try checkPso(&pso_batch, &res, min_narrow);
     }
     for ([_][4]i32{ .{ 5, 64, 256, 256 }, .{ 8, 64, 320, 256 }, .{ 8, 64, 256, 264 }, .{ 8, 12, 256, 256 }, .{ 8, 64, 252, 256 } }) |bad| {
         const targs = [_]catalog.RuntimeTarg{
@@ -4140,7 +4230,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         try SpecProbe.queue(&probes, &res, 128);
     }
 
-    // 12. Shared fc_filter guards: vqmm_ks K_PARTS <= 8, vqmm_nax BITS in {4,5,6,8} & KCONST%GS==0, and non-panicking invalid BITS/NPT.
+    // 12. Shared fc_filter guards: vqmm_ks K_PARTS <= 8, vqmm_nax BITS in {3,4,5,6,8} & KCONST%GS==0, and non-panicking invalid BITS/NPT.
     const vq_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
         .{ .name = "w_q", .dtype = .uint32 },
@@ -4172,7 +4262,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             .{ .name = "biases", .dtype = .bfloat16 },
             .{ .name = "N_size", .dtype = .int32, .scalar = true },
         };
-        for ([_]i32{ 4, 5, 6, 8 }) |bits| {
+        for ([_]i32{ 3, 4, 5, 6, 8 }) |bits| {
             const vn_ok = [_]catalog.RuntimeTarg{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 64 } },
@@ -4181,7 +4271,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
             };
             try testing.expect(catalog.resolve("sushi_vqmm_nax_m16", &vn_ins, &.{.bfloat16}, &vn_ok, &res));
         }
-        for ([_][3]i32{ .{ 64, 3, 256 }, .{ 64, 4, 200 }, .{ 0, 4, 256 } }) |bad| {
+        for ([_][3]i32{ .{ 64, 2, 256 }, .{ 64, 4, 200 }, .{ 0, 4, 256 } }) |bad| {
             const vn_bad = [_]catalog.RuntimeTarg{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = bad[0] } },
@@ -9712,4 +9802,63 @@ test "stock: StockKey packed u64 bijection has zero collisions across all kinds 
     try testing.expectEqual(fake_pipe, stock.lookupFast(test_key).?);
     stock.forget("__nonexistent_forget_test_key__");
     try testing.expectEqual(@as(?metal.Pipeline, null), stock.lookupFast(test_key));
+}
+
+test "stock packed take and concat preserve bits across alignment changes after seal" {
+    try @import("../mlx.zig").requireGpu();
+    const idx = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -1, 0 }), .int32, &.{2});
+    defer core.release(idx);
+    const previous_profile = core.kernel_prof_hook;
+    core.kernel_prof_hook = true;
+    defer core.kernel_prof_hook = previous_profile;
+    try core.sync();
+    defer core.resetKernelProfile();
+    const was_sealed = core.sealed;
+    defer core.sealed = was_sealed;
+    inline for (.{ u16, u32 }, .{ Dtype.bfloat16, Dtype.float32 }) |T, dtype| {
+        core.sealed = false;
+        var data: [17]T = undefined;
+        for (&data, 0..) |*v, i| v.* = std.math.maxInt(T) - @as(T, @intCast(i));
+        const base = try core.fromHost(std.mem.sliceAsBytes(&data), dtype, &.{17});
+        defer core.release(base);
+        const empty = try ops.slice(idx, &.{0}, &.{0}, &.{1});
+        defer core.release(empty);
+        const zero = try ops.take(base, empty, 0);
+        defer core.release(zero);
+        const joined_zero = try ops.concatenate(&.{ zero, zero }, 0);
+        defer core.release(joined_zero);
+        try testing.expectEqual(0, joined_zero.size());
+        const late = core.pipelines_late;
+        core.sealed = true;
+        for ([_]c_int{ 1, 0 }) |off| {
+            const flat = try ops.slice(base, &.{off}, &.{off + 16}, &.{1});
+            defer core.release(flat);
+            const table = try ops.reshape(flat, &.{ 2, 2, 4 });
+            defer core.release(table);
+            core.resetKernelProfile();
+            const picked = try ops.take(table, idx, 1);
+            defer core.release(picked);
+            const joined = try ops.concatenate(&.{ table, picked }, 2);
+            defer core.release(joined);
+            const got = try core.hostBytes(joined);
+            const take_name = if (off == 0) "sushi_ops_take_w8" else if (T == u16) "sushi_ops_take_w2" else "sushi_ops_take_w4";
+            const concat_name = if (off == 0 and T == u16) "sushi_ops_concat2_w8" else if (T == u16) "sushi_ops_concat2_w2" else "sushi_ops_concat2_w4";
+            var saw_take = false;
+            var saw_concat = false;
+            for (core.kernelProfile()) |k| {
+                saw_take = saw_take or std.mem.indexOf(u8, k.name, take_name) != null;
+                saw_concat = saw_concat or std.mem.indexOf(u8, k.name, concat_name) != null;
+            }
+            try testing.expect(saw_take and saw_concat);
+            for (0..4) |row| {
+                const start: usize = @intCast(off);
+                const a = start + row * 4;
+                const b = start + (row ^ 1) * 4;
+                const pos = row * 8 * @sizeOf(T);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(data[a..][0..4]), got[pos..][0 .. 4 * @sizeOf(T)]);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(data[b..][0..4]), got[pos + 4 * @sizeOf(T) ..][0 .. 4 * @sizeOf(T)]);
+            }
+        }
+        try testing.expectEqual(late, core.pipelines_late);
+    }
 }

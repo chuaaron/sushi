@@ -3170,7 +3170,7 @@ test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFo
         cfg.dflash.loaded = dflash_on;
         const has_mtp = bills_policy.mtpHeadDefaultOn(&cfg);
         if (dflash_on) {
-            try t.expectEqual(@as(u64, @import("../sampler_draw.zig").max_rows), qwen4_gdn.specStateSlotsFor(&cfg));
+            try t.expectEqual(@as(u64, @import("../sampler_draw.zig").max_rows - 1), qwen4_gdn.specStateSlotsFor(&cfg));
         }
 
         for ([_]bool{ true, false }) |score_fused| {
@@ -3872,4 +3872,310 @@ test "chooseLedgerPrefillChunk: Qwen3.8-Flash-Next L3 c=4 picks 4096 at 71 GiB r
     cfg.overrides.ctx = 0;
     cfg.pinned_context = 1_048_576;
     try t.expectEqual(@as(u32, 512), (try bills_ledger.chooseLedgerPrefillChunk(&cfg, bounds, .{ .room = 71 * GiB, .arena = arena })).chunk);
+}
+
+test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse an explicit 800K context, and auto-size the context" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const cooler_side = @import("../cooler_side.zig");
+    const qb = @import("qwen4_bill.zig");
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const ledger_mod = @import("../billing/ledger.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_ctx = launch_state.server_config.max_context_size;
+    const saved_kv = launch_state.configured_kv_quant;
+    const saved_mode = launch_state.kv_offload_flag;
+    defer {
+        launch_state.server_config.max_context_size = saved_ctx;
+        launch_state.configured_kv_quant = saved_kv;
+        launch_state.kv_offload_flag = saved_mode;
+    }
+    launch_state.server_config.max_context_size = 0;
+    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    launch_state.kv_offload_flag = null;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.max_concurrent = 1;
+    cfg.pinned_context = 0;
+    cfg.overrides.ctx = 0;
+    cooler_side.forTest(&cfg, true);
+    defer cooler_side.forTest(&cfg, false);
+
+    // 1. The plan is deterministic and pure: `off` plans nothing, `on` stamps a page-aligned pool between the static
+    //    admission minimum and a sixth of the room (~384-448 MiB at 4.5x on c=1), and the benchmark override replaces it.
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .off }, 8, 32 * GiB, 0);
+    try t.expect(!cfg.kv_offload_active and cfg.kv_offload_slab_bytes == 0);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 * GiB, 0);
+    try t.expect(cfg.kv_offload_active);
+    const pool = cfg.kv_offload_slab_bytes;
+    const geom = qb.pageGeometryFor(&cfg, 8);
+    try t.expect(geom.offloaded_layers > 0);
+    try t.expect(pool >= qb.offloadRequiredPoolBytes(&cfg, 8, 1, 4));
+    try t.expect(pool >= 384 * MiB and pool <= (32 * GiB) / 6 and pool % geom.page_bytes == 0);
+    const pool_again = blk: {
+        var c2 = cfg;
+        arch_kv_offload.planOnConfig(&c2, .{ .mode = .on }, 8, 32 * GiB, 0);
+        break :blk c2.kv_offload_slab_bytes;
+    };
+    try t.expectEqual(pool, pool_again);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 * GiB, 100 * MiB);
+    try t.expectEqual(@max(100 * MiB, qb.offloadRequiredPoolBytes(&cfg, 8, 1, 4)), cfg.kv_offload_slab_bytes);
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, 8, 32 * GiB, 0);
+
+    // 2. With the plan stamped, a token bills its summary + page-index entry only, far below the all-RAM rate.
+    const on_terms = qb.ledgerTerms(&cfg, 8, 512).?;
+    var off_cfg = cfg;
+    off_cfg.kv_offload_active = false;
+    off_cfg.kv_offload_slab_bytes = 0;
+    const off_terms = qb.ledgerTerms(&off_cfg, 8, 512).?;
+    try t.expect(on_terms.per_token * 4 < off_terms.per_token);
+
+    // 3. Explicit 800K context on a box with `room` beside the load: the pool is deducted once (`kv_slab`), the offloaded
+    //    bill admits all 819,200 tokens where the all-RAM bill cannot.
+    const ctx_800k: u32 = 819_200;
+    const room: u64 = on_terms.fixed + pool + on_terms.per_token * ctx_800k + on_terms.points + on_terms.copy_cap + 256 * MiB;
+    try t.expect(ledger_mod.contextFor(room -| pool, on_terms, ctx_800k) == ctx_800k);
+    try t.expect(ledger_mod.contextFor(room, off_terms, ctx_800k) < ctx_800k);
+    // One byte short of the context's own bill refuses it (the D97 seal refuses a fixed context it cannot hold).
+    try t.expect(ledger_mod.contextFor(on_terms.at(ctx_800k) -| 1, on_terms, ctx_800k) < ctx_800k);
+
+    // 4. `--ctx-size` omitted: the auto window is the model's max (1,048,576); the context grows monotonically with the
+    //    room the pool leaves and is capped at that window, at the offloaded 753-class bytes per token.
+    const win = bills_ledger.ledgerAutoWindow(&cfg);
+    try t.expectEqual(@as(u32, 1_048_576), win);
+    var prev: u32 = 0;
+    for ([_]u64{ 1 * GiB, 2 * GiB, 3 * GiB, 4 * GiB, 8 * GiB, 64 * GiB }) |r| {
+        const fits = ledger_mod.contextFor(r -| pool, on_terms, win);
+        try t.expect(fits >= prev);
+        prev = fits;
+    }
+    try t.expectEqual(win, prev);
+    const ram_at_4: u32 = ledger_mod.contextFor(4 * GiB, off_terms, win);
+    const off_at_4: u32 = ledger_mod.contextFor(4 * GiB -| pool, on_terms, win);
+    try t.expect(ram_at_4 < win);
+    try t.expect(off_at_4 > 4 * ram_at_4);
+
+    // 5. Preflight (`bills.loadServingBill`) honors `kv_offload_active`: on a 32 GB box (~6.3 GB budget beside weights),
+    //    explicit `--ctx-size 819200` is admitted under `--kv-offload on` and still refused under `--kv-offload off`.
+    const budget_32g: u64 = 6300 * MiB;
+    var preflight_on = cfg;
+    preflight_on.overrides.ctx = ctx_800k;
+    const bill_on = bills.loadServingBill(&preflight_on, budget_32g).?;
+    try t.expectEqual(ctx_800k, bill_on.requested_context);
+    try t.expect(bill_on.needed <= budget_32g);
+    try t.expect(bill_on.max_context >= ctx_800k);
+
+    var preflight_off = off_cfg;
+    preflight_off.overrides.ctx = ctx_800k;
+    const bill_off = bills.loadServingBill(&preflight_off, budget_32g).?;
+    try t.expectEqual(ctx_800k, bill_off.requested_context);
+    try t.expect(bill_off.needed > budget_32g);
+    try t.expect(bill_off.max_context < ctx_800k);
+}
+
+test "qwen4_bill: --kv-offload retains live and checkpoint KV for loop passes" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const qb = @import("qwen4_bill.zig");
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.kv_offload_active = true;
+    const base = qb.ledgerTerms(&cfg, 8, 4096).?;
+    const geom = qb.pageGeometryFor(&cfg, 8);
+    cfg.loop = .{ .active = true, .depth = 2, .trained_passes = 2 };
+    const extra = qb.loopExtraLayerCounts(&cfg, null, null).attn;
+    const kv = bills_policy.kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8) / cfg.attnCacheLayerCount() * extra;
+    try std.testing.expect(kv > 0);
+    try std.testing.expect(qb.ledgerTerms(&cfg, 8, 4096).?.per_token >= base.per_token + kv);
+    try std.testing.expectEqual(geom.offloaded_layers, qb.pageGeometryFor(&cfg, 8).offloaded_layers);
+    const point = qb.thoughtPoint(&cfg, .{ .thought = true });
+    cfg.kv_offload_active = false;
+    try std.testing.expectEqual(qb.thoughtPoint(&cfg, .{ .thought = true }), point);
+}
+
+test "qwen4_bill: live all-RAM ledger ignores a later offload toggle" {
+    const qb = @import("qwen4_bill.zig");
+    const saved = launch_state.kv_offload_flag;
+    defer launch_state.kv_offload_flag = saved;
+    var cfg = coolerFlashNext();
+    cfg.kv_offload_active = false;
+    launch_state.kv_offload_flag = .off;
+    const ram = qb.ledgerTerms(&cfg, 8, 512).?;
+    launch_state.kv_offload_flag = .on;
+    try std.testing.expectEqual(ram.per_token, qb.ledgerTerms(&cfg, 8, 512).?.per_token);
+}
+
+// Regression witness for proof/bill-qwen4/Qwen4Bill.lean:
+// `qsa_history_truncation_counterexample` and `qsa_history_exact_when_div`.
+test "qwen4_bill: non-divisible ratio QSA history ceiling prevents double-floor under-billing" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+
+    // Lean counterexample: n = 10, idx_hd = 128, ratio = 6, extra_attn = 8 (score fused -> pooled only).
+    // True extra QSA rate = 8 * 256 / 6 = 341.33 -> ceiling 342 (old double-floor billed 336).
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4, // 10 full-attn layers
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .indexer_budget = 2048,
+        .indexer_head_dim = 128,
+        .indexer_n_heads = 8,
+        .indexer_compress_ratio = 6,
+        .max_position_embeddings = 65536,
+    };
+    const g6 = qb.pageGeometryFor(&cfg, 8);
+    const has_score = cfg.qsaScoreBankBytesPerToken() > 0;
+    const row_bytes: u64 = cfg.qsaPooledRowBytes() + (if (has_score) @as(u64, cfg.indexer_head_dim) * 4 else 0);
+    const expected_10 = try std.math.divCeil(u64, 10 * row_bytes, 6);
+    const expected_8 = try std.math.divCeil(u64, 8 * row_bytes, 6);
+    try t.expectEqual(@as(u32, @intCast(expected_10)), g6.summary_bytes_per_token);
+    // Disable checkpoints so loop-on vs loop-off `per_token` isolates `extra_trunk_kv + extra_trunk_qsa`.
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    defer launch_state.ssm_checkpoint_stride = saved_stride;
+    launch_state.ssm_checkpoint_stride = 0;
+    const base_terms = qb.ledgerTermsWithCore(&cfg, 8, 4096, null, null).?;
+    cfg.loop = .{ .active = true, .depth = 3, .trained_passes = 3, .core_start = 12, .core_end = 28 };
+    const loop_terms = qb.ledgerTermsWithCore(&cfg, 8, 4096, null, null).?;
+    const extra_kv8 = bills_policy.kvBytesPerTokenAtBits((cfg.kvBytesPerToken() / 10) * 8, 8);
+    const expected_raw_delta = extra_kv8 + expected_8;
+    const min_pool_delta = expected_raw_delta + expected_raw_delta / pool_class.steps;
+    try t.expect(loop_terms.per_token - base_terms.per_token >= min_pool_delta);
+    // Release Qwen4 (`idx_hd = 128, ratio = 4`) remains bit-exact (`10 * 64` pooled + score if unfused).
+    cfg.indexer_compress_ratio = 4;
+    const row_bytes4: u64 = cfg.qsaPooledRowBytes() + (if (cfg.qsaScoreBankBytesPerToken() > 0) @as(u64, cfg.indexer_head_dim) * 4 else 0);
+    try t.expectEqual(@as(u32, @intCast(10 * row_bytes4 / 4)), qb.pageGeometryFor(&cfg, 8).summary_bytes_per_token);
+}
+
+// Regression witness for proof/bill-qwen4/KvOffloadSlab.lean:
+// `spillBytesPerRequest_sat_undercount_counterexample`.
+test "qwen4_bill: kv_offload.spillBytesPerRequest handles boundary ctx_tokens without overflow" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const cfg = fixtures.qwen4DeployedTestConfig();
+    try t.expectEqual(@as(u64, 0), qb.kv_offload.spillBytesPerRequest(&cfg, 8, 0));
+    try t.expectEqual(@as(u64, 4096 + 12 * 16384), qb.kv_offload.spillBytesPerRequest(&cfg, 8, 12));
+    try t.expectEqual(@as(u64, 4096 + 12 * 2 * 16384), qb.kv_offload.spillBytesPerRequest(&cfg, 8, 13));
+    try t.expectEqual(std.math.maxInt(u64), qb.kv_offload.spillBytesPerRequest(&cfg, 8, std.math.maxInt(u64)));
+}
+
+// Regression witness for proof/bill-qwen4/Qwen4Bill.lean:
+// `loop_checkpoint_triangular_overbill` and `qwen4_loop_checkpoint_overbill_gib`.
+test "qwen4_bill: unlimited_cp triangular loop checkpoint bound dominates actual tokens and reclaims multi-GiB over-bill" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const tiers = TierGuard.pin(true, 0);
+    defer tiers.restore();
+    const saved_ctx = launch_state.server_config.max_context_size;
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.server_config.max_context_size = saved_ctx;
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+    launch_state.server_config.max_context_size = 0;
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 0;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.loop = .{ .active = true, .depth = 3, .trained_passes = 3, .core_start = 16, .core_end = 32 };
+    const extra_kv8 = bills_policy.kvBytesPerTokenAtBits((cfg.kvBytesPerToken() / cfg.attnCacheLayerCount()) * 8, 8);
+    const stride = bills_ledger.walkStride(&cfg, 4096, 4096);
+    try t.expect(stride > 0);
+
+    // 1. `M = 0` (`window < stride`): keeps `cp_kv_cap = 2` (covers 2 tail checkpoints).
+    cfg.max_position_embeddings = @intCast(stride / 2);
+    cfg.pinned_context = @intCast(stride / 2);
+    const t_m0 = qb.ledgerTerms(&cfg, 8, 4096).?;
+    try t.expect(t_m0.per_token * (stride / 2) >= 3 * (stride / 2) * extra_kv8);
+
+    // 2. `64K`: triangular `divCeil(M + 5, 2)` strictly dominates actual triangular checkpoint tokens
+    //    `stride * M*(M+1)/2 + 2*reach` while reclaiming multi-GiB over-bill vs rectangular `M + 2`.
+    const m_64k = 65536 / stride;
+    const expected_cap_64k = (m_64k + 5 + 1) / 2;
+    const saved_caps_64k = (m_64k + 2) - expected_cap_64k;
+    cfg.max_position_embeddings = 65536;
+    cfg.pinned_context = 65536;
+    const t_64k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    const tri_tokens_64k: u64 = stride * m_64k * (m_64k + 1) / 2 + 2 * 65536;
+    try t.expect(t_64k.per_token * 65536 >= tri_tokens_64k * extra_kv8);
+    // Pin `ssm_checkpoint_max` to isolate exact `cp_kv_cap` without `unlimited_cp_rate`:
+    launch_state.ssm_checkpoint_max = @intCast(expected_cap_64k - 1); // cp_max == expected_cap_64k
+    const tri_cap_64k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    launch_state.ssm_checkpoint_max = @intCast(m_64k + 1); // cp_max == M + 2 (old rectangular cap)
+    const rect_cap_64k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    launch_state.ssm_checkpoint_max = 0;
+    // `t_64k` exceeds `tri_cap_64k` ONLY by `unlimited_cp_rate` (+1/16 slack), well below `rect_cap_64k + unlimited_cp_rate`.
+    try t.expect(t_64k.per_token > tri_cap_64k.per_token);
+    try t.expect(rect_cap_64k.per_token > tri_cap_64k.per_token);
+    const reclaimed_64k = (rect_cap_64k.per_token - tri_cap_64k.per_token) * 65536;
+    try t.expect(reclaimed_64k >= saved_caps_64k * extra_kv8 * 65536);
+
+    // 3. `256K`: triangular bound dominates exact triangular sum and reclaims > 30 GiB (stride 8K) / > 65 GiB (stride 4K).
+    const m_256k = 262144 / stride;
+    const expected_cap_256k = (m_256k + 5 + 1) / 2;
+    const saved_caps_256k = (m_256k + 2) - expected_cap_256k;
+    cfg.max_position_embeddings = 262144;
+    cfg.pinned_context = 262144;
+    const t_256k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    const tri_tokens_256k: u64 = stride * m_256k * (m_256k + 1) / 2 + 2 * 262144;
+    try t.expect(t_256k.per_token * 262144 >= tri_tokens_256k * extra_kv8);
+    launch_state.ssm_checkpoint_max = @intCast(expected_cap_256k - 1);
+    const tri_cap_256k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    launch_state.ssm_checkpoint_max = @intCast(m_256k + 1);
+    const rect_cap_256k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    launch_state.ssm_checkpoint_max = 0;
+    try t.expect((rect_cap_256k.per_token - tri_cap_256k.per_token) * 262144 >= saved_caps_256k * extra_kv8 * 262144);
+    try t.expect((rect_cap_256k.per_token - t_256k.per_token) * 262144 >= 25 * (@as(u64, 1) << 30));
+
+    // 4. Offloaded mode applies the same triangular bound.
+    cfg.kv_offload_active = true;
+    const off_256k = qb.ledgerTerms(&cfg, 8, 4096).?;
+    try t.expect(off_256k.per_token * 262144 >= tri_tokens_256k * extra_kv8);
+    try t.expect(off_256k.per_token < t_256k.per_token);
+}
+
+// Regression witness for proof/bill-qwen4/Qwen4Bill.lean:
+// `offload_active_tail_double_count`.
+test "qwen4_bill: ledgerTermsOffloaded drops double-counted active_tail while preserving dense_staging in fixed" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const kv_cache = @import("../kv_cache.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+    const qwen4_gdn = @import("qwen4_gdn.zig");
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.stream_mtp_head = false;
+    cfg.overrides.mtp = false;
+    cfg.kv_offload_active = false;
+    const ram_terms = qb.ledgerTerms(&cfg, 8, 2048).?;
+    cfg.kv_offload_active = true;
+    const off_terms = qb.ledgerTerms(&cfg, 8, 2048).?;
+
+    // Exact non-tail `fixed` delta: `off_terms.fixed` replaces `kv_floor + max_verify * base_trunk_kv`
+    // with `dense_staging + max_verify * page_idx_rate` and MUST NOT double-count `active_tail` (576 KiB + slack).
+    const dense_cap = std.mem.alignForward(u64, @as(u64, cfg.indexer_budget) + cfg.indexer_compress_ratio, kv_cache.KVCache.chunk_step);
+    const base_trunk_kv = bills_policy.kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8);
+    const dense_staging = dense_cap * base_trunk_kv;
+    const kv_floor = kv_cache.KVCache.chunk_step * base_trunk_kv;
+    const max_verify: u64 = @intCast(qwen4_gdn.maxSpecVerifyRowsFor(&cfg));
+    const page_idx_rate = qb.pageIndexBytesPerToken(&cfg, 8, cfg.attnCacheLayerCount());
+    const expected_raw_delta = (dense_staging + max_verify * page_idx_rate) - (kv_floor + max_verify * base_trunk_kv);
+    const expected_pool_delta = expected_raw_delta + try std.math.divCeil(u64, expected_raw_delta, pool_class.steps);
+
+    try t.expect(off_terms.fixed > ram_terms.fixed);
+    const actual_delta = off_terms.fixed - ram_terms.fixed;
+    try t.expect(actual_delta <= expected_pool_delta);
+    try t.expect(actual_delta + 1 >= expected_pool_delta);
+    // `active_tail` remains covered upfront by `ModelBill.kv_slab` (`offloadRequiredPoolBytes`).
+    const active_tail = @as(u64, cfg.attnCacheLayerCount()) * qb.offload_pinned_tail_slabs * qb.slabLayoutOf(&cfg, 8).?.page_bytes;
+    try t.expect(qb.offloadRequiredPoolBytes(&cfg, 8, 1, 4) >= active_tail);
 }

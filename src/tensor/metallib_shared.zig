@@ -268,7 +268,7 @@ fn vqmmNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     const gs = findIntTarg(targs, "GS") orelse return false;
     const bits = findIntTarg(targs, "BITS") orelse return false;
     const kconst = findIntTarg(targs, "KCONST") orelse return false;
-    return gs > 0 and vqmmBitsOk(bits) and kconst > 0 and @rem(kconst, gs) == 0;
+    return gs > 0 and (bits == 3 or vqmmBitsOk(bits)) and kconst > 0 and @rem(kconst, gs) == 0;
 }
 
 fn routerGateFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -905,8 +905,8 @@ const static_specs = [_]KernelSpec{
         .fc_filter = qsaQsplitFcFilter,
     },
     .{
-        // Batched-decode (2..4 slots, S=1) variant of the split pass: one launch serves
-        // every slot (grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity).
+        // Slot-batched (2..4 slots, equal width qL >= 1) variant of the split pass: one launch serves
+        // every slot (grid x = q_row, grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity & qL).
         // Quantized triples only; dense batched decode keeps the solo dispatch above.
         .name = "sushi_attn_qsa256_qsplit_slots",
         .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
@@ -954,6 +954,52 @@ const static_specs = [_]KernelSpec{
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int },
             .{ .name = "QUANT", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "DK", .kind = .fc_int },
+            .{ .name = "DV", .kind = .fc_int },
+            .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
+        },
+        .fc_filter = qsaQsplitFcFilter,
+    },
+    .{
+        // Slot-batched (2..8 slots, equal width qL >= 1) bf16/f16 variant of the split pass.
+        .name = "sushi_attn_qsa256_qsplit_bf16_slots",
+        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = attn.QSA_BF16_SLOTS_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "k0", .ty = par("T") },
+            .{ .name = "v0", .ty = par("T") },
+            .{ .name = "k1", .ty = par("T") },
+            .{ .name = "v1", .ty = par("T") },
+            .{ .name = "k2", .ty = par("T") },
+            .{ .name = "v2", .ty = par("T") },
+            .{ .name = "k3", .ty = par("T") },
+            .{ .name = "v3", .ty = par("T") },
+            .{ .name = "k4", .ty = par("T") },
+            .{ .name = "v4", .ty = par("T") },
+            .{ .name = "k5", .ty = par("T") },
+            .{ .name = "v5", .ty = par("T") },
+            .{ .name = "k6", .ty = par("T") },
+            .{ .name = "v6", .ty = par("T") },
+            .{ .name = "k7", .ty = par("T") },
+            .{ .name = "v7", .ty = par("T") },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "pacc", .ty = fix(.float32) },
+            .{ .name = "pml", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "NSG", .kind = .fc_int },
+            .{ .name = "NSGT", .kind = .fc_int },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "QUANT", .kind = .ct_int, .ints = &.{0} },
             .{ .name = "DK", .kind = .fc_int },
             .{ .name = "DV", .kind = .fc_int },
             .{ .name = "SPARSE", .kind = .fc_int, .ints = &.{1} },
@@ -1255,6 +1301,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 3, 4, 8 } },
             .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "RPT", .kind = .fc_int, .ints = &.{ 2, 4 } },
         },
         .fc_filter = qmvRowsFcFilter,
     },
@@ -1671,7 +1718,10 @@ const static_specs = [_]KernelSpec{
             .{ .name = "N_size", .ty = fix(.int32), .scalar = true },
         },
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
-        .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "RPT", .kind = .fc_int, .ints = &.{ 2, 4 } },
+        },
     },
     .{
         .name = "verify_route_pack",

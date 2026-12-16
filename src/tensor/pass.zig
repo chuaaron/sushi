@@ -26,6 +26,7 @@ const phases = storage.phases;
 
 /// The first early hand-over of a burst comes after this many dispatches; each one after takes twice as many.
 pub const kick_first = 4;
+const wide_max_dispatches: u32 = 512;
 
 /// Bytes the open pass may free yet still bind before it is handed over: the pool cannot hand them out again until
 /// then, so a pass grown by the kicks' doubling held every buffer it freed. MLX commits a command buffer by bytes too.
@@ -113,6 +114,24 @@ pub const RdmaSync = struct {
     pub fn fenceToken(self: RdmaSync, seq: u64) u32 {
         return @truncate(seq -| self.epochBase());
     }
+};
+
+/// Abort/poison and suspension-drain hooks for external GPU<->CPU `MTLSharedEvent`
+/// synchronizers (e.g. `KvOffload`), mirroring `RdmaSync.discard_fn`.
+pub const ExternalEventAbort = struct {
+    /// Invoked by `discardOpenPass` and failed-pass `waitUpto` error recovery so the CPU
+    /// offload engine marks poisoned, advances `ev_cpu_ready` past all encoded waits
+    /// (preventing Metal's 5-10s watchdog hang), and wakes any blocked listener thread.
+    abort_fn: *const fn (ctx: *anyopaque, reason_seq: u64) void,
+    /// Re-arm poisoned events only after the old queue has drained.
+    reset_fn: ?*const fn (?*anyopaque) void = null,
+    /// Optional predicate returning true while the external engine holds active offload
+    /// pins or pending GPU<->CPU event handshakes (`canSuspendExecution` / `suspendExecution`).
+    inflight_fn: ?*const fn (ctx: *anyopaque) bool = null,
+    /// Optional drain callback invoked by `suspendExecution` after GPU sync to release
+    /// idle offload pins before switching hosted models.
+    drain_fn: ?*const fn (ctx: *anyopaque) void = null,
+    ctx: *anyopaque,
 };
 
 pub const RdmaState = struct {
@@ -599,6 +618,8 @@ pub const ExecEnv = struct {
     mapped_counters: *storage.MappedCounters,
     take_back_fn: *const fn () void,
     release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void = null,
+    kv_offload_active: bool = false,
+    ext_abort: ?ExternalEventAbort = null,
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
@@ -857,6 +878,41 @@ pub const Scheduler = struct {
     retiring_fences: [max_retiring_fences]RetiringFence = undefined,
     retiring_head: usize = 0,
     retiring_len: usize = 0,
+    /// External GPU<->CPU shared-event abort/poison hook (e.g. `KvOffload`).
+    ext_abort: ?ExternalEventAbort = null,
+    /// True while the open pass carries an external `waitSharedEvent`.
+    pass_has_ext_wait: bool = false,
+    /// Highest pass sequence carrying an external shared-event signal or wait.
+    ext_event_seq: u64 = 0,
+    /// Metal 3 Two-Encoder Same-CB intra-pass fence separating Encoder 1 from Encoder 2.
+    pass_mid_fence: ?metal.Fence = null,
+
+    pub fn setExternalEventAbort(self: *Scheduler, cfg: ?ExternalEventAbort) void {
+        self.ext_abort = cfg;
+    }
+
+    /// True while any GPU pass with an external shared-event signal/wait is open or in flight,
+    /// or while the external engine's `inflight_fn` reports active offload pins/waits.
+    pub fn hasPendingExternalEvents(self: *const Scheduler, ext_abort_override: ?ExternalEventAbort) bool {
+        if (self.pass_has_ext_wait or self.ext_event_seq > self.done) return true;
+        const ea = ext_abort_override orelse self.ext_abort;
+        if (ea) |h| {
+            if (h.inflight_fn) |f| return f(h.ctx);
+        }
+        return false;
+    }
+
+    fn retireMidFence(self: *Scheduler, fence: metal.Fence) void {
+        if (fence.raw == null) return;
+        if (self.retiring_len == max_retiring_fences) {
+            self.reclaimRetiringFences();
+        }
+        if (self.retiring_len < max_retiring_fences) {
+            const idx = (self.retiring_head + self.retiring_len) % max_retiring_fences;
+            self.retiring_fences[idx] = .{ .fence = fence, .ready_after = self.seq };
+            self.retiring_len += 1;
+        }
+    }
 
     fn acquireFence(self: *Scheduler, dev: *const metal.Device) Error!metal.Fence {
         // Metal 4 uses queue-stage barriers (`barrierAfterQueueStages:`) for inter-CB ordering; no MTLFence needed.
@@ -924,6 +980,10 @@ pub const Scheduler = struct {
     }
 
     pub fn releaseFencePool(self: *Scheduler) void {
+        if (self.pass_mid_fence) |mf| {
+            mf.release();
+            self.pass_mid_fence = null;
+        }
         for (self.free_fences[0..self.free_fences_n]) |f| f.release();
         self.free_fences_n = 0;
         while (self.retiring_len > 0) {
@@ -1021,6 +1081,7 @@ pub const Scheduler = struct {
                     self.pass = null;
                     try self.commitPass(open, env);
                     self.kick_after *|= 2;
+                    if (!env.narrow_mode) self.kick_after = @min(self.kick_after, wide_max_dispatches);
                     self.burst = true;
                     env.stats.kicks += 1;
                 } else if (self.pass_freed >= pass_freed_cap) {
@@ -1028,7 +1089,7 @@ pub const Scheduler = struct {
                     self.pass = null;
                     try self.commitPass(open, env);
                     env.stats.freed_kicks += 1;
-                } else if (env.narrow_mode and self.pass_dispatches >= env.pass_bounds.dispatches) {
+                } else if (self.pass_dispatches >= (if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches)) {
                     self.pass = null;
                     try self.commitPass(open, env);
                     env.stats.bound_kicks += 1;
@@ -1038,6 +1099,14 @@ pub const Scheduler = struct {
         if (self.pass == null) {
             if (self.flying.items.len >= 254) {
                 try self.waitFor(self.flying.items[self.flying.items.len - 254].seq, env);
+            }
+            if (env.dev.unavailable()) {
+                if (self.flying.items.len != 0) try self.waitFor(self.seq - 1, env);
+                metal.recoverStalledQueue();
+                if (metal.healthFault()) |reason| {
+                    metal.setError(reason);
+                    return error.MetalCommand;
+                }
             }
             self.pass = env.dev.beginConcurrent(&self.rec);
             self.rdma.pass_start_gpu_waited_rdma = self.rdma.gpu_waited_rdma;
@@ -1259,6 +1328,10 @@ pub const Scheduler = struct {
     }
 
     pub fn discardOpenPass(self: *Scheduler, open: metal.Pass, rdma_cfg: ?RdmaSync) void {
+        self.discardOpenPassInner(open, rdma_cfg, self.ext_abort);
+    }
+
+    fn discardOpenPassInner(self: *Scheduler, open: metal.Pass, rdma_cfg: ?RdmaSync, ext_abort: ?ExternalEventAbort) void {
         open.discard();
         self.clearHazards();
         // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
@@ -1269,6 +1342,20 @@ pub const Scheduler = struct {
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
         self.pass_freed = 0;
+        if (self.pass_mid_fence) |mf| {
+            self.returnFreeFence(mf);
+            self.pass_mid_fence = null;
+        }
+        self.pass_has_ext_wait = false;
+        if (self.ext_event_seq >= self.seq) self.ext_event_seq = self.seq -| 1;
+
+        const ea = ext_abort orelse self.ext_abort;
+        // Poison the external CPU offload engine and advance `ev_cpu_ready` past all encoded waits
+        // BEFORE draining already-flying passes so no flying CB waiting on `ev_cpu_ready` can hit
+        // Metal's 5-10s watchdog hang.
+        if (ea) |h| h.abort_fn(h.ctx, self.seq);
+
+        var waited_flying = false;
         if (self.rdma.pass_rdma_ops > 0) {
             if (rdma_cfg) |rs| {
                 // Latch RDMA worker cancellation BEFORE advancing `gpu_done_ptr` so jobs belonging
@@ -1288,6 +1375,7 @@ pub const Scheduler = struct {
                             rs.rdma_done_ptr.store(tok, .release);
                         }
                     }
+                    waited_flying = true;
                     // On the healthy path, advance ONLY `gpu_done_ptr` so queued RDMA jobs from this
                     // discarded pass do not stall; leave `rdma_done_ptr` untouched so GPU `fence_wait`
                     // still synchronizes against real RDMA worker completions.
@@ -1295,6 +1383,9 @@ pub const Scheduler = struct {
                 }
             }
             self.rdma.pass_rdma_ops = 0;
+        }
+        if (ea != null and !waited_flying) {
+            for (self.flying.items) |f| f.cmd.waitDone();
         }
         if (self.rdma.gpu_waited_rdma > self.rdma.pass_start_gpu_waited_rdma) {
             self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, self.rdma.gpu_waited_rdma);
@@ -1306,7 +1397,7 @@ pub const Scheduler = struct {
     }
 
     /// A pass that binds bytes a host fill is still writing is dropped unrun: the GPU would read them half written.
-    fn refuseFillingReads(self: *Scheduler, open: metal.Pass, refused_fill: *RefusedFill, rdma_cfg: ?RdmaSync) Error!void {
+    fn refuseFillingReads(self: *Scheduler, open: metal.Pass, refused_fill: *RefusedFill, rdma_cfg: ?RdmaSync, ext_abort: ?ExternalEventAbort) Error!void {
         const marks = fill_marks.snapshot();
         const read: Range, const mark: [2]usize = blk: {
             for (self.pass_mapped.items) |range| if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
@@ -1318,14 +1409,14 @@ pub const Scheduler = struct {
             return;
         };
         refused_fill.* = .{ .read = read.ptr, .read_len = read.len, .fill = mark[0], .fill_len = mark[1] - mark[0], .dispatches = self.pass_dispatches };
-        self.discardOpenPass(open, rdma_cfg);
+        self.discardOpenPassInner(open, rdma_cfg, ext_abort);
         return error.ReadsFillingSlab;
     }
 
     /// Ends the open pass's encoding rules and hands it to the GPU: it waits for the passes that wrote what it binds
     /// and marks what it writes.
     pub fn commitPass(self: *Scheduler, open: metal.Pass, env: ExecEnv) Error!void {
-        return self.commitPassWithSignal(open, env, null, 0);
+        return self.commitPassWithSignal(open, env, null, 0, null);
     }
 
     /// Encodes `waitForFence:` on the open pass for the previous flying pass (for strict pass ordering) and any
@@ -1333,6 +1424,16 @@ pub const Scheduler = struct {
     /// `waitSharedEvent`) and BEFORE `replay()` / `encodeSignal()`, because Metal's `waitForFence:` only stalls
     /// commands encoded after it on the same encoder.
     fn encodePassWaitFences(self: *Scheduler, open_pass: *metal.Pass) void {
+        if (self.pass_mid_fence) |mf| {
+            self.pass_mid_fence = null;
+            open_pass.ensureEncoder();
+            open_pass.waitFence(mf);
+            noteTestEvent(.wait_fence);
+            self.retireMidFence(mf);
+            self.pass_waited_fences = true;
+            self.pass_waited[0] = mf;
+            self.pass_waited_n = 1;
+        }
         if (!self.pass_waited_fences) {
             self.pass_waited_fences = true;
             if (self.flying.items.len > 0) {
@@ -1361,7 +1462,7 @@ pub const Scheduler = struct {
     }
 
     fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg);
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         var open_pass = open;
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
@@ -1378,20 +1479,22 @@ pub const Scheduler = struct {
         return open_pass;
     }
 
-    pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64) Error!void {
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg);
+    pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64, ext_sig: ?metal.EventPoint) Error!void {
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         const was_committing = self.committing_open;
         defer if (!was_committing and self.deferred_take_back) {
             self.deferred_take_back = false;
             env.take_back_fn();
         };
         defer self.committing_open = was_committing;
-        errdefer self.discardOpenPass(open, env.rdma_cfg);
+        errdefer self.discardOpenPassInner(open, env.rdma_cfg, env.ext_abort);
         self.committing_open = true;
         // At most `passes` committed and unfinished once this one is: the open pass is not one of them, so no wait commits it.
         // Keep flying command buffers strictly below `newCommandQueueWithMaxCommandBufferCount: 256` across all modes.
+        // Raise `pass_cap` above `PassBounds.passes = 16` when RDMA or `KvOffload` (Metal 4 Split-CB) is active.
         const max_flying_cb: usize = 254;
-        const pass_cap = @min(if (env.rdma_cfg != null) @max(env.pass_bounds.passes, max_flying_cb) else env.pass_bounds.passes, max_flying_cb);
+        const raised_cap = env.rdma_cfg != null or env.kv_offload_active;
+        const pass_cap = @min(if (raised_cap) @max(env.pass_bounds.passes, max_flying_cb) else env.pass_bounds.passes, max_flying_cb);
         if (self.flying.items.len >= max_flying_cb) {
             try self.waitFor(self.flying.items[self.flying.items.len - max_flying_cb].seq, env);
         } else if (env.narrow_mode and self.flying.items.len >= pass_cap) {
@@ -1423,7 +1526,15 @@ pub const Scheduler = struct {
         noteTestEvent(.update_fence);
         self.clearPassBinds();
         const want_timing = kernels.n > 0 or metal.metal4TimingEnabled() or timeline.enabled();
-        self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commitWithTiming(want_timing), .fence = fence, .seq = self.seq, .phase = env.phase, .pass_phase = env.pass_phase, .kernels = kernels });
+        const committed = if (ext_sig) |sig|
+            open_pass.commitSignalWithTiming(sig, want_timing)
+        else
+            open_pass.commitWithTiming(want_timing);
+        self.flying.appendAssumeCapacity(.{ .cmd = committed, .fence = fence, .seq = self.seq, .phase = env.phase, .pass_phase = env.pass_phase, .kernels = kernels });
+        if (ext_sig != null or self.pass_has_ext_wait) {
+            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+        }
+        self.pass_has_ext_wait = false;
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
         self.seq += 1;
@@ -1435,6 +1546,88 @@ pub const Scheduler = struct {
         self.pass_waited_n = 0;
         env.stats.submits += 1;
         env.stats.most_flying = @max(env.stats.most_flying, self.flying.items.len);
+    }
+
+    /// Commits the open pass (opening one if needed) signaling `ev` at `val` once the pass finishes
+    /// on the GPU queue, waking CPU-side offload workers with full `MTLStorageModeShared` visibility.
+    pub fn encodeExternalSignal(self: *Scheduler, ev: metal.SharedEvent, val: u64, env: ExecEnv, kernel_prof_on: bool) Error!void {
+        if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
+        const open = self.pass.?;
+        self.pass = null;
+        try self.commitPassWithSignal(open, env, null, 0, .{ .ev = ev, .val = val });
+        env.stats.handovers += 1;
+    }
+
+    /// Dual-path GPU wait for `ev >= val` preserving Encoder 1 GPU overlap with CPU offload I/O:
+    /// - **Metal 4 (`p.m4 != null`, default):** commits Encoder 1 (`CB_a`) immediately so Encoder 1
+    ///   never stalls behind `ev`, then opens `CB_b` with queue-level `waitSharedEvent(ev, val)`.
+    /// - **Metal 3 (`p.m4 == null`):** flushes `self.rec` into Encoder 1, updates an intra-CB
+    ///   `mid_fence`, ends Encoder 1, encodes `encodeWaitForEvent(ev, val)` on the SAME `MTLCommandBuffer`,
+    ///   and leaves the pass open for Encoder 2 inside 1 CB.
+    pub fn flushEncoderAndWaitEvent(self: *Scheduler, ev: metal.SharedEvent, val: u64, env: ExecEnv, kernel_prof_on: bool) Error!void {
+        if (env.dev.metal4Active()) {
+            if (self.pass) |open| {
+                const has_work = self.pass_dispatches > 0 or
+                    self.rec.cmds.items.len > 0 or
+                    open.encoder != null or
+                    self.rdma.pass_wait_rdma > self.rdma.gpu_waited_rdma;
+                if (has_work) {
+                    self.pass = null;
+                    try self.commitPassWithSignal(open, env, null, 0, null);
+                    env.stats.handovers += 1;
+                }
+            }
+            const next = if (self.pass) |o| o else try self.openPass(env, kernel_prof_on);
+            next.waitSharedEvent(ev, val);
+            self.pass_has_ext_wait = true;
+            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            return;
+        }
+
+        // Metal 3: Two-Encoder Same-CB.
+        if (self.pass == null) {
+            const fresh = try self.openPass(env, kernel_prof_on);
+            fresh.waitSharedEvent(ev, val);
+            self.pass_has_ext_wait = true;
+            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            return;
+        }
+
+        var open_pass = self.pass.?;
+        const has_work = self.pass_dispatches > 0 or
+            self.rec.cmds.items.len > 0 or
+            open_pass.encoder != null or
+            self.rdma.pass_wait_rdma > self.rdma.gpu_waited_rdma;
+        if (!has_work and open_pass.encoder == null) {
+            open_pass.waitSharedEvent(ev, val);
+            self.pass_has_ext_wait = true;
+            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            return;
+        }
+
+        self.pass = null;
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open_pass, env.refused_fill, env.rdma_cfg, env.ext_abort);
+        errdefer self.discardOpenPassInner(open_pass, env.rdma_cfg, env.ext_abort);
+
+        const mid_fence = try self.acquireFence(env.dev);
+        errdefer self.returnFreeFence(mid_fence);
+
+        _ = self.rdma.flushWait(&open_pass, env.rdma_cfg);
+        self.encodePassWaitFences(&open_pass);
+        env.stats.barriers += open_pass.replay();
+        noteTestEvent(.replay);
+        open_pass.ensureEncoder();
+        open_pass.updateFence(mid_fence);
+        noteTestEvent(.update_fence);
+        open_pass.endEncoder();
+        open_pass.waitSharedEvent(ev, val);
+
+        self.pass_mid_fence = mid_fence;
+        self.pass_waited_fences = false;
+        self.pass_waited_n = 0;
+        self.pass_has_ext_wait = true;
+        self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+        self.pass = open_pass;
     }
 
     /// Hands the open pass to the GPU without waiting for it.
@@ -1480,10 +1673,13 @@ pub const Scheduler = struct {
                 self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, prev_slot_seq);
             }
         }
-        if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and self.pass_dispatches < env.pass_bounds.dispatches and self.pass_freed < pass_freed_cap) {
+        const dispatch_bound = if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches;
+        if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and
+            self.pass_dispatches < dispatch_bound and self.pass_freed < pass_freed_cap)
+        {
             self.pass = try self.flushPassForRdma(open, env, src, rdma_seq);
         } else {
-            try self.commitPassWithSignal(open, env, src, rdma_seq);
+            try self.commitPassWithSignal(open, env, src, rdma_seq, null);
         }
         if (staged) |st| {
             self.rdma.stage_slot_seq[st.slot] = rdma_seq;
@@ -1696,6 +1892,9 @@ pub const Scheduler = struct {
         // A failed pass ends the rest for the caller, not for the GPU: the passes behind it run on, and each still binds
         // its buffers until it ends.
         if (failed != null) {
+            if (env.ext_abort orelse self.ext_abort) |ea| {
+                ea.abort_fn(ea.ctx, self.seq);
+            }
             if (env.rdma_cfg) |rs| {
                 // Latch RDMA cancellation BEFORE publishing completion fences so any queued job
                 // from an uncommitted open pass (e.g. under CB stride > 1) never transmits bytes.
@@ -1742,7 +1941,14 @@ pub const Scheduler = struct {
         }
         self.flying.shrinkRetainingCapacity(kept);
         self.reclaimRetiringFences();
-        self.readGpuSpans(env.stats, env.profiler, 64);
+        self.readGpuSpans(env.stats, env.profiler, if (failed != null) 0 else 64);
+        // Roll back the old encoder before take-back can recycle any of its stores.
+        if (failed != null) {
+            if (self.pass) |open| {
+                self.pass = null;
+                self.discardOpenPassInner(open, env.rdma_cfg, env.ext_abort);
+            }
+        }
         if (kept == 0) self.writers.clearRetainingCapacity();
         self.drainRetired(env);
         if (self.committing_open) {
@@ -1751,6 +1957,9 @@ pub const Scheduler = struct {
             env.take_back_fn();
         }
         metal.commitResident();
+        if (failed) |e| {
+            if (e == error.MetalCommand) metal.recoverStalledQueue();
+        }
         if (commit_err) |e| return e;
         if (failed) |e| return e;
     }
@@ -2625,11 +2834,19 @@ test "pass Scheduler pools Metal 3 fences safely across overlapping passes and e
         retired.deinit(gpa);
     }
 
-    // Submit 4 consecutive passes without waiting.
-    for (0..4) |_| {
+    // Two flying passes suppress the cold ramp. Even with the ramp disabled,
+    // the wide bound must hand over the third pass before another dispatch.
+    for (0..2) |_| {
         _ = try sched.openPass(env, false);
         try sched.submit(env);
     }
+    _ = try sched.openPass(env, false);
+    sched.kick_after = std.math.maxInt(u32);
+    sched.pass_dispatches = 512;
+    _ = try sched.openPass(env, false);
+    try t.expectEqual(@as(usize, 3), sched.flying.items.len);
+    try t.expectEqual(@as(u32, 0), sched.pass_dispatches);
+    try sched.submit(env);
     try t.expectEqual(@as(usize, 4), sched.flying.items.len);
 
     if (dev.metal4Active()) {
@@ -2826,6 +3043,7 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     }
     try t.expectEqual(@as(usize, 3), sched.flying.items.len);
     for (sched.flying.items) |f| f.cmd.waitDone();
+    _ = try sched.openPass(env, false);
     // Simulate a failed/timed-out piggybacked pass (seq 2 > upto=1) while pass 3 is also flying.
     sched.flying.items[1].cmd.m4.?.timed_out = true;
     sched.kick_after = 64;
@@ -2833,6 +3051,7 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     sched.rdma.rdma_seq_submitted = 5;
 
     try t.expectError(error.MetalCommand, sched.waitForKeepWarm(1, env));
+    try t.expect(sched.pass == null);
     // Full recovery MUST have run: RDMA cancel + wait, all 3 flying drained, counters zeroed, cold kick reset,
     // and zero timed-out/failed passes appended to `untimed`.
     try t.expectEqual(@as(usize, 1), ctx.discard_calls);
@@ -2939,4 +3158,92 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     try t.expectEqual(@as(u64, 9), dst_store.rdma.get().write_seq);
     try t.expectEqual(@as(u64, 9), sched.rdma.rdma_seq_submitted);
     try t.expectEqual(@as(u64, 9), sched.rdma.rdma_pending_src_rdma_seq);
+}
+
+test "pass Scheduler recovers a stalled wait, drains timing, and switches to Metal 3 fences" {
+    const t = std.testing;
+    const dev = metal.device() catch return error.SkipZigTest;
+
+    const queues = try metal.TestQueues.install();
+    defer queues.restore();
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    var mapped_counters: storage.MappedCounters = .{};
+    const Ctx = struct {
+        fn takeBack() void {}
+    };
+    const env: ExecEnv = .{
+        .dev = dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = Ctx.takeBack,
+    };
+    defer {
+        sched.syncState(env) catch {};
+        sched.releaseFencePool();
+        for (sched.untimed.items) |u| u.cmd.release();
+        sched.untimed.deinit(gpa);
+        sched.flying.deinit(gpa);
+        sched.next_in.deinit(gpa);
+        sched.next_out.deinit(gpa);
+        sched.pass_binds.deinit(gpa);
+        sched.pass_writes.deinit(gpa);
+        sched.pass_mapped.deinit(gpa);
+        sched.writers.deinit(gpa);
+        sched.rec.cmds.deinit(std.heap.c_allocator);
+        sched.rec.binds.deinit(std.heap.c_allocator);
+        sched.rec.byte_recs.deinit(std.heap.c_allocator);
+        sched.rec.arena.deinit(std.heap.c_allocator);
+        sched.rec.order.deinit(std.heap.c_allocator);
+        sched.rec.counts.deinit(std.heap.c_allocator);
+        retired.deinit(gpa);
+    }
+
+    metal.TestQueues.unhealthy(true);
+    defer metal.TestQueues.unhealthy(false);
+    try t.expectError(error.MetalCommand, sched.openPass(env, false));
+    try t.expect(sched.pass == null);
+    metal.TestQueues.unhealthy(false);
+
+    // A real unprofiled command has a zero span. Backlog 64 would keep it.
+    const pending = dev.begin().commit();
+    pending.waitDone();
+    try sched.untimed.append(gpa, .{ .cmd = pending, .phase = 0, .kernels = .{} });
+    sched.readGpuSpans(&stats, &profiler, 64);
+    try t.expectEqual(@as(usize, 1), sched.untimed.items.len);
+
+    _ = try sched.openPass(env, false);
+    try sched.submit(env);
+    const failed = sched.flying.items[0];
+    try t.expect(failed.fence.raw == null);
+    failed.cmd.waitDone();
+    _ = try sched.openPass(env, false);
+    failed.cmd.m4.?.timed_out = true;
+    metal.TestQueues.stall();
+    try t.expectEqualStrings("metal_queue_stalled", metal.healthFault().?);
+    try t.expectError(error.MetalCommand, sched.waitFor(failed.seq, env));
+    try t.expect(sched.pass == null and sched.flying.items.len == 0);
+    try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
+    try t.expectEqual(@as(u64, 1), stats.gpu_untimed);
+    try t.expect(metal.healthFault() == null);
+
+    try metal.TestQueues.fallback();
+    _ = try sched.openPass(env, false);
+    try sched.submit(env);
+    try t.expect(sched.flying.items[0].fence.raw != null);
+    try sched.syncState(env);
+    try t.expectEqual(@as(usize, 1), sched.free_fences_n);
 }

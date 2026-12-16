@@ -1,11 +1,3 @@
-/* ============================================================================
-   SushiModels — Pure Domain Taxonomy, Filtering, Hero & Savebar Helpers
-   ============================================================================
-   Zero side effects, zero DOM dependency, zero external imports.
-   Organizes 100% of the 27 per-model keys from `src/settings_schema.zig` into
-   6 mutually exclusive domains (`context`, `generation`, `memory`,
-   `prompt-cache`, `loop`, `runtime`) for both `admin.js` and pure-Node tests.
-   ============================================================================ */
 (() => {
   "use strict";
 
@@ -273,14 +265,63 @@
     };
   }
 
+  // Live SSD KV-offload spill estimate for one model given current draft/saved settings and server kv_offload state.
+  // Returns null when server kv_offload is off or the model has no offloadable KV geometry.
+  function estimateKvOffloadSsd(m, draftTexts = {}, serverSettings = null) {
+    const kvo = m?.kv_offload;
+    if (!kvo || !kvo.supported || !kvo.bytes_per_token) return null;
+    const srv = serverSettings?.kv_offload;
+    const mode = srv?.locked ? String(srv.flag ?? "") : String(srv?.file ?? srv?.default ?? "off");
+    if (mode !== "on") return null;
+    const eff = (k) => effectiveRaw(m, k, draftTexts);
+    const explicitCtx = Number(eff("ctx_size"));
+    const ctxVal = explicitCtx || Number(m.context_length) || Number(m.rope?.window) || Number(m.limits?.ctx_size?.max) || 0;
+    if (ctxVal <= 0) return null;
+    const kvRaw = eff("kv_quant") || (m.defaults?.kv_quant != null ? String(m.defaults.kv_quant) : "8");
+    const kvKey = (kvRaw === "off" || kvRaw === "0" || kvRaw === "16") ? "16" : (kvo.bytes_per_token[kvRaw] != null ? kvRaw : "8");
+    const baseBpt = Number(kvo.bytes_per_token[kvKey]) || 0;
+    if (baseBpt <= 0) return null;
+    const mtpBpt = Number(kvo.mtp_bytes_per_token) || 0;
+    const mtpOn = mtpBpt > 0 && effectiveBool(m, "mtp", draftTexts, m.defaults?.mtp !== false);
+    const bpt = baseBpt + (mtpOn ? mtpBpt : 0);
+    const conc = Math.max(1, Number(serverSettings?.max_concurrent?.locked ? serverSettings.max_concurrent.flag : eff("max_concurrent")) || Number(m.defaults?.max_concurrent) || Number(serverSettings?.max_concurrent?.file ?? serverSettings?.max_concurrent?.default ?? 1) || 1);
+    const slabBytes = Number(kvo.slab_bytes) || 0;
+    const availBytes = srv?.avail_bytes != null ? Number(srv.avail_bytes) : null;
+    const maxBudget = availBytes != null ? Math.max(availBytes, slabBytes) : null;
+    const maxCtx = maxBudget != null
+      ? Math.max(0, Math.floor((Math.floor(maxBudget / conc) - 4096) / bpt))
+      : null;
+    const autoCapped = !explicitCtx && maxCtx >= CONTEXT_FLOOR.ctx_size && ctxVal > maxCtx;
+    const contextTokens = autoCapped ? maxCtx : ctxVal;
+    const perReqBytes = 4096 + contextTokens * bpt;
+    const totalBytes = conc * perReqBytes;
+    const liveSpillBytes = totalBytes <= slabBytes ? 0 : totalBytes;
+    const fits = availBytes == null || liveSpillBytes <= availBytes;
+    return {
+      active: true,
+      contextTokens,
+      autoCapped,
+      maxConcurrent: conc,
+      bytesPerToken: bpt,
+      perReqBytes,
+      totalBytes,
+      slabBytes,
+      liveSpillBytes,
+      availBytes,
+      fits,
+      maxCtx,
+    };
+  }
+
   function domainSummary(domainId, m, ctx) {
     const draft = ctx.draftTexts || {};
     const eff = (k) => effectiveRaw(m, k, draft);
     if (domainId === "context") {
-      const ctxVal = Number(eff("ctx_size")) || Number(m.context_length) || 0;
+      const ssd = estimateKvOffloadSsd(m, draft, ctx.serverSettings);
+      const ctxVal = ssd?.contextTokens || Number(eff("ctx_size")) || Number(m.context_length) || 0;
       const kvRaw = eff("kv_quant") || (m.defaults?.kv_quant != null ? String(m.defaults.kv_quant) : "8");
       const kvLabel = kvRaw === "off" || kvRaw === "16" ? "16-bit KV" : `${kvRaw}-bit KV`;
-      const concVal = eff("max_concurrent")
+      const concVal = ssd?.maxConcurrent || eff("max_concurrent")
         || (m.defaults?.max_concurrent != null ? String(m.defaults.max_concurrent) : "")
         || String(ctx.serverSettings?.max_concurrent?.file ?? ctx.serverSettings?.max_concurrent?.default ?? 1);
       const yarnVal = eff("yarn_factor");
@@ -290,6 +331,16 @@
         `${concVal} concurrent`,
       ];
       if (yarnVal === "2" || yarnVal === "4") parts.push(`YaRN ×${yarnVal}`);
+      if (ssd) {
+        if (ssd.autoCapped) parts.push("Auto-capped for SSD space");
+        if (ssd.liveSpillBytes === 0) {
+          parts.push("SSD KV: 0 B spill (fits RAM pool)");
+        } else if (!ssd.fits && ssd.availBytes != null) {
+          parts.push(`SSD KV: needs ${formatBytesCompact(ssd.liveSpillBytes)} (> ${formatBytesCompact(ssd.availBytes)} free)`);
+        } else {
+          parts.push(`SSD KV: up to ${formatBytesCompact(ssd.liveSpillBytes)}`);
+        }
+      }
       return parts.join(" · ");
     }
     if (domainId === "generation") {
@@ -595,6 +646,7 @@
     keyApplyMode,
     computeSaveImpact,
     partitionDomains,
+    estimateKvOffloadSsd,
     computeHeroMeters,
     previewTone,
     filterInstalledModels,

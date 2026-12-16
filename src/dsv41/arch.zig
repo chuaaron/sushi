@@ -41,6 +41,7 @@ pub const sched = @import("dsv41_sched.zig"); // slot:sched (S2b)
 pub const prefix = @import("dsv41_prefix.zig"); // slot:prefix (S2c)
 
 pub const bill = @import("dsv41_bill.zig"); // slot:bill (S2d)
+pub const kv_offload = bill.kv_offload;
 
 const config_file = @import("dsv41_config.zig");
 const arch_config = @import("../arch/config.zig");
@@ -153,6 +154,8 @@ pub fn adoptPlan(config: *Config) void {
 /// The wide forward's arms and loop metadata the load recorded, which admission and billing read.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+    config.kv_offload_active = loaded.kv_offload_active;
+    config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
     if (config.dsv41) |*c| {
         c.wide_arms = loaded.dsv41.?.wide_arms;
         c.spill_pools = loaded.dsv41.?.spill_pools;
@@ -225,6 +228,7 @@ pub fn resetCache(xfm: Model) !void {
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try tp.lead(.reset_cache, .{}, &.{});
     }
+    if (xfm.arch_state.dsv41.model) |m| if (m.kv_offload) |rt| rt.resetAllSlots();
     xfm.arch_state.dsv41.reset();
     return arch_host.resetHost(xfm);
 }
@@ -287,6 +291,11 @@ pub fn archWarmMarker(
         }
     }
     for (m.engrams) |*eg| d.addInt("engram wkv", linRateTag(eg.wkv));
+    d.addInt("kv offload", @intFromBool(m.kv_offload != null));
+    if (m.kv_offload) |rt| {
+        d.addInt("kv offload page bytes", rt.geometry.page_bytes);
+        d.addInt("kv offload slabs", rt.n_slabs);
+    }
     d.addInt("dspark", @intFromBool(m.dspark != null));
     if (m.dspark) |ds_w| {
         d.addInt("dspark main_proj", linRateTag(ds_w.main_proj));
@@ -300,6 +309,7 @@ pub fn archWarmMarker(
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
+    if (m.fused) d.add("hc expand", @tagName(@import("dsv41_kernels.zig").hcExpandMode()));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
@@ -351,6 +361,8 @@ pub fn warmup(xfm: Model) !void {
     mlx.engine.trim();
 }
 
+pub const host_sized_plan = true;
+
 /// Records narrow worst-case plans and sample draws before the warm (`planRecord`) so candidate prefill chunks price against them.
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
@@ -376,14 +388,15 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+    const env_key: ?[32]u8 = if (cooler_pipelines.hostPlanKey()) |mk|
         dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
     else
         null;
-    if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
+    if (cooler_pipelines.loadHostPlan(xfm.allocator, dsv41_plan.envelope_arch, env_key)) |loaded_in| {
         var loaded = loaded_in;
         defer loaded.deinit(xfm.allocator);
         m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+        if (!cooler_pipelines.planEnvelopeReadAllowed()) m.recorded.?.envelope_dirty = true;
         return;
     }
 
@@ -463,6 +476,14 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     return serving.forwardDsv41With(xfm, ctx, ids, xfm.arch_state.dsv41.model.?);
 }
 
+pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
+    return @import("dsv41_macro.zig").chunkMaxFor(xfm, ctx, base_step);
+}
+
+pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !mlx.mlx_array {
+    return serving.forwardDsv41HostIds(xfm, ctx, ids);
+}
+
 // DeepSeek drafts with DSpark from its own stages and loads no DFlash drafter, so nothing projects through the shell's
 // empty head.
 pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
@@ -526,6 +547,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m.cfg = own;
     m.cfg.spill_pools = false;
     m.cfg.wide_arms = config_file.WideArms.kernels;
+    m.fused = true;
     m.act = .bfloat16;
     m.embed = .{ .w = none };
     m.head = .{ .w = none };
@@ -613,6 +635,10 @@ test "dsv41 arch: residentExtra bills Engram headroom tiers and honors --memory-
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
     const dsv41_model = @import("dsv41_model.zig");
     const m = xfm.arch_state.dsv41.model orelse return true;
+    if (m.kv_offload) |rt| {
+        const pool_bytes = @as(u64, rt.n_slabs) * rt.geometry.page_bytes;
+        if (n > rt.max_slots or bill.offloadAdmittedConcurrency(&m.cfg, pool_bytes, n, rt.lru_headroom_slabs) < n) return false;
+    }
     if (!m.serves_rows) return n <= 1;
     const max_rows = m.servedJoinedRows();
     if (max_rows > 0 and n > max_rows) return false;
@@ -745,6 +771,8 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .sample_end = sampleEnd,
     .sample_fail = sampleFail,
     .forward_ids = forwardIds,
+    .macro_prefill_chunk_max = macroPrefillChunkMax,
+    .forward_macro_prefill_ids = forwardMacroPrefillIds,
     .serve_install = flags.serve.install,
     .serve_uninstall = flags.serve.uninstall,
     .serve_pool_capped = flags.serve.poolCapped,
@@ -763,6 +791,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .adaptive_follow = adaptive.follow,
     .adaptive_stamp_identity = adaptive.stampIdentity,
     .adaptive_capture = adaptive.snapshots.capture,
+    .adaptive_park_all = adaptive.snapshots.parkAll,
     .adaptive_attach = adaptive.snapshots.attach,
     .reconfig_seats = reconfigSeats,
     .reconfig_loop_params = reconfigLoopParams,

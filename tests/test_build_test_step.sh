@@ -77,12 +77,12 @@ missing = [s for s in need if s not in plan]
 if missing:
     print(f"  FAIL: test-plan missing split steps: {missing}")
     sys.exit(1)
-no_mlib = ["test-host-text", "test-host-bills", "test-host-core", "test-sushibar", "test-encoder", "test-glm-core", "test-glm-attn", "test-glm-capture", "test-mimo", "test-exl3-format"]
+no_mlib = ["test-host-text", "test-host-bills", "test-host-core", "test-sushibar", "test-glm-core", "test-glm-attn", "test-glm-capture", "test-mimo", "test-exl3-format"]
 bad_no = [s for s in no_mlib if plan[s].get("metallib") is not False]
 if bad_no:
     print(f"  FAIL: expected metallib=false for {bad_no}")
     sys.exit(1)
-yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-deepseek-core-model", "test-hy4-plan",
+yes_mlib = ["test-server", "test-encoder", "cooler-load", "test-deepseek-core", "test-deepseek-core-model", "test-hy4-plan",
             "test-qwen-core", "test-qwen-shared", "test-qwen-qsa",
             "test-kernels-core", "test-kernels-stock", "test-kernels-nax",
             "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
@@ -129,5 +129,10 @@ for args in \
     echo "  FAIL: group alias failed to configure: $args"; tail -5 "$TMP/out" | sed 's/^/    /'; FAIL=$((FAIL + 1))
   fi
 done
+
+# Dedicated `bento` standalone converter step is registered in `zig build --help`.
+if ! "$ZIG" build --help >"$TMP/help" 2>&1 || ! grep -qE "^[[:space:]]+bento[[:space:]]+" "$TMP/help"; then
+  echo "  FAIL: zig build --help does not advertise the standalone 'bento' step"; FAIL=$((FAIL + 1))
+fi
 
 [ "$FAIL" -eq 0 ] && echo "PASS: test_build_test_step" || { echo "FAIL: test_build_test_step ($FAIL)"; exit 1; }

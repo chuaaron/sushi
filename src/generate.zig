@@ -189,8 +189,8 @@ pub const Generator = struct {
     /// The occurrence counts of `generated_ids` the penalties read, kept across ticks (`seen_penalty.Counter`).
     /// Host memory only, allocated by the first penalised tick and freed by `deinit`.
     seen_counter: seen_penalty.Counter = .{},
-    /// One-time logit-vocab-width grammar mask buffer when `constraint.mask_buf.len < vocab_size`
-    /// (pre-zeroed tail `[defined_vocab..vocab_size)` so `applyGrammarMask` never allocates per token).
+    /// Shared by padded grammar masks and sparse forced-call choices.
+    mask_has_grammar: bool = false,
     constrained_mask_buf: []bool = &.{},
     constrained_mask_alloc: ?std.mem.Allocator = null,
     /// Degenerate-tail detection must not reconsider a reasoning loop after
@@ -395,6 +395,10 @@ pub const Generator = struct {
     mtp_planner_width: ?u8 = null,
     mtp_planner_probe: bool = false,
     mtp_planner_probes: u8 = 0,
+    /// Group size (`active.len`) for which `mtp_planner_probes` was accumulated (`0` = unset).
+    mtp_planner_probes_n: u8 = 0,
+    /// Max KV bucket (`max_part24`) for which `mtp_planner_probes` was accumulated (`0xff` = unset).
+    mtp_planner_probes_kv: u8 = 0xff,
     mtp_planner_recovery: group_planner.Recovery = .{},
     mtp_planner_recovering: bool = false,
     mtp_planner_history: group_planner.History = .{},
@@ -1280,6 +1284,10 @@ pub const Generator = struct {
     fn logitMaskBuf(self: *Generator, allocator: std.mem.Allocator, constraint: *const Constraint) ![]bool {
         const vocab_size: usize = @max(constraint.token_bytes.bytes.len, self.xfm.config.vocab_size);
         if (constraint.mask_buf.len >= vocab_size) return constraint.mask_buf[0..vocab_size];
+        return self.scratchMask(allocator, vocab_size, .grammar);
+    }
+
+    fn scratchMask(self: *Generator, allocator: std.mem.Allocator, vocab_size: usize, use: enum { grammar, choice }) ![]bool {
         if (self.constrained_mask_buf.len != vocab_size) {
             if (self.constrained_mask_alloc) |prev_a| {
                 prev_a.free(self.constrained_mask_buf);
@@ -1290,7 +1298,11 @@ pub const Generator = struct {
             @memset(buf, false);
             self.constrained_mask_buf = buf;
             self.constrained_mask_alloc = allocator;
+        } else if (use == .choice and self.mask_has_grammar) {
+            // Grammar writes a dense prefix. Choices undo their own sparse writes.
+            @memset(self.constrained_mask_buf, false);
         }
+        self.mask_has_grammar = use == .grammar;
         return self.constrained_mask_buf;
     }
 
@@ -1357,13 +1369,16 @@ pub const Generator = struct {
     /// A sample restricted to `ids`, the branch of a forced call's name.
     fn sampleAmong(self: *Generator, allocator: std.mem.Allocator, logits: mlx.mlx_array, ids: []const u32) !mlx.mlx_array {
         const shape = mlx.getShape(logits);
-        const mask = try allocator.alloc(bool, @intCast(shape[shape.len - 1]));
-        defer allocator.free(mask);
-        @memset(mask, false);
-        for (ids) |id| {
-            if (id < mask.len) mask[id] = true;
-        }
+        const mask = try self.scratchMask(allocator, @intCast(shape[shape.len - 1]), .choice);
+        setChoices(mask, ids, true);
+        defer setChoices(mask, ids, false);
         return self.sampleMasked(logits, mask);
+    }
+
+    fn setChoices(mask: []bool, ids: []const u32, value: bool) void {
+        for (ids) |id| {
+            if (id < mask.len) mask[id] = value;
+        }
     }
 
     /// While a forced call is armed every successor is decided AFTER its
@@ -1460,8 +1475,6 @@ pub const Generator = struct {
         std.debug.assert(forced.len > 0);
         var emitted = std.ArrayList(u32).empty;
         errdefer emitted.deinit(allocator);
-        var input = std.ArrayList(u32).empty;
-        defer input.deinit(allocator);
 
         if (self.pending != null) {
             // Pipelined or shim-seeded: `next_token_id` is in the cache, unpublished.
@@ -1483,7 +1496,6 @@ pub const Generator = struct {
             try emitted.append(allocator, self.next_token_id);
             self.advanceStep(1);
         }
-        try input.appendSlice(allocator, forced);
         for (forced[0 .. forced.len - 1]) |f| {
             try self.generated_ids.append(allocator, f);
             try emitted.append(allocator, f);
@@ -1492,10 +1504,10 @@ pub const Generator = struct {
         self.consecutive_pad = 0;
         self.loop_guard_start = self.generated_ids.items.len;
 
-        const ids_i32 = try allocator.alloc(i32, input.items.len);
+        const ids_i32 = try allocator.alloc(i32, forced.len);
         defer allocator.free(ids_i32);
-        for (input.items, 0..) |t, i| ids_i32[i] = @intCast(t);
-        const shape = [_]c_int{ 1, @intCast(input.items.len) };
+        for (forced, 0..) |t, i| ids_i32[i] = @intCast(t);
+        const shape = [_]c_int{ 1, @intCast(forced.len) };
         const tok_input = try idsArray(self.xfm, ids_i32.ptr, &shape);
         defer _ = mlx.mlx_array_free(tok_input);
         const all_logits = try self.xfm.forwardWith(&self.ctx, tok_input);
@@ -1640,6 +1652,9 @@ pub const Generator = struct {
         const token = head_token orelse return;
         const rows = self.mtpCommittedHistoryLen();
         if (token != self.next_token_id or self.mtp_position_base + rows + 1 != pos) return;
+        if (self.mtp.?.localHistoryWindow(self.xfm)) |win| {
+            if (rows + 1 > win.max_tokens) return;
+        }
         // The row's token is one host id: the head's own append writes it into the ids the load planned, so the commit
         // asks the pool for nothing.
         self.mtp.?.appendHistory(self.xfm, mc, &.{token}, self.last_hidden, @intCast(rows), self.mtpMropeContext(), allocator) catch |err| {
@@ -1830,11 +1845,30 @@ pub const Generator = struct {
         };
     }
 
+    /// Resets a local-window MTP head before an append of `extra_rows` would exceed its cap,
+    /// advancing `mtp_position_base` to the exact absolute position of the next row.
+    pub fn mtpResetLocalWindowIfNeeded(self: *Generator, extra_rows: usize) !bool {
+        const head = self.mtp orelse return false;
+        const mc = if (self.mtp_cache) |*c| c else return false;
+        const win = head.localHistoryWindow(self.xfm) orelse return false;
+        const next_off = spec_types.mtpRoundOff0(self.mtp_hist_stash, mc.step());
+        if (next_off + extra_rows <= win.max_tokens) return false;
+        const next_base = self.mtp_position_base + next_off;
+        if (self.mtp_hist_stash) |*st| st.deinit();
+        self.mtp_hist_stash = null;
+        _ = try mc.reseedAfterForcedCommit();
+        self.mtp_position_base = next_base;
+        return true;
+    }
+
     /// Append the deferred history stash to the head cache now, as a
     /// history-only head forward (lazy; the next head forward realizes it).
     pub fn mtpApplyStash(self: *Generator) !void {
         const late_was = mlx.engine.lateWhere("an MTP history re-append");
         defer _ = mlx.engine.lateWhere(late_was);
+        if (self.mtp_hist_stash != null) {
+            if (try self.mtpResetLocalWindowIfNeeded(0)) return;
+        }
         var st = self.mtp_hist_stash orelse return;
         self.mtp_hist_stash = null;
         defer st.deinit();
@@ -2318,7 +2352,7 @@ pub const Generator = struct {
             self.done = true;
             return null;
         }
-        if (self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
+        if (self.timeout_ns != 0 and self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
             self.done = true;
             self.finish_reason = "length";
             self.finish_details = "timeout";
@@ -2457,7 +2491,7 @@ pub const Generator = struct {
             self.finish_reason = "length";
             return true;
         }
-        if (self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
+        if (self.timeout_ns != 0 and self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
             self.done = true;
             self.finish_reason = "length";
             self.finish_details = "timeout";
@@ -3218,4 +3252,33 @@ test "mtpHistoryEnd: preserves committed head history end across idempotent rele
     gen.releaseGpuState(testing.allocator);
     try testing.expect(gen.mtp_cache == null);
     try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
+}
+
+test "generate disabled timeout leaves the stall clock idle" {
+    var gen: Generator = undefined;
+    gen.step = 0;
+    gen.max_tokens = 2;
+    gen.generated_ids = .empty;
+    gen.timeout_ns = 0;
+    gen.stall = .{ .last_progress_count = 1 };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    try testing.expect(!gen.checkBudgetStop());
+    try testing.expectEqual(1, gen.stall.last_progress_count);
+}
+
+test "generate forced choices reuse a cleared mask across draws and grammar transitions" {
+    var gen: Generator = undefined;
+    gen.constrained_mask_alloc = null;
+    gen.constrained_mask_buf = &.{};
+    defer if (gen.constrained_mask_alloc) |a| a.free(gen.constrained_mask_buf);
+
+    const grammar = try gen.scratchMask(testing.allocator, 4, .grammar);
+    grammar[1] = true;
+    const ids = [_]u32{ 2, 2, 4 };
+    const mask = try gen.scratchMask(testing.allocator, 4, .choice);
+    Generator.setChoices(mask, &ids, true);
+    try testing.expectEqualSlices(bool, &.{ false, false, true, false }, mask);
+    Generator.setChoices(mask, &ids, false);
+    const next_mask = try gen.scratchMask(testing.failing_allocator, 4, .choice);
+    try testing.expectEqualSlices(bool, &.{ false, false, false, false }, next_mask);
 }

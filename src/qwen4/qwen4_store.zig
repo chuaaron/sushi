@@ -38,13 +38,18 @@ pub fn ensureQsaLayerFixed(
     const ring_shape_bad = if (qa.key_buf.array.ctx != null) blk: {
         const arr = qa.key_buf.array;
         const sh = mlx.getShape(arr);
-        break :blk mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
+        break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
     } else true;
-    const need_ring_sync = ring_shape_bad or (entry.aux_state.ctx != null and blk: {
+    var need_ring_sync = ring_shape_bad or (entry.aux_state.ctx != null and blk: {
         const ash = mlx.getShape(entry.aux_state);
         const keep: c_int = @min(ash[1], ring_rows);
-        break :blk !mlx.engine.isOurs(entry.aux_state) or qa.key_rows != keep;
+        break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(entry.aux_state)) or qa.key_rows != keep;
     });
+    if (!need_ring_sync and qa.key_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.key_buf.array)) {
+        if (!(try mlx.engine.soleWithView(qa.key_buf.array, entry.aux_state))) {
+            need_ring_sync = true;
+        }
+    }
     if (need_ring_sync) {
         var new_ring = try mlx_pages.ringBuffer(&.{ batch, ring_rows, idx_hd }, .bfloat16, s);
         errdefer new_ring.deinit();
@@ -93,11 +98,16 @@ pub fn ensureQsaLayerFixed(
     }
     _ = has_mtp;
     {
-        const need_key_alt = if (qa.key_alt.array.ctx != null) blk: {
+        var need_key_alt = if (qa.key_alt.array.ctx != null) blk: {
             const arr = qa.key_alt.array;
             const sh = mlx.getShape(arr);
-            break :blk mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
+            break :blk (mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
         } else true;
+        if (!need_key_alt and qa.key_alt.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.key_alt.array)) {
+            if (!(try mlx.engine.sole(qa.key_alt.array))) {
+                need_key_alt = true;
+            }
+        }
         if (need_key_alt) {
             const had_old_alt = qa.key_alt.array.ctx != null;
             qa.key_alt.deinit();
@@ -120,10 +130,10 @@ pub fn ensureQsaLayerFixed(
     const cur_pooled_cap: c_int = if (qa.pooled_buf.array.ctx != null) blk: {
         const arr = qa.pooled_buf.array;
         const sh = mlx.getShape(arr);
-        if (mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
+        if ((mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
         break :blk sh[1];
     } else 0;
-    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or qa.pooled_blocks != ci(nb_cur)));
+    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and ((mlx.engine.isStream(s) and !mlx.engine.isOurs(entry.qsa_pooled)) or qa.pooled_blocks != ci(nb_cur)));
     // Detach externally-shared `pooled_buf` (e.g. from a RAM prefix-cache snapshot) upfront under `widePhase()`,
     // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`,
     // and without freeing live `entry.qsa_pooled` or zeroing `qa.pooled_blocks` before a replacement succeeds.
@@ -179,10 +189,16 @@ pub fn ensureQsaLayerFixed(
         const cur_score_cap: c_int = if (qa.score_buf.array.ctx != null) blk: {
             const arr = qa.score_buf.array;
             const sh = mlx.getShape(arr);
-            if (mlx.mlx_array_dtype(arr) != .float32 or sh.len != 4 or sh[0] != batch or sh[1] != 1 or sh[2] != idx_hd) break :blk 0;
+            if ((mlx.engine.isStream(s) and !mlx.engine.isOurs(arr)) or mlx.mlx_array_dtype(arr) != .float32 or sh.len != 4 or sh[0] != batch or sh[1] != 1 or sh[2] != idx_hd) break :blk 0;
             break :blk sh[3];
         } else 0;
-        if (cur_score_cap < blocks_cap) {
+        var need_score_sync = cur_score_cap < blocks_cap;
+        if (!need_score_sync and qa.score_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.score_buf.array)) {
+            if (!(try mlx.engine.soleWithView(qa.score_buf.array, qa.score_bank))) {
+                need_score_sync = true;
+            }
+        }
+        if (need_score_sync) {
             // Release old score buffer before allocating the replacement (rebuilt from `qsa_pooled`, never copied).
             const had_old_score = qa.score_bank.ctx != null or qa.score_buf.array.ctx != null;
             if (qa.score_bank.ctx != null) _ = mlx.mlx_array_free(qa.score_bank);
@@ -215,26 +231,49 @@ pub fn reserveFor(
     const cfg = &xfm.config;
     const s = xfm.s;
     const target_reach = @max(reach, 1);
-    cache.reserve_tokens = @max(cache.reserve_tokens, target_reach);
-    cache.bound(@max(cache.end_tokens, target_reach));
-    try cache.growToReservation(s);
+    const offload_rt = xfm.arch_state.qwen4.kv_offload;
+    const offload_on = offload_rt != null;
+    const qsa_res = @max(cache.reserve_tokens, target_reach);
+    const qsa_end = @max(cache.end_tokens, target_reach);
+    const dense_cap: usize = if (offload_on and cfg.indexer_budget > 0)
+        @min(qsa_end, @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1)))
+    else
+        qsa_end;
+    const dry_on = @import("../tensor/api.zig").core_mod.dryOn();
+    const need_dense_kv = !offload_on or dry_on or cache.step <= dense_cap;
+    if (offload_on) {
+        cache.reserve_tokens = dense_cap;
+        cache.bound(dense_cap);
+        if (need_dense_kv) try cache.growToReservation(s);
+    } else {
+        cache.reserve_tokens = qsa_res;
+        cache.bound(qsa_end);
+        try cache.growToReservation(s);
+    }
 
     const ml = xfm.moe_layers orelse return;
     const n_layers: usize = @min(@as(usize, cfg.num_hidden_layers), ml.len);
     const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
     const hd: c_int = @intCast(cfg.head_dim);
 
+    const mtp_local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
     if (entries) |es| {
-        qwen4_qsa_state.reserveQsaHistoryWithHead(es, if (mtp_live) |mlv| mlv.entry else null, .{
-            .reserve = cache.reserve_tokens,
-            .end = cache.end_tokens,
+        qwen4_qsa_state.reserveQsaHistoryWithHead(es, if (!mtp_local_only) (if (mtp_live) |mlv| mlv.entry else null) else null, .{
+            .reserve = qsa_res,
+            .end = qsa_end,
         });
     } else if (mtp_live) |mlv| {
-        qwen4_qsa_state.reserveQsaHistory(mlv.entry[0..1], .{
-            .reserve = cache.reserve_tokens,
-            .end = cache.end_tokens,
-        });
+        if (!mtp_local_only) {
+            qwen4_qsa_state.reserveQsaHistory(mlv.entry[0..1], .{
+                .reserve = qsa_res,
+                .end = qsa_end,
+            });
+        }
     }
+    if (offload_rt) |rt| if (rt.mtp_layer_ord != null) if (mtp_live) |mlv| {
+        const mtp_key = xfm.arch_state.qwen4.mtpCacheKey(mlv.cache);
+        rt.pairMtpKey(@intFromPtr(cache), mtp_key);
+    };
 
     const dk: usize = cfg.linear_key_head_dim;
     const dv: usize = cfg.linear_value_head_dim;
@@ -275,8 +314,8 @@ pub fn reserveFor(
                         const le = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, cache.config);
                         try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], s);
                         if (le.extra_kv) |*ekv| {
-                            ekv.reserve_tokens = @max(ekv.reserve_tokens, cache.reserve_tokens);
-                            ekv.bound(@max(ekv.end_tokens, cache.end_tokens));
+                            ekv.reserve_tokens = @max(ekv.reserve_tokens, qsa_res);
+                            ekv.bound(@max(ekv.end_tokens, qsa_end));
                             try ekv.growToReservation(s);
                             for (0..extra_passes) |pi| {
                                 try ekv.preallocateGlobalLayer(@intCast(pi), 1, kv_heads, hd, hd, .bfloat16, s);
@@ -284,11 +323,11 @@ pub fn reserveFor(
                         }
                         if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
                             qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, .{
-                                .reserve = cache.reserve_tokens,
-                                .end = cache.end_tokens,
+                                .reserve = qsa_res,
+                                .end = qsa_end,
                             });
                             for (le.extra_ssm) |*xe| {
-                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_spec, s);
+                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, qsa_end, cfg, has_spec, s);
                             }
                         }
                     },
@@ -336,9 +375,9 @@ pub fn reserveFor(
     for (ml[0..n_layers], 0..) |*lw, li| {
         switch (lw.attn) {
             .full => |*fa| {
-                try cache.preallocateGlobalLayer(@intCast(li), 1, kv_heads, hd, hd, .bfloat16, s);
+                if (need_dense_kv) try cache.preallocateGlobalLayer(@intCast(li), 1, kv_heads, hd, hd, .bfloat16, s);
                 if (entries) |es| if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-                    try ensureQsaLayerFixed(&es[li], 1, idx_hd, idx_nh, qsa_ratio, cache.end_tokens, cfg, has_spec, s);
+                    try ensureQsaLayerFixed(&es[li], 1, idx_hd, idx_nh, qsa_ratio, qsa_end, cfg, has_spec, s);
                 };
             },
             .linear => {
@@ -418,7 +457,7 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
         }
     }
     if (!needs_work) {
-        bindLoopExtraRows(ml, es, cs, ce, cache);
+        bindLoopExtraRows(ml, es, cs, ce, cache, xfm.arch_state.qwen4.kv_offload != null);
         return;
     }
     const owned = if (mlx.engine.isStream(xfm.s)) mlx.engine.widePhase() else null;
@@ -433,7 +472,7 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
         _ = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, kv_opt);
         try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], xfm.s);
     }
-    bindLoopExtraRows(ml, es, cs, ce, cache);
+    bindLoopExtraRows(ml, es, cs, ce, cache, xfm.arch_state.qwen4.kv_offload != null);
     if (first_qsa) |fq| {
         try qwen4_qsa_state.linkLoopRollbackPeers(es, xfm.allocator, fq, cs, ce);
     }
@@ -441,15 +480,16 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
 
 /// Propagates `cache`'s bound row horizon (`reserve_tokens`, `end_tokens`) onto each core full-attention
 /// layer's extra-pass KV cache and QSA history entries when running without recorded plans (e.g. `kld`).
-fn bindLoopExtraRows(ml: anytype, es: []SSMCacheEntry, cs: usize, ce: usize, cache: *const KVCache) void {
+fn bindLoopExtraRows(ml: anytype, es: []SSMCacheEntry, cs: usize, ce: usize, cache: *const KVCache, offload: bool) void {
     if (cache.end_tokens == 0) return;
-    const hold: trunk_mod.Hold = .{ .reserve = cache.reserve_tokens, .end = cache.end_tokens };
+    const dense: trunk_mod.Hold = .{ .reserve = cache.reserve_tokens, .end = cache.end_tokens };
     for (cs..ce) |li| {
         if (ml[li].attn != .full) continue;
         if (qwen4_qsa_state.loopExtraOf(&es[li])) |le| {
+            const hold = if (offload) qwen4_qsa_state.qsaHold(&es[li]) orelse dense else dense;
             if (le.extra_kv) |*ekv| {
-                ekv.reserve_tokens = @max(ekv.reserve_tokens, cache.reserve_tokens);
-                ekv.bound(@max(ekv.end_tokens, cache.end_tokens));
+                ekv.reserve_tokens = @max(ekv.reserve_tokens, hold.reserve);
+                ekv.bound(@max(ekv.end_tokens, hold.end));
             }
             qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, hold);
         }
@@ -499,23 +539,47 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
     const cfg = &xfm.config;
     const m = &(xfm.arch_state.qwen4.mtp orelse return);
     const target = @max(reach, 1);
-    live.cache.reserve_tokens = @max(live.cache.reserve_tokens, target);
-    live.cache.bound(@max(live.cache.end_tokens, target));
-    try live.cache.growToReservation(xfm.s);
-    const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
-    const hd: c_int = @intCast(cfg.head_dim);
-    try live.cache.preallocateGlobalLayer(cfg.num_hidden_layers, 1, kv_heads, hd, hd, .bfloat16, xfm.s);
+    const offload_rt = xfm.arch_state.qwen4.kv_offload;
+    const offload_on = offload_rt != null;
+    const local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
+    const local_cap: usize = if (local_only)
+        @max(if (cfg.indexer_budget > 0) @as(usize, cfg.indexer_budget) else @as(usize, 2048), live.cache.step)
+    else
+        @import("std").math.maxInt(usize);
+    const qsa_res = @min(@max(live.cache.reserve_tokens, target), local_cap);
+    const qsa_end = @min(@max(live.cache.end_tokens, target), local_cap);
+    const dense_cap: usize = if (local_only)
+        qsa_end
+    else if (offload_on and cfg.indexer_budget > 0)
+        @min(qsa_end, @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1)))
+    else
+        qsa_end;
+    const dry_on = @import("../tensor/api.zig").core_mod.dryOn();
+    const need_dense_kv = !offload_on or local_only or dry_on or live.cache.step <= dense_cap;
+    if (offload_on and !local_only) {
+        live.cache.reserve_tokens = dense_cap;
+        live.cache.bound(dense_cap);
+    } else {
+        live.cache.reserve_tokens = qsa_res;
+        live.cache.bound(qsa_end);
+    }
+    if (need_dense_kv) {
+        try live.cache.growToReservation(xfm.s);
+        const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
+        const hd: c_int = @intCast(cfg.head_dim);
+        try live.cache.preallocateGlobalLayer(cfg.num_hidden_layers, 1, kv_heads, hd, hd, .bfloat16, xfm.s);
+    }
 
     const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
     const idx_nh: c_int = @intCast(cfg.indexer_n_heads);
     const qsa_ratio: usize = @max(@as(usize, cfg.indexer_compress_ratio), 1);
     qwen4_qsa_state.reserveQsaHistory(live.entry[0..1], .{
-        .reserve = live.cache.reserve_tokens,
-        .end = live.cache.end_tokens,
+        .reserve = qsa_res,
+        .end = qsa_end,
     });
     switch (m.layer.attn) {
         .full => |*fa| if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-            try ensureQsaLayerFixed(live.entry, 1, idx_hd, idx_nh, qsa_ratio, live.cache.end_tokens, cfg, true, xfm.s);
+            try ensureQsaLayerFixed(live.entry, 1, idx_hd, idx_nh, qsa_ratio, qsa_end, cfg, true, xfm.s);
         },
         .linear => {},
     }
@@ -543,7 +607,7 @@ test "qwen4_store: bindLoopExtraRows propagates cache horizon onto extra-pass KV
     cache.reserve_tokens = 256;
     cache.bound(384);
 
-    bindLoopExtraRows(&ml, &es, 0, 2, &cache);
+    bindLoopExtraRows(&ml, &es, 0, 2, &cache, false);
     try t.expectEqual(@as(usize, 256), le.extra_kv.?.reserve_tokens);
     try t.expectEqual(@as(usize, 384), le.extra_kv.?.end_tokens);
     for (le.extra_ssm) |*xe| {
@@ -555,7 +619,7 @@ test "qwen4_store: bindLoopExtraRows propagates cache horizon onto extra-pass KV
     // Horizon growth updates extra-pass KV and QSA holds in place.
     cache.reserve_tokens = 512;
     cache.bound(640);
-    bindLoopExtraRows(&ml, &es, 0, 2, &cache);
+    bindLoopExtraRows(&ml, &es, 0, 2, &cache, false);
     try t.expectEqual(@as(usize, 512), le.extra_kv.?.reserve_tokens);
     try t.expectEqual(@as(usize, 640), le.extra_kv.?.end_tokens);
     for (le.extra_ssm) |*xe| {
@@ -563,4 +627,10 @@ test "qwen4_store: bindLoopExtraRows propagates cache horizon onto extra-pass KV
         try t.expectEqual(@as(usize, 512), h.reserve);
         try t.expectEqual(@as(usize, 640), h.end);
     }
+
+    // Offloading caps only the trunk's dense staging, never the extra passes.
+    qwen4_qsa_state.reserveQsaHistory(&es, .{ .reserve = 4096, .end = 8192 });
+    bindLoopExtraRows(&ml, &es, 0, 2, &cache, true);
+    try t.expectEqual(@as(usize, 8192), le.extra_kv.?.end_tokens);
+    for (le.extra_ssm) |*xe| try t.expectEqual(@as(usize, 8192), qwen4_qsa_state.qsaHold(xe).?.end);
 }

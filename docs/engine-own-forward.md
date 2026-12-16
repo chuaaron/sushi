@@ -379,11 +379,19 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   split into the input's runs of joined axes copies. An elementwise op over contiguous or one-element inputs takes the
   flat arm (32-bit indices, four elements a thread); strided or broadcast inputs take the strided location, on 32-bit
   integers when the output and every input reach under 2^31 elements (`generalSource`), and a grid of three axes or
-  fewer reads each location straight off the thread's position (`_g3`, MLX's `g3`), with no divide. A
-  concatenate of two to four row-contiguous parts of one dtype is one dispatch (`concatSource`), where MLX copies
-  each part.
+  fewer reads each location straight off the thread's position (`_g3`, MLX's `g3`), with no divide.
+- **Packed copies require aligned Metal addresses** including slab and view offsets. `take` packs contiguous
+  trailing groups of 2- or 4-byte elements when every table step preserves 8-byte alignment. A row-contiguous
+  `concatenate` of 2–16 same-dtype parts can pack 2-byte elements when each part spans whole words per outer row.
+  Warmup prepares both widths before seal, including when the first result is empty.
 - **A float scalar is made on the host in its dtype** (`mlx_util.scalarOf`, rounded to nearest even as the GPU's cast):
   a constant costs no dispatch.
+- **Load and wide passes commit after 512 dispatches** even with a busy queue. Narrow passes retain their planned bounds.
+- **Metal 4 waits check fault feedback every 250 ms** if the shared event stops advancing. The failed request keeps its
+  Metal diagnostic. A late signal permits reuse only after all submissions finish, quarantine empties, the stalled
+  commit has no feedback error and a two-second probe succeeds. Otherwise the inference thread probes a fresh
+  Metal 4 queue, then tries Metal 3 once. Old queues retain their residency sets until work and callbacks settle.
+  Idle and load-completion touches also trigger recovery.
 - **An open pass is handed over once it has freed `pass_freed_cap` (64 MB) it still binds**: the pool hands no
   buffer the open pass binds out again, so a pass grown by the kicks' doubling held every intermediate it freed (a
   4096-row tiny-STQ chunk grew the pool 1.9 GB, over its bill). MLX commits a command buffer by bytes too.
@@ -896,6 +904,18 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   manifest key and all load facts (config, reach, KV width, joined rows, vision bounds, masks), replacing the legacy
   `book-*.bin` format. A repeat warm load (`trusted_warm`, outside `SUSHI_VERIFY_PLAN=1`) reads and verifies the
   envelope instead of re-probing plans.
+- **DeepSeek D97 across pipeline builds.** The plan uses the same scope and load facts, with a separate build
+  digest covering host engine and arch sources (including dispatch wrappers), build knobs, schema, GPU profile,
+  RAM, OS product version and build, and pack layout (config, index, shard sizes, metadata and tensor headers).
+  The host digest skips standalone Metal and multiline Metal runs in four audited EXL3 modules.
+  A change to the surrounding Zig restores full-file hashing until the compacted SHA-256 in
+  `build/engine_digest.zig` is re-audited. The pipeline digest always includes the original shader bytes.
+  Unknown GPU architecture, core count, RAM or OS version disables plan reuse. Keep all buffer sizing in the
+  hashed host code. Include shader probe results that change allocations in the envelope key and warm marker.
+  DeepSeek distinguishes the HC expand chain, TF32 fusion and FP32 fusion even outside tensor parallelism.
+  When the newest other build of this scope has a valid manifest and its recipes load successfully, a matching
+  checksummed envelope can carry forward to the new directory. Warm forwards still run. Missing identity,
+  mismatched or corrupt data, and `SUSHI_VERIFY_PLAN=1` force dry probes.
 - **A load whose manifest is the one it found** writes none, and still prunes the older builds of its scope.
 - **Another build of the same scope.** The newest such manifest's recipes are preloaded from `sushi.metallib` AIR on
   worker threads, then the full warm runs and writes the new build's `manifest.bin` and `archive.bin`; older build

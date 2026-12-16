@@ -1120,6 +1120,7 @@ pub const Table = struct {
         table_mu: ?*std.Io.Mutex = null,
         diag: ?*InFlightDiag = null,
         layer: usize = 0,
+        imminent: bool = false,
     };
 
     fn readWithCtx(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, ctx: ReadCtx) !Raw {
@@ -1136,6 +1137,7 @@ pub const Table = struct {
             pool: ?*ReadPool,
             rows_read: ?*std.atomic.Value(u64),
             mapped: ?*MappedBuf = null,
+            page_cache: bool,
         };
         const snap: Snap = blk: {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
@@ -1159,6 +1161,7 @@ pub const Table = struct {
                 .pool = if (ctx.core != null or ctx.table_mu != null) null else self.pool,
                 .rows_read = self.rows_read,
                 .mapped = mb,
+                .page_cache = self.page_cache,
             };
         };
         defer if (snap.scales_buf) |sb| sb.release();
@@ -1172,7 +1175,7 @@ pub const Table = struct {
 
         const cache = snap.cache orelse {
             if (n <= 1) {
-                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, null, w, sc);
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, snap.page_cache, ctx, ids, null, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -1213,7 +1216,7 @@ pub const Table = struct {
                 Stripe.fillIotaU32(only);
                 sortPositionsByRowId(ids, only);
             }
-            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, only[0..unique_n], w, sc);
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, snap.page_cache, ctx, ids, only[0..unique_n], w, sc);
             if (repeat_pairs.len > 0) scatterRepeatPairs(snap.w_row, snap.sdim, repeat_pairs, w, sc);
             return .{ .w = w, .s = sc };
         };
@@ -1268,7 +1271,7 @@ pub const Table = struct {
                 sortPositionsByRowId(ids, missed[0..k]);
             }
         }
-        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, ctx, ids, missed[0..unique_k], w, sc);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.mapped, snap.page_cache, ctx, ids, missed[0..unique_k], w, sc);
         {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
@@ -1350,7 +1353,7 @@ pub const Table = struct {
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
     fn readInto(self: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, sc: []u8) !void {
-        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.mapped, .{}, ids, only, w, sc);
+        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.mapped, self.page_cache, .{}, ids, only, w, sc);
     }
 
     fn readIntoSnap(
@@ -1364,6 +1367,7 @@ pub const Table = struct {
         pool: ?*ReadPool,
         rows_read: ?*std.atomic.Value(u64),
         mapped: ?*MappedBuf,
+        page_cache: bool,
         ctx: ReadCtx,
         ids: []const u32,
         only: ?[]const u32,
@@ -1400,8 +1404,16 @@ pub const Table = struct {
         if (n == 0) return;
         if (mapped != null) return job.readRange(0, n, engram_store.mapChunkCount(n));
         const disk_scales = sdim > 0 and scales_buf == null;
-        if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
-        return job.readRange(0, n, readPartsFor(n, disk_scales));
+        if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) {
+            // F_NOCACHE already tells us to use SSD queue depth from the first row.
+            if (engram_store.wideReadParts(n, disk_scales, page_cache)) |parts|
+                return job.readRange(0, n, parts);
+            return job.readWide(n, expert_io.processDiskBytesRead);
+        }
+        // A joined verify has only layer 0 to hide its first span. Give each
+        // independent miss a pool part up to the cap, after deduplication.
+        const parts = if (ctx.imminent) engram_store.imminentReadParts(n) else readPartsFor(n, disk_scales);
+        return job.readRange(0, n, parts);
     }
 
     /// The first `n` rows of `raw` dequantized to `dt`: `[n, head_dim]` (the caller frees).
@@ -1536,7 +1548,7 @@ pub const Table = struct {
         /// Page-cached rows read fastest on a few threads (64 preads spend ~25x the CPU for the same rows); a batch that
         /// reaches the SSD needs the queue depth, so the first sign of a physical read widens the rest to `readParts`.
         fn readWide(self: *Job, n: usize, comptime diskBytes: fn () u64) !void {
-            const cached_readers = 4;
+            const cached_readers = @min(4, maxParThreads());
             var start: usize = 0;
             var end: usize = 256;
             var previous = diskBytes();
@@ -1561,7 +1573,10 @@ pub const Table = struct {
         }
 
         fn readRange(self: *Job, start: usize, end: usize, parts: usize) !void {
-            if (comptime builtin.is_test) peak_readers_for_test = @max(peak_readers_for_test, parts);
+            if (comptime builtin.is_test) {
+                if (start == 0) first_readers_for_test = parts;
+                peak_readers_for_test = @max(peak_readers_for_test, parts);
+            }
             if (self.isStopped()) return error.EngramRead;
             if (parts == 1) {
                 if (!self.run(start, end, 1, 0)) return error.EngramRead;
@@ -1815,17 +1830,24 @@ pub const Prefetch = struct {
         return startWithPool(null, gpa, tables, specs, nc, span);
     }
 
-    /// Reads `specs` in order on `pool`'s persistent worker thread when non-null, else spawns a dedicated thread.
+    /// Reads `specs` in order on `pool`'s persistent workers when non-null, else spawns a dedicated thread.
     pub fn startWithPool(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
-        return startImpl(pool, gpa, tables, specs, nc, span, null);
+        return startImpl(pool, gpa, tables, specs, nc, span, null, false);
+    }
+
+    /// Like `startWithPool`, but the job jumps ahead of queued normal (warm/ahead) jobs on the
+    /// shared pool: for a forward whose first Engram span is imminent (joined L1 after layer 0),
+    /// so it never waits behind a warm-up it does not need (bit-identical rows either way).
+    pub fn startPriority(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
+        return startImpl(pool, gpa, tables, specs, nc, span, null, true);
     }
 
     pub fn startSharded(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ShardExchange) !*Prefetch {
         try ex.validate();
-        return startImpl(pool, gpa, tables, specs, nc, span, ex);
+        return startImpl(pool, gpa, tables, specs, nc, span, ex, false);
     }
 
-    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange) !*Prefetch {
+    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange, priority: bool) !*Prefetch {
         std.debug.assert(!mlx.engine.dryOn());
         if (tables.len == 0 or span == 0) return error.EngramRead;
         for (specs) |sp| {
@@ -1868,6 +1890,7 @@ pub const Prefetch = struct {
         };
         if (comptime builtin.is_test) _ = starts_for_test.fetchAdd(1, .monotonic);
         if (pool) |p| {
+            if (priority) ReadPool.markPriority(&self.pf_node);
             if (p.submitPrefetch(&self.pf_node)) return self;
         }
         self.retain();
@@ -1929,7 +1952,10 @@ pub const Prefetch = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         for (self.grids) |*g| {
             const n_spans = g.items.len / self.tables.len;
-            for (self.tables, 0..) |table, layer| for (0..n_spans) |k| {
+            // Span-major (every table's span 0, then span 1, ...): the forward consumes span k
+            // of each table before span k+1, so the imminent rows finish first; results are
+            // stored per-item, so this reordering is bit-identical to layer-major.
+            for (0..n_spans) |k| for (self.tables, 0..) |table, layer| {
                 if (self.stop.load(.acquire)) return;
                 const item = &g.items[layer * n_spans + k];
                 const raw = self.readSpan(core, g, table, layer, k) catch null;
@@ -1958,6 +1984,7 @@ pub const Prefetch = struct {
             .table_mu = &self.table_mu,
             .diag = &self.diag,
             .layer = layer,
+            .imminent = core != null and self.pf_node.priority and layer == 0 and k == 0,
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
         defer self.gpa.free(mine);
@@ -2239,6 +2266,7 @@ const elapsedSince = engram_store.elapsedSince;
 const HOST_PARTS_MAX = engram_store.HOST_PARTS_MAX;
 const hostParts = engram_store.hostParts;
 const fanOut = engram_store.fanOut;
+threadlocal var first_readers_for_test: usize = 0;
 threadlocal var peak_readers_for_test: usize = 0;
 
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
@@ -2952,7 +2980,7 @@ test "engram: a module drawn with its own hash id and a seed, as Hy4-Flash's fou
     try testing.expectEqualSlices(u64, &.{ 8224917011737, 28807692472155, 5317873185359 }, (try Hash.init(g, 120002)).mult[0][0..3]);
 }
 
-test "engram reads a page-cached wide shard without fanning out to the SSD queue depth" {
+test "engram wide pread starts at SSD queue depth only when uncached" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -2964,16 +2992,36 @@ test "engram reads a page-cached wide shard without fanning out to the SSD queue
     defer table.close();
     var ids: [rows]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(rows - 1 - i);
-    const primed = try table.read(testing.allocator, &ids);
-    primed.deinit(testing.allocator);
+    const saved = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved;
+    engram_store.par_threads_override = 8;
+    first_readers_for_test = 0;
+    const direct = try table.read(testing.allocator, ids[0..WIDE_READ_ROWS]);
+    defer direct.deinit(testing.allocator);
+    try testing.expectEqual(readPartsFor(WIDE_READ_ROWS, true), first_readers_for_test);
+    try expectPatternRows(direct, ids[0..WIDE_READ_ROWS]);
+
+    setFdNoCache(table.fd, false);
+    table.page_cache = true;
+    engram_store.par_threads_override = 1;
     peak_readers_for_test = 0;
+    const serial = try table.read(testing.allocator, ids[0..WIDE_READ_ROWS]);
+    serial.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), peak_readers_for_test);
+
+    engram_store.par_threads_override = 8;
+    first_readers_for_test = 0;
     const raw = try table.read(testing.allocator, &ids);
     defer raw.deinit(testing.allocator);
     try expectPatternRows(raw, &ids);
-    try testing.expectEqual(@as(usize, 4), peak_readers_for_test);
+    try testing.expectEqual(@as(usize, 4), first_readers_for_test);
 
     const MixedPages = struct {
         threadlocal var samples: usize = 0;
+
+        fn cached() u64 {
+            return 0;
+        }
 
         fn bytes() u64 {
             samples += 1;
@@ -2985,6 +3033,13 @@ test "engram reads a page-cached wide shard without fanning out to the SSD queue
     MixedPages.samples = 0;
     var job = Table.Job.fromTable(&table, &ids, null, raw.w, raw.s);
     defer job.deinit();
+    // Use a controlled counter so unrelated process I/O cannot widen the cached read.
+    peak_readers_for_test = 0;
+    try job.readWide(ids.len, MixedPages.cached);
+    try testing.expectEqual(@as(usize, 4), peak_readers_for_test);
+    try expectPatternRows(raw, &ids);
+    @memset(raw.w, 0);
+    @memset(raw.s, 0);
     try job.readWide(ids.len, MixedPages.bytes);
     try testing.expectEqual(maxParThreads(), peak_readers_for_test);
     try testing.expectEqual(@as(usize, 3), MixedPages.samples);
@@ -3044,6 +3099,69 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
         try expectPatternRows(raw, &want);
     };
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
+}
+
+test "engram: priority Prefetch multi-row gather is bit-exact vs Table.read (c=4 joined parity)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+    const cache = try RowCache.create(testing.allocator, rows * 2, table.w_row, table.sdim);
+    defer cache.destroy();
+    table.pool = pool;
+    table.cache = cache;
+
+    // Four joined requests x 2 tables x 2 cols ids (the c=4 narrow shape), deduped by read.
+    const total_tokens = 4;
+    const nc = 2;
+    const n_layers = 2;
+    var ids: [total_tokens * n_layers * nc]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+    const tables = [_]*const Table{ &table, &table };
+
+    // Read the reference independently of the cache populated by the priority job.
+    var uncached = table;
+    uncached.cache = null;
+    for (0..n_layers) |layer| {
+        var mine: [total_tokens * nc]u32 = undefined;
+        for (0..total_tokens) |t| @memcpy(mine[t * nc ..][0..nc], ids[(t * n_layers + layer) * nc ..][0..nc]);
+        // Keep the first priority gather cold so it exercises the disk path.
+        const pf = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
+        defer pf.finish();
+        const raw = try pf.take(0, layer, 0);
+        defer raw.deinit(testing.allocator);
+        const reference = try uncached.read(testing.allocator, &mine);
+        defer reference.deinit(testing.allocator);
+
+        try testing.expectEqualSlices(u8, reference.w, raw.w);
+        try testing.expectEqualSlices(u8, reference.s, raw.s);
+        try expectPatternRows(raw, &mine);
+    }
+
+    // Concurrent callers on the shared pool/cache (the c=4 overlap shape): two priority
+    // gathers in flight at once must both return the reference bytes.
+    {
+        var mine0: [total_tokens * nc]u32 = undefined;
+        for (0..total_tokens) |t| @memcpy(mine0[t * nc ..][0..nc], ids[(t * n_layers + 0) * nc ..][0..nc]);
+        const pf_a = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
+        defer pf_a.finish();
+        const pf_b = try Prefetch.startPriority(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = total_tokens, .ids = &ids }}, nc, total_tokens);
+        defer pf_b.finish();
+        const ra = try pf_a.take(0, 0, 0);
+        defer ra.deinit(testing.allocator);
+        const rb = try pf_b.take(0, 0, 0);
+        defer rb.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, ra.w, rb.w);
+        try testing.expectEqualSlices(u8, ra.s, rb.s);
+        try expectPatternRows(ra, &mine0);
+        try expectPatternRows(rb, &mine0);
+    }
 }
 
 test "engram: RowCache ignores the EMPTY sentinel so tryReadCached and read reject maxInt(u32)" {
@@ -3459,7 +3577,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
     const expected_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
     FaultHarness.block_off = expected_off;
     FaultHarness.block_len = heap_table.w_row;
-    FaultHarness.max_blocks = 1;
+    FaultHarness.max_blocks = engram_store.PF_WORKERS_MAX;
     FaultHarness.simulate_late_success = true;
 
     const pool = try ReadPool.create(testing.allocator);
@@ -3473,7 +3591,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
     heap_table.pool = pool;
     healthy_table.pool = pool;
 
-    // Queue pf1 (will block on stuck_row) and pf_queued behind it on the same core.
+    // Saturate the lazy runners so the next healthy job must stay queued until quarantine.
     var pf1_ids = [_]u32{ stuck_row, 12, 13, 14 };
     const tables1 = [_]*const Table{ heap_table, heap_table };
     const pf1 = try Prefetch.startWithPool(pool, testing.allocator, &tables1, &.{.{ .at = 0, .len = 1, .ids = &pf1_ids }}, 2, 1);
@@ -3481,6 +3599,13 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
 
     var queued_ids = [_]u32{ 1, 2 };
     const healthy_tables = [_]*const Table{&healthy_table};
+    for (1..engram_store.PF_WORKERS_MAX) |i| {
+        const job = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 1, .ids = pf1_ids[0..1] }}, 1, 1);
+        // Drop the caller reference while the blocked runner still owns the job.
+        defer job.release();
+        defer job.requestStop();
+        try FaultHarness.waitBlocked(@intCast(i + 1));
+    }
     const pf_queued = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 1, .ids = &queued_ids }}, 2, 1);
 
     // 1. pf1.take emits slow-read heartbeat(s), hits deadline, quarantines core1, and returns EngramReadTimeout.
@@ -3532,7 +3657,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
 
     // 8. Unblock detached worker #1: must exit cleanly without issuing new preads or leaking memory.
     FaultHarness.unblockAll();
-    try FaultHarness.waitDestroyed(3, 2, 1);
+    try FaultHarness.waitDestroyed(engram_store.PF_WORKERS_MAX + 2, 2, 1);
     try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
 }
 

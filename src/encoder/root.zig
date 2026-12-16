@@ -1,8 +1,10 @@
-//! The EXL3 encoder behind `sushi convert exl3`. Imports `sushi_exl3` for the codebooks and decoders.
+//! The STQ/EXL3 encoder behind `bento`. Imports `sushi_exl3` for the codebooks and decoders.
+pub const affine = @import("affine.zig");
 pub const capture = @import("capture.zig");
 pub const calib = @import("calib.zig");
 pub const cli = @import("cli.zig");
 pub const convert = @import("convert.zig");
+pub const cooler_ops = @import("cooler_ops.zig");
 pub const driver = @import("driver.zig");
 pub const dsv41 = @import("dsv41.zig");
 pub const dsv41_dspark_fold = @import("dsv41_dspark_fold.zig");
@@ -15,11 +17,14 @@ pub const fisher = @import("fisher.zig");
 pub const pack = @import("pack.zig");
 pub const pair_search = @import("pair_search.zig");
 pub const pair_kernel = @import("pair_kernel.zig");
+pub const spec1_kernel = @import("spec1_kernel.zig");
 pub const hessians = @import("hessians.zig");
 pub const layer_stage = @import("layer_stage.zig");
 pub const slice = @import("slice.zig");
 pub const gpu_factor = @import("gpu_factor.zig");
 pub const gptq = @import("gptq.zig");
+pub const metal_ctx = @import("metal_ctx.zig");
+pub const metal_ops = @import("metal_ops.zig");
 pub const metal_search = @import("metal_search.zig");
 pub const quantize = @import("quantize.zig");
 pub const rate_plan = @import("rate_plan.zig");
@@ -39,10 +44,12 @@ pub const stq_tensor = @import("stq_tensor.zig");
 pub const vision_affine = @import("vision_affine.zig");
 
 test {
+    _ = affine;
     _ = capture;
     _ = calib;
     _ = cli;
     _ = convert;
+    _ = cooler_ops;
     _ = driver;
     _ = dsv41;
     _ = dsv41_dspark_fold;
@@ -57,10 +64,13 @@ test {
     _ = gpu_factor;
     _ = gptq;
     _ = slice;
+    _ = metal_ctx;
+    _ = metal_ops;
     _ = metal_search;
     _ = pack;
     _ = pair_search;
     _ = pair_kernel;
+    _ = spec1_kernel;
     _ = quantize;
     _ = rate_plan;
     _ = safetensors;

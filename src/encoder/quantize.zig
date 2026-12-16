@@ -1,8 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const pool_mod = @import("pool.zig");
 const format = @import("sushi_exl3").format;
 const encode = @import("encode.zig");
 const st = @import("safetensors.zig");
+
+extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
 
 pub const had_dim = format.HAD_DIM;
 pub const sigma_reg: f32 = 0.025;
@@ -271,6 +274,17 @@ fn hadamardColsF32(m: []f32, rows: usize, cols: usize) void {
     }
 }
 
+/// Scale in place or into a disjoint sample buffer with one f32 rounding.
+pub fn scaleInto(dst: []f32, src: []const f32, g: f32) void {
+    std.debug.assert(dst.len == src.len);
+    const scale: HadVec = @splat(g);
+    var i: usize = 0;
+    while (i + had_lanes <= dst.len) : (i += had_lanes) {
+        dst[i..][0..had_lanes].* = @as(HadVec, src[i..][0..had_lanes].*) * scale;
+    }
+    while (i < dst.len) : (i += 1) dst[i] = src[i] * g;
+}
+
 const rms_block = 32;
 
 fn blockRms(sq: f32, n: usize) f32 {
@@ -343,8 +357,11 @@ fn admitGeometry(in: usize, out: usize) !void {
     if (in % 16 != 0 or out % 16 != 0 or in % had_dim != 0 or out % had_dim != 0) return error.GeometryUnsupported;
 }
 
-fn admitRate(rate: format.Rate, window: format.Window) !void {
+fn admitRate(rate: format.Rate, dec: format.Decode) !void {
+    if (dec.window == .w16_18 and dec.codebook != .pair1) return error.WindowUnsupported;
+    const window = dec.window.effectiveForRate(rate);
     if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
+    if (encode.pairSearchable(dec, rate)) return;
     if (window.bits() < 12 or window.bits() > 16) return error.WindowUnsupported;
 }
 
@@ -355,10 +372,17 @@ pub fn regularize(allocator: std.mem.Allocator, w: []const f32, in: usize, out: 
 /// `regularize` with the output scales given (`given`, one per output channel) instead of the RMS rule: the
 /// quantizer then rounds W / t and the decoder multiplies t back in through `svh`.
 pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32, given: ?[]const f32) !Regularized {
+    return regularizeScaledWithSuh(allocator, w, in, out, sign_in, sign_out, mode, hdiag, given, null);
+}
+
+/// Like `regularizeScaled`, except when `fixed_suh` is provided, uses that exact input preconditioner `suh`
+/// so two matrices sharing the same input Hessian (e.g. MoE gate_proj and up_proj) share one rotated Hessian & Cholesky factor.
+pub fn regularizeScaledWithSuh(allocator: std.mem.Allocator, w: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, mode: OutScales, hdiag: ?[]const f32, given: ?[]const f32, fixed_suh: ?[]const f32) !Regularized {
     try admitGeometry(in, out);
     if (w.len != in * out or sign_in.len != in or sign_out.len != out) return error.ShapeMismatch;
     if (given) |g| if (g.len != out) return error.ShapeMismatch;
     if (hdiag) |d| if (d.len != in) return error.ShapeMismatch;
+    if (fixed_suh) |fs| if (fs.len != in) return error.ShapeMismatch;
     const weight = try allocator.dupe(f32, w);
     errdefer allocator.free(weight);
     const suh = try allocator.alloc(f32, in);
@@ -384,7 +408,10 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
         }
     }
     if (apply) {
-        for (svh, out_scales) |*s, o| s.* = s.* * (if (@abs(o) < 1e-30) 0.1 else o) + 1e-10;
+        for (svh, out_scales) |*s, o| {
+            const v = s.* * (if (@abs(o) < 1e-30) 0.1 else o);
+            s.* = std.math.copysign(@max(@abs(v), @as(f32, 1e-10)), v);
+        }
     }
     for (0..in) |r| {
         const row = weight[r * out ..][0..out];
@@ -399,17 +426,22 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     };
     hadamardCols(f32, weight, in, out);
 
-    for (0..in) |r| {
-        var total: f32 = 0;
-        var c0: usize = 0;
-        while (c0 < out) : (c0 += rms_block) {
-            var block: f32 = 0;
-            for (c0..@min(c0 + rms_block, out)) |c| block += weight[r * out + c] * weight[r * out + c];
-            total += block;
+    if (fixed_suh) |fs| {
+        @memcpy(suh, fs);
+    } else {
+        for (0..in) |r| {
+            var total: f32 = 0;
+            var c0: usize = 0;
+            while (c0 < out) : (c0 += rms_block) {
+                var block: f32 = 0;
+                for (c0..@min(c0 + rms_block, out)) |c| block += weight[r * out + c] * weight[r * out + c];
+                total += block;
+            }
+            var in_scale = blockRms(total, out);
+            if (@abs(in_scale) < 1e-30) in_scale = 0.1;
+            const v = sign_in[r] * in_scale / -codebook_scale;
+            suh[r] = std.math.copysign(@max(@abs(v), @as(f32, 1e-10)), v);
         }
-        var in_scale = blockRms(total, out);
-        if (@abs(in_scale) < 1e-30) in_scale = 0.1;
-        suh[r] = sign_in[r] * in_scale / -codebook_scale + 1e-10;
     }
     for (0..in) |r| {
         const row = weight[r * out ..][0..out];
@@ -422,6 +454,30 @@ pub fn regularizeScaled(allocator: std.mem.Allocator, w: []const f32, in: usize,
     }
     hadamardRows(f32, weight, in, out);
     return .{ .inner = weight, .suh = suh, .svh = svh };
+}
+
+/// The public input Hessian in the inner basis: H_L diag(suh) H diag(suh) H_L, in float32 (half the memory/bandwidth for GPU f32 Cholesky).
+pub fn rotatedHessianF32(allocator: std.mem.Allocator, h: []const f32, suh: []const f32) ![]f32 {
+    const n = suh.len;
+    try admitGeometry(n, n);
+    if (h.len != n * n) return error.ShapeMismatch;
+    const out = try allocator.alloc(f32, n * n);
+    errdefer allocator.free(out);
+    for (0..n) |i| {
+        const si: @Vector(8, f32) = @splat(suh[i]);
+        const src = h[i * n ..][0..n];
+        const dst = out[i * n ..][0..n];
+        var j: usize = 0;
+        while (j + 8 <= n) : (j += 8) {
+            const x: @Vector(8, f32) = src[j..][0..8].*;
+            const sj: @Vector(8, f32) = suh[j..][0..8].*;
+            dst[j..][0..8].* = x * si * sj;
+        }
+        while (j < n) : (j += 1) dst[j] = src[j] * suh[i] * suh[j];
+    }
+    hadamardRows(f32, out, n, n);
+    hadamardCols(f32, out, n, n);
+    return out;
 }
 
 /// The public input Hessian in the inner basis: H_L diag(suh) H diag(suh) H_L, in float64.
@@ -493,15 +549,48 @@ pub fn dotRows(a: []const f64, b: []const f64, len: usize) f64 {
     return sum;
 }
 
-/// In-place lower Cholesky factor of the row-major n x n matrix `a` (upper triangle untouched).
+/// In-place lower Cholesky factor of the row-major n x n matrix `a` (reads only the lower triangle;
+/// strictly upper triangle contents are unspecified on return).
 /// Returns 0, or the 1-based index of the first pivot that is not positive.
 pub fn choleskyLower(a: []f64, n: usize) usize {
     return choleskyLowerOn(null, a, n);
 }
 
-/// `choleskyLower` with the panel rows and the trailing update's column bands spread over `pool`: every element
-/// takes the same operations in the same order, so the factor is bit-identical.
+/// `choleskyLower` using Apple Accelerate `dpotrf_` (AMX/SME) on macOS with a portable blocked
+/// NEON fallback (`choleskyLowerFallback`) for non-macOS or `n > maxInt(c_int)`.
 pub fn choleskyLowerOn(pool: ?*pool_mod.Pool, a: []f64, n: usize) usize {
+    if (n == 0) return 0;
+    if (n == 1) {
+        const d = a[0];
+        if (!(d > 0) or !std.math.isFinite(d)) return 1;
+        a[0] = @sqrt(d);
+        return 0;
+    }
+    if (comptime builtin.os.tag == .macos) {
+        if (n <= std.math.maxInt(c_int)) {
+            // Row-major lower triangle `a[i*n + j]` (i >= j) is column-major upper triangle `A_col(j, i)`.
+            // `dpotrf_("U")` reads only `A_col(j, i)` (i >= j) and factors `A_col = U_col^T U_col` with
+            // `U_col = L_row^T` (note: Accelerate SME may clobber strictly upper row-major scratch).
+            var uplo: u8 = 'U';
+            var ni: c_int = @intCast(n);
+            var info: c_int = 0;
+            _ = dpotrf_(&uplo, &ni, a.ptr, &ni, &info);
+            if (info > 0) return @intCast(info);
+            if (info < 0) return 1;
+            // Guard against NaN/+Inf inputs that LAPACK may propagate onto the diagonal with info == 0.
+            for (0..n) |i| {
+                const d = a[i * n + i];
+                if (!(d > 0) or !std.math.isFinite(d)) return i + 1;
+            }
+            return 0;
+        }
+    }
+    return choleskyLowerFallback(pool, a, n);
+}
+
+/// Portable blocked Cholesky with the panel rows and trailing update's column bands spread over `pool`:
+/// every element takes the same operations in the same order, so the factor is bit-identical across thread counts.
+pub fn choleskyLowerFallback(pool: ?*pool_mod.Pool, a: []f64, n: usize) usize {
     var k: usize = 0;
     while (k < n) : (k += chol_block) {
         const kb = @min(chol_block, n - k);
@@ -631,12 +720,24 @@ fn invertLowerBlock(blk: *[ldl_block * ldl_block]f64) bool {
     return true;
 }
 
-/// Fixes an empty diagonal entry and adds the damping `sigma_reg * mean(diag)` in place; returns the damped
-/// diagonal mean.
+/// Replaces dead (`== 0`) diagonal entries with the mean of live (`> 0`) diagonals (falling back to `1.0`
+/// only if all diagonals are dead) and adds `sigma_reg * mean(diag)` in place, preserving exact Hessian scale
+/// invariance. Returns the damped diagonal mean.
 pub fn dampDiagonal(h: []f32, n: usize) f64 {
+    if (n == 0) return 0;
+    var live_sum: f64 = 0;
+    var live_count: usize = 0;
+    for (0..n) |i| {
+        const d = h[i * n + i];
+        if (d > 0) {
+            live_sum += d;
+            live_count += 1;
+        }
+    }
+    const dead_fill: f32 = if (live_count > 0) @floatCast(live_sum / @as(f64, @floatFromInt(live_count))) else 1.0;
     var diag_sum: f64 = 0;
     for (0..n) |i| {
-        if (h[i * n + i] == 0) h[i * n + i] = 1;
+        if (h[i * n + i] == 0) h[i * n + i] = dead_fill;
         diag_sum += h[i * n + i];
     }
     const diag_mean = diag_sum / @as(f64, @floatFromInt(n));
@@ -717,10 +818,8 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
 }
 
 pub fn gScaleBracket(codebook: format.Codebook) [2]f32 {
-    return switch (codebook) {
-        .mul1 => .{ 0.4, 1.2 },
-        .mcg, .alpha, .spec1, .std1, .pair1 => .{ 0.5, 1.5 },
-    };
+    _ = codebook;
+    return .{ 0.5, 1.5 };
 }
 
 fn gScaleSteps(low: f64, high: f64, resphi: f64) usize {
@@ -766,7 +865,7 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
     try admitGeometry(rows, cols);
     if (inner.len != rows * cols) return error.ShapeMismatch;
     if (enc.rate.n % 2 != 0 or enc.rate.n < format.Rate.min_n or enc.rate.n > format.Rate.max_n) return error.RateUnsupported;
-    if (enc.w < 12 or enc.w > 16) return error.WindowUnsupported;
+    if (enc.w < 12 or (enc.w > 16 and !encode.pairSearchable(enc.dec, enc.rate))) return error.WindowUnsupported;
     const tk = rows / 16;
     const tn = cols / 16;
     const pair_count = @max(tk, tn) * g_scale_width;
@@ -784,7 +883,7 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
         try tiles.append(allocator, tile);
     }
     if (tiles.items.len == 0) return error.EmptyTensor;
-    const n_workers: usize = @min(@as(usize, 8), tiles.items.len);
+    const n_workers: usize = @min(pool_mod.cpuCount(), 8, tiles.items.len);
     var extra_encs: [7]encode.Encoder = undefined;
     var extra_made: usize = 0;
     defer for (extra_encs[0..extra_made]) |*e| e.deinit();
@@ -980,7 +1079,7 @@ pub fn ldlq(allocator: std.mem.Allocator, enc: *encode.Encoder, inner: []const f
     const err_row = try allocator.alloc(f32, cols);
     defer allocator.free(err_row);
 
-    const n_workers: usize = @min(@as(usize, 8), out_tiles);
+    const n_workers: usize = @min(pool_mod.cpuCount(), 8, out_tiles);
 
     var extra_encs: [7]encode.Encoder = undefined;
     var extra_made: usize = 0;
@@ -1069,7 +1168,7 @@ fn splitmix(x: u64) u64 {
 pub fn quantizeNamed(allocator: std.mem.Allocator, w: []const f32, h: []const f32, in: usize, out: usize, seed: u64, name: []const u8, rate: format.Rate, dec: format.Decode, mode: OutScales) !Quantized {
     try admitGeometry(in, out);
     if (w.len != in * out or h.len != in * in) return error.ShapeMismatch;
-    try admitRate(rate, dec.window);
+    try admitRate(rate, dec);
     const both = try signs(allocator, seed, name, in + out);
     defer allocator.free(both);
     return quantizeTensor(allocator, w, h, in, out, both[0..in], both[in..], rate, dec, mode);
@@ -1080,7 +1179,7 @@ pub fn quantizeNamed(allocator: std.mem.Allocator, w: []const f32, h: []const f3
 pub fn quantizeTensor(allocator: std.mem.Allocator, w: []const f32, h: []const f32, in: usize, out: usize, sign_in: []const f32, sign_out: []const f32, rate: format.Rate, dec: format.Decode, mode: OutScales) !Quantized {
     try admitGeometry(in, out);
     if (w.len != in * out or h.len != in * in or sign_in.len != in or sign_out.len != out) return error.ShapeMismatch;
-    try admitRate(rate, dec.window);
+    try admitRate(rate, dec);
     var enc = try encode.Encoder.init(allocator, rate, dec);
     defer enc.deinit();
     const hdiag = try allocator.alloc(f32, in);
@@ -1093,7 +1192,7 @@ pub fn quantizeTensor(allocator: std.mem.Allocator, w: []const f32, h: []const f
     const l = try ldlFactor(allocator, rotated, in);
     defer allocator.free(l);
     const g = try globalScale(allocator, &enc, dec.codebook, reg.inner, in, out);
-    for (reg.inner) |*v| v.* *= g;
+    scaleInto(reg.inner, reg.inner, g);
     const packed_out = try allocator.alloc(u16, in / 16 * (out / 16) * rate.n);
     errdefer allocator.free(packed_out);
     try ldlq(allocator, &enc, reg.inner, l, in, out, packed_out, null);
@@ -1131,14 +1230,6 @@ const Fixture = struct {
     }
 };
 
-const TensorConfig = struct { name: []const u8, dec: format.Decode, n: u32, rows: usize, mode: OutScales };
-const tensor_configs = [_]TensorConfig{
-    .{ .name = "mcg_n32_w12_r256_auto", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 32, .rows = 256, .mode = .auto },
-    .{ .name = "mul1_n40_w12_r256_always", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 40, .rows = 256, .mode = .always },
-    .{ .name = "mcg_n24_w12_r256_never", .dec = .{ .codebook = .mcg, .window = .w12 }, .n = 24, .rows = 256, .mode = .never },
-    .{ .name = "mcg_n40_w15_r128_auto", .dec = .{ .codebook = .mcg, .window = .w15 }, .n = 40, .rows = 128, .mode = .auto },
-    .{ .name = "mul1_n64_w12_r128_always", .dec = .{ .codebook = .mul1, .window = .w12 }, .n = 64, .rows = 128, .mode = .always },
-};
 const fx_in = 256;
 const fx_out = 128;
 
@@ -1248,31 +1339,34 @@ test "quantize: the block LDL factor of a damped rotated Hessian carries H10 = L
     };
 }
 
-test "quantize: the whole tensor reproduces the reference trellis, scales and global scale in its bracket" {
+test "quantize: the whole tensor quantizes cleanly with SPEC1 and places its global scale in its bracket" {
     const t = std.testing;
     var fx = try Fixture.load(t.allocator);
     defer fx.deinit();
     const w = try fx.f32Of(f16, "W", .{}, fx_in * fx_out);
     defer t.allocator.free(w);
-    const h_full = try fx.f32Of(f16, "H", .{}, fx_in * fx_in);
-    defer t.allocator.free(h_full);
-    {
-        const c = tensor_configs[0];
-        const sign_in = if (c.rows == 256) try fx.get(f32, "sign_in_r256", .{}) else try fx.get(f32, "sign_in_r128", .{});
-        const h = try t.allocator.alloc(f32, c.rows * c.rows);
-        defer t.allocator.free(h);
-        for (0..c.rows) |i| @memcpy(h[i * c.rows ..][0..c.rows], h_full[i * fx_in ..][0..c.rows]);
-        var q = try quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, try fx.get(f32, "sign_out", .{}), .{ .n = c.n }, c.dec, c.mode);
-        defer q.deinit(t.allocator);
-        const want = try fx.get(u16, "{s}.packed", .{c.name});
-        try t.expectEqual(want.len, q.packed_out.len);
-        try t.expectEqualSlices(u16, want, q.packed_out);
-        const bracket = gScaleBracket(c.dec.codebook);
-        try t.expect(q.g > bracket[0] and q.g < bracket[1]);
-        try t.expectApproxEqAbs((try fx.get(f32, "{s}.g", .{c.name}))[0], q.g, 1e-5);
-        try t.expectEqualSlices(u16, try fx.get(u16, "{s}.suh", .{c.name}), q.suh);
-        try t.expectEqualSlices(u16, try fx.get(u16, "{s}.svh", .{c.name}), q.svh);
+    const h = try fx.f32Of(f16, "H", .{}, fx_in * fx_in);
+    defer t.allocator.free(h);
+    const sign_in = try fx.get(f32, "sign_in_r256", .{});
+    const sign_out = try fx.get(f32, "sign_out", .{});
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const rate = format.Rate{ .n = 32 };
+    var q = try quantizeTensor(t.allocator, w, h, fx_in, fx_out, sign_in, sign_out, rate, dec, .auto);
+    defer q.deinit(t.allocator);
+    const bracket = gScaleBracket(dec.codebook);
+    try t.expect(q.g > bracket[0] and q.g < bracket[1]);
+    try t.expectEqual((fx_in / 16) * (fx_out / 16) * rate.n, q.packed_out.len);
+    const decoded = try t.allocator.alloc(u16, fx_in * fx_out);
+    defer t.allocator.free(decoded);
+    try format.reconstructPublic(t.allocator, q.packed_out, q.suh, q.svh, fx_in, fx_out, rate, dec, decoded);
+    var num: f64 = 0;
+    var den: f64 = 0;
+    for (w, decoded) |wv, bits| {
+        const d = @as(f64, format.f16BitsToF32(bits)) - wv;
+        num += d * d;
+        den += @as(f64, wv) * wv;
     }
+    try t.expect(@sqrt(num / den) < 0.6);
 }
 
 test "quantize: sign vectors are a pure function of seed and tensor name" {
@@ -1294,7 +1388,8 @@ test "quantize: sign vectors are a pure function of seed and tensor name" {
 
 test "quantize: in, out, rate, window and slice length are refused before any buffer is walked" {
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
+    const spec1_tid = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = spec1_tid };
     const w = try t.allocator.alloc(f32, 128 * 128);
     defer t.allocator.free(w);
     const wide = try t.allocator.alloc(f32, 192 * 128);
@@ -1314,14 +1409,16 @@ test "quantize: in, out, rate, window and slice length are refused before any bu
     try t.expectError(error.ShapeMismatch, quantizeTensor(t.allocator, w[0..10], h128, 128, 128, si[0..128], so, .{ .n = 32 }, dec, .never));
     try t.expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 15 }, dec, .never));
     try t.expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 130 }, dec, .never));
-    try t.expectError(error.WindowUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w11 }, .never));
-    try t.expectError(error.WindowUnsupported, quantizeNamed(t.allocator, w, h128, 128, 128, 1, "gate", .{ .n = 32 }, .{ .codebook = .mcg, .window = .w8 }, .never));
+    try t.expectError(error.WindowUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_tid }, .never));
+    try t.expectError(error.WindowUnsupported, quantizeNamed(t.allocator, w, h128, 128, 128, 1, "gate", .{ .n = 32 }, .{ .codebook = .spec1, .window = .w8, .table = spec1_tid }, .never));
+    try t.expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w15 }, .never));
+    try t.expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mul1, .window = .w15 }, .never));
     try t.expectError(error.GeometryUnsupported, ldlFactor(t.allocator, h128[0 .. 20 * 20], 20));
     var enc = try encode.Encoder.init(t.allocator, .{ .n = 32 }, dec);
     defer enc.deinit();
-    try t.expectError(error.GeometryUnsupported, globalScale(t.allocator, &enc, .mcg, wide, 192, 128));
-    try t.expectError(error.ShapeMismatch, globalScale(t.allocator, &enc, .mcg, w[0..10], 128, 128));
-    try t.expectError(error.EmptyTensor, globalScale(t.allocator, &enc, .mcg, w[0..0], 0, 0));
+    try t.expectError(error.GeometryUnsupported, globalScale(t.allocator, &enc, .spec1, wide, 192, 128));
+    try t.expectError(error.ShapeMismatch, globalScale(t.allocator, &enc, .spec1, w[0..10], 128, 128));
+    try t.expectError(error.EmptyTensor, globalScale(t.allocator, &enc, .spec1, w[0..0], 0, 0));
 }
 
 test "quantize: the lower Cholesky factor reproduces a symmetric positive definite matrix and names a failing pivot" {
@@ -1390,8 +1487,69 @@ test "quantize: the tiled trailing update equals the element-at-a-time Cholesky 
                 want[i * n + j] -= dotRows(want[i * n + k ..][0..kb], want[j * n + k ..][0..kb], kb);
             };
         }
-        try t.expectEqual(@as(usize, 0), choleskyLower(a, n));
+        try t.expectEqual(@as(usize, 0), choleskyLowerFallback(null, a, n));
         for (want, a) |w, g| try t.expectEqual(@as(u64, @bitCast(w)), @as(u64, @bitCast(g)));
+    }
+}
+
+test "quantize: Accelerate dpotrf_ choleskyLower matches fallback, ignores input upper triangle, and rejects non-PD/NaN/Inf" {
+    const t = std.testing;
+    // Edge sizes n = 0 and n = 1.
+    var empty: [0]f64 = .{};
+    try t.expectEqual(@as(usize, 0), choleskyLower(&empty, 0));
+    var one = [_]f64{9.0};
+    try t.expectEqual(@as(usize, 0), choleskyLower(&one, 1));
+    try t.expectEqual(@as(f64, 3.0), one[0]);
+    var one_bad = [_]f64{0.0};
+    try t.expectEqual(@as(usize, 1), choleskyLower(&one_bad, 1));
+    var one_nan = [_]f64{std.math.nan(f64)};
+    try t.expectEqual(@as(usize, 1), choleskyLower(&one_nan, 1));
+    var one_inf = [_]f64{std.math.inf(f64)};
+    try t.expectEqual(@as(usize, 1), choleskyLower(&one_inf, 1));
+
+    var prng = std.Random.DefaultPrng.init(0xD07F_2026);
+    const r = prng.random();
+    const upper_poison: f64 = -12345.6789;
+    for ([_]usize{ 2, 16, 128, 256, 331 }) |n| {
+        const x = try t.allocator.alloc(f64, n * 48);
+        defer t.allocator.free(x);
+        for (x) |*v| v.* = r.floatNorm(f64);
+        const orig = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(orig);
+        const ref = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(ref);
+        for (0..n) |i| for (0..n) |j| {
+            if (j > i) {
+                orig[i * n + j] = upper_poison;
+            } else {
+                var s: f64 = if (i == j) 0.4 else 0;
+                for (0..48) |m| s += x[i * 48 + m] * x[j * 48 + m];
+                orig[i * n + j] = s;
+            }
+        };
+        @memcpy(ref, orig);
+        const got = try t.allocator.dupe(f64, orig);
+        defer t.allocator.free(got);
+
+        try t.expectEqual(@as(usize, 0), choleskyLowerFallback(null, ref, n));
+        try t.expectEqual(@as(usize, 0), choleskyLower(got, n));
+        for (0..n) |i| {
+            for (0..i + 1) |j| {
+                try t.expectApproxEqAbs(ref[i * n + j], got[i * n + j], 1e-10);
+            }
+        }
+        if (n == 128) {
+            // Off-diagonal lower-triangle NaN and diagonal +Inf must be rejected.
+            const bad_off = try t.allocator.dupe(f64, orig);
+            defer t.allocator.free(bad_off);
+            bad_off[70 * n + 3] = std.math.nan(f64);
+            try t.expect(choleskyLower(bad_off, n) != 0);
+
+            const bad_inf = try t.allocator.dupe(f64, orig);
+            defer t.allocator.free(bad_inf);
+            bad_inf[70 * n + 70] = std.math.inf(f64);
+            try t.expect(choleskyLower(bad_inf, n) != 0);
+        }
     }
 }
 
@@ -1457,9 +1615,9 @@ test "quantize: the eight-lane Hadamard equals the scalar butterfly bit for bit"
     var prng = std.Random.DefaultPrng.init(61);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 0, 128 },  .{ 1, 128 },  .{ 2, 128 },  .{ 3, 128 },  .{ 7, 128 },  .{ 8, 128 },
-        .{ 15, 128 }, .{ 16, 128 }, .{ 17, 128 }, .{ 31, 128 }, .{ 32, 128 }, .{ 33, 128 },
-        .{ 63, 128 }, .{ 64, 128 }, .{ 127, 128 }, .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
+        .{ 0, 128 },   .{ 1, 128 },     .{ 2, 128 },     .{ 3, 128 },   .{ 7, 128 },   .{ 8, 128 },
+        .{ 15, 128 },  .{ 16, 128 },    .{ 17, 128 },    .{ 31, 128 },  .{ 32, 128 },  .{ 33, 128 },
+        .{ 63, 128 },  .{ 64, 128 },    .{ 127, 128 },   .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
         .{ 512, 512 }, .{ 2304, 5120 }, .{ 5120, 2304 },
     };
     for (cases) |c| {
@@ -1491,10 +1649,10 @@ test "quantize: the eight-lane Hadamard keeps NaN, Inf, subnormals and signed ze
     const m = try t.allocator.alloc(f32, rows * cols);
     defer t.allocator.free(m);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (m, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.dupe(f32, m);
@@ -1520,9 +1678,9 @@ test "quantize: the strided out-scales RMS equals the per-column loop bit for bi
     var prng = std.Random.DefaultPrng.init(62);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 0, 0 },   .{ 1, 1 },   .{ 2, 3 },   .{ 3, 7 },   .{ 7, 8 },   .{ 8, 15 },
-        .{ 15, 16 }, .{ 16, 17 }, .{ 17, 31 }, .{ 31, 32 }, .{ 32, 33 }, .{ 33, 63 },
-        .{ 63, 64 }, .{ 64, 127 }, .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
+        .{ 0, 0 },     .{ 1, 1 },       .{ 2, 3 },     .{ 3, 7 },     .{ 7, 8 },     .{ 8, 15 },
+        .{ 15, 16 },   .{ 16, 17 },     .{ 17, 31 },   .{ 31, 32 },   .{ 32, 33 },   .{ 33, 63 },
+        .{ 63, 64 },   .{ 64, 127 },    .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
         .{ 512, 512 }, .{ 2304, 5120 },
     };
     for (cases) |c| {
@@ -1557,10 +1715,10 @@ test "quantize: the strided out-scales RMS keeps NaN, Inf and signed zeros" {
     const w = try t.allocator.alloc(f32, in * out);
     defer t.allocator.free(w);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (w, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.alloc(f32, out);
@@ -1620,10 +1778,10 @@ test "quantize: the eight-lane Hessian rotation keeps NaN, Inf, subnormals and s
     const got = try t.allocator.alloc(f64, n * n);
     defer t.allocator.free(got);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (h, 0..) |*v, i| v.* = specials[i % specials.len];
     for (suh, 0..) |*v, i| v.* = specials[(i + 6) % specials.len];
@@ -1678,10 +1836,10 @@ test "quantize: the sixteen-lane block row keeps NaN, Inf, subnormals and signed
     const got = try t.allocator.alloc(f32, ldl_block);
     defer t.allocator.free(got);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (chol, 0..) |*v, i| v.* = specials[i % specials.len];
     for (&inv, 0..) |*v, i| v.* = specials[(i + 5) % specials.len];
@@ -1731,10 +1889,10 @@ test "quantize: the eight-lane LDLQ feedback row keeps NaN, Inf, subnormals and 
     const err = try t.allocator.alloc(f32, len);
     defer t.allocator.free(err);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (dst, 0..) |*v, i| v.* = specials[i % specials.len];
     for (err, 0..) |*v, i| v.* = specials[(i + 9) % specials.len];
@@ -1755,7 +1913,7 @@ test "quantize: the eight-lane row Hadamard equals the scalar transform at odd c
     var prng = std.Random.DefaultPrng.init(66);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 128, 1 },  .{ 128, 7 },  .{ 128, 13 }, .{ 128, 15 }, .{ 128, 17 }, .{ 128, 31 },
+        .{ 128, 1 },  .{ 128, 7 },  .{ 128, 13 },  .{ 128, 15 },  .{ 128, 17 },  .{ 128, 31 },
         .{ 128, 33 }, .{ 256, 13 }, .{ 384, 129 }, .{ 128, 255 }, .{ 128, 257 },
     };
     for (cases) |c| {
@@ -1785,10 +1943,10 @@ test "quantize: the eight-lane row Hadamard keeps NaN, Inf, subnormals and signe
     const m = try t.allocator.alloc(f32, rows * cols);
     defer t.allocator.free(m);
     const specials = [_]f32{
-        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
-        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
-        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,             std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (m, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.dupe(f32, m);
@@ -1812,7 +1970,7 @@ test "quantize: four-lane f64 row and col Hadamards equal scalar fwht bit for bi
     var prng = std.Random.DefaultPrng.init(67);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 128, 1 },   .{ 128, 3 },   .{ 128, 5 },   .{ 128, 7 },   .{ 128, 13 },
+        .{ 128, 1 },   .{ 128, 3 },   .{ 128, 5 },   .{ 128, 7 }, .{ 128, 13 },
         .{ 256, 128 }, .{ 128, 256 }, .{ 256, 256 },
     };
     for (cases) |c| {
@@ -1854,10 +2012,10 @@ test "quantize: four-lane f64 Hadamards keep NaN, Inf, subnormals and signed zer
     const m = try t.allocator.alloc(f64, rows * cols);
     defer t.allocator.free(m);
     const specials = [_]f64{
-        0.0,               -0.0,              std.math.floatMin(f64), std.math.floatTrueMin(f64),
-        1e-300,            -1e-300,           std.math.floatMax(f64), -std.math.floatMax(f64),
-        std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64),     1.0,
-        -1.0,              0.5,               -0.5,                   3.0,
+        0.0,               -0.0,               std.math.floatMin(f64), std.math.floatTrueMin(f64),
+        1e-300,            -1e-300,            std.math.floatMax(f64), -std.math.floatMax(f64),
+        std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64),      1.0,
+        -1.0,              0.5,                -0.5,                   3.0,
     };
     for (m, 0..) |*v, i| v.* = specials[i % specials.len];
     const want = try t.allocator.dupe(f64, m);
@@ -1883,4 +2041,244 @@ test "quantize: four-lane f64 Hadamards keep NaN, Inf, subnormals and signed zer
         if (std.math.isNan(x) and std.math.isNan(y)) continue;
         try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(y)));
     }
+}
+
+test "quantize: regularizeScaledWithSuh preserves W = diag(suh) H_L inner H_R diag(svh) and matches regularizeScaled" {
+    const t = std.testing;
+    const in: usize = 128;
+    const out: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0x1054_5040);
+    const r = prng.random();
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    const sign_in = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in);
+    const sign_out = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(sign_out);
+    const hdiag = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(hdiag);
+    for (w) |*v| v.* = r.floatNorm(f32) * 0.4;
+    for (sign_in) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (sign_out) |*v| v.* = if (r.boolean()) 1.0 else -1.0;
+    for (hdiag) |*v| v.* = 0.5 + r.float(f32) * 5.0;
+
+    // 1. Passing regularizeScaled's own suh reproduces regularizeScaled bit-for-bit.
+    var base = try regularizeScaled(t.allocator, w, in, out, sign_in, sign_out, .auto, hdiag, null);
+    defer base.deinit(t.allocator);
+    var same = try regularizeScaledWithSuh(t.allocator, w, in, out, sign_in, sign_out, .auto, hdiag, null, base.suh);
+    defer same.deinit(t.allocator);
+    try t.expectEqualSlices(f32, base.suh, same.suh);
+    try t.expectEqualSlices(f32, base.svh, same.svh);
+    try t.expectEqualSlices(f32, base.inner, same.inner);
+
+    // 2. Arbitrary external suh (as in gate/up sharing) still satisfies W = diag(suh) H_L inner H_R diag(svh).
+    const ext_suh = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(ext_suh);
+    for (ext_suh) |*v| v.* = (if (r.boolean()) @as(f32, 1.0) else -1.0) * (0.2 + r.float(f32) * 2.0);
+    var shared = try regularizeScaledWithSuh(t.allocator, w, in, out, sign_in, sign_out, .auto, hdiag, null, ext_suh);
+    defer shared.deinit(t.allocator);
+    try t.expectEqualSlices(f32, ext_suh, shared.suh);
+
+    const recon = try t.allocator.dupe(f32, shared.inner);
+    defer t.allocator.free(recon);
+    hadamardRows(f32, recon, in, out);
+    hadamardCols(f32, recon, in, out);
+    for (0..in) |row| {
+        for (0..out) |col| {
+            const got = recon[row * out + col] * shared.suh[row] * shared.svh[col];
+            try t.expectApproxEqAbs(w[row * out + col], got, 1e-4);
+        }
+    }
+}
+
+test "quantize: rotatedHessianF32 vs rotatedHessian on normal and massive-activation spiked Hessians" {
+    const t = std.testing;
+    const n: usize = 256;
+    var prng = std.Random.DefaultPrng.init(0x1054_F320);
+    const r = prng.random();
+    const suh = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(suh);
+    for (suh) |*v| v.* = (if (r.boolean()) @as(f32, 1.0) else -1.0) * (0.5 + r.float(f32));
+
+    // Build X^T X + I with optional massive-activation spike on channel 0.
+    const x = try t.allocator.alloc(f64, 512 * n);
+    defer t.allocator.free(x);
+    for (x) |*v| v.* = r.floatNorm(f64);
+
+    for ([_]f64{ 1.0, 1e3, 3e3 }) |spike_amp| {
+        // Channel 0 gets spike_amp -> H[0,0] scales by spike_amp^2 (1x, 1e6x, 9e6x).
+        const h = try t.allocator.alloc(f32, n * n);
+        defer t.allocator.free(h);
+        @memset(h, 0);
+        for (0..n) |i| {
+            const si: f64 = if (i == 0) spike_amp else 1.0;
+            for (i..n) |j| {
+                const sj: f64 = if (j == 0) spike_amp else 1.0;
+                var sum: f64 = if (i == j) si * si else 0.0;
+                for (0..512) |row| sum += (x[row * n + i] * si) * (x[row * n + j] * sj);
+                const vf: f32 = @floatCast(sum);
+                h[i * n + j] = vf;
+                h[j * n + i] = vf;
+            }
+        }
+        const rot64 = try rotatedHessian(t.allocator, h, suh);
+        defer t.allocator.free(rot64);
+        const rot32 = try rotatedHessianF32(t.allocator, h, suh);
+        defer t.allocator.free(rot32);
+
+        var max_diff: f64 = 0;
+        var max_abs: f64 = 0;
+        for (rot64, rot32) |a, b| {
+            const d = @abs(@as(f64, a) - @as(f64, b));
+            if (d > max_diff) max_diff = d;
+            if (@abs(@as(f64, a)) > max_abs) max_abs = @abs(@as(f64, a));
+        }
+        // Check that both damped matrices factor cleanly via CPU ldlFactorDamped.
+        const d64 = try t.allocator.dupe(f32, rot64);
+        defer t.allocator.free(d64);
+        const d32 = try t.allocator.dupe(f32, rot32);
+        defer t.allocator.free(d32);
+        const mean64 = dampDiagonal(d64, n);
+        const mean32 = dampDiagonal(d32, n);
+        const l64 = try ldlFactorDamped(t.allocator, d64, n, mean64);
+        defer t.allocator.free(l64);
+        const l32 = try ldlFactorDamped(t.allocator, d32, n, mean32);
+        defer t.allocator.free(l32);
+        var max_l_diff: f64 = 0;
+        for (l64, l32) |a, b| {
+            const d = @abs(@as(f64, a) - @as(f64, b));
+            if (d > max_l_diff) max_l_diff = d;
+        }
+        // Measured across 1x..9e6x diagonal spikes: rel_rot_err < 5e-7, max_L_diff < 4e-5.
+        try t.expect(max_diff / max_abs < 1e-5);
+        try t.expect(max_l_diff < 1e-3);
+    }
+}
+
+test "quantize: probe and in-place scale preserve scalar bits including the tail" {
+    const src = [_]f32{ 0, -0.0, 1.25, -9, std.math.floatTrueMin(f32), std.math.floatMax(f32), std.math.inf(f32), -std.math.inf(f32), -3.14 };
+    var want: [src.len]f32 = undefined;
+    for (src, &want) |v, *o| o.* = v * 0.731;
+    var got: [src.len]f32 = undefined;
+    scaleInto(&got, &src, 0.731);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+    got = src;
+    scaleInto(&got, &got, 0.731);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
+}
+
+// Regression witness for `LdlqFisherInvariance.lean` (`dead_channel_fix_restores_invariance`, `ldlq_block_L_scale_invariant`).
+test "quantize: dead-diagonal damping and LDLQ are scale-invariant across c = 1e-4, 1.0, 1e4" {
+    const t = std.testing;
+    const n: usize = 128;
+    const out: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0xDEAD_D1A6);
+    const r = prng.random();
+
+    // Build PSD Hessian H = X^T X / m with dead channels 0 and 17 (zero rows/cols -> H[i,i] == 0).
+    const samples: usize = 256;
+    const x = try t.allocator.alloc(f64, samples * n);
+    defer t.allocator.free(x);
+    for (0..samples) |row| {
+        for (0..n) |col| {
+            x[row * n + col] = if (col == 0 or col == 17) 0.0 else r.floatNorm(f64) * 0.5;
+        }
+    }
+    const h_base = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(h_base);
+    for (0..n) |i| for (0..n) |j| {
+        var s: f64 = 0;
+        for (0..samples) |m| s += x[m * n + i] * x[m * n + j];
+        h_base[i * n + j] = @floatCast(s / @as(f64, @floatFromInt(samples)));
+    };
+    try t.expectEqual(@as(f32, 0.0), h_base[0]);
+    try t.expectEqual(@as(f32, 0.0), h_base[17 * n + 17]);
+
+    const inner = try t.allocator.alloc(f32, n * out);
+    defer t.allocator.free(inner);
+    for (inner) |*v| v.* = r.floatNorm(f32) * 0.8;
+
+    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const rate = format.Rate{ .n = 32 };
+    var enc = try encode.Encoder.init(t.allocator, rate, dec);
+    defer enc.deinit();
+
+    const l_ref = try ldlFactor(t.allocator, h_base, n);
+    defer t.allocator.free(l_ref);
+    const packed_ref = try t.allocator.alloc(u16, (n / 16) * (out / 16) * rate.n);
+    defer t.allocator.free(packed_ref);
+    const recon_ref = try t.allocator.alloc(f32, n * out);
+    defer t.allocator.free(recon_ref);
+    try ldlq(t.allocator, &enc, inner, l_ref, n, out, packed_ref, recon_ref);
+
+    for ([_]f32{ 1e-4, 1.0, 1e4 }) |c| {
+        const h_scaled = try t.allocator.alloc(f32, n * n);
+        defer t.allocator.free(h_scaled);
+        for (h_scaled, h_base) |*dst, src| dst.* = src * c;
+
+        const l_got = try ldlFactor(t.allocator, h_scaled, n);
+        defer t.allocator.free(l_got);
+        for (l_ref, l_got) |a, b| {
+            try t.expectApproxEqAbs(a, b, 1e-5);
+        }
+
+        const packed_got = try t.allocator.alloc(u16, (n / 16) * (out / 16) * rate.n);
+        defer t.allocator.free(packed_got);
+        const recon_got = try t.allocator.alloc(f32, n * out);
+        defer t.allocator.free(recon_got);
+        try ldlq(t.allocator, &enc, inner, l_got, n, out, packed_got, recon_got);
+        try t.expectEqualSlices(u16, packed_ref, packed_got);
+        try t.expectEqualSlices(f32, recon_ref, recon_got);
+    }
+
+    // All-dead Hessian still falls back to 1.0 diagonal and factors cleanly.
+    const h_zero = try t.allocator.alloc(f32, 16 * 16);
+    defer t.allocator.free(h_zero);
+    @memset(h_zero, 0);
+    const mean_zero = dampDiagonal(h_zero, 16);
+    try t.expectApproxEqRel(@as(f64, 1.0 + sigma_reg), mean_zero, 1e-6);
+    const l_zero = try ldlFactorDamped(t.allocator, h_zero, 16, mean_zero);
+    defer t.allocator.free(l_zero);
+    for (l_zero) |v| try t.expectEqual(@as(f32, 0.0), v);
+}
+
+// Regression witness for `LdlqFisherInvariance.lean` (`regularize_additive_eps_zero_bug`).
+test "quantize: regularizeScaled does not cancel -1e-10 signed scales to zero" {
+    const t = std.testing;
+    const in: usize = 128;
+    const out: usize = 128;
+    const w = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(w);
+    const sign_in = try t.allocator.alloc(f32, in);
+    defer t.allocator.free(sign_in);
+    const sign_out = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(sign_out);
+    const given = try t.allocator.alloc(f32, out);
+    defer t.allocator.free(given);
+
+    @memset(w, 1.0);
+    @memset(sign_in, 1.0);
+    @memset(sign_out, 1.0);
+    @memset(given, 1.0);
+
+    // Case 1: sign_out[j] == -1 and given[j] == 1e-10 -> product is -1e-10 (previously cancelled to 0.0).
+    sign_out[3] = -1.0;
+    given[3] = 1e-10;
+    // Case 2: row 5 has RMS == 1e-10 * codebook_scale and sign_in[5] == +1 -> product is -1e-10 (previously cancelled to 0.0).
+    // With svh[c] = ±1 (except col 3), set row 5 entries to 1e-10 * codebook_scale * svh[c] so post-svh RMS is 1e-10 * codebook_scale.
+    const row5_target: f32 = 1e-10 * codebook_scale;
+    for (0..out) |c| {
+        const sv: f32 = if (c == 3) -1e-10 else 1.0;
+        w[5 * out + c] = row5_target * sv;
+    }
+
+    var reg = try regularizeScaled(t.allocator, w, in, out, sign_in, sign_out, .always, null, given);
+    defer reg.deinit(t.allocator);
+
+    try t.expectEqual(@as(f32, -1e-10), reg.svh[3]);
+    try t.expect(reg.suh[5] != 0.0);
+    try t.expectApproxEqRel(@as(f32, -1e-10), reg.suh[5], 1e-5);
+    for (reg.suh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
+    for (reg.svh) |v| try t.expect(v != 0.0 and std.math.isFinite(v));
+    for (reg.inner) |v| try t.expect(std.math.isFinite(v));
 }

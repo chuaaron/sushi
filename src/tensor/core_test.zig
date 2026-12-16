@@ -490,6 +490,42 @@ test "two fills of a dry recording give one trace where a classified readback st
     }
 }
 
+test "concatenate coalescing: dry and real recordings match identically on GPU scratch and fromHost bases" {
+    const t = std.testing;
+    const ops = @import("ops.zig");
+    try mlx.requireGpu();
+    const vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var recs: [2]TestRecording = undefined;
+    for (&recs, [_]?core.Fill{ null, .zeros }) |*r, dry_fill| {
+        try r.begin(dry_fill);
+        defer core.endRecording() catch {};
+
+        // 1. Host-filled base (`for_host = true`): must NOT coalesce in either `.real` or `.dry`.
+        const h = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 4, 2 });
+        defer core.release(h);
+        const h0 = try ops.slice(h, &.{ 0, 0, 0 }, &.{ 1, 2, 2 }, &.{ 1, 1, 1 });
+        defer core.release(h0);
+        const h1 = try ops.slice(h, &.{ 0, 2, 0 }, &.{ 1, 4, 2 }, &.{ 1, 1, 1 });
+        defer core.release(h1);
+        const hj = try ops.concatenate(&.{ h0, h1 }, 1);
+        defer core.release(hj);
+        try t.expect(hj.store != h.store);
+
+        // 2. GPU-scratch base (`ops.binary`): MUST coalesce zero-copy in BOTH `.real` and `.dry`.
+        const g = try ops.binary(.add, h, h);
+        defer core.release(g);
+        const g0 = try ops.slice(g, &.{ 0, 0, 0 }, &.{ 1, 2, 2 }, &.{ 1, 1, 1 });
+        defer core.release(g0);
+        const g1 = try ops.slice(g, &.{ 0, 2, 0 }, &.{ 1, 4, 2 }, &.{ 1, 1, 1 });
+        defer core.release(g1);
+        const gj = try ops.concatenate(&.{ g0, g1 }, 1);
+        defer core.release(gj);
+        try t.expectEqual(g.store, gj.store);
+    }
+    defer for (&recs) |*r| r.deinit();
+    try t.expectEqual(@as(?plan.trace_mod.Difference, null), plan.trace_mod.firstDifference(recs[0].recorder.view(), recs[1].recorder.view()));
+}
+
 test "a store a dry recording made, or wrote over, is refused by name where the host reads it after" {
     const t = std.testing;
     try mlx.requireGpu();
@@ -4237,4 +4273,144 @@ test "core: tail-borrowed store handles MLX lend drain on idle sync, misaligned 
     try core.arenaRelease();
     arena_released = true;
     try t.expectEqual(@as(?plan.region.Layout, null), core.arenaLayout());
+}
+
+test "kv_offload Cooler hooks survive either hosted runtime unloading first" {
+    const Probe = struct {
+        pending: bool = true,
+        aborted: u64 = 0,
+
+        fn abort(ctx: *anyopaque, seq: u64) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.aborted = seq;
+        }
+        fn inflight(ctx: *anyopaque) bool {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            return p.pending;
+        }
+        fn drain(ctx: *anyopaque) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.pending = false;
+        }
+    };
+    defer core.resetKvOffloadForTest();
+    for (0..2) |first| {
+        var probes: [2]Probe = @splat(.{});
+        var hooks: [2]core.OffloadRegistration = undefined;
+        for (&hooks, &probes) |*h, *p| h.register(.{ .ctx = p, .abort_fn = Probe.abort, .inflight_fn = Probe.inflight, .drain_fn = Probe.drain });
+        const both = core.test_hooks.externalEventAbort().?;
+        probes[1].pending = false;
+        try std.testing.expect(both.inflight_fn.?(both.ctx));
+        both.drain_fn.?(both.ctx);
+        try std.testing.expect(!both.inflight_fn.?(both.ctx));
+        both.abort_fn(both.ctx, 7);
+        hooks[first].unregister();
+        try std.testing.expect(core.isKvOffloadActive());
+        const remaining = core.test_hooks.externalEventAbort().?;
+        remaining.abort_fn(remaining.ctx, 9);
+        try std.testing.expectEqual(7, probes[first].aborted);
+        try std.testing.expectEqual(9, probes[1 - first].aborted);
+        hooks[1 - first].unregister();
+        try std.testing.expect(!core.isKvOffloadActive());
+        try std.testing.expect(!core.hasExternalEventAbort());
+    }
+}
+
+test "recoverTickState resets registered and legacy offload hooks" {
+    const Probe = struct {
+        resets: usize = 0,
+
+        fn abort(_: *anyopaque, _: u64) void {}
+        fn reset(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.resets += 1;
+        }
+        fn hook(self: *@This()) core.ExternalEventAbort {
+            return .{ .ctx = self, .abort_fn = abort, .reset_fn = reset };
+        }
+    };
+    defer core.resetKvOffloadForTest();
+    var a: Probe = .{};
+    var b: Probe = .{};
+    var one: core.OffloadRegistration = undefined;
+    var two: core.OffloadRegistration = undefined;
+    one.register(a.hook());
+    two.register(b.hook());
+    _ = core.recoverTickState();
+    two.unregister();
+    _ = core.recoverTickState();
+    one.unregister();
+    try std.testing.expectEqual(2, a.resets);
+    try std.testing.expectEqual(1, b.resets);
+    core.setExternalEventAbort(b.hook());
+    _ = core.recoverTickState();
+    try std.testing.expectEqual(2, b.resets);
+}
+
+test "arena: ops.settle refuses non-sole persistent store during narrow and wide arenas without escaping" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+
+    const init_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var owner = try core.fromHost(std.mem.sliceAsBytes(&init_vals), .float32, &.{8});
+    defer core.release(owner);
+    const alias = try core.share(owner);
+    defer core.release(alias);
+    const orig_store = owner.store;
+    try t.expect(owner.store.origin == .pool);
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    // 1. Wide arena refusal: must refuse BEFORE adopting an arena copy, drop pending arena ref, and endWide cleanly.
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        {
+            const upd_vals = [_]f32{ 10, 20, 30, 40 };
+            const src = try core.fromHost(std.mem.sliceAsBytes(&upd_vals), .float32, &.{4});
+            defer core.release(src);
+            try t.expect(src.store.origin == .arena);
+            const cp = try ops.sliceUpdate(owner, src, &.{0}, &.{4});
+            core.release(owner);
+            owner = cp;
+            try t.expectError(error.PlanEscape, ops.settle(owner));
+            _ = core.takeRefusal();
+            try t.expect(owner.pending == null);
+        }
+        try core.endWide();
+    }
+    try t.expectEqual(orig_store, owner.store);
+    try t.expect(owner.store.origin == .pool);
+    try t.expect(!owner.store.escaped);
+
+    // 2. Narrow arena refusal: identical invariant under narrow execution.
+    {
+        try core.beginNarrow();
+        errdefer core.abortNarrow();
+        {
+            const upd_vals = [_]f32{ 9, 8, 7, 6 };
+            const src = try core.fromHost(std.mem.sliceAsBytes(&upd_vals), .float32, &.{4});
+            defer core.release(src);
+            const cp = try ops.sliceUpdate(owner, src, &.{4}, &.{8});
+            core.release(owner);
+            owner = cp;
+            try t.expectError(error.PlanEscape, ops.settle(owner));
+            _ = core.takeRefusal();
+            try t.expect(owner.pending == null);
+        }
+        try core.endNarrow();
+    }
+    try t.expectEqual(orig_store, owner.store);
+    try t.expect(owner.store.origin == .pool);
+    try t.expect(!owner.store.escaped);
+
+    // Subsequent dispatch binding `owner` must succeed without panicking at pass.zig:1174 and see original bytes.
+    const doubled = try ops.binary(.add, owner, owner);
+    defer core.release(doubled);
+    try core.sync();
+    const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(doubled)));
+    try t.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 10, 12, 14, 16 }, got);
 }

@@ -48,7 +48,7 @@ pub fn fillPeakBytes(expert_bytes: u64, union_size: u16, slots_per_layer: u16, b
 
 /// The fill pools' bounce buffers: the serving pool's `SERVE_FILL_WORKERS` (8) and the prefetch pool's `FILL_WORKERS` (4),
 /// each at `bounce_size`.
-pub const BOUNCE_BYTES: u64 = 12 * 64 * 1024 * 1024;
+pub const BOUNCE_BYTES: u64 = 12 * 16 * 1024 * 1024;
 
 pub fn expertBytes(gate_up_rows: u32, hidden: u32, intermediate: u32) !u64 {
     if (gate_up_rows == 0 or hidden == 0 or intermediate == 0) return error.InvalidExpertGeometry;
@@ -480,12 +480,26 @@ fn pickCandidateVec(row_logits: []const f32, taken: []const bool, cached: []cons
     return best;
 }
 
+pub const SwapStats = struct {
+    swapped: u32 = 0,
+    dlogit_sum: f64 = 0,
+    starved: u32 = 0,
+};
+
 pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) u32 {
-    if (!(tolerance > 0) or k == 0 or k > 32) return 0;
+    return substituteMissesImpl(false, ids, logits, cached, tolerance, k, taken, loading, starved).swapped;
+}
+
+pub fn substituteMissesTracked(ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) SwapStats {
+    return substituteMissesImpl(true, ids, logits, cached, tolerance, k, taken, loading, starved);
+}
+
+fn substituteMissesImpl(comptime track: bool, ids: []u16, logits: []const f32, cached: []const bool, tolerance: f32, k: usize, taken: []bool, loading: []bool, starved: []u8) SwapStats {
+    if (!(tolerance > 0) or k == 0 or k > 32) return .{};
     const experts = cached.len;
     const floor_gap: f32 = @log(1.0 - @min(tolerance, MAX_PICK_TOLERANCE));
     @memset(loading[0..experts], false);
-    var swapped: u32 = 0;
+    var out: SwapStats = .{};
     var row: usize = 0;
     while ((row + 1) * k <= ids.len) : (row += 1) {
         const row_ids = ids[row * k ..][0..k];
@@ -507,6 +521,7 @@ pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, t
             if (starved[missed] >= PICK_STARVE_LIMIT) {
                 starved[missed] = 0;
                 loading[missed] = true;
+                if (comptime track) out.starved += 1;
                 continue;
             }
             const best = pickCandidateVec(row_logits, taken, cached, loading, missed, floor_gap);
@@ -514,14 +529,18 @@ pub fn substituteMisses(ids: []u16, logits: []const f32, cached: []const bool, t
                 taken[pick] = true;
                 row_ids[pos] = @intCast(pick);
                 starved[missed] +|= 1;
-                swapped += 1;
+                out.swapped += 1;
+                if (comptime track) {
+                    const dlogit = @abs(@as(f64, row_logits[missed]) - @as(f64, row_logits[pick]));
+                    if (std.math.isFinite(dlogit)) out.dlogit_sum += dlogit;
+                }
             } else {
                 starved[missed] = 0;
                 loading[missed] = true;
             }
         }
     }
-    return swapped;
+    return out;
 }
 
 test "biasPenalty: the 8-lane sign select matches the scalar over edge lengths and both signs" {
@@ -642,7 +661,7 @@ test "expert stream cache plan uses decimal gigabytes and reserves full workspac
     try t.expectEqual(@as(u64, 9_830_400), p.expert_bytes);
     try t.expectEqual(@as(u64, 48 * 127 * 9_830_400), p.cache_bytes);
     try t.expectEqual(@as(u64, 512 * 9_830_400), p.workspace_bytes);
-    try t.expectEqual(@as(u64, 12 * 64 * 1024 * 1024), p.bounce_bytes);
+    try t.expectEqual(BOUNCE_BYTES, p.bounce_bytes);
 }
 
 test "expert stream MXFP4 byte plan and dense prefix use absolute layers" {

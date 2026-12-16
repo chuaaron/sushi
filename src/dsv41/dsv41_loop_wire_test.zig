@@ -907,8 +907,7 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     try testing.expect(!std.mem.eql(u8, k_t2, k_cd));
     try testing.expect(!std.mem.eql(u8, k_stock, k_cd));
 
-    // 2b. D97 envelopeKeyFor, archWarmMarker, and scopeKey separate different loop adapter geometries
-    // (.trainer vs .sushi with identical core_start/core_end/depth/cd_armed).
+    // Adapter round changes the arena and warm sweep. The shader scope shares identical kernel geometry.
     const exp_sushi = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_pfx_sushi", &tiny_cfg, .{ .round = .sushi });
     defer gpa.free(exp_sushi);
     var srv_sushi = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_sushi, .depth = 2 }, false, true);
@@ -922,7 +921,8 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     try testing.expect(!std.mem.eql(u8, &wm_tr, &wm_su));
     const sk_tr = dsv41_pipelines.scopeKey(&srv_t2.config);
     const sk_su = dsv41_pipelines.scopeKey(&srv_sushi.config);
-    try testing.expect(!std.mem.eql(u8, &sk_tr, &sk_su));
+    try testing.expectEqualSlices(u8, &sk_tr, &sk_su);
+    try testing.expect(!std.mem.eql(u8, &sk_tr, &dsv41_pipelines.scopeKey(&srv_stock.config)));
 
     // 3. Billing: active loop bills loopResidentBytes + loopExtraRingBytes; stock stays strictly lower and byte-identical.
     try testing.expect(arch.residentExtra(&srv_t2.config) > arch.residentExtra(&srv_stock.config));
@@ -1751,8 +1751,8 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
         const post = try sc.floats(post_buf, &.{ @intCast(L), @intCast(hc) });
         const comb = try sc.floats(comb_buf, &.{ @intCast(L), @intCast(hc), @intCast(hc) });
 
-        // 1. foldsExpand is true on resident adapted layers (!spec_on) and false under spec_on.
-        const expect_fold = dsv41_kernels.hcExpandProbed();
+        // 1. foldsExpand is true on resident adapted layers (!spec_on) and false under spec_on (TF32 expand only).
+        const expect_fold = dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32();
         try testing.expectEqual(expect_fold, dsv41_moe.foldsExpand(mctx, &sh_res, li, x1));
         try testing.expect(!dsv41_moe.foldsExpand(mctx, &sh_spec, li, x1));
 
@@ -1801,7 +1801,7 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
     core.sealed = false;
 
     try testing.expectEqual(@as(u64, 0), late_psos);
-    if (dsv41_kernels.hcExpandProbed()) {
+    if (dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32()) {
         try testing.expect(dsv41_moe.expands_folded > folded_before);
     }
 }
@@ -1861,7 +1861,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
             .usrc = &.{},
             .uclen = &.{},
         };
-        const expect_fold = dsv41_kernels.hcExpandProbed();
+        const expect_fold = dsv41_kernels.hcExpandProbed() and !dsv41_kernels.hcExpandIsFp32();
         const was_sealed = core.sealed;
         defer core.sealed = was_sealed;
 

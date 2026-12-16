@@ -1540,6 +1540,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         /// persistence, where RAM-retained entries stay dirty in RAM until eviction, idle, or shutdown.
         pub fn capturesLiveForDisk(self: *const HotPrefixCache) bool {
             const d = if (self.disk) |*dd| dd else return false;
+            if (d.kvp_required) return true;
             if (self.lazyDiskPersist()) return false;
             return self.ssd_first or d.writer != null;
         }
@@ -1646,7 +1647,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 self.disk_dirty = false;
             };
 
-            if (!self.ram_enabled or (tier_rows.disk != null and new_rows == null)) {
+            const kvp_disk_only = if (self.disk) |*d| d.kvp_required else false;
+            if (!self.ram_enabled or kvp_disk_only or (tier_rows.disk != null and new_rows == null)) {
                 self.disk_only_written_id = null;
                 self.disk_only_written_seq = 0;
                 if (ssm_cps) |cps| {
@@ -2649,4 +2651,16 @@ test "S4 findReplaceTarget: O(1) tail reject + SIMD commonPrefixLen matches scal
         scalarRef(&empty_tok_entry, &.{}, false, 0, dense, null),
         findReplaceTarget(&empty_tok_entry, &.{}, false, 0, dense, null),
     );
+}
+
+test "proof(CacheEvictionLedger.room_test): admissionExcessBytes handles u64.max without overflow" {
+    // proof/prefix-cooler/CacheEvictionLedger.lean: room_test
+    const t = std.testing;
+    const max = std.math.maxInt(u64);
+    try t.expectEqual(@as(?u64, max - 99), prefix_cache_evict.admissionExcessBytes(max, 1, 100));
+    try t.expectEqual(@as(?u64, max), prefix_cache_evict.admissionExcessBytes(max, max, max));
+    try t.expectEqual(@as(?u64, max - 50), prefix_cache_evict.admissionExcessBytes(50, max, 100));
+    try t.expectEqual(@as(?u64, 1), prefix_cache_evict.admissionExcessBytes(101, 0, 100));
+    try t.expectEqual(@as(?u64, null), prefix_cache_evict.admissionExcessBytes(50, 50, 100));
+    try t.expectEqual(@as(?u64, null), prefix_cache_evict.admissionExcessBytes(max, 0, max));
 }

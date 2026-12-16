@@ -29,6 +29,7 @@ const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const registry = @import("arch/registry.zig");
 const generate_mod = @import("generate.zig");
+const exl3 = @import("sushi_exl3");
 
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -65,15 +66,18 @@ pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
 
-/// The fewest packed rows that forward jointly: a pair prefills one by one, so its first row decodes (and warms its
-/// MTP head) while the second prefills, which is worth more than one shared forward. Mirrors mlx-serve's `GROUP_MIN_ROWS`.
-pub const PACKED_GROUP_MIN_ROWS: usize = 3;
+/// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
+pub const PACKED_GROUP_MIN_ROWS: usize = 2;
 /// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
 /// pre-allocated `decode_logits_fixed` (`>= 16`) and `hidden_fixed` (`>= 16`) rings never exhaust under concurrent decode.
 pub const PACKED_GROUP_MAX_ROWS: usize = @min(trunk.MAX_BATCH_ROWS, @import("prefill_rows.zig").GROUP_MAX_ROWS);
 /// The most uncached tokens a prompt brings to a packed group: its whole prefill must be one joint chunk span plus
 /// its snapshot-backoff tail, so the group is a short text-only prompt by construction.
 pub const PACKED_GROUP_MAX_TAIL: usize = 2048;
+
+pub fn canPackRows(n: usize) bool {
+    return n >= PACKED_GROUP_MIN_ROWS;
+}
 
 /// One prompt in a packed prefill group: what it asked for (`chunk`/`tail` token spans, `cp_pos` the snapshot taken
 /// between the joint forwards) and, after the joint forwards, its `PrefilledRow` of span logits/hiddens.
@@ -84,6 +88,11 @@ pub const PackedRow = struct {
     cp_pos: ?usize = null,
     prefilled: model_handle.PrefilledRow = .{},
     checkpoint: ?SSMCheckpoint = null,
+
+    pub fn canShareCheckpoint(row: *const PackedRow, write_through: bool) bool {
+        // The suffix runs before the job can stage the point. Its ring writes must not mutate that point.
+        return write_through and row.tail.len == 0;
+    }
 
     /// The checkpoint taken between the joint forwards, if it is the one asked for.
     pub fn takeCheckpoint(row: *PackedRow, pos: usize) ?SSMCheckpoint {
@@ -166,11 +175,11 @@ pub const PackedGroup = struct {
         if (row.prefilled.n_spans > 0) job.ctx.prefilled = &row.prefilled;
     }
 
-    /// Runs the joint forwards when at least `PACKED_GROUP_MIN_ROWS` prompts arrived; a lone arrival (or a pair)
+    /// Runs the joint forwards when at least `PACKED_GROUP_MIN_ROWS` prompts arrived; a lone arrival
     /// keeps the solo path — its spans stay empty and its own forwards run as usual.
     pub fn flush(group: *PackedGroup) void {
         group.done = true;
-        if (group.n < PACKED_GROUP_MIN_ROWS) return;
+        if (!canPackRows(group.n)) return;
         group.joint() catch |e| {
             group.failed = e;
             if (group.allocator) |a| for (group.rows[0..group.n]) |*row| row.deinit(a);
@@ -192,7 +201,7 @@ pub const PackedGroup = struct {
         if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
         for (group.rows[0..group.n]) |*row| if (row.cp_pos) |pos| {
             const j = row.job.?;
-            row.checkpoint = try generate_mod.capturePrefillCheckpoint(j.allocator, xfm, &j.ctx, j.arch_request, pos, j.options.write_through_hook != null);
+            row.checkpoint = try generate_mod.capturePrefillCheckpoint(j.allocator, xfm, &j.ctx, j.arch_request, pos, row.canShareCheckpoint(j.options.write_through_hook != null));
         };
         try group.forwardSpans(xfm, false);
     }
@@ -346,6 +355,7 @@ pub const PrefillJob = struct {
     ssm_cp_peak: u32 = 0,
     mtp_cache: ?MtpCacheRef,
     mtp_position_base: usize,
+    mtp_start_pos: usize,
     mtp_history_started: bool,
     dflash_ctx: ?dflash_mod.DflashCtx,
     dfl_out_buf: []mlx.mlx_array,
@@ -529,19 +539,34 @@ pub const PrefillJob = struct {
         // forwarded tail — RoPE offsets are cache-relative, so a late-starting
         // history is self-consistent (sliding-window history semantics).
         const mtp_active = options.mtp_enabled and options.mtp != null;
+        const mtp_local_window = if (mtp_active) options.mtp.?.localHistoryWindow(xfm) else null;
+        const mtp_start_pos: usize = if (mtp_local_window) |win| (prompt_ids.len - 1) -| win.prompt_prime else 0;
         var mtp_cache: ?MtpCacheRef = null;
-        var mtp_position_base: usize = ssm_cp_offset;
+        var mtp_position_base: usize = ssm_cp_offset + mtp_start_pos;
         var mtp_history_started = false;
         if (mtp_active) {
             if (mtp_given) |restored| {
-                // A restored history already covers [base, ssm_cp_offset);
-                // the tail prefill APPENDS to it (RoPE offsets are
-                // cache-relative, so continuation is self-consistent).
-                std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
-                mtp_cache = restored.cache;
-                mtp_given = null;
-                mtp_position_base = restored.base;
-                mtp_history_started = true;
+                const can_keep = if (mtp_local_window) |win|
+                    mtp_start_pos == 0 and restored.cache.step() + (prompt_ids.len - 1) < win.max_tokens
+                else
+                    true;
+                if (can_keep) {
+                    // A restored history already covers [base, ssm_cp_offset);
+                    // the tail prefill APPENDS to it (RoPE offsets are
+                    // cache-relative, so continuation is self-consistent).
+                    std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
+                    mtp_cache = restored.cache;
+                    mtp_given = null;
+                    mtp_position_base = restored.base;
+                    mtp_history_started = true;
+                } else {
+                    // Skipping prompt tokens or exceeding the local window cap would leave a gap or overflow;
+                    // drop the stale head cache and start fresh at `ssm_cp_offset + mtp_start_pos`.
+                    var stale = restored;
+                    stale.cache.deinit();
+                    mtp_given = null;
+                    mtp_cache = try options.mtp.?.makeCache(allocator);
+                }
             } else {
                 mtp_cache = try options.mtp.?.makeCache(allocator);
             }
@@ -616,7 +641,18 @@ pub const PrefillJob = struct {
         try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
         // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA
         // history inside `mc.reserve` relative to its base so a non-MTP slot never touches another slot's active head.
-        if (mtp_cache) |*mc| try mc.reserve(.{ .reserve = reserved_tokens -| mtp_position_base, .end = ctx.cache.end_tokens -| mtp_position_base }, s);
+        if (mtp_cache) |*mc| {
+            const raw_res = reserved_tokens -| mtp_position_base;
+            const raw_end = ctx.cache.end_tokens -| mtp_position_base;
+            const mtp_hold: trunk.Hold = if (mtp_local_window) |win| .{
+                .reserve = @min(raw_res, win.max_tokens),
+                .end = @min(raw_end, win.max_tokens),
+            } else .{
+                .reserve = raw_res,
+                .end = raw_end,
+            };
+            try mc.reserve(mtp_hold, s);
+        }
         prefix_arch.aux.reserveQsaHistoryWithHead(
             ctx.ssm_entries,
             null,
@@ -703,6 +739,7 @@ pub const PrefillJob = struct {
             .vision_rows_consumed = options.vision_rows_before,
             .mtp_cache = mtp_cache,
             .mtp_position_base = mtp_position_base,
+            .mtp_start_pos = mtp_start_pos,
             .mtp_history_started = mtp_history_started,
             .dflash_ctx = dflash_ctx,
             .dfl_out_buf = dfl_out_buf,
@@ -841,19 +878,32 @@ pub const PrefillJob = struct {
         // chunk-locally. Boundary alignment is in ABSOLUTE position
         // (pos + offset), so the saved snapshot list is correct for
         // the full prompt, not the truncated tail.
-        const step_chunk = stepChunkWidth(self.cur_chunk, cap);
+        const base_step = stepChunkWidth(self.cur_chunk, cap);
         // A packed prompt's chunk loop is its one joint span: the arrival already computed it, so the end is the
         // loop end regardless of the width this step would have taken solo.
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
-        const end = if (pack_end) |pe| pe else if (self.arch_request != null)
+        const step_chunk = if (pack_end == null and cap == 0 and !self.has_vision and !self.mtp_active and !self.dflash_active)
+            arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
+        else
+            base_step;
+        var end = if (pack_end) |pe| pe else if (self.arch_request != null)
             prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
+        const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
+        if (is_macro_chunk) {
+            const rem_tail = (end - self.pos) % base_step;
+            if (rem_tail > 0 and rem_tail <= exl3.kernels.DECODE_ROWS_MAX) {
+                end = self.pos + ((end - self.pos) / base_step) * base_step;
+            }
+        }
+        const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
+            const ahead_step = if (use_macro_host) step_chunk else base_step;
             const ahead_end = if (end < self.loop_end)
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
             else
                 self.prompt_ids.len;
             ctx.ahead_ids = self.ids_i32[end..ahead_end];
@@ -869,8 +919,13 @@ pub const PrefillJob = struct {
         defer ctx.holds_point = false;
         const chunk_len: c_int = @intCast(end - self.pos);
         const chunk_shape = [_]c_int{ 1, chunk_len };
-        const chunk_input = try generate_mod.idsArray(xfm, @ptrCast(&self.ids_i32[self.pos]), &chunk_shape);
-        defer _ = mlx.mlx_array_free(chunk_input);
+        const chunk_input = if (use_macro_host)
+            mlx.mlx_array_new()
+        else
+            try generate_mod.idsArray(xfm, @ptrCast(&self.ids_i32[self.pos]), &chunk_shape);
+        defer if (chunk_input.ctx != null) {
+            _ = mlx.mlx_array_free(chunk_input);
+        };
 
         const chunk_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
         var chunk_hidden_all = mlx.mlx_array_new();
@@ -895,7 +950,10 @@ pub const PrefillJob = struct {
         defer _ = mlx.engine.setPassPhase(prev_pp);
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
-        const chunk_logits = if (self.mtp_active) blk: {
+        const chunk_mtp = self.mtp_active and end > self.mtp_start_pos;
+        const chunk_logits = if (use_macro_host)
+            (try arch_cooler.forwardMacroPrefillIds(xfm, ctx, self.ids_i32[self.pos..end])) orelse unreachable
+        else if (chunk_mtp) blk: {
             var last_unused = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(last_unused);
             break :blk try xfm.forwardWithCaptureAll(ctx, chunk_input, &last_unused, &chunk_hidden_all);
@@ -921,11 +979,14 @@ pub const PrefillJob = struct {
         // MTP history for this chunk: hiddens [pos, end) pair with
         // tokens [pos+1, end+1) — prompt_ids[end] always exists since
         // the chunk loop spans [0, prefix_len) and prompt_ids has
-        // prefix_len + 1 entries.
-        if (self.mtp_active) {
+        // prefix_len + 1 entries. When a local history window skips early
+        // prompt rows (`mtp_start_pos > pos`), only rows from `mtp_start_pos`
+        // onward are appended.
+        if (chunk_mtp) {
+            const skip = self.mtp_start_pos -| self.pos;
             if (!self.mtp_history_started) {
                 std.debug.assert(self.mtp_cache.?.step() == 0);
-                self.mtp_position_base = self.ssm_cp_offset + self.pos;
+                self.mtp_position_base = self.ssm_cp_offset + self.pos + skip;
                 self.mtp_history_started = true;
             }
             const mtp_mrope_ctx: ?mtp_mod.MropeContext = if (arch_state.mropeOf(&ctx.arch_ctx)) |positions| .{
@@ -934,11 +995,23 @@ pub const PrefillJob = struct {
                 .delta = positions.delta,
                 .base = self.mtp_position_base,
             } else null;
+            var sliced_hidden = mlx.mlx_array_new();
+            defer if (sliced_hidden.ctx != null) {
+                _ = mlx.mlx_array_free(sliced_hidden);
+            };
+            const append_hidden = if (skip > 0) blk: {
+                const hsh = mlx.getShape(chunk_hidden_all);
+                const s0 = [_]c_int{ 0, @intCast(skip), 0 };
+                const s1 = [_]c_int{ hsh[0], hsh[1], hsh[2] };
+                const st = [_]c_int{ 1, 1, 1 };
+                try mlx.check(mlx.mlx_slice(&sliced_hidden, chunk_hidden_all, &s0, 3, &s1, 3, &st, 3, xfm.s));
+                break :blk sliced_hidden;
+            } else chunk_hidden_all;
             try options.mtp.?.appendHistory(
                 xfm,
                 &self.mtp_cache.?,
-                self.prompt_ids[self.pos + 1 .. end + 1],
-                chunk_hidden_all,
+                self.prompt_ids[self.pos + skip + 1 .. end + 1],
+                append_hidden,
                 @intCast(self.mtp_cache.?.step()),
                 mtp_mrope_ctx,
                 allocator,
@@ -965,7 +1038,7 @@ pub const PrefillJob = struct {
             // full-hidden capture) can be freed before the next chunk.
             // MiMo's last chunk leaves its heads' catch-up to the first draft chain,
             // which runs after the scheduler streams t1.
-            if (self.mtp_cache) |*mc| if (!mc.rebuiltFromTail() or end < self.loop_end) mc.appendEvalArrays(eval_vec);
+            if (chunk_mtp) if (self.mtp_cache) |*mc| if (!mc.rebuiltFromTail() or end < self.loop_end) mc.appendEvalArrays(eval_vec);
             // Same discipline for the DFlash context appended above.
             if (self.dflash_ctx) |*dc| dc.appendEvalArrays(eval_vec);
             // Every chunk materializes the state it wrote, checkpointing or not: a snapshot then holds a concrete
@@ -999,7 +1072,9 @@ pub const PrefillJob = struct {
         // already-resident state.
         const abs_end_for_cp2 = end + self.ssm_cp_offset;
         if (self.want_ssm_cp and self.cp_grid > 0 and abs_end_for_cp2 % self.cp_grid == 0 and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
-            const cp = try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
+            // A packed suffix has already advanced the live state past this stride boundary.
+            const packed_cp = if (self.packed_row) |row| row.takeCheckpoint(abs_end_for_cp2) else null;
+            const cp = packed_cp orelse try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
             self.ssm_checkpoints.append(allocator, cp) catch |e| {
                 var doomed = cp;
                 doomed.deinit(allocator);
@@ -1008,10 +1083,10 @@ pub const PrefillJob = struct {
             self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
             // The head's own QSA leftover at this position: its ring is 32 rows and
             // the clamp back to this checkpoint comes a whole generated tail later.
-            if (self.mtp_active) {
+            if (self.mtp_active and self.mtp_history_started) {
                 self.mtp_cache.?.activate();
+                arch_state.markHeadCheckpointLogged(xfm, abs_end_for_cp2 -| self.mtp_position_base);
             }
-            if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, abs_end_for_cp2 -| self.mtp_position_base);
             // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
             // the last `max * stride` tokens and left no affordable trim point.
             const before_thin = self.ssm_checkpoints.items.len;
@@ -1100,10 +1175,10 @@ pub const PrefillJob = struct {
                 self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
                 // The head's own QSA leftover at this position: its ring is 32 rows and
                 // the clamp back to this checkpoint comes a whole generated tail later.
-                if (self.mtp_active) {
+                if (self.mtp_active and self.mtp_history_started) {
                     self.mtp_cache.?.activate();
+                    arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
                 }
-                if (self.mtp_active) arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
                 const before_thin = self.ssm_checkpoints.items.len;
                 prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
                 if (self.ssm_checkpoints.items.len < before_thin and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
@@ -1150,7 +1225,7 @@ pub const PrefillJob = struct {
         // A forward that fails may already have written the capture.
         errdefer _ = mlx.mlx_array_free(captured_hidden);
         const last_start_ns = if (self.trace_enabled) self.prefill_sw.read() else 0;
-        const tail_mtp_capture = self.mtp_active and tail_len > 1;
+        const tail_mtp_capture = self.mtp_active and tail_len > 1 and (self.prompt_ids.len - 1) > self.mtp_start_pos;
         var tail_hidden_all = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(tail_hidden_all);
         // DFlash context for the tail span (rides ctx into all three forward
@@ -1192,15 +1267,16 @@ pub const PrefillJob = struct {
         // The last row's pair (hidden[last], t1) is appended by the first
         // nextMtp round, exactly as before.
         if (tail_mtp_capture) {
+            const tail_skip = self.mtp_start_pos -| self.final_start;
             if (!self.mtp_history_started) {
                 std.debug.assert(self.mtp_cache.?.step() == 0);
-                self.mtp_position_base = self.ssm_cp_offset + self.final_start;
+                self.mtp_position_base = self.ssm_cp_offset + self.final_start + tail_skip;
                 self.mtp_history_started = true;
             }
             var tail_hist_hidden = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(tail_hist_hidden);
             const all_shape = mlx.getShape(tail_hidden_all);
-            const start = [_]c_int{ 0, 0, 0 };
+            const start = [_]c_int{ 0, @intCast(tail_skip), 0 };
             const stop = [_]c_int{ all_shape[0], @intCast(tail_len - 1), all_shape[2] };
             const strides = [_]c_int{ 1, 1, 1 };
             try mlx.check(mlx.mlx_slice(&tail_hist_hidden, tail_hidden_all, &start, 3, &stop, 3, &strides, 3, xfm.s));
@@ -1213,12 +1289,15 @@ pub const PrefillJob = struct {
             try options.mtp.?.appendHistory(
                 xfm,
                 &self.mtp_cache.?,
-                self.prompt_ids[self.final_start + 1 .. self.prompt_ids.len],
+                self.prompt_ids[self.final_start + tail_skip + 1 .. self.prompt_ids.len],
                 tail_hist_hidden,
                 @intCast(self.mtp_cache.?.step()),
                 tail_mrope_ctx,
                 allocator,
             );
+        } else if (self.mtp_active and !self.mtp_history_started) {
+            const abs_after_prefill = @max(self.ssm_cp_offset + self.prompt_ids.len, ctx.moe_seq_offset.*);
+            self.mtp_position_base = abs_after_prefill -| 1;
         }
         if (self.dflash_active) {
             ctx.capture_layers = null;

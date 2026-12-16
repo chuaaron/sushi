@@ -1,4 +1,4 @@
-//! `sushi convert stq`: architecture-agnostic STQ quantization, dequantization, and verification
+//! `bento quant` / `dequant` / `verify`: architecture-agnostic STQ quantization, dequantization, and verification
 //! for arbitrary `.safetensors` files or sharded directories.
 //!
 //! Writes self-describing STQ safetensors with `<name>.trellis_pm` (default, 16 KiB page-aligned
@@ -11,7 +11,7 @@ const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const host = @import("mlx_host");
-const mlx = host.mlx;
+const metal_ctx = @import("metal_ctx.zig");
 const io_util = host.io_util;
 const encode = @import("encode.zig");
 const metal_search = @import("metal_search.zig");
@@ -134,46 +134,34 @@ pub fn parseRateText(text: []const u8) ?format.Rate {
     return parseRateFloat(k);
 }
 
-/// Accepts both bare (`spec1`, `pair1`, `std1`, `mcg`, `mul1`) and family-prefixed (`stq-*`, `exl3-*`) codebook names.
+/// Accepts bare (`spec1`, `pair1`) and `stq-`-prefixed (`stq-spec1`, `stq-pair1`) codebook names only.
 pub fn parseCodebookName(text: []const u8) ?format.Codebook {
-    const families = [_]struct { []const u8, []const format.Codebook }{
-        .{ "exl3-", &.{ .mcg, .mul1 } },
-        .{ "stq-", &.{ .std1, .spec1, .pair1 } },
-    };
-    for (families) |f| {
-        if (!std.mem.startsWith(u8, text, f[0])) continue;
-        const cb = format.Codebook.fromName(text[f[0].len..]) orelse return null;
-        return if (std.mem.indexOfScalar(format.Codebook, f[1], cb) != null) cb else null;
-    }
-    const cb = format.Codebook.fromName(text) orelse return null;
+    const bare = if (std.mem.startsWith(u8, text, "stq-")) text["stq-".len..] else text;
+    const cb = format.Codebook.fromName(bare) orelse return null;
     return switch (cb) {
-        .spec1, .pair1, .std1, .mcg, .mul1 => cb,
-        .alpha => null,
+        .spec1, .pair1 => cb,
+        .std1, .mcg, .mul1, .alpha => null,
     };
 }
 
-/// Validates and fills defaults for a `(rate, codebook, table, window)` tuple.
+/// Validates and fills defaults for a `(rate, codebook, table, window)` tuple (`pair1` or `spec1` only).
 pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []const u8, window_opt: ?format.Window) !format.Decode {
+    if (cb != .pair1 and cb != .spec1) return error.CodebookUnsupported;
     var table: ?*const codebook_tables.Table = null;
     if (table_name.len > 0) {
         table = codebook_tables.lookup(table_name) orelse return error.Exl3CodebookTableUnknown;
     }
     var win: format.Window = window_opt orelse .w16;
     if (cb == .pair1) {
-        if (window_opt) |w| if (w != .w16) return error.Pair1WindowNot16;
-        win = .w16;
+        if (window_opt) |w| if (w != .w16 and w != .w18 and w != .w16_18) return error.Pair1WindowNot16;
+        if (win == .w18 and rate.n < 44) return error.Pair1RateUnsupported;
         if (format.pair1Pair(rate) == null) return error.Pair1RateUnsupported;
         if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
-    } else if (cb == .spec1) {
+    } else {
         if (window_opt == null) win = if (table) |tb| tb.window else .w16;
         if (table == null) table = codebook_tables.lookup(if (win == .w16) "spec1-w16" else "spec1-w15");
-    } else if (cb == .std1) {
-        if (window_opt == null) win = .w15;
-        if (table == null) table = codebook_tables.lookup("std1");
-    } else {
-        if (window_opt == null) win = .w15;
     }
-    if (win.bits() < 12 or win.bits() > 16) return error.WindowUnsupported;
+    if (cb != .pair1 and (win == .w16_18 or win.bits() < 12 or win.bits() > 16)) return error.WindowUnsupported;
     if (table) |tb| {
         if (tb.codebook != cb) return error.CodebookTableMismatch;
         if (!tb.admits(win)) return error.WindowUnsupported;
@@ -267,8 +255,12 @@ pub fn parseRecipeJson(allocator: std.mem.Allocator, text: []const u8) !Recipe {
             r.table_name = tv.string;
         }
         if (obj.get("window")) |wv| {
-            if (wv != .integer or wv.integer < 12 or wv.integer > 16) return error.BadStqRecipe;
-            r.window = format.Window.fromBits(wv.integer) orelse return error.BadStqRecipe;
+            if (wv == .string and std.mem.eql(u8, wv.string, "16+18")) {
+                r.window = .w16_18;
+            } else {
+                if (wv != .integer or wv.integer < 12 or wv.integer > 18) return error.BadStqRecipe;
+                r.window = format.Window.fromBits(wv.integer) orelse return error.BadStqRecipe;
+            }
         }
         if (r.skip) {
             if (r.rate != null or r.codebook != null or r.table_name.len > 0 or r.window != null) {
@@ -289,8 +281,11 @@ pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Deco
     const rate = rule.rate orelse base_rate;
     const cb = rule.codebook orelse base_dec.codebook;
     const same_cb = rule.codebook == null or rule.codebook.? == base_dec.codebook;
-    const win_opt: ?format.Window = rule.window orelse if (same_cb and rule.table_name.len == 0) base_dec.window else null;
-    const base_table: []const u8 = if (base_dec.table) |tid| codebook_tables.tables[tid].name else "";
+    const win_opt: ?format.Window = rule.window orelse if (same_cb and (rule.table_name.len == 0 or cb == .pair1)) base_dec.window else null;
+    const base_table: []const u8 = if (base_dec.table) |tid|
+        (codebook_tables.tableAt(tid, base_dec.codebook) orelse return error.CodebookTableMismatch).name
+    else
+        "";
     const table_name: []const u8 = if (rule.table_name.len > 0)
         rule.table_name
     else if (same_cb and rule.window == null)
@@ -542,6 +537,8 @@ const StqTensorMeta = struct {
     transposed: bool = true,
 
     fn decodeSpec(self: *const StqTensorMeta) !format.Decode {
+        if (self.codebook != .spec1 and self.codebook != .pair1) return error.CodebookUnsupported;
+        if (self.codebook == .pair1 and self.window != .w16 and !(self.window == .w18 and self.n >= 44)) return error.Pair1WindowNot16;
         const rate: format.Rate = .{ .n = self.n };
         const tid: ?u8 = if (self.table_name.len > 0) blk: {
             const tb = codebook_tables.lookup(self.table_name) orelse return error.Exl3CodebookTableUnknown;
@@ -552,14 +549,14 @@ const StqTensorMeta = struct {
         } else null;
         const dec: format.Decode = .{ .codebook = self.codebook, .window = self.window, .table = tid };
         switch (self.codebook) {
-            .spec1, .std1 => {
+            .spec1 => {
                 if (tid == null) return error.Exl3CodebookTableUnknown;
                 if (dec.hashMask(rate) == null) return error.Exl3CodebookTableRateMissing;
             },
             .pair1 => {
                 if (self.codebook.pair(rate) == null) return error.Exl3CodebookTableRateMissing;
             },
-            .mcg, .mul1, .alpha => {},
+            .std1, .mcg, .mul1, .alpha => unreachable,
         }
         return dec;
     }
@@ -853,7 +850,6 @@ fn unpadMatrix(dst: []f32, src: []const f32, orig_in: usize, orig_out: usize, pa
 /// Skips `in x in` Hessian allocation and Cholesky since `H = I` has no input cross-correlation.
 pub fn quantizeMatrixIdentity(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     w_pad: []const f32,
     pad_in: usize,
     pad_out: usize,
@@ -870,7 +866,7 @@ pub fn quantizeMatrixIdentity(
 
     var gs: [1]f32 = undefined;
     const inners = [_][]const f32{reg.inner};
-    try metal_search.globalScaleBatch(allocator, s, null, rate, dec, pin_pass, &inners, pad_in, pad_out, &gs);
+    try metal_search.globalScaleBatch(allocator, null, rate, dec, pin_pass, &inners, pad_in, pad_out, &gs);
     const g = gs[0];
     {
         const gv: @Vector(8, f32) = @splat(g);
@@ -895,7 +891,7 @@ pub fn quantizeMatrixIdentity(
 
     const packed_out = try allocator.alloc(u16, n_tiles * rate.n);
     errdefer allocator.free(packed_out);
-    try metal_search.encodeTiles(allocator, s, rate, dec, tiles, packed_out, null, pin_pass);
+    try metal_search.encodeTiles(allocator, rate, dec, tiles, packed_out, null, pin_pass);
 
     const suh = try allocator.alloc(u16, pad_in);
     errdefer allocator.free(suh);
@@ -911,7 +907,6 @@ pub fn quantizeMatrixIdentity(
 /// Calibrated GPU STQ quantization of a padded `[pad_in, pad_out]` matrix with Hessian `[pad_in, pad_in]`.
 pub fn quantizeMatrixWithHessian(
     allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
     w_pad: []const f32,
     h_pad: []const f32,
     pad_in: usize,
@@ -933,7 +928,7 @@ pub fn quantizeMatrixWithHessian(
     var prepared = try metal_search.prepareBatch(allocator, null, &jobs, pad_in, pad_out, .auto, .f64);
     defer prepared.deinit();
     var res: [1]quantize.Quantized = undefined;
-    metal_search.finishBatch(allocator, s, null, &prepared, rate, dec, pin_pass, null, &res, null) catch |e| return @errorCast(e);
+    metal_search.finishBatch(allocator, null, &prepared, rate, dec, pin_pass, null, &res, null) catch |e| return @errorCast(e);
     return res[0];
 }
 
@@ -1128,7 +1123,6 @@ fn decEql(a: format.Decode, b: format.Decode) bool {
 fn quantizeOneFile(
     allocator: std.mem.Allocator,
     io: std.Io,
-    s: mlx.mlx_stream,
     in_file: []const u8,
     out_dir: std.Io.Dir,
     out_name: []const u8,
@@ -1156,7 +1150,6 @@ fn quantizeOneFile(
     var widest_rate: format.Rate = opts.rate;
     var shard_dec: format.Decode = opts.dec;
     var mixed_dec = false;
-    var any_stq_codec = false;
     const trellis_suffix = if (pm) ".trellis_pm" else ".trellis";
 
     for (entries) |en| {
@@ -1189,7 +1182,10 @@ fn quantizeOneFile(
         const it = pad_in / 16;
         const ot = pad_out / 16;
         const n = spec.rate.n;
-        const table_name: []const u8 = if (spec.dec.table) |tid| codebook_tables.tables[tid].name else "";
+        const table_name: []const u8 = if (spec.dec.table) |tid|
+            (codebook_tables.tableAt(tid, spec.dec.codebook) orelse return error.CodebookTableMismatch).name
+        else
+            "";
 
         const slice_elems = std.math.mul(usize, orig_in, orig_out) catch return error.ShapeMismatch;
         const elem_count = std.math.mul(usize, slices, slice_elems) catch return error.ShapeMismatch;
@@ -1251,9 +1247,9 @@ fn quantizeOneFile(
             if (h_use != null) slice_hessians_used += 1;
 
             var q = if (h_use) |hp|
-                try quantizeMatrixWithHessian(allocator, s, w_pad, hp, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass)
+                try quantizeMatrixWithHessian(allocator, w_pad, hp, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass)
             else
-                try quantizeMatrixIdentity(allocator, s, w_pad, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass);
+                try quantizeMatrixIdentity(allocator, w_pad, pad_in, pad_out, opts.seed, sname, spec.rate, spec.dec, opts.pin_pass);
             defer q.deinit(allocator);
 
             const dst_t = all_trellis[sl * per_trellis ..][0..per_trellis];
@@ -1303,7 +1299,6 @@ fn quantizeOneFile(
             if (spec.rate.n > widest_rate.n) widest_rate = spec.rate;
             if (!decEql(shard_dec, spec.dec)) mixed_dec = true;
         }
-        if (std.mem.eql(u8, shard_mod.formatName(spec.dec.codebook), "stq")) any_stq_codec = true;
 
         if (stq_count > 0) try stq_meta.append(allocator, ',');
         try stq_meta.print(allocator, "{f}:{{\"orig_shape\":[", .{std.json.fmt(en.name, .{})});
@@ -1311,7 +1306,7 @@ fn quantizeOneFile(
         try stq_meta.print(allocator, "],\"padded_in\":{d},\"padded_out\":{d},\"n\":{d},\"codebook\":\"{s}\"", .{ pad_in, pad_out, n, @tagName(spec.dec.codebook) });
         if (table_name.len > 0) try stq_meta.print(allocator, ",\"table\":\"{s}\"", .{table_name});
         try stq_meta.print(allocator, ",\"window\":{d},\"tile_order\":\"{s}\",\"transposed\":{s}}}", .{
-            spec.dec.window.bits(),
+            spec.dec.window.effectiveForRate(spec.rate).bits(),
             if (pm) "pair_major" else "pack",
             if (opts.transpose) "true" else "false",
         });
@@ -1344,16 +1339,19 @@ fn quantizeOneFile(
     try stq_meta.append(allocator, '}');
 
     var k_buf: [16]u8 = undefined;
-    var win_buf: [8]u8 = undefined;
     const k_str = widest_rate.kText(&k_buf);
-    const shard_table_name: []const u8 = if (shard_dec.table) |tid| codebook_tables.tables[tid].name else "";
-    const shard_table_digest: []const u8 = if (shard_dec.table) |tid| codebook_tables.tables[tid].digest else "";
-    const win_str = try std.fmt.bufPrint(&win_buf, "{d}", .{shard_dec.window.bits()});
+    const shard_table: ?*const codebook_tables.Table = if (shard_dec.table) |tid|
+        (codebook_tables.tableAt(tid, shard_dec.codebook) orelse return error.CodebookTableMismatch)
+    else
+        null;
+    const shard_table_name: []const u8 = if (shard_table) |tb| tb.name else "";
+    const shard_table_digest: []const u8 = if (shard_table) |tb| tb.digest else "";
+    const win_str = shard_dec.window.text();
 
     var meta_pairs = std.ArrayList([2][]const u8).empty;
     defer meta_pairs.deinit(allocator);
     if (mixed_dec) {
-        try meta_pairs.append(allocator, .{ "format", if (any_stq_codec) "stq" else "exl3" });
+        try meta_pairs.append(allocator, .{ "format", "stq" });
         try meta_pairs.append(allocator, .{ "stq_version", stq_version });
         try meta_pairs.append(allocator, .{ "codebook", "mixed" });
     } else {
@@ -1654,7 +1652,7 @@ fn verifyOneFile(
     summary.shards += 1;
 }
 
-/// Executes `sushi convert stq` (quantize, dequantize, or verify) on a file or sharded directory.
+/// Executes `bento quant` / `dequant` / `verify` (quantize, dequantize, or verify) on a file or sharded directory.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?ReportFn, report_ctx: ?*anyopaque) !Summary {
     const cwd = std.Io.Dir.cwd();
     const in_is_dir = try isDirectory(io, opts.in_path);
@@ -1720,8 +1718,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
         return summary;
     }
 
-    const s = if (opts.mode == .quantize) mlx.gpuStream() else undefined;
-
     if (!in_is_dir) {
         var target = try openParentAndName(io, opts.out_path, true);
         defer if (target.close_dir) target.dir.close(io);
@@ -1730,7 +1726,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
             var shard_hf: ?OpenedFile = if (hessians_is_dir) try openShardHessians(allocator, io, opts.hessians_path, std.fs.path.basename(opts.in_path)) else null;
             defer if (shard_hf) |*hf| hf.close();
             const hf_ptr: ?*const OpenedFile = if (shard_hf) |*hf| hf else hf_single;
-            try quantizeOneFile(allocator, io, s, opts.in_path, target.dir, target.name, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
+            try quantizeOneFile(allocator, io, opts.in_path, target.dir, target.name, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
         } else {
             try dequantizeOneFile(allocator, io, opts.in_path, target.dir, target.name, opts, &summary, report, report_ctx);
         }
@@ -1772,7 +1768,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
             var shard_hf: ?OpenedFile = if (hessians_is_dir) try openShardHessians(allocator, io, opts.hessians_path, fname) else null;
             defer if (shard_hf) |*hf| hf.close();
             const hf_ptr: ?*const OpenedFile = if (shard_hf) |*hf| hf else hf_single;
-            try quantizeOneFile(allocator, io, s, in_file, out_dir, fname, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
+            try quantizeOneFile(allocator, io, in_file, out_dir, fname, hf_ptr, recipe_rules, opts, &summary, report, report_ctx);
         } else {
             try dequantizeOneFile(allocator, io, in_file, out_dir, fname, opts, &summary, report, report_ctx);
         }
@@ -2094,11 +2090,18 @@ test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle m
     try t.expectEqual(format.Codebook.spec1, ok_override.dec.codebook);
     try t.expectEqual(@as(u32, 96), ok_override.rate.n);
 
-    // Direct resolveDecodeSpec callers cannot bypass the 12..16 window floor.
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w8));
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w11));
+    // Direct resolveDecodeSpec callers cannot bypass the 12..16 window floor or select retired codebooks.
+    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w15));
+    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w15));
+    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w15));
     try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .spec1, "", .w11));
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w10));
+    for ([_][]const u8{ "mcg", "mul1", "std1", "exl3-mcg", "exl3-mul1", "stq-std1" }) |retired| {
+        try t.expect(parseCodebookName(retired) == null);
+    }
+    try t.expectEqual(format.Codebook.pair1, parseCodebookName("pair1").?);
+    try t.expectEqual(format.Codebook.pair1, parseCodebookName("stq-pair1").?);
+    try t.expectEqual(format.Codebook.spec1, parseCodebookName("spec1").?);
+    try t.expectEqual(format.Codebook.spec1, parseCodebookName("stq-spec1").?);
 }
 
 test "stq_tensor: findHessianEntry and findSliceHessianEntry return arena-backed TensorEntry.name" {
@@ -2193,7 +2196,7 @@ test "stq_tensor: isStqCompanionTensor protects 3D STQ scale arrays from double-
 }
 
 test "stq_tensor: mixed-precision recipe, 3D stacked/per-slice/shared Hessians, and sharded --hessians dir round-trip" {
-    try mlx.requireGpu();
+    try metal_ctx.requireGpu();
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -2606,4 +2609,111 @@ test "stq_tensor: vectorized dtype conversions and blocked transpose match scala
             }
         }
     }
+}
+
+test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without table key, and refuses retired std1/mcg/mul1" {
+    const t = std.testing;
+    const io = t.io;
+
+    // 1. Direct StqTensorMeta.decodeSpec: pair1 without "table" and window != 16 must be refused,
+    //    never silently mask 16-bit PAIR1 codewords down to 12/15/8 bits!
+    const bad_pair1_cases = [_][]const u8{
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":32,"codebook":"pair1","window":15,"tile_order":"pack","transposed":true}
+        ,
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":32,"codebook":"pair1","window":12,"tile_order":"pack","transposed":true}
+        ,
+        \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":32,"codebook":"pair1","window":8,"tile_order":"pack","transposed":true}
+        ,
+    };
+    for (bad_pair1_cases) |json_txt| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
+        defer parsed.deinit();
+        const meta = try StqTensorMeta.parse(parsed.value);
+        try t.expectError(error.Pair1WindowNot16, meta.decodeSpec());
+    }
+
+    // 1b. Retired std1 at n=96 (outside std1 table range) still refuses as CodebookUnsupported first.
+    {
+        const json_txt =
+            \\{"orig_shape":[128,128],"padded_in":128,"padded_out":128,"n":96,"codebook":"std1","table":"std1","window":15,"tile_order":"pack","transposed":true}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
+        defer parsed.deinit();
+        const meta = try StqTensorMeta.parse(parsed.value);
+        try t.expectError(error.CodebookUnsupported, meta.decodeSpec());
+    }
+
+    // 2. End-to-end bento dequant on an existing retired std1 / mcg / mul1 STQ file refuses cleanly with CodebookUnsupported.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    const retired_metas = [_]struct { fname: []const u8, meta: []const u8 }{
+        .{ .fname = "retired_std1.safetensors", .meta = "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"std1\",\"table\":\"std1\",\"window\":15,\"tile_order\":\"pack\",\"transposed\":true}}" },
+        .{ .fname = "retired_mcg.safetensors", .meta = "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"mcg\",\"window\":15,\"tile_order\":\"pack\",\"transposed\":true}}" },
+        .{ .fname = "retired_mul1.safetensors", .meta = "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"mul1\",\"window\":15,\"tile_order\":\"pack\",\"transposed\":true}}" },
+    };
+    const trellis_zero = try t.allocator.alloc(u16, 8 * 8 * 32);
+    defer t.allocator.free(trellis_zero);
+    @memset(trellis_zero, 0);
+    const scale_one = try t.allocator.alloc(u16, 128);
+    defer t.allocator.free(scale_one);
+    @memset(scale_one, format.f32ToF16Bits(1.0));
+
+    for (retired_metas) |rm| {
+        var wr = StqShardWriter.init(t.allocator, rm.fname, false);
+        defer wr.deinit();
+        try wr.add("w.trellis", "U16", &.{ 8, 8, 32 }, std.mem.sliceAsBytes(trellis_zero), false);
+        try wr.add("w.suh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.add("w.svh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.flush(io, tmp.dir, rm.fname, &.{
+            .{ "format", "stq" },
+            .{ "stq_tensors", rm.meta },
+        });
+        const in_path = try std.fmt.allocPrint(t.allocator, "{s}/{s}", .{ tmp_path, rm.fname });
+        defer t.allocator.free(in_path);
+        const out_path = try std.fmt.allocPrint(t.allocator, "{s}/out_{s}", .{ tmp_path, rm.fname });
+        defer t.allocator.free(out_path);
+        try t.expectError(error.CodebookUnsupported, run(t.allocator, io, .{
+            .mode = .dequantize,
+            .in_path = in_path,
+            .out_path = out_path,
+        }, null, null));
+    }
+
+    // 3. End-to-end bento dequant on a corrupt PAIR1 STQ file with window=12 and omitted "table"
+    //    must refuse instead of silently writing corrupted weights.
+    {
+        var wr = StqShardWriter.init(t.allocator, "corrupt_pair1_w12.safetensors", false);
+        defer wr.deinit();
+        try wr.add("w.trellis", "U16", &.{ 8, 8, 32 }, std.mem.sliceAsBytes(trellis_zero), false);
+        try wr.add("w.suh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.add("w.svh", "F16", &.{128}, std.mem.sliceAsBytes(scale_one), false);
+        try wr.flush(io, tmp.dir, "corrupt_pair1_w12.safetensors", &.{
+            .{ "format", "stq" },
+            .{ "stq_tensors", "{\"w\":{\"orig_shape\":[128,128],\"padded_in\":128,\"padded_out\":128,\"n\":32,\"codebook\":\"pair1\",\"window\":12,\"tile_order\":\"pack\",\"transposed\":true}}" },
+        });
+        const in_path = try std.fmt.allocPrint(t.allocator, "{s}/corrupt_pair1_w12.safetensors", .{tmp_path});
+        defer t.allocator.free(in_path);
+        const out_path = try std.fmt.allocPrint(t.allocator, "{s}/out_corrupt_pair1_w12.safetensors", .{tmp_path});
+        defer t.allocator.free(out_path);
+        try t.expectError(error.Pair1WindowNot16, run(t.allocator, io, .{
+            .mode = .dequantize,
+            .in_path = in_path,
+            .out_path = out_path,
+        }, null, null));
+    }
+}
+
+test "pair1 window rules preserve mixed policy with explicit table" {
+    const t = std.testing;
+    var recipe = try parseRecipeJson(t.allocator,
+        \\{"rules":[{"match":"gate","k":1.75,"codebook":"pair1","window":"16+18"},{"match":"down","k":3,"codebook_table":"pair1-w16-v1"}]}
+    );
+    defer recipe.deinit();
+    const gate = try resolveRuleSpec(recipe.rules[0], .{ .n = 48 }, .{ .codebook = .spec1 });
+    const down = try resolveRuleSpec(recipe.rules[1], gate.rate, gate.dec);
+    try t.expectEqual(format.Window.w16, gate.dec.window.effectiveForRate(gate.rate));
+    try t.expectEqual(format.Window.w18, down.dec.window.effectiveForRate(down.rate));
 }

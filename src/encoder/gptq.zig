@@ -10,6 +10,61 @@ pub const damp: f32 = 0.01;
 const block = 128;
 /// Output rows rounded together: they share each streamed row of U.
 const row_tile = 8;
+const quant_row_tile = if (builtin.os.tag == .macos) 32 else row_tile;
+
+const cblas_row_major: c_int = 101;
+const cblas_no_trans: c_int = 111;
+const blas_threading_single: c_uint = 1;
+
+extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
+extern "c" fn dtrtri_(uplo: *u8, diag: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
+extern "c" fn BLASSetThreading(threading: c_uint) c_int;
+extern "c" fn BLASGetThreading() c_uint;
+extern "c" fn cblas_sgemm(
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    b: [*]const f32,
+    ldb: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) void;
+
+fn reverseCast(comptime D: type, comptime S: type, dst: []D, src: []const S) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const x: @Vector(4, S) = src[src.len - i - 4 ..][0..4].*;
+        dst[i..][0..4].* = @as(@Vector(4, D), @floatCast(@shuffle(S, x, undefined, [4]i32{ 3, 2, 1, 0 })));
+    }
+    while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[src.len - 1 - i]);
+}
+
+const BlasSingleThreadScope = struct {
+    active: bool,
+    prev: c_uint,
+
+    fn enter(enable: bool) BlasSingleThreadScope {
+        if (comptime builtin.os.tag != .macos) return .{ .active = false, .prev = 0 };
+        if (!enable) return .{ .active = false, .prev = 0 };
+        const prev = BLASGetThreading();
+        if (prev == blas_threading_single) return .{ .active = false, .prev = prev };
+        _ = BLASSetThreading(blas_threading_single);
+        return .{ .active = true, .prev = prev };
+    }
+
+    fn exit(self: BlasSingleThreadScope) void {
+        if (comptime builtin.os.tag != .macos) return;
+        if (self.active) _ = BLASSetThreading(self.prev);
+    }
+};
 
 pub const Grid = struct { bits: u8, group: usize };
 
@@ -21,24 +76,70 @@ pub const Factor = struct {
     /// Input columns with no energy: their weights are zeroed before rounding.
     dead: []bool,
 
-    /// `h` is X'X / rows ([n, n]). Dead diagonal entries become 1, the diagonal gains `damp` times its mean, and
-    /// U = R^-1 for the flipped Cholesky H = R R' (R upper), which is chol(H^-1)' computed without the inverse.
+    /// `h` is X'X / rows ([n, n]). Dead diagonal entries become the mean of live (`> 0`) diagonals (falling back to
+    /// `1.0` only if all diagonals are dead), the diagonal gains `damp` times its mean, and U = R^-1 for the flipped
+    /// Cholesky H = R R' (R upper), which is chol(H^-1)' computed without the inverse.
     pub fn init(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, h: []const f32, n: usize) !Factor {
         std.debug.assert(h.len == n * n);
         const dead = try allocator.alloc(bool, n);
         errdefer allocator.free(dead);
         var hd = try allocator.alloc(f32, n);
         defer allocator.free(hd);
+        var live_sum: f64 = 0;
+        var live_count: usize = 0;
+        for (0..n) |i| {
+            const d = h[i * n + i];
+            if (!std.math.isFinite(d)) return error.GptqNotPositiveDefinite;
+            dead[i] = d == 0;
+            if (d > 0) {
+                live_sum += d;
+                live_count += 1;
+            }
+        }
+        const dead_fill: f32 = if (live_count > 0) @floatCast(live_sum / @as(f64, @floatFromInt(live_count))) else 1.0;
         var sum: f64 = 0;
         for (0..n) |i| {
-            dead[i] = h[i * n + i] == 0;
-            hd[i] = if (dead[i]) 1 else h[i * n + i];
+            hd[i] = if (dead[i]) dead_fill else h[i * n + i];
             sum += hd[i];
         }
-        const ridge: f32 = damp * @as(f32, @floatCast(sum / @as(f64, @floatFromInt(n))));
+        const ridge: f32 = if (n > 0) damp * @as(f32, @floatCast(sum / @as(f64, @floatFromInt(n)))) else 0;
         // Flipped: m[i][j] = H[n-1-i][n-1-j], so its lower factor M gives R = J M J.
         const m = try allocator.alloc(f64, n * n);
         defer allocator.free(m);
+
+        if (comptime builtin.os.tag == .macos) {
+            if (n > 0 and n <= std.math.maxInt(c_int)) {
+                // Row-major lower triangle `m[i*n + j]` (i >= j) is column-major upper triangle `A_col(j, i)`.
+                // `dpotrf_("U")` factors `A_col = U_col^T U_col` with `U_col = L_row^T`; `dtrtri_("U","N")`
+                // inverts in place to `(L_row^-1)^T`, so `m[c*n + r] = L_row^-1[c, r]` for `c >= r`.
+                for (0..n) |i| {
+                    const row = m[i * n ..][0 .. i + 1];
+                    const h_row = h[(n - 1 - i) * n ..][0..n];
+                    reverseCast(f64, f32, row[0..i], h_row[n - i ..]);
+                    row[i] = @as(f64, hd[n - 1 - i] + ridge);
+                }
+                var uplo: u8 = 'U';
+                var diag: u8 = 'N';
+                var ni: c_int = @intCast(n);
+                var info: c_int = 0;
+                _ = dpotrf_(&uplo, &ni, m.ptr, &ni, &info);
+                if (info != 0) return error.GptqNotPositiveDefinite;
+                _ = dtrtri_(&uplo, &diag, &ni, m.ptr, &ni, &info);
+                if (info != 0) return error.GptqNotPositiveDefinite;
+
+                const u = try allocator.alloc(f32, n * n);
+                errdefer allocator.free(u);
+                @memset(u, 0);
+                // U[i][j] = L_row^-1[n-1-i][n-1-j] = m[(n-1-i)*n + (n-1-j)] for j >= i.
+                for (0..n) |i| {
+                    const dst = u[i * n ..][0..n];
+                    const src = m[(n - 1 - i) * n ..][0..n];
+                    reverseCast(f32, f64, dst[i..], src[0 .. n - i]);
+                }
+                return .{ .n = n, .u = u, .dead = dead };
+            }
+        }
+
         for (0..n) |i| for (0..n) |j| {
             const src = (n - 1 - i) * n + (n - 1 - j);
             m[i * n + j] = if (i == j) @as(f64, hd[n - 1 - i] + ridge) else h[src];
@@ -193,8 +294,17 @@ pub fn quantizeRows(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, w: []co
     errdefer allocator.free(r.biases);
     r.deq = try allocator.alloc(f32, out * in);
     errdefer allocator.free(r.deq);
-    var job = Rows{ .allocator = allocator, .w = w, .out = out, .in = in, .f = f, .grid = grid, .r = &r };
-    const tiles = (out + row_tile - 1) / row_tile;
+    const tiles = (out + quant_row_tile - 1) / quant_row_tile;
+    var job = Rows{
+        .allocator = allocator,
+        .w = w,
+        .out = out,
+        .in = in,
+        .f = f,
+        .grid = grid,
+        .r = &r,
+        .single_threaded_blas = if (pool) |p| (p.threads.len > 0 and tiles > 1) else false,
+    };
     if (pool) |p| p.run(tiles, &job, Rows.tile) else for (0..tiles) |t| job.tile(t);
     if (job.failed.load(.monotonic)) return error.OutOfMemory;
     return r;
@@ -208,6 +318,7 @@ const Rows = struct {
     f: *const Factor,
     grid: Grid,
     r: *Rounded,
+    single_threaded_blas: bool = false,
     failed: std.atomic.Value(bool) = .init(false),
 
     fn tile(self: *Rows, t: usize) void {
@@ -219,8 +330,8 @@ const Rows = struct {
     fn tileOrFail(self: *Rows, t: usize) !void {
         const in = self.in;
         const n_in: usize = in;
-        const r0 = t * row_tile;
-        const rows: usize = @min(row_tile, self.out - r0);
+        const r0 = t * quant_row_tile;
+        const rows: usize = @min(quant_row_tile, self.out - r0);
         const u = self.f.u;
         const maxq: f32 = @floatFromInt((@as(u32, 1) << @intCast(self.grid.bits)) - 1);
         const g = self.grid.group;
@@ -230,14 +341,16 @@ const Rows = struct {
         defer self.allocator.free(ws);
         const errs = try self.allocator.alloc(f32, rows * block);
         defer self.allocator.free(errs);
-        const acc = try self.allocator.alloc(f32, rows * n_in);
-        defer self.allocator.free(acc);
+        const acc = if (comptime builtin.os.tag == .macos) &[_]f32{} else try self.allocator.alloc(f32, rows * n_in);
+        defer if (comptime builtin.os.tag != .macos) self.allocator.free(acc);
         for (0..rows) |i| {
             @memcpy(ws[i * n_in ..][0..n_in], self.w[(r0 + i) * n_in ..][0..n_in]);
             for (self.f.dead, 0..) |d, c| {
                 if (d) ws[i * n_in + c] = 0;
             }
         }
+        const blas_scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
+        defer blas_scope.exit();
         var b0: usize = 0;
         while (b0 < in) : (b0 += block) {
             const b1: usize = @min(b0 + block, in);
@@ -267,9 +380,29 @@ const Rows = struct {
                 }
             }
             if (b1 < in) {
-                // The block's errors reach every later column: row -= errs @ U[b0..b1, b1..], each product summed
-                // in k order before the one subtraction; a row of U serves the whole tile.
-                propagateBlock(acc, ws, errs, u, in, b0, b1, rows, n_in);
+                if (comptime builtin.os.tag == .macos) {
+                    // AMX-accelerated BLAS: ws[0..rows, b1..] -= errs[0..rows, 0..b1-b0] @ U[b0..b1, b1..].
+                    cblas_sgemm(
+                        cblas_row_major,
+                        cblas_no_trans,
+                        cblas_no_trans,
+                        @intCast(rows),
+                        @intCast(in - b1),
+                        @intCast(b1 - b0),
+                        -1.0,
+                        errs.ptr,
+                        @intCast(block),
+                        u.ptr + b0 * in + b1,
+                        @intCast(in),
+                        1.0,
+                        ws.ptr + b1,
+                        @intCast(n_in),
+                    );
+                } else {
+                    // The block's errors reach every later column: row -= errs @ U[b0..b1, b1..], each product summed
+                    // in k order before the one subtraction; a row of U serves the whole tile.
+                    propagateBlock(acc, ws, errs, u, in, b0, b1, rows, n_in);
+                }
             }
         }
         for (0..rows) |i| {
@@ -893,5 +1026,131 @@ test "gptq: vectorized packed32, minMaxSlice, and relErr match scalar across edg
             }
         }
         try t.expectApproxEqRel(num / den, got, 1e-13);
+    }
+}
+
+test "gptq: Factor.init rejects non-PD matrices and matches choleskyLower reference" {
+    const t = std.testing;
+    // 1. Non-positive-definite matrix must return GptqNotPositiveDefinite.
+    const bad_h = [_]f32{
+        1.0, 2.0,
+        2.0, 1.0,
+    };
+    try t.expectError(error.GptqNotPositiveDefinite, Factor.init(t.allocator, null, &bad_h, 2));
+
+    // 2. Verify U^T U = H_damped^{-1} on a 64x64 random Gram with a dead column.
+    var prng = std.Random.DefaultPrng.init(0xFAC7_0064);
+    const rnd = prng.random();
+    const n: usize = 64;
+    const x = try t.allocator.alloc(f32, 200 * n);
+    defer t.allocator.free(x);
+    for (x, 0..) |*v, idx| v.* = if (idx % n == 17) 0 else rnd.floatNorm(f32);
+    const h = try gramOf(t.allocator, x, 200, n);
+    defer t.allocator.free(h);
+    var f = try Factor.init(t.allocator, null, h, n);
+    defer f.deinit(t.allocator);
+    try t.expect(f.dead[17]);
+
+    var live_sum: f64 = 0;
+    var live_count: usize = 0;
+    for (0..n) |i| {
+        const d = h[i * n + i];
+        if (d > 0) {
+            live_sum += d;
+            live_count += 1;
+        }
+    }
+    const dead_fill: f32 = if (live_count > 0) @floatCast(live_sum / @as(f64, @floatFromInt(live_count))) else 1.0;
+    var hd_sum: f64 = 0;
+    var hd: [n]f32 = undefined;
+    for (0..n) |i| {
+        hd[i] = if (f.dead[i]) dead_fill else h[i * n + i];
+        hd_sum += hd[i];
+    }
+    const ridge: f32 = damp * @as(f32, @floatCast(hd_sum / @as(f64, @floatFromInt(n))));
+    // Check (U^T U) * H_damped ≈ I.
+    var hinv: [n * n]f64 = @splat(0);
+    for (0..n) |i| for (0..n) |j| {
+        var s: f64 = 0;
+        for (0..@min(i, j) + 1) |k| s += @as(f64, f.u[k * n + i]) * @as(f64, f.u[k * n + j]);
+        hinv[i * n + j] = s;
+    };
+    for (0..n) |i| for (0..n) |j| {
+        var prod: f64 = 0;
+        for (0..n) |k| {
+            const hk: f64 = if (k == j) @as(f64, hd[j] + ridge) else @as(f64, h[k * n + j]);
+            prod += hinv[i * n + k] * hk;
+        }
+        const want: f64 = if (i == j) 1.0 else 0.0;
+        try t.expectApproxEqAbs(want, prod, 1e-4);
+    };
+}
+
+test "gptq: flipped triangle casts preserve scalar bits on ragged rows" {
+    const src = [_]f64{ 0, -0.0, 1.0000000596046448, -3.125, 1e-40, 1e-20, 12.9, -0.0, 1.0 };
+    var narrow: [src.len]f32 = undefined;
+    var wide: [src.len]f64 = undefined;
+    for (0..src.len + 1) |n| {
+        reverseCast(f32, f64, narrow[0..n], src[0..n]);
+        reverseCast(f64, f32, wide[0..n], narrow[0..n]);
+        for (0..n) |i| {
+            const v: f32 = @floatCast(src[i]);
+            try std.testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(narrow[n - i - 1])));
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, v))), @as(u64, @bitCast(wide[i])));
+        }
+    }
+}
+
+// Regression witness for `LdlqFisherInvariance.lean` (`dead_channel_fix_restores_invariance`, `gptq_scale_invariant`).
+test "gptq: dead-diagonal Factor.init and quantizeRows are scale-invariant across c = 1e-4, 1.0, 1e4" {
+    const t = std.testing;
+    const in: usize = 128;
+    const out: usize = 8;
+    var prng = std.Random.DefaultPrng.init(0x6970_DEAD);
+    const rnd = prng.random();
+
+    const samples: usize = 256;
+    const x = try t.allocator.alloc(f32, samples * in);
+    defer t.allocator.free(x);
+    for (0..samples) |row| for (0..in) |col| {
+        x[row * in + col] = if (col == 0 or col == 37) 0 else rnd.floatNorm(f32) * 0.5;
+    };
+    const h_base = try gramOf(t.allocator, x, samples, in);
+    defer t.allocator.free(h_base);
+    try t.expectEqual(@as(f32, 0.0), h_base[0]);
+    try t.expectEqual(@as(f32, 0.0), h_base[37 * in + 37]);
+
+    const w = try t.allocator.alloc(f32, out * in);
+    defer t.allocator.free(w);
+    for (w) |*v| v.* = rnd.floatNorm(f32) * 0.1;
+
+    var f_ref = try Factor.init(t.allocator, null, h_base, in);
+    defer f_ref.deinit(t.allocator);
+    try t.expect(f_ref.dead[0] and f_ref.dead[37]);
+    var r_ref = try quantizeRows(t.allocator, null, w, out, in, &f_ref, .{ .bits = 4, .group = 64 });
+    defer r_ref.deinit(t.allocator);
+
+    for ([_]f32{ 1e-4, 1.0, 1e4 }) |c| {
+        const h_scaled = try t.allocator.alloc(f32, in * in);
+        defer t.allocator.free(h_scaled);
+        for (h_scaled, h_base) |*dst, src| dst.* = src * c;
+
+        var f_got = try Factor.init(t.allocator, null, h_scaled, in);
+        defer f_got.deinit(t.allocator);
+        try t.expectEqualSlices(bool, f_ref.dead, f_got.dead);
+        // Normalized GPTQ feedback U[j, k] / U[j, j] must be invariant to c.
+        for (0..in) |j| {
+            const d_ref = f_ref.u[j * in + j];
+            const d_got = f_got.u[j * in + j];
+            for (j..in) |k| {
+                try t.expectApproxEqAbs(f_ref.u[j * in + k] / d_ref, f_got.u[j * in + k] / d_got, 1e-5);
+            }
+        }
+        var r_got = try quantizeRows(t.allocator, null, w, out, in, &f_got, .{ .bits = 4, .group = 64 });
+        defer r_got.deinit(t.allocator);
+        try t.expectEqualSlices(u8, r_ref.codes, r_got.codes);
+        try t.expectEqualSlices(u16, r_ref.scales, r_got.scales);
+        try t.expectEqualSlices(u16, r_ref.biases, r_got.biases);
+        try t.expectEqualSlices(f32, r_ref.deq, r_got.deq);
     }
 }

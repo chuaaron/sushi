@@ -13,7 +13,6 @@
 //! 5. Writing `<loop_dir>/folded_dspark.safetensors` atomically with self-verifying `__metadata__`.
 const std = @import("std");
 const host = @import("mlx_host");
-const mlx = host.mlx;
 const api = @import("sushi_exl3");
 const format = api.format;
 const dsv41 = @import("dsv41.zig");
@@ -845,10 +844,15 @@ fn adapterTailForMatrix(mi: usize) []const u8 {
 }
 
 /// Runs calibrated LDLQ DSpark folding and writes `<out_path>` (default `<loop_dir>/folded_dspark.safetensors`).
-pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
-    if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
-    if (!encode.runnableRate(opts.rate) or !encode.searchable(dsv41.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
-    if (opts.block_size > dsv_loop.folded_dspark_max_block) return error.DsparkBlockSizeUnsupported;
+pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Summary {
+    if (!encode.validPinPass(raw_opts.pin_pass)) return error.PinPassUnsupported;
+    if (!encode.runnableRate(raw_opts.rate) or !encode.searchable(dsv41.trunk_dec, raw_opts.rate)) return error.FoldRateUnsupported;
+    if (raw_opts.block_size > dsv_loop.folded_dspark_max_block) return error.DsparkBlockSizeUnsupported;
+
+    const pack_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, raw_opts.pack_dir, a);
+    defer a.free(pack_abs);
+    var opts = raw_opts;
+    opts.pack_dir = pack_abs;
 
     var mcfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
     defer mcfg.deinit(a);
@@ -978,7 +982,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var stages: stages_mod.Stages = .{};
     var builder = pack.ShardBuilder.init(a);
     defer builder.deinit();
-    const s_gpu = mlx.gpuStream();
 
     var matrices_quantized: usize = 0;
     var lora_pairs_applied: usize = 0;
@@ -1002,7 +1005,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         defer if (h_f32) |hf| a.free(hf);
         if (h_f32 != null) grams_used_count += 1 else identity_grams += 1;
 
-        var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, w, h_f32, main_in, geom.dim, opts.rate, opts.pin_pass, "mtp.0.main_proj", &stages);
+        var d = try dsv41.quantizeDense(a, cpu_pool, w, h_f32, main_in, geom.dim, opts.rate, opts.pin_pass, "mtp.0.main_proj", &stages);
         defer d.deinit(a);
         try addStqBank(&builder, "mtp.0.main_proj", d, &.{}, main_in, geom.dim, opts.rate);
         matrices_quantized += 1;
@@ -1089,7 +1092,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 
                     var nb: [160]u8 = undefined;
                     const sign_name = try std.fmt.bufPrint(&nb, "{s}@{d}", .{ out_base, g });
-                    var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, part, h_g, gin, ol, opts.rate, opts.pin_pass, sign_name, &stages);
+                    var d = try dsv41.quantizeDense(a, cpu_pool, part, h_g, gin, ol, opts.rate, opts.pin_pass, sign_name, &stages);
                     defer d.deinit(a);
                     @memcpy(tr_all[g * tiles ..][0..tiles], d.trellis);
                     @memcpy(suh_all[g * gin ..][0..gin], d.suh);
@@ -1146,7 +1149,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                 };
                 if (h_f32 != null) grams_used_count += 1 else identity_grams += 1;
 
-                var d = try dsv41.quantizeDense(a, s_gpu, cpu_pool, w, h_f32, in_d, out_d, opts.rate, opts.pin_pass, out_base, &stages);
+                var d = try dsv41.quantizeDense(a, cpu_pool, w, h_f32, in_d, out_d, opts.rate, opts.pin_pass, out_base, &stages);
                 defer d.deinit(a);
                 try addStqBank(&builder, out_base, d, &.{}, in_d, out_d, opts.rate);
             }

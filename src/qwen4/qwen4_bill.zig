@@ -20,6 +20,8 @@ const kv_cache = @import("../kv_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const pool_class = @import("../tensor/pool_class.zig");
+const kv_offload_types = @import("../kv_offload/types.zig");
+const slab_layout = @import("qwen4_slab_layout.zig");
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
@@ -89,7 +91,51 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     return ledgerTermsWithCore(config, kv_bits, chunk, null, null);
 }
 
+fn kvOffloadEffective(config: *const model_mod.ModelConfig) bool {
+    return config.kv_offload_active;
+}
+
+/// Overflow-free exact `ceil(num / den)` for `den > 0`.
+fn divCeilSat(num: u64, den: u64) u64 {
+    std.debug.assert(den > 0);
+    if (num == 0) return 0;
+    return (num - 1) / den + 1;
+}
+
+/// Per-token QSA pooled block-key history bytes for `layers` QSA layers, rounded up so non-divisible
+/// `indexer_compress_ratio` never under-bills (bit-exact when `ratio | 2 * indexer_head_dim`).
+fn qsaHistoryBytesForLayers(config: *const model_mod.ModelConfig, layers: u64) u64 {
+    if (layers == 0 or config.indexer_budget == 0 or config.indexer_head_dim == 0) return 0;
+    const ratio = @max(@as(u64, config.indexer_compress_ratio), 1);
+    return divCeilSat(layers *| config.qsaPooledRowBytes(), ratio);
+}
+
+/// Per-token QSA pooled history + score-bank bytes for `layers` QSA layers, rounded up so non-divisible
+/// `indexer_compress_ratio` never under-bills (bit-exact when `ratio | 2 * indexer_head_dim`).
+fn qsaStateBytesForLayers(config: *const model_mod.ModelConfig, layers: u64) u64 {
+    if (layers == 0 or config.indexer_budget == 0 or config.indexer_head_dim == 0) return 0;
+    const has_score = config.qsaScoreBankBytesPerToken() > 0;
+    const row_bytes = config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) *| 4 else 0);
+    const ratio = @max(@as(u64, config.indexer_compress_ratio), 1);
+    return divCeilSat(layers *| row_bytes, ratio);
+}
+
+/// Effective per-token multiplier for packed extra-pass K/V held across all checkpoints when
+/// `unlimited_cp` is active (`ssm_checkpoint_max == 0` without a disk cap).
+/// Stride checkpoints sit at `stride, 2*stride, ..., m*stride` (`m = floor(reach / stride) <= M`),
+/// each packing `[0..cp.pos)` rows (NOT `[0..reach)`), plus at most 2 tail checkpoints (end-of-prompt
+/// + decode thought point) at `<= reach`:
+///   sum_{j=1..m} j*stride + 2*reach = (m*stride)*(m+1)/2 + 2*reach <= reach * (M + 5) / 2.
+/// For `M == 0` (`window < stride`), only the 2 tail checkpoints can exist -> `2`.
+fn unlimitedLoopCpKvCap(config: *const model_mod.ModelConfig, stride: u64) u64 {
+    std.debug.assert(stride > 0);
+    const grid_cps = effectiveLoopCheckpointTokens(config) / stride;
+    if (grid_cps == 0) return 2;
+    return divCeilSat(grid_cps +| 5, 2);
+}
+
 pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, core_start: ?u32, core_end: ?u32) ?ledger.RequestTerms {
+    if (kvOffloadEffective(config) and slabLayoutOf(config, kv_bits) != null) return ledgerTermsOffloaded(config, kv_bits, chunk, core_start, core_end);
     const base_attn_layers: u64 = config.attnCacheLayerCount();
     const base_linear_layers: u64 = @as(u64, config.num_hidden_layers) -| base_attn_layers;
     const loop_extra = loopExtraLayerCounts(config, core_start, core_end);
@@ -106,9 +152,9 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const has_qsa = config.indexer_budget > 0 and config.indexer_head_dim > 0;
     // `qwen4_store.ensureQsaLayerFixed` allocates one sole `qsa_pooled_buf` per layer (no `qsa_pooled_alt`)
     // plus primary and alt raw key rings (`qsa_key_buf` + `qsa_key_alt`).
-    const base_trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
+    const base_trunk_qsa = qsaStateBytesForLayers(config, base_attn_layers);
     const extra_trunk_qsa: u64 = if (loop_extra.attn > 0 and base_attn_layers > 0)
-        (base_trunk_qsa / base_attn_layers) *| loop_extra.attn
+        qsaStateBytesForLayers(config, loop_extra.attn)
     else
         0;
     const trunk_qsa = base_trunk_qsa +| extra_trunk_qsa;
@@ -116,7 +162,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const has_mtp = bills_policy.mtpHeadDefaultOn(config);
     const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
     const head_kv = if (has_mtp and base_attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / base_attn_layers, head_bits) else 0;
-    const head_qsa = if (has_mtp and base_attn_layers > 0) base_trunk_qsa / base_attn_layers else 0;
+    const head_qsa = if (has_mtp and base_attn_layers > 0) qsaStateBytesForLayers(config, 1) else 0;
 
     const dk: u64 = config.linear_key_head_dim;
     const dv: u64 = config.linear_value_head_dim;
@@ -146,12 +192,13 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
         @as(u64, bills_server_state.ssm_checkpoint_max) +| 1
     else
         2;
-    const unlimited_cp_rate: u64 = if (unlimited_cp) std.math.divCeil(u64, per_cp, stride) catch unreachable else 0;
-    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else (effectiveLoopCheckpointTokens(config) / stride) +| 2;
-    // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (`cp_kv_cap * extra_trunk_kv` per token),
-    // plus stacked extra-pass QSA pooled history on the latest checkpoint (`extra_qsa_hist_rate`).
+    const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, stride) else 0;
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, stride);
+    // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (triangular-bounded
+    // across stride captures in `unlimited_cp` mode, `cp_max` when bounded), plus stacked extra-pass QSA pooled
+    // history on the latest checkpoint (`extra_qsa_hist_rate`).
     const extra_qsa_hist_rate: u64 = if (cp_kv_cap > 0 and loop_extra.attn > 0 and base_attn_layers > 0)
-        (config.qsaHistoryBytesPerToken() / base_attn_layers) *| loop_extra.attn
+        qsaHistoryBytesForLayers(config, loop_extra.attn)
     else
         0;
     const cp_extra_kv_rate: u64 = (if (cp_kv_cap > 0 and extra_trunk_kv > 0) cp_kv_cap *| extra_trunk_kv else 0) +| extra_qsa_hist_rate;
@@ -273,7 +320,7 @@ pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.War
             const eff_tokens = effectiveLoopCheckpointTokens(config);
             const kv_bits = bills_policy.defaultKvBits(config);
             const extra_kv_per_tok = bills_policy.kvBytesPerTokenAtBits((config.kvBytesPerToken() / base_attn_layers) *| loop_extra.attn, kv_bits);
-            const extra_qsa_hist_per_tok = (config.qsaHistoryBytesPerToken() / base_attn_layers) *| loop_extra.attn;
+            const extra_qsa_hist_per_tok = qsaHistoryBytesForLayers(config, loop_extra.attn);
             const extra_qsa_ring = (config.qsaRingBytes() / base_attn_layers) *| loop_extra.attn;
             const qsa_blk_row = if (config.indexer_budget > 0 and config.indexer_head_dim > 0) config.qsaPooledRowBytes() else 0;
             // Include packed extra-pass QSA K/V (`attachLoopExtraToCheckpoint`), stacked extra-pass QSA
@@ -423,4 +470,230 @@ pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     const attn_qkv: u64 = 2 *| @as(u64, config.num_attention_heads) *| config.head_dim;
     const widest: u64 = @max(bills_policy.prefillFfnWidth(config), @max(gdn_qkv, attn_qkv));
     return 2 *| widest *| @as(u64, config.hidden_size) *| 2;
+}
+
+// ── SSD KV-offload (docs: plan-ssd-kv-offload §7.2, §8.2) ────────────────────────────────────────
+
+/// Slabs pinned in the pool per `(request, offloaded QSA layer)`: active incomplete tail + verify overflow.
+pub const offload_pinned_tail_slabs: u8 = 3;
+/// Encode-ahead windows whose slabs stay pinned at once (executing + resolving).
+pub const offload_max_pinned_windows: u16 = 2;
+
+fn slabBits(kv_bits: u64) u8 {
+    return if (kv_bits >= 16) 16 else @intCast(kv_bits);
+}
+
+/// The 16 KiB multi-block interleaved slab layout for Qwen4 QSA at `kv_bits`, or null when unsupported.
+pub fn slabLayoutOf(config: *const model_mod.ModelConfig, kv_bits: u64) ?slab_layout.SlabLayout {
+    if (config.indexer_budget == 0 or config.indexer_compress_ratio == 0) return null;
+    if (config.attnCacheLayerCount() == 0 or config.head_dim == 0 or config.num_key_value_heads == 0) return null;
+    if (kv_bits != 16 and kv_bits != 8 and kv_bits != 6 and kv_bits != 4 and kv_bits < 16) return null;
+    return slab_layout.SlabLayout.init(
+        config.num_key_value_heads,
+        config.head_dim,
+        slabBits(kv_bits),
+        config.indexer_compress_ratio,
+    ) catch null;
+}
+
+/// RAM-resident page-table bytes per token (`u32` SSD offset per slab per offloaded layer).
+pub fn pageIndexBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64, offloaded_layers: u64) u64 {
+    const layout = slabLayoutOf(config, kv_bits) orelse return 0;
+    const per_page: u64 = offloaded_layers *| @sizeOf(u32);
+    return std.math.divCeil(u64, per_page, layout.page_tokens) catch unreachable;
+}
+
+/// Strictly MLX-free host-tier `PageGeometry` for Qwen4 (trunk QSA layers only; MTP stays RAM-only).
+pub fn pageGeometryFor(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
+    const layout = slabLayoutOf(config, kv_bits) orelse return .{};
+    const base_attn: u64 = config.attnCacheLayerCount();
+    const offloaded = base_attn;
+    if (offloaded == 0) return .{};
+    const topk_blocks: u32 = @intCast(config.indexer_budget / @max(config.indexer_compress_ratio, 1));
+    const qsa_per_tok: u64 = qsaStateBytesForLayers(config, offloaded);
+    return .{
+        .page_bytes = layout.page_bytes,
+        .page_tokens = @intCast(layout.page_tokens),
+        .offloaded_layers = @intCast(offloaded),
+        .pinned_tail_slabs_per_layer = offload_pinned_tail_slabs,
+        .max_unique_pages_per_window = topk_blocks +| 1,
+        .max_pinned_windows = offload_max_pinned_windows,
+        .page_index_bytes_per_token = @intCast(@min(pageIndexBytesPerToken(config, kv_bits, offloaded), std.math.maxInt(u32))),
+        .summary_bytes_per_token = @intCast(@min(qsa_per_tok, std.math.maxInt(u32))),
+    };
+}
+
+/// Minimum `slab_pool` bytes required to statically admit `conc` concurrent requests without evictor deadlock.
+pub fn offloadRequiredPoolBytes(config: *const model_mod.ModelConfig, kv_bits: u64, conc: u32, lru_headroom_slabs: u32) u64 {
+    const g = pageGeometryFor(config, slabBits(kv_bits));
+    if (g.offloaded_layers == 0) return 0;
+    return g.requiredSlabs(@max(conc, 1), lru_headroom_slabs) *| g.page_bytes;
+}
+
+/// Largest concurrency statically admitted by `pool_bytes` (D97 pin-headroom cap enforced by `reconfigSeats`).
+pub fn offloadAdmittedConcurrency(config: *const model_mod.ModelConfig, kv_bits: u64, pool_bytes: u64, max_conc: u32, lru_headroom_slabs: u32) u32 {
+    const g = pageGeometryFor(config, slabBits(kv_bits));
+    if (g.offloaded_layers == 0) return 0;
+    return kv_offload_types.HostPlan.compute(g, pool_bytes, max_conc, lru_headroom_slabs).admitted_c;
+}
+
+/// Host-tier MLX-free KV-offload hook re-exported by `src/qwen4/arch.zig` for `src/arch/kv_offload.zig`.
+pub const kv_offload = struct {
+    pub const policy: kv_offload_types.Policy = .host_predictive_exact;
+
+    pub fn pageGeometry(config: *const model_mod.ModelConfig, kv_bits: u8) kv_offload_types.PageGeometry {
+        return pageGeometryFor(config, kv_bits);
+    }
+
+    /// Exact worst-case `.kvp` bytes for one Qwen4 slot at `ctx_tokens`: trunk QSA layers at `kv_bits`
+    /// only (the optional MTP head stays strictly RAM-only in a bounded local window).
+    pub fn spillBytesPerRequest(config: *const model_mod.ModelConfig, kv_bits: u8, ctx_tokens: u64) u64 {
+        if (ctx_tokens == 0) return 0;
+        const trunk_layout = slabLayoutOf(config, kv_bits) orelse return 0;
+        const trunk_layers: u64 = config.attnCacheLayerCount();
+        if (trunk_layers == 0) return 0;
+        const trunk_pages = divCeilSat(ctx_tokens, trunk_layout.page_tokens);
+        return kv_offload_types.kvp_header_bytes +| (trunk_layers *| trunk_pages *| @as(u64, trunk_layout.page_bytes));
+    }
+};
+
+/// Closed-form static-ledger request terms with SSD KV-offload active:
+/// drops trunk QSA KV and `kv_floor` from per-token RAM (offloaded into the upfront `ModelBill.kv_slab` pool,
+/// which already contains every pinned active tail slab); keeps MTP's bounded local window and short-context
+/// trunk dense staging in `fixed` (allocated alongside full `qsa_end` in `qwen4_store.reserveFor` before
+/// dense->sparse retirement), retains QSA pooled/score_bank/rings, SSM/GDN/PLE/spec fixed state, page index,
+/// and dense looped extra-pass KV (including triangular-bounded checkpoint clones).
+pub fn ledgerTermsOffloaded(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    chunk: u64,
+    core_start: ?u32,
+    core_end: ?u32,
+) ?ledger.RequestTerms {
+    _ = slabLayoutOf(config, kv_bits) orelse {
+        var fallback_cfg = config.*;
+        fallback_cfg.kv_offload_active = false;
+        return ledgerTermsWithCore(&fallback_cfg, kv_bits, chunk, core_start, core_end);
+    };
+    const base_attn_layers: u64 = config.attnCacheLayerCount();
+    const base_linear_layers: u64 = @as(u64, config.num_hidden_layers) -| base_attn_layers;
+    const loop_extra = loopExtraLayerCounts(config, core_start, core_end);
+    const attn_layers: u64 = base_attn_layers +| loop_extra.attn;
+    const linear_layers: u64 = base_linear_layers +| loop_extra.linear;
+
+    const has_qsa = config.indexer_budget > 0 and config.indexer_head_dim > 0;
+    const base_trunk_qsa = qsaStateBytesForLayers(config, base_attn_layers);
+    const extra_trunk_qsa: u64 = if (loop_extra.attn > 0 and base_attn_layers > 0)
+        qsaStateBytesForLayers(config, loop_extra.attn)
+    else
+        0;
+    const trunk_qsa = base_trunk_qsa +| extra_trunk_qsa;
+
+    const has_mtp = bills_policy.mtpHeadDefaultOn(config);
+    // Trunk QSA layers offload to SSD; MTP stays strictly RAM-only in a bounded `<= indexer_budget`
+    // local window, so MTP's KV + pooled QSA bank sit in `fixed` instead of per-token `raw_rate`.
+    const offloaded_layers = base_attn_layers;
+    const trunk_qsa_layers = offloaded_layers +| loop_extra.attn;
+    const qsa_buf_layers = trunk_qsa_layers +| @as(u64, @intFromBool(has_mtp));
+    const page_idx_rate = pageIndexBytesPerToken(config, kv_bits, offloaded_layers);
+
+    const dk: u64 = config.linear_key_head_dim;
+    const dv: u64 = config.linear_value_head_dim;
+    const hk: u64 = config.linear_num_key_heads;
+    const hv: u64 = config.linear_num_value_heads;
+    const kernel: u64 = @max(config.linear_conv_kernel_dim, 1);
+    const conv_dim: u64 = dk *| hk *| 2 +| dv *| hv;
+    const conv_bytes: u64 = (kernel - 1) *| conv_dim *| 2;
+    const state_bytes: u64 = hv *| dv *| dk *| (if (config.gdn_state_f32) @as(u64, 4) else 2);
+
+    const per_cp = config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
+    const base = bills_policy.launchCheckpointStride(config);
+    const stride: u64 = bills_ledger.walkStride(config, base, chunk);
+    const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
+    const copy_cap: u64 = if (disk_on) bills_server_state.disk_writer_permit_bytes else 0;
+    const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.ssm_checkpoint_max == 0;
+    const cp_max: u64 = if (per_cp == 0 or stride == 0)
+        0
+    else if (residentCheckpointCap(config)) |cap|
+        cap
+    else if (bills_server_state.ssm_checkpoint_max > 0)
+        @as(u64, bills_server_state.ssm_checkpoint_max) +| 1
+    else
+        2;
+    const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, stride) else 0;
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, stride);
+    const extra_qsa_hist_rate: u64 = if (cp_kv_cap > 0 and loop_extra.attn > 0 and base_attn_layers > 0)
+        qsaHistoryBytesForLayers(config, loop_extra.attn)
+    else
+        0;
+
+    // Extra loop passes use their own dense cache, including a packed copy per checkpoint.
+    const extra_trunk_kv: u64 = if (loop_extra.attn > 0 and base_attn_layers > 0)
+        bills_policy.kvBytesPerTokenAtBits((config.kvBytesPerToken() / base_attn_layers) *| loop_extra.attn, kv_bits)
+    else
+        0;
+    const raw_rate = extra_trunk_kv *| (1 +| cp_kv_cap) +| trunk_qsa +| page_idx_rate +| extra_qsa_hist_rate +| unlimited_cp_rate;
+    const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
+
+    const has_score = config.qsaScoreBankBytesPerToken() > 0;
+    const qsa_blk_row = if (has_qsa) config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) *| 4 else 0) else 0;
+    const qsa_floor = kv_cache.KVCache.chunk_step *| trunk_qsa_layers *| qsa_blk_row;
+    const extra_qsa_ring: u64 = if (loop_extra.attn > 0 and base_attn_layers > 0) (config.qsaRingBytes() / base_attn_layers) *| loop_extra.attn else 0;
+    const qsa_rings = 2 *| (config.qsaRingBytes() +| extra_qsa_ring +| (if (has_mtp) headQsaRing(config) orelse 0 else 0));
+
+    const ssm_pairs: u64 = 2 *| linear_layers *| (conv_bytes +| state_bytes);
+    const ple_state_len: u64 = (config.ple_conv_kernel -| 1) *| config.ngram_size;
+    const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
+    const ple_bytes: u64 = if (config.ple_layer_idx >= 0) ple_state_len *| ple_width *| 2 else 0;
+    const ple_pairs: u64 = 2 *| ple_bytes;
+    const has_spec = has_mtp or config.dflash.loaded;
+    const max_verify: u64 = @intCast(qwen4_gdn.maxSpecVerifyRowsFor(config));
+    const spec_state_slots: u64 = if (has_spec) qwen4_gdn.specStateSlotsFor(config) else 0;
+    const spec_bytes: u64 = if (!has_spec) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 3 *| max_verify *| hv *| 2) +|
+        (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
+
+    const qsa_bufs: u64 = if (has_qsa)
+        qsa_buf_layers *| (3 + @as(u64, if (has_score) 1 else 0))
+    else
+        0;
+    const ssm_bufs: u64 = linear_layers *| (4 + (if (has_spec) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +|
+        (if (config.ple_layer_idx >= 0) @as(u64, if (has_spec) 3 else 2) else 0);
+    // Pinned active-tail slabs live strictly inside the pre-allocated slab pool (`ModelBill.kv_slab`,
+    // sized >= `requiredSlabs * page_bytes`), so they are NOT charged a second time in per-request `fixed`.
+    // Temporary short-context dense staging (`<= indexer_budget + ratio`, allocated alongside full `qsa_end`
+    // in `qwen4_store.reserveFor` before dense->sparse retirement) plus the bounded local-window MTP head KV
+    // and pooled QSA bank (always RAM-resident) MUST remain in `fixed`.
+    const base_trunk_kv = bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const head_kv: u64 = if (has_mtp) headKvPerToken(config) orelse 0 else 0;
+    const dense_cap: u64 = if (config.indexer_budget > 0)
+        std.mem.alignForward(u64, @as(u64, config.indexer_budget) +| @max(config.indexer_compress_ratio, 1), kv_cache.KVCache.chunk_step)
+    else
+        0;
+    const ratio_u64: u64 = @max(@as(u64, config.indexer_compress_ratio), 1);
+    const mtp_qsa_blocks: u64 = if (has_mtp and has_qsa)
+        std.mem.alignForward(u64, @max(divCeilSat(@as(u64, config.indexer_budget), ratio_u64), 1), kv_cache.KVCache.chunk_step)
+    else
+        0;
+    const mtp_qsa_fixed: u64 = mtp_qsa_blocks *| qsa_blk_row;
+    const dense_staging = dense_cap *| (base_trunk_kv +| head_kv) +| kv_cache.KVCache.chunk_step *| extra_trunk_kv;
+    const kv_bufs: u64 = if (dense_staging > 0)
+        @as(u64, if (kv_bits >= 16) 2 else 6) *| attn_layers +|
+            (if (has_mtp) @as(u64, if ((headKvBits(config) orelse 16) >= 16) 2 else 6) else 0)
+    else
+        0;
+
+    const fixed_raw = qsa_floor +| mtp_qsa_fixed +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| dense_staging +| max_verify *| (extra_trunk_kv +| trunk_qsa +| page_idx_rate);
+    const fixed = fixed_raw +| (std.math.divCeil(u64, fixed_raw, pool_class.steps) catch unreachable) +|
+        (kv_bufs +| qsa_bufs +| ssm_bufs) *| pool_class.page_bytes;
+
+    const points = cp_max *| per_cp +| (if (per_cp > 0 and stride > 0) config.qsaRingBytes() +| extra_qsa_ring else 0);
+    const persist_from: u64 = if (disk_on) kv_disk_cache.MIN_PERSIST_TOKENS else 0;
+
+    return .{
+        .per_token = rate,
+        .fixed = fixed,
+        .points = points,
+        .copy_cap = copy_cap,
+        .persist_from = persist_from,
+    };
 }

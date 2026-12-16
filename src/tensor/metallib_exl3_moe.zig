@@ -97,10 +97,10 @@ fn transformI8LoadFc(a: std.mem.Allocator, base: []const u8) ![]u8 {
         \\    const uint max_ab = simd_max(max(max(a0, a1), max(a2, a3)));
         \\    x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
         \\    if (x_pre) {
-        \\      x0 = (a0 == 0u) ? 0.0f : ((a0 < 0x0080u) ? (((u0 & 0x8000u) ? -1.0f : 1.0f) * float(a0) * 0x1.0p-69f) : as_type<float>(((u0 & 0x8000u) << 16u) | ((a0 + 0x2000u) << 16u)));
-        \\      x1 = (a1 == 0u) ? 0.0f : ((a1 < 0x0080u) ? (((u1 & 0x8000u) ? -1.0f : 1.0f) * float(a1) * 0x1.0p-69f) : as_type<float>(((u1 & 0x8000u) << 16u) | ((a1 + 0x2000u) << 16u)));
-        \\      x2 = (a2 == 0u) ? 0.0f : ((a2 < 0x0080u) ? (((u2 & 0x8000u) ? -1.0f : 1.0f) * float(a2) * 0x1.0p-69f) : as_type<float>(((u2 & 0x8000u) << 16u) | ((a2 + 0x2000u) << 16u)));
-        \\      x3 = (a3 == 0u) ? 0.0f : ((a3 < 0x0080u) ? (((u3 & 0x8000u) ? -1.0f : 1.0f) * float(a3) * 0x1.0p-69f) : as_type<float>(((u3 & 0x8000u) << 16u) | ((a3 + 0x2000u) << 16u)));
+        \\      x0 = (a0 == 0u) ? 0.0f : ((a0 < 0x0080u) ? (((u0 & 0x8000u) ? -1.0f : 1.0f) * float(a0) * 0x1.0p-69f) : as_type<float>((u0 + 0x2000u) << 16u));
+        \\      x1 = (a1 == 0u) ? 0.0f : ((a1 < 0x0080u) ? (((u1 & 0x8000u) ? -1.0f : 1.0f) * float(a1) * 0x1.0p-69f) : as_type<float>((u1 + 0x2000u) << 16u));
+        \\      x2 = (a2 == 0u) ? 0.0f : ((a2 < 0x0080u) ? (((u2 & 0x8000u) ? -1.0f : 1.0f) * float(a2) * 0x1.0p-69f) : as_type<float>((u2 + 0x2000u) << 16u));
+        \\      x3 = (a3 == 0u) ? 0.0f : ((a3 < 0x0080u) ? (((u3 & 0x8000u) ? -1.0f : 1.0f) * float(a3) * 0x1.0p-69f) : as_type<float>((u3 + 0x2000u) << 16u));
         \\    } else {
         \\      x0 = sushi_fc_ld(x, xb + lane, X_DT); x1 = sushi_fc_ld(x, xb + lane + 32u, X_DT); x2 = sushi_fc_ld(x, xb + lane + 64u, X_DT); x3 = sushi_fc_ld(x, xb + lane + 96u, X_DT);
         \\    }
@@ -140,10 +140,10 @@ fn transformI8PrepVec4Fc(a: std.mem.Allocator, base: []const u8) ![]u8 {
         \\      const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
         \\      x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
         \\      if (x_pre) {
-        \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
-        \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
-        \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
-        \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+        \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>((uu.x + 0x2000u) << 16u));
+        \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>((uu.y + 0x2000u) << 16u));
+        \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>((uu.z + 0x2000u) << 16u));
+        \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>((uu.w + 0x2000u) << 16u));
         \\      } else {
         \\        x4 = as_type<float4>(uu << 16u);
         \\      }
@@ -162,10 +162,10 @@ fn transformI8PrepVec4Fc(a: std.mem.Allocator, base: []const u8) ![]u8 {
         \\    const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
         \\    x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
         \\    if (x_pre) {
-        \\      x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
-        \\      x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
-        \\      x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
-        \\      x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+        \\      x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>((uu.x + 0x2000u) << 16u));
+        \\      x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>((uu.y + 0x2000u) << 16u));
+        \\      x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>((uu.z + 0x2000u) << 16u));
+        \\      x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>((uu.w + 0x2000u) << 16u));
         \\    } else {
         \\      x4 = as_type<float4>(uu << 16u);
         \\    }
@@ -176,6 +176,26 @@ fn transformI8PrepVec4Fc(a: std.mem.Allocator, base: []const u8) ![]u8 {
         \\  }
     ;
     return common.replaceOnceAlloc(a, base, old, new);
+}
+
+// Lane maxima are absolute values. Their unsigned IEEE bits sort in magnitude
+// order, with infinities and NaNs above all finite values. One reduction thus
+// preserves the finite maximum and flags any invalid lane (zero inv, NaN scale).
+fn foldPrepI8Max(a: std.mem.Allocator, body: []const u8, comptime prefix: []const u8, comptime magnitude: []const u8) ![]u8 {
+    return common.replaceAllAlloc(
+        a,
+        body,
+        "const bool " ++ prefix ++ "fin = (simd_sum(uint(!metal::isfinite(" ++ magnitude ++ "))) == 0u);\n" ++
+            "  const float " ++ prefix ++ "m = simd_max(" ++ magnitude ++ ");",
+        "const uint " ++ prefix ++ "bits = simd_max(as_type<uint>(" ++ magnitude ++ "));\n" ++
+            "  const bool " ++ prefix ++ "fin = " ++ prefix ++ "bits < 0x7f800000u;\n" ++
+            "  const float " ++ prefix ++ "m = as_type<float>(" ++ prefix ++ "bits);",
+    );
+}
+
+fn srcPrepareH128I8(a: std.mem.Allocator, _: usize) ![]const u8 {
+    const body = try transformI8PrepVec4Fc(a, src_i8.PREPARE_I8_SOURCE);
+    return foldPrepI8Max(a, body, "o", "oa");
 }
 
 fn srcI8PrepVec4Fc(comptime raw: []const u8) ?custom.SourceFn {
@@ -190,10 +210,7 @@ fn srcI8PrepVec4Fc(comptime raw: []const u8) ?custom.SourceFn {
 fn srcFinishH128Fc(a: std.mem.Allocator, _: usize) ![]const u8 {
     var s = try a.dupe(u8, src_f16.FINISH_SOURCE);
     s = try common.replaceOnceAlloc(a, s, "using Out4 = vec<OutT, 4>;\n", "");
-    s = try common.replaceOnceAlloc(
-        a,
-        s,
-        "  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);",
+    s = try common.replaceOnceAlloc(a, s, "  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);",
         \\  const float4 out4 = (v * sc) * sh;
         \\  if (OutT_DT == SUSHI_DT_BF16) {
         \\    *(device bfloat4 *)((device bfloat *)y + xb) = bfloat4(out4);
@@ -207,10 +224,7 @@ fn srcFinishH128Fc(a: std.mem.Allocator, _: usize) ![]const u8 {
 }
 
 fn srcTokenScatterFc(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return common.replaceOnceAlloc(
-        a,
-        src_f16.TOKEN_SCATTER_SOURCE,
-        "y[(size_t)orig * (size_t)(DIM) + col] = x[(size_t)slot * (size_t)(DIM) + col];",
+    return common.replaceOnceAlloc(a, src_f16.TOKEN_SCATTER_SOURCE, "y[(size_t)orig * (size_t)(DIM) + col] = x[(size_t)slot * (size_t)(DIM) + col];",
         \\if (X_DT == SUSHI_DT_F32) ((device uint *)y)[(size_t)orig * (size_t)(DIM) + col] = ((const device uint *)x)[(size_t)slot * (size_t)(DIM) + col];
         \\else ((device ushort *)y)[(size_t)orig * (size_t)(DIM) + col] = ((const device ushort *)x)[(size_t)slot * (size_t)(DIM) + col];
     );
@@ -249,9 +263,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                 .plain => {
                     s = try common.replaceAllAlloc(a, s, "float(sc[row * uint(TOPK) + k])", "sushi_fc_ld(sc, row * uint(TOPK) + k, SC_DT)");
                     s = try common.replaceOnceAlloc(a, s, "y[yb + c] = T(a);", "sushi_fc_st(y, yb + c, a, T_DT);");
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = T(a0);
                         \\  y[yb + lane + 32u] = T(a1);
                         \\  y[yb + lane + 64u] = T(a2);
@@ -271,9 +283,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "y[yb + c] = T(float(T(a)) + float(shared[yb + c]));",
                         "sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_ld(shared, yb + c, SH_DT), T_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = T(float(T(a0)) + float(shared[yb + lane]));
                         \\  y[yb + lane + 32u] = T(float(T(a1)) + float(shared[yb + lane + 32u]));
                         \\  y[yb + lane + 64u] = T(float(T(a2)) + float(shared[yb + lane + 64u]));
@@ -296,9 +306,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "sushi_fc_st(y, xo + k * uint(ODIM) + c, pv[k] * yv + ((p[0] + p[1]) + (p[2] + p[3])), XT_DT);",
                     );
                     s = try common.replaceOnceAlloc(a, s, "float(x1[xo + j * uint(ODIM) + lane + 32u * u])", "sushi_fc_ld(x1, xo + j * uint(ODIM) + lane + 32u * u, XT_DT)");
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\      float(XT(T(float(T(a0)) + float(shared[yb + lane])))),
                         \\      float(XT(T(float(T(a1)) + float(shared[yb + lane + 32u])))),
                         \\      float(XT(T(float(T(a2)) + float(shared[yb + lane + 64u])))),
@@ -351,9 +359,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             "y[yb + c] = T(float(T(a)) + float(T(sig * float(shared[yb + c]))));",
                             "if (T_DT == SUSHI_DT_F32) ((device float *)y)[yb + c] = a + sig * ((const device float *)shared)[yb + c]; else sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + c, T_DT), T_DT), T_DT);",
                         );
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
+                        s = try common.replaceOnceAlloc(a, s,
                             \\  y[yb + lane] = T(float(T(a0)) + float(T(sig * float(shared[yb + lane]))));
                             \\  y[yb + lane + 32u] = T(float(T(a1)) + float(T(sig * float(shared[yb + lane + 32u]))));
                             \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shared[yb + lane + 64u]))));
@@ -373,9 +379,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         );
                     } else {
                         s = try common.replaceOnceAlloc(a, s, "threadgroup T shv[128];", "threadgroup float shv[128];");
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
+                        s = try common.replaceOnceAlloc(a, s,
                             \\  shv[lane] = T(sv.x * psc * float(ssvh[base + lane]));
                             \\  shv[lane + 32u] = T(sv.y * psc * float(ssvh[base + lane + 32u]));
                             \\  shv[lane + 64u] = T(sv.z * psc * float(ssvh[base + lane + 64u]));
@@ -392,9 +396,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             "y[yb + c] = T(float(T(a)) + float(T(sig * float(shv[c]))));",
                             "if (T_DT == SUSHI_DT_F32) ((device float *)y)[yb + c] = a + sig * shv[c]; else sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * shv[c], T_DT), T_DT);",
                         );
-                        s = try common.replaceOnceAlloc(
-                            a,
-                            s,
+                        s = try common.replaceOnceAlloc(a, s,
                             \\  y[yb + lane] = T(float(T(a0)) + float(T(sig * float(shv[lane]))));
                             \\  y[yb + lane + 32u] = T(float(T(a1)) + float(T(sig * float(shv[lane + 32u]))));
                             \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shv[lane + 64u]))));
@@ -427,9 +429,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "y[(size_t)row * uint(ODIM) + base + col] = OutT(float(T(routed)) + float(ST(shared)));",
                         "sushi_fc_st(y, (size_t)row * uint(ODIM) + base + col, sushi_fc_round(routed, T_DT) + float(ST(shared)), OutT_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
                         \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
                         \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));
@@ -448,9 +448,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));",
                         "v += float4(sushi_fc_ld(s_inner, xbs + lane, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 32u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 64u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 96u, SI_DT));",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
                         \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
                         \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));
@@ -466,21 +464,26 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
-                        "v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));",
-                        "v += float4(sushi_fc_ld(s_inner, xbs + lane, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 32u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 64u, SI_DT), sushi_fc_ld(s_inner, xbs + lane + 96u, SI_DT));",
-                    );
-                    s = try common.replaceOnceAlloc(a, s, "float(x1[pxo + j * uint(ODIM) + lane + 32u * u])", "sushi_fc_ld(x1, pxo + j * uint(ODIM) + lane + 32u * u, XT_DT)");
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
-                        "const float yv[4] = {float(XT(T(float(T(a0)) + float(ST(b0))))), float(XT(T(float(T(a1)) + float(ST(b1))))), float(XT(T(float(T(a2)) + float(ST(b2))))), float(XT(T(float(T(a3)) + float(ST(b3)))))};",
-                        "const float yv[4] = {sushi_fc_round(sushi_fc_round(sushi_fc_round(a0, T_DT) + float(ST(b0)), T_DT), XT_DT), sushi_fc_round(sushi_fc_round(sushi_fc_round(a1, T_DT) + float(ST(b1)), T_DT), XT_DT), sushi_fc_round(sushi_fc_round(sushi_fc_round(a2, T_DT) + float(ST(b2)), T_DT), XT_DT), sushi_fc_round(sushi_fc_round(sushi_fc_round(a3, T_DT) + float(ST(b3)), T_DT), XT_DT)};",
+                        "v += float4(float(s_inner[xbs]), float(s_inner[xbs + 1u]), float(s_inner[xbs + 2u]), float(s_inner[xbs + 3u]));",
+                        "v += sushi_fc_ld4(s_inner, xbs, SI_DT);",
                     );
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
-                        "y[xo + k * uint(ODIM) + lane + 32u * u] = XT(ppost[k] * yv[u] + ((p[0] + p[1]) + (p[2] + p[3])));",
-                        "sushi_fc_st(y, xo + k * uint(ODIM) + lane + 32u * u, ppost[k] * yv[u] + ((p[0] + p[1]) + (p[2] + p[3])), XT_DT);",
+                        "float(XT(T(float(T(a[i])) + float(ST(b[i])))))",
+                        "sushi_fc_round(sushi_fc_round(sushi_fc_round(a[i], T_DT) + float(ST(b[i])), T_DT), XT_DT)",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))",
+                        "sushi_fc_ld4(x1, xo + j * uint(ODIM), XT_DT)",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "*(device vec<XT, 4> *)(y + xo + k * uint(ODIM)) = vec<XT, 4>(pv[k] * yv + mix);",
+                        "sushi_fc_st4(y, xo + k * uint(ODIM), pv[k] * yv + mix, XT_DT);",
                     );
                 },
                 .fused_shared_lora => {
@@ -490,9 +493,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                         "y[(size_t)row * uint(ODIM) + base + col] = OutT(float(T(routed)) + float(ST(shared)));",
                         "sushi_fc_st(y, (size_t)row * uint(ODIM) + base + col, float(T(routed)) + float(ST(shared)), OutT_DT);",
                     );
-                    s = try common.replaceOnceAlloc(
-                        a,
-                        s,
+                    s = try common.replaceOnceAlloc(a, s,
                         \\  y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));
                         \\  y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));
                         \\  y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));
@@ -550,7 +551,10 @@ fn srcFzPrefillPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
 }
 
 fn srcFzPrefillPrepI8(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    var body = try srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    body = try foldPrepI8Max(a, body, "", "ga");
+    body = try foldPrepI8Max(a, body, "g", "ga");
+    return foldPrepI8Max(a, body, "u", "ua");
 }
 
 fn srcFzPrefillPrepSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
@@ -676,7 +680,7 @@ const static_simd_specs_base = [_]KernelSpec{
     },
     .{
         .name = "sushi_exl3_prepare_h128_i8",
-        .source_fn = srcI8PrepVec4Fc(src_i8.PREPARE_I8_SOURCE),
+        .source_fn = custom.codegenFn(srcPrepareH128I8),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suh", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{ common.outSlot("y", common.fix(.int8)), common.outSlot("scales", common.fix(.float32)) },
         .params = &.{ .{ .name = "X", .kind = .fc_io_dtype, .dtypes = &common.floats }, common.fcInt("IDIM") },
@@ -758,6 +762,14 @@ const static_simd_specs_base = [_]KernelSpec{
         .fc_filter = common.capTopk,
     },
     .{
+        .name = "sushi_exl3_down_reduce_shared_expand_fp32",
+        .source_fn = srcReduceFc(src_f16.REDUCE_SHARED_EXPAND_FP32_SOURCE, .shared_expand),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.fix(.float32)), common.inSlot("shared", common.par("SH")), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SH", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
         .name = "sushi_exl3_down_reduce_gated_shared",
         .source_fn = srcReduceFc(src_f16.REDUCE_GATED_SHARED_SOURCE, .gated_shared),
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")), common.inSlot("shared", common.par("T")), common.inSlot("gate", common.par("T")) },
@@ -817,6 +829,14 @@ const static_simd_specs_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_down_reduce_fused_expand",
         .source_fn = srcReduceFc(rg_kernels.REDUCE_EXPAND_SOURCE, .fused_expand),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_exl3_down_reduce_fused_expand_fp32",
+        .source_fn = srcReduceFc(rg_kernels.REDUCE_EXPAND_FP32_SOURCE, .fused_expand),
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
         .outputs = &.{common.outSlot("y", common.par("XT"))},
         .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },

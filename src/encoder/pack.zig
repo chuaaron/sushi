@@ -188,7 +188,8 @@ fn record(trunk: *Trunk, tensor: []const u8, file: []const u8) !void {
 
 pub fn bf16FromF32(v: f32) u16 {
     const bits: u32 = @bitCast(v);
-    // Wrapping: a negative NaN with a low half >= 0x8000 (e.g. 0xFFFF_FFFF) carries past u32.
+    // Preserve NaNs (quiet sNaNs and prevent qNaN carry wraparound into +-0.0).
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @truncate((bits >> 16) | 0x0040);
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
@@ -204,11 +205,16 @@ pub fn bf16FromF32Slice(src: []const f32, out: []u16) void {
     const bias: Bf16Words = @splat(0x7fff);
     const one: Bf16Words = @splat(1);
     const shift: Bf16Shift = @splat(16);
+    const abs_mask: Bf16Words = @splat(0x7FFF_FFFF);
+    const inf_bits: Bf16Words = @splat(0x7F80_0000);
+    const qnan_bit: Bf16Words = @splat(0x0040);
     var i: usize = 0;
     while (i + 8 <= src.len) : (i += 8) {
         const bits: Bf16Words = @bitCast(src[i..][0..8].*);
+        const is_nan = (bits & abs_mask) > inf_bits;
+        const nan_out = (bits >> shift) | qnan_bit;
         const rounded = (bits +% bias +% ((bits >> shift) & one)) >> shift;
-        const narrow: Bf16Halves = @truncate(rounded);
+        const narrow: Bf16Halves = @truncate(@select(u32, is_nan, nan_out, rounded));
         out[i..][0..8].* = narrow;
     }
     while (i < src.len) : (i += 1) out[i] = bf16FromF32(src[i]);
@@ -618,10 +624,10 @@ pub fn writeNgramTable(
 }
 
 pub const ExpertQuantSpec = struct {
-    format: []const u8 = "exl3",
+    format: []const u8 = "stq",
     k_text: []const u8,
     codebook: []const u8,
-    window: u32,
+    window: exl3.format.Window,
     /// The named constant table a table codebook decodes with, and its pinned digest.
     table: ?[]const u8 = null,
     digest: ?[]const u8 = null,
@@ -635,7 +641,7 @@ pub fn expertQuant(dec: exl3.format.Decode, k_text: []const u8, provenance: []co
         .format = shard_mod.formatName(dec.codebook),
         .k_text = k_text,
         .codebook = @tagName(dec.codebook),
-        .window = dec.window.bits(),
+        .window = dec.window,
         .table = if (table) |tb| tb.name else null,
         .digest = if (table) |tb| tb.digest else null,
         .provenance = provenance,
@@ -659,19 +665,24 @@ pub fn buildConfig(
     if (parsed != .object) return error.UnknownSourceFormat;
     var root = parsed.object;
 
-    var quant = std.json.ObjectMap.empty;
-    try quant.put(a, "group_size", .{ .integer = trunk_group });
-    try quant.put(a, "bits", .{ .integer = trunk_bits });
-    try quant.put(a, "mode", .{ .string = "affine" });
-    for (overrides) |o| {
-        var entry = std.json.ObjectMap.empty;
-        try entry.put(a, "bits", .{ .integer = o.bits });
-        try entry.put(a, "group_size", .{ .integer = o.group });
-        try entry.put(a, "mode", .{ .string = "affine" });
-        try quant.put(a, try a.dupe(u8, o.base), .{ .object = entry });
+    if (trunk_bits > 0) {
+        var quant = std.json.ObjectMap.empty;
+        try quant.put(a, "group_size", .{ .integer = trunk_group });
+        try quant.put(a, "bits", .{ .integer = trunk_bits });
+        try quant.put(a, "mode", .{ .string = "affine" });
+        for (overrides) |o| {
+            var entry = std.json.ObjectMap.empty;
+            try entry.put(a, "bits", .{ .integer = o.bits });
+            try entry.put(a, "group_size", .{ .integer = o.group });
+            try entry.put(a, "mode", .{ .string = "affine" });
+            try quant.put(a, try a.dupe(u8, o.base), .{ .object = entry });
+        }
+        try root.put(a, "quantization", .{ .object = quant });
+        try root.put(a, "quantization_config", .{ .object = quant });
+    } else {
+        _ = root.orderedRemove("quantization");
+        _ = root.orderedRemove("quantization_config");
     }
-    try root.put(a, "quantization", .{ .object = quant });
-    try root.put(a, "quantization_config", .{ .object = quant });
 
     if (ngram) |n| if (!n.in_safetensors) {
         var table = std.json.ObjectMap.empty;
@@ -686,7 +697,7 @@ pub fn buildConfig(
     try expert.put(a, "format", .{ .string = eq.format });
     try expert.put(a, "k", .{ .number_string = eq.k_text });
     try expert.put(a, "codebook", .{ .string = eq.codebook });
-    try expert.put(a, "window", .{ .integer = eq.window });
+    try expert.put(a, "window", eq.window.jsonValue());
     if (eq.table) |name| try expert.put(a, "codebook_table", .{ .string = name });
     if (eq.digest) |d| try expert.put(a, "codebook_digest", .{ .string = d });
     try expert.put(a, "out_scales", .{ .string = "svh" });
@@ -1044,7 +1055,7 @@ test "pack: config gains the quantization block, the n-gram table and the expert
     ;
     var overrides = [_]Override{.{ .base = @constCast("language_model.lm_head"), .bits = 8, .group = 128 }};
     const prov = [_][2][]const u8{ .{ "quantizer", "ldlq-rotated" }, .{ "calib_tokens", "65536" } };
-    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &overrides, .{}, .{ .k_text = "2.5", .codebook = "mcg", .window = 15, .provenance = &prov });
+    const out = try buildConfig(t.allocator, src_cfg, 8, 64, &overrides, .{}, .{ .k_text = "2.5", .codebook = "spec1", .window = .w15, .table = "spec1-w15", .digest = "37f72431", .provenance = &prov });
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
@@ -1057,7 +1068,7 @@ test "pack: config gains the quantization block, the n-gram table and the expert
     try t.expect(root.get("quantization_config") != null);
     try t.expectEqualStrings("ngram_table.bin", root.get("ngram_table").?.object.get("file").?.string);
     const eq = root.get("expert_quant").?.object;
-    try t.expectEqualStrings("exl3", eq.get("format").?.string);
+    try t.expectEqualStrings("stq", eq.get("format").?.string);
     try t.expectEqual(@as(f64, 2.5), eq.get("k").?.float);
     try t.expectEqual(@as(i64, 15), eq.get("window").?.integer);
     try t.expectEqualStrings("65536", eq.get("calib_tokens").?.string);
@@ -1087,21 +1098,22 @@ test "pack: config gains the quantization block, the n-gram table and the expert
 
 test "pack: a table codebook's stamp names its table and digest, and the engine's config parser takes it" {
     const t = std.testing;
-    const dec = exl3.format.Decode{ .codebook = .std1, .window = .w15, .table = exl3.codebook_tables.indexOf("std1") };
+    const dec = exl3.format.Decode{ .codebook = .spec1, .window = .w15, .table = exl3.codebook_tables.indexOf("spec1-w15") };
     const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, null, expertQuant(dec, "3", &.{}));
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
     const eq = parsed.value.object.get("expert_quant").?.object;
     try t.expectEqualStrings("stq", eq.get("format").?.string);
-    try t.expectEqualStrings("std1", eq.get("codebook_table").?.string);
-    try t.expectEqualStrings("c5dba171", eq.get("codebook_digest").?.string);
+    try t.expectEqualStrings("spec1-w15", eq.get("codebook_table").?.string);
+    try t.expectEqualStrings("37f72431", eq.get("codebook_digest").?.string);
     const spec = try exl3.parseExpertQuant(parsed.value.object);
     try t.expectEqual(@as(u32, 48), spec.rate.n);
     try t.expectEqual(dec.table, spec.table);
-    const mcg = expertQuant(.{ .codebook = .mcg, .window = .w15 }, "2", &.{});
-    try t.expectEqualStrings("exl3", mcg.format);
-    try t.expect(mcg.table == null and mcg.digest == null);
+    const p1 = expertQuant(.{ .codebook = .pair1, .window = .w16, .table = exl3.codebook_tables.indexOf("pair1-w16-v1") }, "2", &.{});
+    try t.expectEqualStrings("stq", p1.format);
+    try t.expectEqualStrings("pair1-w16-v1", p1.table.?);
+    try t.expectEqualStrings("c089b4eb", p1.digest.?);
 }
 
 fn modelsRoot(buf: []u8, name: []const u8) error{SkipZigTest}![]const u8 {
@@ -1203,7 +1215,7 @@ test "pack: a file read in chunks gives the bytes of one read, and a short file 
 
 test "pack: a config states an unquantized n-gram table as 16 bits, group 0" {
     const t = std.testing;
-    const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, .{ .bits = 16, .group = 0 }, .{ .k_text = "5", .codebook = "mcg", .window = 15 });
+    const out = try buildConfig(t.allocator, "{\"model_type\":\"qwen4_exp\"}", 8, 64, &.{}, .{ .bits = 16, .group = 0 }, .{ .k_text = "5", .codebook = "spec1", .window = .w15, .table = "spec1-w15", .digest = "37f72431" });
     defer t.allocator.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
     defer parsed.deinit();
@@ -1391,8 +1403,8 @@ test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and ti
     const specials = [_]u32{
         0x0000_0000, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000,
         0x0000_0001, 0x807F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x3F80_0000, 0xBF80_0000,
-        0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0x3F80_8000, 0x3F80_7FFF,
-        0x7F7F_8000, 0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF, 0xFFFF_8000, 0xFFFF_FFFF,
+        0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0x3F80_8000, 0x3F80_7FFF, 0x7F7F_8000,
+        0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF, 0xFFFF_8000, 0xFFFF_FFFF,
     };
     const n = specials.len * 8;
     const src = try t.allocator.alloc(f32, n);
@@ -1417,4 +1429,60 @@ test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and ti
     for (ties, 0..) |v, i| tie_want[i] = bf16FromF32(v);
     bf16FromF32Slice(ties, tie_got);
     try t.expectEqualSlices(u16, tie_want, tie_got);
+}
+
+test "pack: bf16FromF32 and bf16FromF32Slice preserve all NaNs, Infs, zeros, and RNE finite values" {
+    // Universal 2^32 correctness proved in proof/pair1/Pair1SWAR.lean (bf16FromF32Safe_correct, bf16FromF32_exact_non_nan).
+    const t = std.testing;
+    // Regression witnesses for qNaN wraparound (-> +-0.0) and sNaN -> +-Inf, plus boundary Infs/zeros/ties.
+    const nan_cases = [_]struct { in_bits: u32, want: u16 }{
+        .{ .in_bits = 0xFFFF_FFFF, .want = 0xFFFF }, // negative qNaN (previously 0x0000 = +0.0)
+        .{ .in_bits = 0x7FFF_FFFF, .want = 0x7FFF }, // positive qNaN (previously 0x8000 = -0.0)
+        .{ .in_bits = 0x7F80_0001, .want = 0x7FC0 }, // positive sNaN (previously 0x7F80 = +Inf)
+        .{ .in_bits = 0xFF80_0001, .want = 0xFFC0 }, // negative sNaN (previously 0xFF80 = -Inf)
+        .{ .in_bits = 0x7F80_7FFF, .want = 0x7FC0 }, // positive sNaN upper boundary
+        .{ .in_bits = 0xFF80_7FFF, .want = 0xFFC0 }, // negative sNaN upper boundary
+    };
+    const non_nan_cases = [_]struct { in_bits: u32, want: u16 }{
+        .{ .in_bits = 0x0000_0000, .want = 0x0000 }, // +0.0
+        .{ .in_bits = 0x8000_0000, .want = 0x8000 }, // -0.0
+        .{ .in_bits = 0x7F80_0000, .want = 0x7F80 }, // +Inf
+        .{ .in_bits = 0xFF80_0000, .want = 0xFF80 }, // -Inf
+        .{ .in_bits = 0x7F7F_FFFF, .want = 0x7F80 }, // max finite f32 rounds to +Inf
+        .{ .in_bits = 0x3F80_8000, .want = 0x3F80 }, // tie-to-even -> even
+        .{ .in_bits = 0x3F81_8000, .want = 0x3F82 }, // tie-to-even -> even
+        .{ .in_bits = 0x0000_8001, .want = 0x0001 }, // subnormal above half
+    };
+
+    var all_in: [nan_cases.len + non_nan_cases.len]f32 = undefined;
+    var all_want: [nan_cases.len + non_nan_cases.len]u16 = undefined;
+    var all_got: [nan_cases.len + non_nan_cases.len]u16 = undefined;
+    for (nan_cases, 0..) |c, i| {
+        const f: f32 = @bitCast(c.in_bits);
+        const got = bf16FromF32(f);
+        try t.expectEqual(c.want, got);
+        try t.expect((got & 0x7FFF) > 0x7F80 and (got & 0x0040) != 0);
+        all_in[i] = f;
+        all_want[i] = c.want;
+    }
+    for (non_nan_cases, 0..) |c, i| {
+        const f: f32 = @bitCast(c.in_bits);
+        try t.expectEqual(c.want, bf16FromF32(f));
+        all_in[nan_cases.len + i] = f;
+        all_want[nan_cases.len + i] = c.want;
+    }
+    bf16FromF32Slice(&all_in, &all_got);
+    try t.expectEqualSlices(u16, &all_want, &all_got);
+}
+
+test "pair1 window 16+18 manifest roundtrips through the engine" {
+    const t = std.testing;
+    const dec = exl3.format.Decode{ .codebook = .pair1, .window = .w16_18, .table = exl3.codebook_tables.indexOf("pair1-w16-v1") };
+    const out = try buildConfig(t.allocator, "{}", 8, 64, &.{}, null, expertQuant(dec, "4", &.{}));
+    defer t.allocator.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, out, .{});
+    defer parsed.deinit();
+    const spec = try exl3.parseExpertQuant(parsed.value.object);
+    try t.expectEqual(dec.window, spec.window);
+    try t.expectEqual(dec.table, spec.table);
 }

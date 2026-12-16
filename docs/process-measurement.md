@@ -1,10 +1,10 @@
 # Process: running a GPU job and recording a number
 
-The step-by-step procedure behind CLAUDE.md's Team process rules: how to take the GPU lock, build and stamp the
+The step-by-step procedure behind AGENTS.md's Team process rules: how to take the GPU lock, build and stamp the
 binary under test, restore QoS, wait for a job without hanging, find the baseline to inherit, and record the result.
 Every brief that measures on the GPU points here.
 
-Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [perf-baselines](perf-baselines.md),
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [perf-baselines](perf-baselines.md),
 [quality-kld](quality-kld.md), the `/bench` skill.
 
 ## 1. Find the baseline first
@@ -71,6 +71,11 @@ scripts/gpu-lock.sh run <owner> [--max-min N] -- <cmd...>
 Processes spawned from an agent harness inherit background QoS (priority 4 vs 31) and run up to ~3x slower. Launch
 timed jobs with `taskpolicy -a <cmd>` (or restore the running PID), and state the QoS used beside the number. A number
 2-4x worse than a terminal run points at QoS before anything else.
+
+With `SUSHI_TIMELINE_TRACE=<path.jsonl>`, only the trace writer and optional CPU sampler
+(`SUSHI_TIMELINE_CPU_SAMPLE_US`) request background scheduling. macOS chooses the cores.
+Samples arrive in batches, so order events by `ts_ns`. An explicit `timeline.flush()` drains pending
+samples and writes. Normal exit also joins both workers. Keep tracing out of signal handlers.
 
 Agent shells also run reniced (nice 5, detached jobs nice 10), and only root can lower that again: a server started
 from an agent shell (`taskpolicy -a` does not reset nice) ran its GPU at half clock. An agent's server therefore starts

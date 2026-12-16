@@ -21,6 +21,7 @@ fn refHostTests(comptime files: anytype) void {
 }
 
 test {
+    _ = @import("exl3_bn64_test.zig");
     // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
     // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
     if (comptime @hasField(registry.Tag, "dsv41")) refHostTests(@import("dsv41/arch_tests.zig").host_tests); // arch:dsv41
@@ -46,6 +47,7 @@ test {
     _ = @import("arch/prefix_controller.zig");
     _ = @import("arch/flags.zig");
     _ = @import("arch/memory_bill.zig");
+    _ = @import("arch/kv_offload.zig");
     _ = @import("arch/traits.zig");
     _ = @import("expert_drop.zig");
     _ = @import("expert_plan.zig");
@@ -77,6 +79,7 @@ test {
     _ = @import("load_clock.zig");
     _ = @import("model_load/settings.zig");
     _ = @import("billing/static_bill_test.zig");
+    _ = @import("tensor/packed_copy.zig");
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");
     _ = @import("tensor/plan/plan_api.zig");

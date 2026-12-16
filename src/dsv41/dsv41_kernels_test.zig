@@ -1513,6 +1513,9 @@ test "dsv41 hcStageFast: matches hcStage + hcSplitZ across L=1,6,10 (including r
     const h10 = try hostOf(&sc, fast_all.h);
     const z10 = try sc_mod.hostF32(fast_all.z);
     const p10 = try sc_mod.hostF32(fast_sp.comb);
+    // Row one starts 500 bytes into the buffer, so even local row zero needs a packed load.
+    const tail_sp = try hcSplitZ(&sc, try sc.slice(fast_all.z, 0, 1, 10), 4, 20, d.eps);
+    try expectBitEqual("hcSplitZ offset partials", try sc_mod.hostF32(tail_sp.comb), p10[16..]);
     for ([_]usize{ 1, 6 }) |L| {
         const sub = try hcStageFast(&sc, try sc.slice(d.x, 0, 0, L), try sc.slice(d.cpre, 0, 0, L), d.w, d.hw, d.eps);
         const sub_sp = try hcSplitZ(&sc, sub.z, 4, 20, d.eps);
@@ -1520,6 +1523,17 @@ test "dsv41 hcStageFast: matches hcStage + hcSplitZ across L=1,6,10 (including r
         try expectBitEqual("hcStageFast stream partials width", try sc_mod.hostF32(sub.z), z10[0 .. L * 125]);
         try expectBitEqual("hcStageFast comb width", try sc_mod.hostF32(sub_sp.comb), p10[0 .. L * 16]);
     }
+    // MLX binds both four-element inputs of the expanded one-row stage as constant.
+    const x = try sc.slice(d.x, 0, 0, 1);
+    const y = try sc.slice(d.y, 0, 0, 1);
+    const pre = try sc.slice(d.cpre, 0, 0, 1);
+    const post = try sc.slice(d.prev.post, 0, 0, 1);
+    const comb = try sc.slice(d.prev.comb, 0, 0, 1);
+    const expanded = try hcExpandFusedDef(&sc, x, y, post, comb, true);
+    const plain = try hcStageFast(&sc, expanded, pre, d.w, d.hw, d.eps);
+    const ex = try hcStageFastEx(&sc, x, y, post, comb, pre, d.w, d.hw, d.eps);
+    try expectBitEqual("hcStageFastEx one-row expand", try hostOf(&sc, ex.x1), try hostOf(&sc, expanded));
+    try expectBitEqual("hcStageFastEx one-row collapse", try hostOf(&sc, ex.h), try hostOf(&sc, plain.h));
     // Riding inside routeSplitSlots with z_part [10, 125].
     const logits = try randn(&sc, &.{ 10, 384 }, .float32, 191, 1.0);
     const bias = try randn(&sc, &.{ 1, 384 }, .float32, 192, 0.2);

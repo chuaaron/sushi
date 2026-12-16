@@ -76,7 +76,7 @@ fn runGateSimdOnce(
     pass.bytes(std.mem.sliceAsBytes(&w_shape), 3);
     Context.bindBuffer(pass, bout, 4);
     pass.dispatchGroups(
-        .{ .x = (E + @as(usize, @intCast(sgs)) - 1) / @as(usize, @intCast(sgs)), .y = (L + 7) / 8, .z = 1 },
+        .{ .x = E, .y = (L + 7) / 8, .z = 1 },
         .{ .x = 32, .y = @intCast(sgs), .z = 1 },
     );
     _ = try ctx.commitAndVerify(pass, &.{ bx, bw, bout });
@@ -140,6 +140,45 @@ fn testGateSimd(ctx: *Context) !void {
     const got_f32 = try a.alloc(f32, 17 * E);
     try runGateSimdOnce(ctx, .float32, std.mem.sliceAsBytes(x_f32), std.mem.sliceAsBytes(w_f32), 17, E, D, got_f32);
     try ctx.expectStats(math.compareF32(got_f32, ref_f32, 1e-4, 1e-4), "dsv41_gate f32 vs f32 ref");
+
+    // Multi-SG non-multiple-of-1024 K-tail check (D=1288, E=72): all 4 SGs active + partial tail;
+    // verify L=1 (nr==1) vs L=9 (nr==8 + tail nr==1) bit-exact row0 invariance and tolerance vs ref.
+    {
+        const Dt: usize = 1288;
+        const Et: usize = 72;
+        const xt = try a.alloc(u16, 9 * Dt);
+        const wt = try a.alloc(u16, Et * Dt);
+        for (xt) |*v| v.* = rng.nextBf16(0.5);
+        for (wt) |*v| v.* = rng.nextBf16(0.5);
+        const ref9 = try a.alloc(f32, 9 * Et);
+        cpuMatmulBf16ToF32(xt, wt, ref9, 9, Et, Dt);
+        const got1 = try a.alloc(f32, Et);
+        const got9 = try a.alloc(f32, 9 * Et);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(xt[0..Dt]), std.mem.sliceAsBytes(wt), 1, Et, Dt, got1);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(xt), std.mem.sliceAsBytes(wt), 9, Et, Dt, got9);
+        try ctx.expectStats(math.compareF32(got9, ref9, 5e-4, 5e-4), "dsv41_gate bf16 D1288 L9 vs f32 ref");
+        try ctx.expectEqualBytes(std.mem.sliceAsBytes(got9[0..Et]), std.mem.sliceAsBytes(got1), "dsv41_gate D1288 multi-SG width invariance row0");
+    }
+
+    // Realistic decode shape (L=12, D=5120, E=384 bf16): single dispatch each for L=1 and L=12;
+    // verify tolerance vs f64 ref AND bit-exact L=1 vs L=12 row0 invariance across all 4 SGs.
+    {
+        const L12: usize = 12;
+        const D12: usize = 5120;
+        const E12: usize = 384;
+        const x12 = try a.alloc(u16, L12 * D12);
+        const w12 = try a.alloc(u16, E12 * D12);
+        for (x12) |*v| v.* = rng.nextBf16(0.5);
+        for (w12) |*v| v.* = rng.nextBf16(0.5);
+        const ref12 = try a.alloc(f32, L12 * E12);
+        cpuMatmulBf16ToF32(x12, w12, ref12, L12, E12, D12);
+        const got1 = try a.alloc(f32, E12);
+        const got12 = try a.alloc(f32, L12 * E12);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x12[0..D12]), std.mem.sliceAsBytes(w12), 1, E12, D12, got1);
+        try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x12), std.mem.sliceAsBytes(w12), L12, E12, D12, got12);
+        try ctx.expectStats(math.compareF32(got12, ref12, 5e-4, 5e-4), "dsv41_gate bf16 L12 D5120 E384 vs f32 ref");
+        try ctx.expectEqualBytes(std.mem.sliceAsBytes(got12[0..E12]), std.mem.sliceAsBytes(got1), "dsv41_gate D5120 multi-SG width invariance row0");
+    }
 }
 
 fn runGateNaxOnce(
@@ -490,14 +529,287 @@ fn testAttnNaxKt32(ctx: *Context) !void {
     }
 }
 
+fn testAttnSplitNax(ctx: *Context) !void {
+    const a = ctx.alloc();
+    const H = 16;
+    const D = 512;
+    const S = 2;
+    const N = 70;
+    const q = try a.alloc(u16, H * D);
+    const ring = try a.alloc(u16, N * D);
+    const acc = try a.alloc(f32, H * S * D);
+    var sums: [H * S]f32 = @splat(0);
+    const maxima: [H * S]f32 = @splat(0);
+    @memset(q, 0);
+    @memset(acc, 0);
+    // Each slice contributes to the score. A match scores zero, a miss underflows
+    // exp(-256) exactly. The two splits each include two full tiles and a tail.
+    for (0..H) |head| {
+        for (0..8) |g| q[head * D + g * 64 + head] = math.f32ToBf16Bits(1);
+    }
+    for (0..N) |t| {
+        const row = ring[t * D ..][0..D];
+        const match = if (t % (N / S) < H) t % (H / 2) else t % H;
+        for (row, 0..) |*v, d| {
+            const col = d % 64;
+            const x: f32 = if (col < H) (if (match == col) 0 else -32) else @floatFromInt((t + d) % 97);
+            v.* = math.f32ToBf16Bits(x);
+        }
+        const part = match * S + t / (N / S);
+        sums[part] += 1;
+        for (row, 0..) |v, d| acc[part * D + d] += math.bf16BitsToF32(v);
+    }
+
+    const res = try ctx.resolveCatalog("dsv41_attn_split_nax", &.{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+        .{ .name = "comp", .dtype = .bfloat16 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+    }, &.{ .float32, .float32, .float32 }, &.{
+        .{ .name = "D", .value = .{ .int = D } },
+        .{ .name = "HB", .value = .{ .int = H } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    });
+    const pipe = try ctx.pipelineFromResolved(&res);
+    defer pipe.release();
+    if (pipe.static_tg_mem == 0 or pipe.static_tg_mem > 8192) {
+        ctx.setFail("dsv41_attn_split_nax static_tg_mem={d}B", .{pipe.static_tg_mem});
+        return error.InvalidPipelineMeta;
+    }
+    const bq = try ctx.allocInputSlice(u16, q);
+    defer bq.release();
+    const br = try ctx.allocInputSlice(u16, ring);
+    defer br.release();
+    const ids = try ctx.allocInputSlice(i32, &.{-1});
+    defer ids.release();
+    const meta = try ctx.allocInputSlice(i32, &.{ N - 1, 0, 0, N, N, 0, 0 });
+    defer meta.release();
+    const scale = try ctx.allocInputSlice(f32, &.{1});
+    defer scale.release();
+    const ba = try ctx.allocOutput(acc.len * 4);
+    defer ba.release();
+    const bm = try ctx.allocOutput(maxima.len * 4);
+    defer bm.release();
+    const bl = try ctx.allocOutput(sums.len * 4);
+    defer bl.release();
+    const pass = ctx.dev.begin();
+    pass.pipeline(pipe);
+    Context.bindBuffer(pass, bq, 0);
+    pass.bytes(std.mem.sliceAsBytes(&[_]i32{ 1, H, D }), 1);
+    Context.bindBuffer(pass, br, 2);
+    Context.bindBuffer(pass, br, 3);
+    Context.bindBuffer(pass, ids, 4);
+    Context.bindBuffer(pass, meta, 5);
+    Context.bindBuffer(pass, scale, 6);
+    Context.bindBuffer(pass, ba, 7);
+    Context.bindBuffer(pass, bm, 8);
+    Context.bindBuffer(pass, bl, 9);
+    pass.dispatchGroups(.{ .x = 1, .y = 1, .z = S }, .{ .x = 256, .y = 1, .z = 1 });
+    _ = try ctx.commitAndVerify(pass, &.{ bq, br, ids, meta, scale, ba, bm, bl });
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(ba.payloadConstAs(f32)), std.mem.sliceAsBytes(acc), "split pacc");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(bm.payloadConstAs(f32)), std.mem.sliceAsBytes(&maxima), "split pm");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(bl.payloadConstAs(f32)), std.mem.sliceAsBytes(&sums), "split pl");
+}
+
+// Each query selects one score column. Scores are either the slot's maximum
+// or -256 (zero weight), so partial sums are exact even through the NAX P·V.
+fn testAttnMs4(ctx: *Context) !void {
+    const H = 32;
+    const D = 512;
+    const S = 2;
+    const L = 6;
+    const OG = 4;
+    const RD = 64;
+    const a = ctx.alloc();
+    const acc = try a.alloc(f32, L * H * S * D);
+    @memset(acc, 0);
+    var sums: [L * H * S]f32 = @splat(0);
+    var maxima: [L * H * S]f32 = @splat(-std.math.inf(f32));
+    const ref = try a.alloc(f32, L * H * D);
+    var inputs: [15]h.GuardedBuffer = undefined;
+    var count: usize = 0;
+    defer for (inputs[0..count]) |b| b.release();
+    inputs[0] = try ctx.allocInput(L * H * D * 2);
+    count += 1;
+    const q = inputs[0].payloadAs(u16);
+    @memset(q, 0);
+    var meta: [L][9]i32 = undefined;
+    var freqs: [RD / 2]f32 = undefined;
+    for (&freqs, 0..) |*f, j| f.* = @as(f32, @floatFromInt(j + 1)) / 1024;
+    var first: usize = 0;
+    for (0..4) |slot| {
+        const rows = 1 + slot % 2;
+        const cap = 48 + slot;
+        const window = 31 + slot * 3;
+        const p0 = 127 + slot * 16;
+        const K = 45 + slot;
+        const nc = 55 + slot;
+        const peak: f32 = @floatFromInt(slot + 1);
+        const ring = try ctx.allocInput(cap * D * 2);
+        inputs[count] = ring;
+        count += 1;
+        const comp = try ctx.allocInput(nc * D * 2);
+        inputs[count] = comp;
+        count += 1;
+        const ids = try ctx.allocInput(rows * K * 4);
+        inputs[count] = ids;
+        count += 1;
+        for ([_]h.GuardedBuffer{ ring, comp }, 0..) |b, kind| {
+            for (b.payloadAs(u16), 0..) |*v, j| {
+                const t = j / D;
+                const d = j % D;
+                const value: f32 = if (d < H)
+                    (if ((t * (d + 1) + d) % 37 < 10) -256 else peak)
+                else
+                    @floatFromInt((t * 13 + d * 7 + slot * 19 + kind * 31) % 127);
+                v.* = math.f32ToBf16Bits(value);
+            }
+        }
+        for (ids.payloadAs(i32), 0..) |*v, j| v.* = if (j % 11 == 0) -1 else @intCast((j * 7 + slot * 5) % nc);
+        for (0..rows) |r| {
+            const pos = p0 + r;
+            const row = first + r;
+            meta[row] = .{ @intCast(pos), L, @intCast(K), @intCast(window), @intCast(cap), @intCast(nc), 4, @intCast(slot), @intCast(r) };
+            const n = window + @min(K, (pos + 1) / 4);
+            for (0..H) |head| {
+                const col = (slot * 2 + r + head) % H;
+                q[(row * H + head) * D + col] = math.f32ToBf16Bits(1);
+                const base = (row * H + head) * S;
+                const per = H / OG;
+                const dst = ref[((head / per * L + row) * per + head % per) * D ..][0..D];
+                @memset(dst, 0);
+                var total: f32 = 0;
+                for (0..n) |t| {
+                    const key = if (t < window)
+                        ring.payloadConstAs(u16)[((pos + 1 - window + t) % cap) * D ..][0..D]
+                    else blk: {
+                        const id = ids.payloadConstAs(i32)[r * K + t - window];
+                        if (id < 0) continue;
+                        break :blk comp.payloadConstAs(u16)[@as(usize, @intCast(id)) * D ..][0..D];
+                    };
+                    if (math.bf16BitsToF32(key[col]) != peak) continue;
+                    const part = base + t / ((n + S - 1) / S);
+                    maxima[part] = peak;
+                    sums[part] += 1;
+                    total += 1;
+                    for (key, 0..) |v, d| {
+                        acc[part * D + d] += math.bf16BitsToF32(v);
+                        dst[d] += math.bf16BitsToF32(v);
+                    }
+                }
+                for (dst) |*x| x.* /= total + @exp(-peak);
+                for (freqs, 0..) |f, j| {
+                    const theta = f * @as(f32, @floatFromInt(pos));
+                    const d = D - RD + 2 * j;
+                    const x = dst[d];
+                    dst[d] = x * @cos(theta) + dst[d + 1] * @sin(theta);
+                    dst[d + 1] = dst[d + 1] * @cos(theta) - x * @sin(theta);
+                }
+            }
+        }
+        first += rows;
+    }
+    inputs[13] = try ctx.allocInputSlice(i32, @as(*const [L * 9]i32, @ptrCast(&meta)));
+    count += 1;
+    inputs[14] = try ctx.allocInputSlice(f32, &.{1});
+    count += 1;
+    const ba = try ctx.allocOutput(acc.len * 4);
+    defer ba.release();
+    const bm = try ctx.allocOutput(maxima.len * 4);
+    defer bm.release();
+    const bl = try ctx.allocOutput(sums.len * 4);
+    defer bl.release();
+    const split = try ctx.resolveCatalog("dsv41_attn_split_nax_ms4", &.{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring0", .dtype = .bfloat16 },
+        .{ .name = "comp0", .dtype = .bfloat16 },
+        .{ .name = "topk0", .dtype = .int32 },
+        .{ .name = "ring1", .dtype = .bfloat16 },
+        .{ .name = "comp1", .dtype = .bfloat16 },
+        .{ .name = "topk1", .dtype = .int32 },
+        .{ .name = "ring2", .dtype = .bfloat16 },
+        .{ .name = "comp2", .dtype = .bfloat16 },
+        .{ .name = "topk2", .dtype = .int32 },
+        .{ .name = "ring3", .dtype = .bfloat16 },
+        .{ .name = "comp3", .dtype = .bfloat16 },
+        .{ .name = "topk3", .dtype = .int32 },
+        .{ .name = "rows", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+    }, &.{ .float32, .float32, .float32 }, &.{
+        .{ .name = "D", .value = .{ .int = D } },
+        .{ .name = "HB", .value = .{ .int = 16 } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    });
+    const pipe = try ctx.pipelineFromResolved(&split);
+    defer pipe.release();
+    if (pipe.static_tg_mem == 0 or pipe.static_tg_mem > 8192) return error.InvalidPipelineMeta;
+    const pass = ctx.dev.begin();
+    pass.pipeline(pipe);
+    Context.bindBuffer(pass, inputs[0], 0);
+    pass.bytes(std.mem.sliceAsBytes(&[_]i32{ L, H, D }), 1);
+    for (inputs[1..], 2..) |b, i| Context.bindBuffer(pass, b, i);
+    Context.bindBuffer(pass, ba, 16);
+    Context.bindBuffer(pass, bm, 17);
+    Context.bindBuffer(pass, bl, 18);
+    pass.dispatchGroups(.{ .x = H / 16, .y = L, .z = S }, .{ .x = 256, .y = 1, .z = 1 });
+    _ = try ctx.commitAndVerify(pass, &(inputs ++ [_]h.GuardedBuffer{ ba, bm, bl }));
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(ba.payloadConstAs(f32)), std.mem.sliceAsBytes(acc), "ms4 pacc");
+    try ctx.expectEqualBytes(std.mem.sliceAsBytes(bl.payloadConstAs(f32)), std.mem.sliceAsBytes(&sums), "ms4 pl");
+    try ctx.expectStats(math.compareF32(bm.payloadConstAs(f32), &maxima, 1e-6, 0), "ms4 pm");
+
+    const sink = try ctx.allocInputSlice(f32, &@as([H]f32, @splat(0)));
+    defer sink.release();
+    const bf = try ctx.allocInputSlice(f32, &freqs);
+    defer bf.release();
+    const out = try ctx.allocOutput(ref.len * 4);
+    defer out.release();
+    const merge = try ctx.resolveCatalog("dsv41_attn_merge_span_ms4", &.{
+        .{ .name = "pacc", .dtype = .float32 },
+        .{ .name = "pm", .dtype = .float32 },
+        .{ .name = "pl", .dtype = .float32 },
+        .{ .name = "sink", .dtype = .float32 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "freqs", .dtype = .float32 },
+    }, &.{.float32}, &.{
+        .{ .name = "D", .value = .{ .int = D } },
+        .{ .name = "RD", .value = .{ .int = RD } },
+        .{ .name = "QAT", .value = .{ .int = 0 } },
+        .{ .name = "OG", .value = .{ .int = OG } },
+        .{ .name = "OT", .value = .{ .dtype = .float32 } },
+    });
+    const mp = try ctx.pipelineFromResolved(&merge);
+    defer mp.release();
+    const m = ctx.dev.begin();
+    m.pipeline(mp);
+    Context.bindBuffer(m, ba, 0);
+    Context.bindBuffer(m, bm, 1);
+    m.bytes(std.mem.sliceAsBytes(&[_]i32{ L, H, S }), 2);
+    Context.bindBuffer(m, bl, 3);
+    Context.bindBuffer(m, sink, 4);
+    Context.bindBuffer(m, inputs[13], 5);
+    Context.bindBuffer(m, bf, 6);
+    Context.bindBuffer(m, out, 7);
+    m.dispatchGroups(.{ .x = 1, .y = H, .z = L }, .{ .x = D / 2, .y = 1, .z = 1 });
+    _ = try ctx.commitAndVerify(m, &.{ ba, bm, bl, sink, inputs[13], bf, out });
+    try ctx.expectStats(math.compareF32(out.payloadConstAs(f32), ref, 1e-4, 2e-6), "ms4 grouped inverse RoPE");
+}
+
 pub const cases = [_]h.TestCase{
     .{ .suite = "dsv41", .name = "dsv41/gate_simd", .run = testGateSimd },
     .{ .suite = "dsv41", .name = "dsv41/gate_logits_nax", .run = testGateLogitsNax },
+    .{ .suite = "dsv41", .name = "dsv41/attn_split_nax_ms4", .run = testAttnMs4 },
+    .{ .suite = "dsv41", .name = "dsv41/attn_split_nax", .run = testAttnSplitNax },
     .{ .suite = "dsv41", .name = "dsv41/attn_nax_kt32", .run = testAttnNaxKt32 },
 };
 
 pub const suite: h.SuiteSpec = .{
     .name = "dsv41",
-    .description = "DeepSeek-V4.1 router gate (SIMD + NAX) and KT=32 NAX attention",
+    .description = "DeepSeek-V4.1 router gate (SIMD + NAX) and split/KT=32 NAX attention",
     .cases = &cases,
 };

@@ -22,6 +22,7 @@ const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const qwen4_plan = @import("qwen4_plan_exec.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
 const model_weights = @import("../model_weights.zig");
+const qwen4_offload = @import("qwen4_offload.zig");
 const model = @import("../model.zig");
 const Trunk = trunk.Trunk;
 
@@ -137,6 +138,8 @@ pub const State = struct {
     plans: ?*qwen4_plan.Plans = null,
     /// Cooler-native looped reasoning runtime (`qwen4_loop_rt`); null when loop is off (`T = 1` stock bypass).
     loop: ?*qwen4_loop_rt.LoopRuntime = null,
+    /// SSD KV-offload runtime (`qwen4_offload.Runtime`); null when `--kv-offload` is off.
+    kv_offload: ?*qwen4_offload.Runtime = null,
     /// Active layer's GPU LoRA bundle during a core pass >= 1 or coda visit (scoped per visit; null when off).
     active_lora: ?*const qwen4_common.LayerLoraGpu = null,
     ones_hidden: ?mlx.mlx_array = null,
@@ -166,6 +169,15 @@ pub const State = struct {
 
     pub fn headCache(self: *const State) ?*const trunk.KVCache {
         return if (self.mtp) |*m| &m.cache else null;
+    }
+
+    /// Only the swapped-in module cache takes the owner's identity. Batched peers keep their own.
+    pub fn mtpCacheKey(self: *const State, cache: ?*const trunk.KVCache) usize {
+        const kv = cache orelse return 0;
+        if (kv == self.headCache()) {
+            if (self.mtp_owner) |owner| return @intFromPtr(&owner.cache);
+        }
+        return @intFromPtr(kv);
     }
 
     pub fn headEntry(self: *State) ?*trunk.SSMCacheEntry {
@@ -199,6 +211,7 @@ pub const State = struct {
     pub const flushDeferred = qwen4_hc.flushDeferredPle;
     pub const flushDeferredGroup = qwen4_hc.flushDeferredPleGroup;
     pub const discardDeferred = qwen4_hc.discardDeferredPle;
+    pub const warmDraftTokens = qwen4_hc.warmDraftPle;
 
     pub fn init(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         return load(self, args);
@@ -247,6 +260,10 @@ pub const State = struct {
             a.* = null;
         }
         self.ssm_group.deinit();
+        if (self.kv_offload) |rt| {
+            self.kv_offload = null;
+            rt.destroy();
+        }
     }
 };
 
@@ -287,6 +304,7 @@ pub const Ctx = struct {
     mrope_pos: ?[]const i32 = null,
     mrope_total: usize = 0,
     mrope_delta: i32 = 0,
+    mrope_base: usize = 0,
     mrope_cos_cur: ?mlx.mlx_array = null,
     mrope_sin_cur: ?mlx.mlx_array = null,
     /// The bool `[B, 1, S, kv]` QSA mask (indexer-selected blocks ∧ causal) this layer applies; null-ctx = dense.
@@ -322,7 +340,13 @@ pub const Ctx = struct {
 
     pub fn mrope(self: *const Ctx) ?mrope_mod.PositionContext {
         const pos = self.mrope_pos orelse return null;
-        return .{ .pos = pos, .total = self.mrope_total, .delta = self.mrope_delta };
+        return .{ .pos = pos, .total = self.mrope_total, .delta = self.mrope_delta, .base = self.mrope_base };
+    }
+
+    /// Scalar decode RoPE shift on an M-RoPE request (`mrope_base + mrope_delta`), or 0 for text-only.
+    pub fn mropeScalarShift(self: *const Ctx) c_int {
+        if (self.mrope_pos == null) return 0;
+        return @as(c_int, @intCast(self.mrope_base)) + self.mrope_delta;
     }
 
     pub fn setLayerCapture(self: *Ctx, input: ?mlx.mlx_array, skip_ple: bool) void {
@@ -334,6 +358,7 @@ pub const Ctx = struct {
         self.mrope_pos = pos;
         self.mrope_total = total;
         self.mrope_delta = delta;
+        self.mrope_base = 0;
     }
 
     /// The `[qsa-arms]` line: which QSA arm served this request's calls. Resets the tally.
@@ -523,4 +548,20 @@ test "Flash-Next state: a speculative verify marks the forward's context, and on
     try std.testing.expect(c.qwen4.verify_rows);
     arch_state.setVerifyRows(&cfg, &c, false);
     try std.testing.expect(!c.qwen4.verify_rows);
+}
+
+test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContext and scalar shift" {
+    const pos = [_]i32{ 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+    var c: Ctx = .{};
+    try std.testing.expectEqual(@as(c_int, 0), c.mropeScalarShift());
+    c.setMrope(&pos, 3, -552);
+    try std.testing.expectEqual(@as(usize, 0), c.mrope().?.base);
+    try std.testing.expectEqual(@as(c_int, -552), c.mropeScalarShift());
+    c.mrope_base = 1024;
+    try std.testing.expectEqual(@as(usize, 1024), c.mrope().?.base);
+    try std.testing.expectEqual(@as(c_int, 472), c.mropeScalarShift());
+    // `setMrope` resets `mrope_base` back to 0 for trunk contexts.
+    c.setMrope(&pos, 3, -10);
+    try std.testing.expectEqual(@as(usize, 0), c.mrope().?.base);
+    try std.testing.expectEqual(@as(c_int, -10), c.mropeScalarShift());
 }

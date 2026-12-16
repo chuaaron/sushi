@@ -84,8 +84,8 @@ pub const GEMM_SORTED_SOURCE: [:0]const u8 =
     \\    const uint f0 = uint(m0 >> wlo_v.sh);
     \\    const ulong m1 = ((ulong)words[whi_v.i0] << 32) | (ulong)words[whi_v.i1];
     \\    const uint f1 = uint(m1 >> whi_v.sh);
-    \\    const uint2 lo = uint2((f0 >> wlo_v.fresh) & 0xffffu, f0 & 0xffffu);
-    \\    const uint2 hi = uint2((f1 >> whi_v.fresh) & 0xffffu, f1 & 0xffffu);
+    \\    const uint2 lo = uint2(f0 >> wlo_v.fresh, f0);
+    \\    const uint2 hi = uint2(f1 >> whi_v.fresh, f1);
     \\    const float2 wlo = exl3_decode2(lo);
     \\    const float2 whi = exl3_decode2(hi);
     \\    const float4 wt = float4(wlo.x, wlo.y, whi.x, whi.y);
@@ -136,8 +136,8 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\}
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pairh(uint2 cw) {
-    \\  if constexpr (Scaled) return exl3_pairh(cw & uint2(0xffffu));
-    \\  else return exl3_mma_pairh(cw & uint2(0xffffu));
+    \\  if constexpr (Scaled) return exl3_pairh(cw);
+    \\  else return exl3_mma_pairh(cw);
     \\}
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 smat_pair(uint f, uint s0, uint s1) {
@@ -145,13 +145,19 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\}
     \\// The group's weights 0..L come from one 32-bit funnel ending at weight L, the rest from
     \\// one ending at weight 7: L is the widest split whose first codeword still fits.
-    \\static inline constexpr uint smat_split(uint N) {
-    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= 16u ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= 16u ? 5u : 3u;
+    \\static inline constexpr uint smat_split(uint N, uint max_span) {
+    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= max_span ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= max_span ? 5u : 3u;
     \\}
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline void smat_group(const device uint *words, uint g, thread half2 *p) {
     \\  if constexpr (EXL3_LANE_FIRST == 1u) {
-    \\    if constexpr (N == 64u) {
+    \\    if constexpr (EXL3_WIDTH_N(N) == 18u) {
+    \\      constexpr uint W = N / 2u;
+    \\      constexpr uint low = W & (0u - W);
+    \\      constexpr bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\      const ulong bits = exl3_window(words, (g + 1u)*W, W, full);
+    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh<N, Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u*j+1u))));
+    \\    } else if constexpr (N == 64u) {
     \\      const uint curr = words[g];
     \\      const uint prev = words[(g + 31u) & 31u];
     \\      p[0] = smat_pairh<N, Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)));
@@ -197,7 +203,7 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\    p[1] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)));
     \\    p[2] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)));
     \\    p[3] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 5u), uint(bits)));
-    \\  } else if constexpr (exl3_end(N, 3u) - exl3_end(N, 0u) > 16u || N / 2u - exl3_end(N, 4u) > 16u) {
+    \\  } else if constexpr (exl3_end(N, 3u) - exl3_end(N, 0u) > 32u - EXL3_WIDTH_N(N) || N / 2u - exl3_end(N, 4u) > 32u - EXL3_WIDTH_N(N)) {
     \\    constexpr uint W = N / 2u;
     \\    const uint end = W * g + W;
     \\    const uint last = (end - 1u) >> 5u;
@@ -207,28 +213,28 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\    const uint a = words[last], b = words[prev], c = words[third];
     \\    const uint w0 = smat_funnel(a, b, s);
     \\    const uint w1 = smat_funnel(b, c, s);
-    \\    if constexpr (exl3_lane_sh(N, 0u) + 16u <= 64u) {
+    \\    if constexpr (exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 64u) {
     \\      const ulong bits = as_type<ulong>(uint2(w0, w1));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
     \\        p[j] = smat_pairh<N, Scaled>(uint2(uint(bits >> exl3_lane_sh(N, 2u * j)), uint(bits >> exl3_lane_sh(N, 2u * j + 1u))));
     \\      }
     \\    } else {
     \\      constexpr uint low = W & (0u - W);
-    \\      constexpr bool need4 = exl3_lane_sh(N, 0u) + 16u > 64u + (low < 32u ? low : 32u);
+    \\      constexpr bool need4 = exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u);
     \\      const uint w2 = need4 ? smat_funnel(c, words[third == 0u ? W - 1u : third - 1u], s) : (c >> s);
     \\      const ulong b0 = as_type<ulong>(uint2(w0, w1));
     \\      const ulong b1 = as_type<ulong>(uint2(w1, w2));
     \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
     \\        const uint sh0 = exl3_lane_sh(N, 2u * j);
     \\        const uint sh1 = exl3_lane_sh(N, 2u * j + 1u);
-    \\        const uint c0 = sh0 <= 48u ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
-    \\        const uint c1 = sh1 <= 48u ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
+    \\        const uint c0 = sh0 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
+    \\        const uint c1 = sh1 <= 64u - EXL3_WIDTH_N(N) ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
     \\        p[j] = smat_pairh<N, Scaled>(uint2(c0, c1));
     \\      }
     \\    }
     \\  } else {
     \\    constexpr uint W = N / 2u;
-    \\    constexpr uint L = smat_split(N);
+    \\    constexpr uint L = smat_split(N, 32u - EXL3_WIDTH_N(N));
     \\    const uint lo = uint(exl3_window(words, W * g + exl3_end(N, L), W, false));
     \\    const uint hi = (L < 7u) ? uint(exl3_window(words, W * g + W, W, false)) : 0u;
     \\    constexpr uint E = exl3_end(N, L);
@@ -340,8 +346,8 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\using nfrag = vec<half, 8>;
     \\template<uint N, bool Scaled = false>
     \\__attribute__((always_inline)) static inline half2 nax_pairh(uint2 cw) {
-    \\  if constexpr (Scaled) return exl3_pairh(cw & uint2(0xffffu));
-    \\  else return exl3_mma_pairh(cw & uint2(0xffffu));
+    \\  if constexpr (Scaled) return exl3_pairh(cw);
+    \\  else return exl3_mma_pairh(cw);
     \\}
     \\__attribute__((always_inline)) static inline uint nax_funnel(uint late, uint early, uint s) { return uint(((ulong(early) << 32u) | ulong(late)) >> s); }
     \\template<bool Scaled = false>
@@ -402,7 +408,66 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  // Every PAIR1 rate (n = 24..64): direct L1 loads + 2 parallel funnels for n = 26..62 (N != 32),
     \\  // or aligned uint2 + previous word with pure 32-bit funnels at K4.
     \\  if constexpr (EXL3_LANE_FIRST == 1u && N >= 24u && N <= 64u) {
-    \\    if constexpr (N == 64u) {
+    \\    if constexpr (EXL3_WIDTH_N(N) == 18u && N == 64u) {
+    \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
+    \\      const uint2 cur = *(const device uint2 *)(words + source0);
+    \\      const uint prev = words[(source0 + 31u) & 31u];
+    \\      const uint s = 8u - (((lane >> 3u) & 1u) << 3u);
+    \\      const half2 p0 = nax_pairh<64u, Scaled>(uint2(0u, nax_funnel(cur.x, prev, s + 16u)));
+    \\      const half2 p1 = nax_pairh<64u, Scaled>(uint2(0u, nax_funnel(cur.x, prev, s)));
+    \\      const half2 p2 = nax_pairh<64u, Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s + 16u)));
+    \\      const half2 p3 = nax_pairh<64u, Scaled>(uint2(0u, nax_funnel(cur.y, cur.x, s)));
+    \\      return nfrag(p0.x, p0.y, p2.x, p2.y, p1.x, p1.y, p3.x, p3.y);
+    \\    } else if constexpr (EXL3_WIDTH_N(N) == 18u && (N == 58u || N == 60u)) {
+    \\      constexpr uint W = N / 2u;
+    \\      const uint b = (lane >> 3u) & 1u;
+    \\      const uint group = ((lane & 16u) >> 1u) + (lane & 7u);
+    \\      const uint end = group * N + W + nax_end(N, b, 5u);
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      const uint s = (0u - end) & 31u;
+    \\      const uint d = nax_sh(N, b, 1u);
+    \\      uint a, c, p2;
+    \\      if constexpr (N == 60u) {
+    \\        const uint prev_i = last - 1u;
+    \\        const uint even = prev_i & ~1u;
+    \\        const bool odd = (prev_i & 1u) != 0u;
+    \\        const uint third_i = odd ? last : (prev_i == 0u ? W - 1u : prev_i - 1u);
+    \\        const uint2 pair = *(const device uint2 *)(words + even);
+    \\        const uint third = words[third_i];
+    \\        p2 = odd ? pair.x : third;
+    \\        c = odd ? pair.y : pair.x;
+    \\        a = odd ? third : pair.y;
+    \\      } else {
+    \\        a = words[last];
+    \\        c = words[last - 1u];
+    \\        p2 = words[last == 1u ? W - 1u : last - 2u];
+    \\      }
+    \\      const uint w0 = nax_funnel(a, c, s);
+    \\      const uint w1 = nax_funnel(c, p2, s);
+    \\      const half2 p0 = nax_pairh<N, Scaled>(uint2(0u, w1 >> (W + d - 32u)));
+    \\      const half2 p1 = nax_pairh<N, Scaled>(uint2(0u, nax_funnel(w0, w1, W)));
+    \\      const half2 p2h = nax_pairh<N, Scaled>(uint2(0u, nax_funnel(w0, w1, d)));
+    \\      const half2 p3 = nax_pairh<N, Scaled>(uint2(0u, w0));
+    \\      return nfrag(p0.x, p0.y, p2h.x, p2h.y, p1.x, p1.y, p3.x, p3.y);
+    \\    } else if constexpr (EXL3_WIDTH_N(N) == 18u && N >= 58u) {
+    \\      // N == 62: even an aligned end needs bit 64. Merge after alignment.
+    \\      const uint W = N / 2u;
+    \\      const uint b = (lane >> 3u) & 1u;
+    \\      const uint group = ((lane & 16u) >> 1u) + (lane & 7u);
+    \\      const uint end = group * N + W + nax_end(N, b, 5u);
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      const uint s = (0u - end) & 31u;
+    \\      const uint a = words[last], c = words[last - 1u];
+    \\      const uint d = words[last == 1u ? W - 1u : last - 2u];
+    \\      const ulong hi = (ulong(c) << 32u) | a;
+    \\      const ulong lo = (ulong(d) << 32u) | c;
+    \\      // At N=62 even an aligned end needs bit 64. Merge after alignment.
+    \\      const ulong bottom = uint(hi >> s);
+    \\      const ulong top = lo >> s;
+    \\      const ulong earlier = (bottom >> W) | (top << (32u - W));
+    \\      const ulong later = bottom | (top << 32u);
+    \\      return nax_quads<N, Scaled>(earlier, later, 0u, nax_sh(N, b, 1u), 0u);
+    \\    } else if constexpr (N == 64u) {
     \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
     \\      const uint2 current = *(const device uint2 *)(words + source0);
     \\      const uint previous = words[(source0 + 31u) & 31u];
@@ -509,8 +574,10 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  const uint s0 = nax_sh(N, b, 0u);
     \\  const uint s1 = nax_sh(N, b, 1u);
     \\  const uint s4 = nax_sh(N, b, 4u);
-    \\  if constexpr (N <= 58u) {
-    \\    // 3 adjacent words + 2 hardware funnels hold all 64 bits (W + s0 + 16 <= 64 for N <= 58).
+    \\  constexpr uint max_s0 = (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) > (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u))
+    \\    ? (nax_end(N, 0u, 5u) - nax_end(N, 0u, 0u)) : (nax_end(N, 1u, 5u) - nax_end(N, 1u, 0u));
+    \\  if constexpr (W + max_s0 + EXL3_WIDTH_N(N) <= 64u) {
+    \\    // 3 adjacent words + 2 hardware funnels hold all 64 bits (W + max_s0 + width <= 64; N <= 58 for W16, N <= 60 for W15).
     \\    const uint p1 = l == 0u ? W - 1u : l - 1u;
     \\    const uint p0 = p1 == 0u ? W - 1u : p1 - 1u;
     \\    const uint w2 = words[l], w1 = words[p1], w0 = words[p0];
@@ -1462,6 +1529,26 @@ pub const REDUCE_SHARED_EXPAND_SOURCE: [:0]const u8 = blk: {
     const r0 = metalReplaceFound(REDUCE_SOURCE, c_head_old, c_head_new);
     const r1 = metalReplaceFound(r0, c_tail_old, c_tail_new);
     break :blk metalReplaceFound(r1, s_tail_old, s_tail_new);
+};
+
+/// Exact-FP32 variant of `REDUCE_SHARED_EXPAND_SOURCE` (without 10-bit TF32 truncation) for non-NAX GPUs
+/// where `hc_expand_v4_fp32` passed the probe.
+pub const REDUCE_SHARED_EXPAND_FP32_SOURCE: [:0]const u8 = blk: {
+    const r0 = metalReplaceFound(
+        REDUCE_SHARED_EXPAND_SOURCE,
+        "for (uint j = 0u; j < 4u; j++) xv[j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + c])) & 0xFFFFE000u);",
+        "for (uint j = 0u; j < 4u; j++) xv[j] = float(x1[xo + j * uint(ODIM) + c]);",
+    );
+    const r1 = metalReplaceFound(
+        r0,
+        "for (uint i = 0u; i < 16u; i++) cb[i] = as_type<float>(as_type<uint>(comb[row * 16u + i]) & 0xFFFFE000u);",
+        "for (uint i = 0u; i < 16u; i++) cb[i] = comb[row * 16u + i];",
+    );
+    break :blk metalReplaceFound(
+        r1,
+        "for (uint j = 0u; j < 4u; j++) xv[u][j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + lane + 32u * u])) & 0xFFFFE000u);",
+        "for (uint j = 0u; j < 4u; j++) xv[u][j] = float(x1[xo + j * uint(ODIM) + lane + 32u * u]);",
+    );
 };
 
 /// `shared` is the shared expert's raw down projection and `gate[row]` its gate logit, both T = bf16. The gate and the

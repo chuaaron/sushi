@@ -57,6 +57,8 @@ pub const sched = @import("qwen4_sched.zig"); // slot:sched (S2b)
 pub const prefix = @import("qwen4_prefix.zig"); // slot:prefix (S2c)
 
 pub const bill = @import("qwen4_bill.zig"); // slot:bill (S2d)
+pub const kv_offload = bill.kv_offload;
+pub const offload = @import("qwen4_offload.zig");
 
 pub const kernels = struct {
     pub const batchedGatherOn = @import("qwen4_qsa_attn.zig").qsaBatchedGatherOn;
@@ -89,6 +91,14 @@ pub const samplingDefaults = config_file.samplingDefaults;
 /// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+    config.kv_offload_active = loaded.kv_offload_active;
+    config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
+}
+
+fn kvOffloadEffective(config: *const Config) bool {
+    if (config.kv_offload_active) return true;
+    const mode = @import("../server_state.zig").activeKvOffloadMode().value;
+    return mode == .on and bill.slabLayoutOf(config, 16) != null;
 }
 
 /// Resident GPU weight bytes (loop adapter) and headroom-gated host PLE `NgramRowCache` bytes held beside the trunk.
@@ -136,7 +146,6 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         xfm.deinitTrunk();
     }
     if (xfm.config.loop.spec.isRequested()) {
-        const qwen4_loop = @import("qwen4_loop.zig");
         const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
         const model_dir = if (xfm.config.expert_source_dir) |d|
             d
@@ -170,30 +179,113 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             if (flags.loopBootLine(&xfm.config, .{ .loop = xfm.config.loop.spec }, rt.meta, &loop_line_buf)) |ll| {
                 @import("../log.zig").info("{s}\n", .{ll});
             }
-            if (rt.isActive()) if (xfm.expert_stream) |eng| {
-                const n_visits = qwen4_loop.visits(rt.meta, xfm.config.num_hidden_layers, rt.depth);
-                const sched_layers = try allocator.alloc(u16, n_visits);
-                defer allocator.free(sched_layers);
-                for (0..n_visits) |v| {
-                    sched_layers[v] = @intCast(qwen4_loop.visitLayer(rt.meta, rt.depth, v));
-                }
-                try eng.setVisitSchedule(sched_layers);
-            };
         }
     }
     if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
-    if (xfm.expert_stream) |eng| {
-        try eng.awaitAsyncResidentLoad();
-        try eng.awaitAsyncWarmCache();
+    if (held and kvOffloadEffective(&xfm.config)) {
+        const bills_policy = @import("../billing/policy.zig");
+        const kv = bills_policy.configuredKvQuantFor(&xfm.config);
+        const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
+        var geom = bill.pageGeometryFor(&xfm.config, kv_bits);
+        const has_mtp = xfm.arch_state.qwen4.mtp != null;
+        const base_attn: u16 = @intCast(xfm.config.attnCacheLayerCount());
+        const off_layers: u16 = base_attn;
+        geom.offloaded_layers = off_layers;
+        if (geom.offloaded_layers > 0) {
+            const conc: u32 = @max(xfm.config.max_concurrent, 1);
+            const min_slabs = geom.requiredSlabs(conc, 4);
+            const pool_bytes: u64 = if (xfm.config.kv_offload_slab_bytes > 0)
+                xfm.config.kv_offload_slab_bytes
+            else
+                @import("../server_state.zig").kvOffloadRamOverrideBytes();
+            const asked_slabs: u64 = if (pool_bytes > 0)
+                pool_bytes / geom.page_bytes
+            else
+                min_slabs;
+            const n_slabs: u32 = @intCast(@max(asked_slabs, min_slabs));
+            // Short warmup stages (`<= 256` tok) stay dense-only, so size `max_slots` directly to
+            // `conc` (maximizing per-window pin headroom on tight benchmark pools).
+            const max_slots: u8 = @intCast(@min(@max(conc, 1), offload.max_slots_cap));
+            // When `n_slabs` has headroom above `requiredSlabs(max_slots, 4)`, raise per-window pin budget
+            // up to `32768 / max_slots` (keeping total joined window pins <= 32768 = 4 MiB ring) so
+            // 4096-row wide prefill chunks (both tiled and M5 Max NAX `.rows`) run in 1 pass up to ~390K
+            // tokens (c=1) / ~98K tokens (c=4) and depth-6 MTP verify never hits `TooManyMisses`/`TooManyPins`.
+            const tail_slabs: u64 = geom.activeTailSlabs(max_slots);
+            const win_denom: u64 = @as(u64, max_slots) * @max(@as(u64, geom.max_pinned_windows), 1);
+            if (n_slabs > tail_slabs + 64 and win_denom > 0) {
+                const avail_per_win: u64 = (@as(u64, n_slabs) - tail_slabs - 64) / win_denom;
+                const per_slot_cap: u64 = @max(@as(u64, 32_768) / @as(u64, max_slots), 8192);
+                const boosted: u32 = @intCast(@min(per_slot_cap, avail_per_win));
+                if (boosted > geom.max_unique_pages_per_window) {
+                    geom.max_unique_pages_per_window = boosted;
+                }
+            }
+            const topk_blocks: u32 = @intCast(@max(xfm.config.indexer_budget / @max(xfm.config.indexer_compress_ratio, 1), 1));
+            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = resolveOffloadDir(io, &dir_buf);
+            try @import("../io_util.zig").makeDirPath(io, dir);
+            // Trunk QSA layers only: the MTP head stays strictly RAM-resident in a bounded local window
+            // (`<= indexer_budget`), eliminating SSD misses and `.kvp` spill on draft steps.
+            const min_page_tokens: u64 = @max(@as(u64, geom.page_tokens), 1);
+            const ctx_cap: u64 = @max(@as(u64, xfm.config.contextWindow()), @as(u64, xfm.config.contextCap()));
+            const needed_pages: u32 = @intCast((ctx_cap + min_page_tokens - 1) / min_page_tokens + 64);
+            const max_pages: u32 = @max(@as(u32, 262_144), needed_pages);
+            const rt = try offload.Runtime.create(allocator, .{
+                .hkv = xfm.config.num_key_value_heads,
+                .head_dim = xfm.config.head_dim,
+                .ratio = @max(xfm.config.indexer_compress_ratio, 1),
+                .trunk_kv = kv,
+                .mtp_kv = null,
+                .offloaded_layers = off_layers,
+                .mtp_layer_ord = null,
+                .geometry = geom,
+                .n_slabs = n_slabs,
+                .max_slots = max_slots,
+                .max_pages = max_pages,
+                .dir = dir,
+                .entries_per_window = @max(@as(u32, max_slots) * topk_blocks * 16, 8192),
+                .max_tail_rows_per_window = @max(@as(u32, max_slots) * 16, 128),
+                .prefill_entries = 2_113_536, // 4096 rows * 512 (NAX) or 1024 tiles * 2064 (tiled) in 1 pass (8 MiB x 2)!
+                .prefill_max_tiles = 4096,
+            });
+            xfm.arch_state.qwen4.kv_offload = rt;
+            xfm.config.kv_offload_active = true;
+            xfm.config.kv_offload_slab_bytes = @as(u64, n_slabs) * geom.page_bytes;
+            @import("../log.zig").info(
+                "[qwen4] SSD KV offload enabled: {d} trunk layers (mtp={s}), {d} x {d}B slabs ({d} MiB), dir={s}\n",
+                .{ off_layers, if (has_mtp) "local" else "off", n_slabs, geom.page_bytes, (@as(u64, n_slabs) * geom.page_bytes) / (1024 * 1024), dir },
+            );
+        }
     }
+    try settleExpertStream(allocator, &xfm);
     // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs before serving.
     if (held) mlx.engine.touchSync();
     return xfm;
 }
 
+fn settleExpertStream(allocator: std.mem.Allocator, xfm: *Trunk) !void {
+    const eng = xfm.expert_stream orelse return;
+    // Join any background expert SSD read strictly before setting the loop visit schedule
+    // (`setVisitSchedule` refuses concurrent mutation with `error.AsyncLoadActive` while `async_task != null`).
+    try eng.awaitAsyncResidentLoad();
+    try eng.awaitAsyncWarmCache();
+    if (xfm.arch_state.qwen4.loop) |rt| if (rt.isActive()) {
+        try @import("qwen4_loop_rt.zig").syncVisitSchedule(allocator, xfm);
+    };
+}
+
+fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    var override_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
+}
+
 pub fn deinit(xfm: Model) void {
+    const rt = xfm.arch_state.qwen4.kv_offload;
+    xfm.arch_state.qwen4.kv_offload = null;
+    _ = offload.unregisterForTrunk(xfm);
     xfm.arch_state.qwen4.deinit(xfm.allocator);
     xfm.deinitTrunk();
+    if (rt) |r| r.destroy();
 }
 
 const qwen4_cooler = @import("qwen4_cooler.zig");
@@ -238,6 +330,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "trunk rate", if (config.trunk_quant_rate) |r| r.n else 0 },                      .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
         .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff }, .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
         .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                   .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "kv offload", @intFromBool(kvOffloadEffective(config)) },
     }) |f| d.addInt(f[0], f[1]);
     // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
     // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
@@ -259,6 +352,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (xfm.arch_state.qwen4.kv_offload) |rt| rt.resetAllSlots();
     return xfm.resetTrunk();
 }
 
@@ -309,8 +403,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const max_patches: u64 = if (vision_tower != null) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_offload: cooler_pipelines.EnvelopeKvOffload = if (xfm.arch_state.qwen4.kv_offload) |rt|
+        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(kv_offload.policy), rt.n_slabs)
+    else
+        .off;
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
-        qwen4_plan.envelopeKeyFor(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null)
+        qwen4_plan.envelopeKeyForOffload(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null, env_offload)
     else
         null;
     if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, env_key)) |loaded_in| {
@@ -502,7 +600,7 @@ pub const kernel_traits: traits.KernelTraits = traits.make(traits.KernelTraits, 
 });
 
 pub fn reconfigLoopParams(
-    _: std.mem.Allocator,
+    allocator: std.mem.Allocator,
     xfm: Model,
     config: *Config,
     depth_opt: ?u32,
@@ -536,15 +634,32 @@ pub fn reconfigLoopParams(
         lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
     } else {
         xfm.resetTrunk() catch return false;
+        const prev_depth = lp.depth;
+        const prev_omega = lp.cd_omega;
+        const prev_ref = lp.cd_ref;
         lp.depth = eff_depth;
         lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
         lp.cd_ref = eff_ref;
+        @import("qwen4_loop_rt.zig").syncVisitSchedule(allocator, xfm) catch {
+            lp.depth = prev_depth;
+            lp.cd_omega = prev_omega;
+            lp.cd_ref = prev_ref;
+            return false;
+        };
     }
     xfm.config.loop.active = lp.depth > 1;
     xfm.config.loop.depth = lp.depth;
     xfm.config.loop.cd_omega = lp.cd_omega;
     xfm.config.loop.cd_ref = lp.cd_ref;
     config.loop = xfm.config.loop;
+    return true;
+}
+
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    if (n == 0) return false;
+    if (xfm.arch_state.qwen4.kv_offload) |rt| {
+        if (!rt.canAccommodateConcurrency(n)) return false;
+    }
     return true;
 }
 
@@ -579,6 +694,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .load_bind_dflash = load.bindDflash,
     .load_dflash_row_bounds = load.dflashRowBounds,
     .load_log_dflash_ready = load.logDflashReady,
+    .reconfig_seats = reconfigSeats,
     .reconfig_loop_params = reconfigLoopParams,
 });
 
@@ -589,6 +705,7 @@ pub const prefix_traits: PrefixTypes = traits.make(
         .capture_checkpoint = prefix.captureCheckpoint,
         .bind_rows = prefix.bindRows,
         .disk_layout_key = prefix.diskLayoutKey,
+        .set_disk_grown_spec = prefix.setDiskGrownSpec,
         .adopt_spec_head = prefix.adoptSpecHead,
         .head_digest = prefix.headDigest,
     },
@@ -616,6 +733,7 @@ pub const spec_traits: SpecTypes = traits.make(
         .cost_surface = drafter.costSurface,
         .ev_seed = drafter.evSeed,
         .set_ev_seed = drafter.setEvSeed,
+        .local_history_window = drafter.localHistoryWindow,
     },
 );
 
@@ -927,4 +1045,200 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     // qwen4_moe (ple_layer_idx = -1) always bills 0 PLE RowCache bytes.
     const moe: Config = .{ .model_type = "qwen4_moe", .hidden_size = 2048, .num_hidden_layers = 40, .ple_layer_idx = -1 };
     try t.expectEqual(@as(u64, 0), residentExtra(&moe));
+}
+
+fn writeGroupedExl3TestFixture(dir: std.Io.Dir) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const quant = @import("../expert_quant.zig");
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(a);
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(a);
+    try header.append(a, '{');
+    try index.appendSlice(a, "{\"weight_map\":{");
+    var offset: usize = 0;
+    const group_n = [_]usize{ 32, 48 };
+    const experts_per_group: usize = 2;
+    for (1..3) |layer| {
+        for (0..2) |g| {
+            for (0..9) |ci| {
+                const c: quant.Component = @fromBackingInt(@intCast(ci));
+                const weight = ci % 3 == 0;
+                const n = group_n[g];
+                const bytes: usize = experts_per_group * (if (weight) 8 * 8 * n * 2 else 128 * 2);
+                const key = try std.fmt.allocPrint(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{
+                    layer,
+                    @tagName(quant.projectionOf(c)),
+                    g,
+                    if (weight) "trellis" else if (ci % 3 == 1) "suh" else "svh",
+                });
+                defer a.free(key);
+                const shape = if (weight)
+                    try std.fmt.allocPrint(a, "{d},8,8,{d}", .{ experts_per_group, n })
+                else
+                    try std.fmt.allocPrint(a, "{d},128", .{experts_per_group});
+                defer a.free(shape);
+                const sep = if (offset == 0) "" else ",";
+                const item = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{
+                    sep, key, if (weight) "U16" else "F16", shape, offset, offset + bytes,
+                });
+                defer a.free(item);
+                try header.appendSlice(a, item);
+                const entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"grouped.safetensors\"", .{ sep, key });
+                defer a.free(entry);
+                try index.appendSlice(a, entry);
+                offset += bytes;
+            }
+        }
+    }
+    try header.append(a, '}');
+    try index.appendSlice(a, "}}");
+    const file = try a.alloc(u8, 8 + header.items.len + offset);
+    defer a.free(file);
+    std.mem.writeInt(u64, file[0..8], header.items.len, .little);
+    @memcpy(file[8..][0..header.items.len], header.items);
+    @memset(file[8 + header.items.len ..], 0);
+    try dir.writeFile(t.io, .{ .sub_path = "grouped.safetensors", .data = file });
+    try dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+}
+
+test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads before setVisitSchedule, and reconfig/kld stay in sync" {
+    const t = std.testing;
+    const a = t.allocator;
+    const expert_stream = @import("../expert_stream.zig");
+    const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3TestFixture(tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+
+    const geometry: expert_stream.Geometry = .{
+        .layers = 3,
+        .experts = 4,
+        .hidden = 128,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 48,
+    };
+    const s = mlx.mlx_default_cpu_stream_new();
+    var cfg: Config = .{
+        .model_type = "qwen4_moe",
+        .hidden_size = 128,
+        .num_hidden_layers = 3,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .vocab_size = 64,
+        .expert_streaming = true,
+    };
+    var xfm = Trunk.initHost(a, cfg, s) catch |err| {
+        _ = mlx.mlx_stream_free(s);
+        return err;
+    };
+    defer xfm.deinitTrunk();
+
+    var lp: qwen4_loop_rt.LoopRuntime = .{
+        .gpa = a,
+        .meta = .{
+            .sha256 = @splat(0),
+            .num_passes = 3,
+            .core_start = 1,
+            .core_end = 2,
+            .hc_count = 4,
+            .hidden_size = 128,
+            .mixer_source = .core_exit,
+            .s_hat_mode = .rms_match,
+            .coda_lora_layers = 0,
+            .dtype = .bfloat16,
+            .tensor_count = 0,
+        },
+        .depth = 2,
+        .cd_omega = 0.0,
+        .cd_ref = .prev,
+        .cd_rms_mode = .global,
+        .s_hat_mode = .rms_match,
+        .w_dtype = .bfloat16,
+        .digest = 1,
+        .resident_bytes = 0,
+    };
+    xfm.arch_state.qwen4.loop = &lp;
+    defer xfm.arch_state.qwen4.loop = null;
+
+    // 1. Streamed grouped EXL3 with active async warm-cache task (exact #1071 repro path).
+    var full_probe = try expert_stream.Engine.initWithOptions(a, dir, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    const streamed_budget = full_probe.plan.cache_bytes / 2;
+    full_probe.deinit();
+
+    {
+        var streamed = try expert_stream.Engine.initWithOptions(a, dir, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer {
+            xfm.expert_stream = null;
+            streamed.deinit();
+        }
+        try t.expect(!streamed.plan.resident);
+        try t.expect(streamed.canBulkFillGrouped());
+        xfm.expert_stream = &streamed;
+
+        try streamed.startAsyncWarmCache();
+        try t.expect(streamed.async_task != null);
+        // Calling setVisitSchedule before joining async_task reproduces #1071.
+        try t.expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
+        // settleExpertStream joins async warm-cache first, then installs [0, 1, 1, 2].
+        try settleExpertStream(a, &xfm);
+        try t.expect(streamed.async_task == null);
+        try t.expectEqual(@as(usize, 4), streamed.visitCount());
+        for ([_]u16{ 0, 1, 1, 2 }, 0..) |want, v| try t.expectEqual(@as(?u16, want), streamed.visitLayer(v));
+
+        // reconfigLoopParams updates visit schedule and rolls back atomically if AsyncLoadActive.
+        var dummy: expert_stream.AsyncTask = undefined;
+        dummy.kind = .warm_cache;
+        streamed.async_task = &dummy;
+        try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 3, null, null, null));
+        streamed.async_task = null;
+        try t.expectEqual(@as(u32, 2), lp.depth);
+        try t.expectEqual(@as(usize, 4), streamed.visitCount());
+
+        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 3, null, null, null));
+        try t.expectEqual(@as(usize, 5), streamed.visitCount());
+        for ([_]u16{ 0, 1, 1, 1, 2 }, 0..) |want, v| try t.expectEqual(@as(?u16, want), streamed.visitLayer(v));
+
+        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 1, null, null, null));
+        try t.expect(streamed.visit_layers == null);
+        try t.expectEqual(@as(usize, 3), streamed.visitCount());
+
+        // qwen4_kld.setLoopArm keeps expert_stream visit schedule in sync across sweep arms.
+        var lbl2 = "t2".*;
+        var lbl1 = "t1".*;
+        try kld.setLoopArm(a, &xfm, &cfg, .{ .label = &lbl2, .depth = 2, .cd_omega = 0.0, .cd_ref = .prev });
+        try t.expectEqual(@as(usize, 4), streamed.visitCount());
+        for ([_]u16{ 0, 1, 1, 2 }, 0..) |want, v| try t.expectEqual(@as(?u16, want), streamed.visitLayer(v));
+        try kld.setLoopArm(a, &xfm, &cfg, .{ .label = &lbl1, .depth = 1, .cd_omega = 0.0, .cd_ref = .prev });
+        try t.expect(streamed.visit_layers == null);
+        try t.expectEqual(@as(usize, 3), streamed.visitCount());
+    }
+
+    // 2. Resident grouped EXL3 with active async resident-load task.
+    lp.depth = 2;
+    {
+        var resident = try expert_stream.Engine.initWithOptions(a, dir, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer {
+            xfm.expert_stream = null;
+            resident.deinit();
+        }
+        try t.expect(resident.plan.resident);
+        try t.expect(resident.canBulkFillGrouped());
+        xfm.expert_stream = &resident;
+
+        try resident.startAsyncResidentLoad();
+        try t.expect(resident.async_task != null);
+        try t.expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
+        try settleExpertStream(a, &xfm);
+        try t.expect(resident.async_task == null);
+        try t.expect(resident.allResident());
+        try t.expectEqual(@as(usize, 4), resident.visitCount());
+        for ([_]u16{ 0, 1, 1, 2 }, 0..) |want, v| try t.expectEqual(@as(?u16, want), resident.visitLayer(v));
+    }
 }

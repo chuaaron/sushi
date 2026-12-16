@@ -474,6 +474,23 @@ pub fn forwardIds(xfm: *Trunk, ids: []const i32) !?mlx.mlx_array {
     return null;
 }
 
+/// Macro-prefill chunk ceiling for architectures that stream encoder layers across multiple sub-batches.
+/// Returns `base_step` when the architecture does not use macro prefill.
+pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const model_handle.ForwardCtx, base_step: usize) usize {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| if (comptime rt(t).macro_prefill_chunk_max) |f| return f(m, ctx, base_step),
+    }
+    return base_step;
+}
+
+/// Forwards a host token-ID slice for macro-prefill architectures that split the span into sub-batches internally.
+pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *model_handle.ForwardCtx, ids: []const i32) !?mlx.mlx_array {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| if (comptime rt(t).forward_macro_prefill_ids) |f| return try f(m, ctx, ids),
+    }
+    return null;
+}
+
 pub fn forcedToken(xfm: *Trunk, id: u32) !?mlx.mlx_array {
     switch (registry.handleOf(xfm)) {
         inline else => |m, t| if (comptime rt(t).sample_forced) |f| return f(m, id),
@@ -1065,6 +1082,12 @@ pub fn capture(lm: *model_registry.LoadedModel, a: std.mem.Allocator, session: [
     }
 }
 
+pub fn parkAll(lm: *model_registry.LoadedModel, a: std.mem.Allocator, io: std.Io, dst: *cache_transfer.ParkedExportStore, budget: cache_transfer.Budget) usize {
+    switch (trunk(lm.handle.?).arch) {
+        inline else => |k| return if (comptime rt(k).adaptive_park_all) |f| f(lm, a, io, dst, budget) else 0,
+    }
+}
+
 pub fn attach(lm: *model_registry.LoadedModel, session: []const u8, view: cache_transfer.Decoded, budget: cache_transfer.Budget, reg: ?*const ablation.Registry) !void {
     switch (trunk(lm.handle.?).arch) {
         inline else => |k| return if (comptime rt(k).adaptive_attach) |f| f(lm, session, view, budget, reg) else error.UnsupportedModel,
@@ -1302,6 +1325,15 @@ pub fn forwardVerifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ct
         if (comptime hasStateDecl(S, "forwardVerifyRowsGrouped")) return S.forwardVerifyRowsGrouped(t, token_rows, ctxs, logits, last, all);
     }
     return error.NoGroupedVerify;
+}
+
+/// Optional arch hook: pre-warm sidecar token tables (e.g. Qwen4 PLE n-gram rows) asynchronously
+/// for already-known tokens (`t1` + prompt-lookup drafts) while GPU runs `mtp_draft`.
+pub fn warmDraftTokens(t: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []const u32) void {
+    inline for (tags) |tag| {
+        const S = Decl(tag, "State");
+        if (comptime hasStateDecl(S, "warmDraftTokens")) S.warmDraftTokens(t, ctxs, tokens);
+    }
 }
 
 pub fn rawEmbedding(s: *const State, ids: mlx.mlx_array) !?mlx.mlx_array {

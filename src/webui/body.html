@@ -305,7 +305,7 @@
   <section class="cmp tiles tiles-cmp feed" aria-label="Compact metrics">
     <div class="tile" data-domain="throughput" tabindex="0" data-term="decode (tok/s)" data-tip="How fast the model generates tokens, thinking and answer alike, in tokens per second (a token is about three quarters of a word). Live while generating, otherwise the last request's speed."><div class="k">Generation speed</div><div class="v num" id="dashCmDec">-</div><div class="s" id="dashCmDecS">&nbsp;</div></div>
     <div class="tile" data-domain="throughput" tabindex="0" data-term="prefill (tok/s)" data-tip="How fast the model reads the prompt before it starts answering, in tokens per second. Text reused from the prompt cache is skipped and not counted."><div class="k">Prompt speed</div><div class="v num" id="dashCmPre">-</div><div class="s" id="dashCmPreS">&nbsp;</div></div>
-    <div class="tile" data-domain="hardware" tabindex="0" data-term="process footprint (MLX active + MLX cache)" data-tip="Memory sushi uses now (the model, its working memory and GPU buffers), in GiB, out of what it may use. If little is left, long requests may be refused."><div class="k">Memory</div><div class="v num" id="dashCmMem">-</div><div class="meterbar" id="dashCmMemMeter" data-ui="meter-bar" data-pct="0" data-tone="info" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="dashCmMemBar" style="width:0%"></span></div><div class="s" id="dashCmMemS">&nbsp;</div></div>
+    <div class="tile" data-domain="hardware" tabindex="0" data-term="process footprint (MLX active + MLX cache)" data-tip="Memory sushi uses now (the model, its working memory and GPU buffers), in GiB, out of what it may use. If little is left, long requests may be refused."><div class="k">Memory</div><div class="v num" id="dashCmMem">-</div><div class="meterbar" id="dashCmMemMeter" data-ui="meter-bar" data-pct="0" data-tone="info" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="dashCmMemBar" style="width:0%"></span></div><div class="s" id="dashCmMemS">&nbsp;</div><div class="s dash-tile-vol num" id="dashCmMemBw" hidden></div></div>
     <div class="tile" data-domain="cache" tabindex="0" data-term="SSD prefix cache" data-tip="Saved conversations on the SSD: space used of what is assigned, and how many are saved. A follow-up reuses its saved start instead of reading it again. Size it in Settings."><div class="k">Prompt cache</div><div class="v num" id="dashCmSsd">-</div><div class="meterbar" id="dashCmSsdMeter" data-ui="meter-bar" data-pct="0" data-tone="info" role="meter" aria-label="Prompt cache used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="dashCmSsdBar" style="width:0%"></span></div><div class="s" id="dashCmSsdS">&nbsp;</div><div class="s dash-tile-vol" id="dashCmSsdVolume">&nbsp;</div></div>
     <div class="tile" data-domain="throughput" tabindex="0" data-term="running / waiting (queued) requests" data-tip="Requests being answered now, and requests waiting their turn. Waiting that does not clear means more requests arrive than the server can answer at once."><div class="k">Requests</div><div class="v num" id="dashCmReq">-</div><div class="s" id="dashCmReqS">&nbsp;</div></div>
   </section>
@@ -331,6 +331,7 @@
       <div class="kpi-group-tiles">
         <div class="tile" tabindex="0" data-term="GPU utilization and clock" data-tip="How busy the whole Mac GPU is (not only sushi), and its clock speed when the Mac reports it."><div class="k">GPU</div><div class="v num" id="dashTGpu">-</div><div class="ui-meter" id="dashTGpuMeter" data-ui="meter-bar" data-pct="0" data-tone="ok"><div class="ui-meter-track" role="meter" aria-label="GPU utilization" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="ui-meter-fill" id="dashTGpuBar" style="width:0%"></span></div></div><div class="s" id="dashTGpuS">busy</div></div>
         <div class="tile" data-tile="mem" tabindex="0"><div class="k">Memory</div><div class="v num" id="dashTMem">-</div><div class="ui-meter" id="dashTMemMeter" data-ui="meter-bar" data-pct="0" data-tone="ok"><div class="ui-meter-track" role="meter" aria-label="Memory used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="ui-meter-fill" id="dashTMemBar" style="width:0%"></span></div></div><div class="s" id="dashTMemS">used by sushi</div></div>
+        <div class="tile" data-tile="bw" tabindex="0" data-term="Eff. Mem BW (decode_step_bytes_total / decode_step_ns_total, soc_peak_mem_bw_gbps, expert_stream.ssd_read_bytes)" data-tip="Estimated active weights + KV read per decode step (not hardware DRAM counters)"><div class="k">Eff. Mem BW</div><div class="v num" id="dashTBw">-</div><div class="ui-meter" id="dashTBwMeter" data-ui="meter-bar" data-pct="0" data-tone="ok" hidden><div class="ui-meter-track" role="meter" aria-label="Effective memory bandwidth share of SoC peak" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="ui-meter-fill" id="dashTBwBar" style="width:0%"></span></div></div><div class="s" id="dashTBwS">idle</div><div class="s dash-tile-ssd num" id="dashTBwSsd" hidden></div></div>
       </div>
     </div>
     <div class="kpi-group" data-domain="cache">
@@ -385,8 +386,8 @@
       <div class="chart-body"><canvas id="dashCCpre" role="img" aria-label="Prompt speed of each finished request"></canvas></div>
     </div>
     <div class="card chart" data-chart="decode" data-domain="throughput" data-inactive="false">
-      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="decode speed (tok/s)" data-tip="How fast tokens were generated, thinking and answer alike, in tokens per second, across all requests. Gaps are idle time.">Generation speed (tokens/s)</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillDecode" data-ui="status-pill" data-tone="neutral">Idle</span><span class="sub" id="dashCmDecSub">while generating</span></span></h2></div>
-      <div class="chart-body"><canvas id="dashCCdec" role="img" aria-label="Generation speed while generating"></canvas></div>
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="decode speed (tok/s)" data-tip="How fast tokens were generated, thinking and answer alike, in tokens per second, across all requests. Gaps are idle time.">Generation speed (tokens/s)</span><span class="chart-head-r"><span class="seg ui-seg" id="dashGenView" role="group" aria-label="Generation view"><button type="button" data-gen-view="aggregate" aria-pressed="true">Aggregate</button><button type="button" data-gen-view="batch" aria-pressed="false">By Batch</button></span><span class="ui-pill" id="dashCardPillDecode" data-ui="status-pill" data-tone="neutral">Idle</span><span class="sub" id="dashCmDecSub">while generating</span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCCdec" role="img" aria-label="Generation speed while generating"></canvas><div class="dash-batch-legend num" id="dashBatchLegend" hidden></div><div class="dash-batch-mix" id="dashBatchMixWrap" hidden><span class="dash-batch-mix-lab">Mix</span><canvas id="dashBatchMix" role="img" aria-label="Batch size and split prefill"></canvas></div></div>
     </div>
     <div class="card chart" data-chart="gpu" data-domain="hardware" data-inactive="false">
       <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="GPU utilization and clock (share of gpu_clock_max_mhz)" data-tip="How busy the Mac GPU was, and its clock speed as a share of its top speed, on one 0 to 100% scale. The whole GPU counts, not only sushi.">GPU speed and load</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillGpu" data-ui="status-pill" data-tone="neutral">-</span><span class="legend"><span><i style="background:var(--c3)"></i>busy</span><span id="dashCGpucK"><i style="background:var(--c1)"></i>clock speed</span><span id="dashCGpucL" style="color:var(--text-2)"></span></span></span></h2></div>
@@ -588,6 +589,7 @@
       <div class="card-b" id="clearBox"><div class="bulk">
         <button class="btn danger" id="clearStale" type="button" data-tip="Delete the caches that no loaded model uses." data-term="stale caches (clear scope: stale)">Clear unused caches</button>
         <button class="btn danger" id="clearAll" type="button">Clear all caches</button>
+        <button class="btn danger" id="clearKvp" type="button" hidden data-tip="Delete KV-offload .kvp page sidecars from SSD." data-term="kvp sidecars (clear scope: kvp)">Clear .kvp sidecars</button>
       </div>
       <div class="sub muted" id="clearNote" style="margin-top:8px;font-size:var(--fs-sm)">Unused: no loaded model uses it (an older sushi version, a changed model, or a model that is not loaded).</div></div>
     </section>
@@ -647,6 +649,10 @@
     <section class="card adv" id="banScriptCard" hidden>
       <div class="card-h">Output script suppression</div>
       <div class="card-b"><div id="banScriptSet"></div></div>
+    </section>
+    <section class="card adv" id="kvOffloadCard" hidden>
+      <div class="card-h">SSD KV offload <span class="ui-pill" data-ui="status-pill" data-tone="warn">Experimental</span></div>
+      <div class="card-b"><div id="kvOffloadSet"></div></div>
     </section>
   </div>
 </section>
@@ -752,9 +758,10 @@
             </div>
           </form>
         </section>
-        <div class="card-b board-workers-scroll">
+        <div id="boardWorkersScroll" class="card-b board-workers-scroll">
           <div id="boardWorkers" class="board-workers"></div>
         </div>
+        <div id="boardWorkersResizer" class="board-workers-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize workers list" aria-valuemin="2" aria-valuemax="16" aria-valuenow="4" tabindex="0" title="Drag to resize workers rows (double-click to reset)"></div>
       </section>
       <div id="boardWorkspace" class="board-workspace">
         <section class="card board-feed-card" id="boardFeedCard">

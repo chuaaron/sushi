@@ -14,6 +14,7 @@ const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
+pub const cfg_mod_max_engram = cfg_mod.max_engram;
 const mlx_pages = @import("../mlx_pages.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -25,6 +26,7 @@ const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
+const dsv41_offload = @import("dsv41_offload.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
@@ -44,7 +46,6 @@ const ci = sc_mod.ci;
 const evalAll = sc_mod.evalAll;
 const Config = cfg_mod.Config;
 
-const Rows = store_mod.Rows;
 const Ring = store_mod.Ring;
 const LState = store_mod.LState;
 const State = store_mod.State;
@@ -311,6 +312,11 @@ pub const Model = struct {
     /// The conversations a load that joins rows keeps live between their turns, fixed at load (`setSeats`); none at one
     /// row, where `dec_state` is the one.
     seats: []Seat = &.{},
+    /// SSD KV-offload runtime; attached by serving, destroyed after all states free their slots.
+    kv_offload: ?*dsv41_offload.Runtime = null,
+    /// Entry ID whose `.kvp` sidecar was restored inline during the most recent disk lookup
+    /// (verified and consumed by `dsv41_prefix.restoreKvOffloadSidecar` after `restore_end` unbinds).
+    last_kvp_restored_entry: u64 = 0,
     /// Counts each take and park of a seat (`Seat.used`).
     seat_clock: u64 = 0,
     /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).
@@ -355,6 +361,7 @@ pub const Model = struct {
     index_stream_tile: usize = mla.INDEX_STREAM_TILE,
     /// Tests: false keeps the compressed and index rows in the activation dtype, the packed form's reference.
     pack_kv: bool = true,
+    route_stats: ?*RouteStats = null,
     /// Tests: each layer completes on the GPU before the next is built, the decode schedule's reference.
     sync_layers: bool = false,
     /// Prefill layers allowed in flight: a layer is submitted, not waited on, and the host waits only for the oldest of
@@ -405,6 +412,12 @@ pub const Model = struct {
     want_logprobs: bool = false,
     suppress_slice: ?A = null,
     suppress_src: ?*anyopaque = null,
+    /// Cached full `[vocab, rank]` Markov head for static TP (`adaptive_modes == null`), gathered once
+    /// from sharded `ds.markov_head` via `allGatherVocabNative` (preserving BF16 dtype). Followers latch
+    /// `full_markov_head_cached` without retaining the full tensor so subsequent drafts stay in lockstep.
+    full_markov_head: ?A = null,
+    full_markov_head_src: ?*anyopaque = null,
+    full_markov_head_cached: bool = false,
     prefill_int8: bool = false,
     /// `--loop`: attached Cooler-native looped reasoning weights and schedule; null when off (stock path).
     loop: ?*Loop = null,
@@ -428,7 +441,7 @@ pub const Model = struct {
         prefill,
         /// One row of decode.
         step,
-        /// A round's verify chunk.
+        /// A single request's verify chunk. Joined verification uses `.rows`.
         verify,
         /// Requests joined as rows of one decode forward (`extendRows`).
         rows,
@@ -453,8 +466,8 @@ pub const Model = struct {
         };
     }
 
-    /// The most requests one joined forward takes on this GPU: `64` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
-    /// `projectRowsI8`, `33..64` chunked over the same arms) and `16` on SIMD (`1..8` bit-exact scalar
+    /// The most requests one joined forward takes on this GPU: `64` on NAX (`1..16` bit-exact BF16 NAX, `17..64`
+    /// `projectRowsI8` in one or two tiles) and `16` on SIMD (`1..8` bit-exact scalar
     /// `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime cap field so uninitialized-model unit tests remain valid.
     pub fn maxJoinedRows(self: *const Model) usize {
         return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.rows)));
@@ -583,6 +596,7 @@ pub const Model = struct {
             .trace = self.trace,
             .tap = self.tapSink(),
             .profile = self.profile,
+            .kv_offload = self.kv_offload,
             .sp_index = spIndexRows(),
         };
     }
@@ -715,6 +729,11 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
         if (self.adaptive_modes) |modes| modes.release(self);
+        if (self.route_stats) |stats| {
+            if (stats.visits != 0) stats.report();
+            self.gpa.free(stats.counts);
+            self.gpa.destroy(stats);
+        }
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -726,12 +745,21 @@ pub const Model = struct {
             if (seat.req.state) |*st| st.deinit();
             // A request that outlives the model frees the state it holds itself, and parks on nothing.
             if (seat.holder) |r| {
+                // The runtime abandons its open slots on destruction. The holder must not free one later.
+                if (r.state) |*st| {
+                    st.offload_slot = null;
+                    st.offload_rt = null;
+                }
                 r.seat = null;
                 r.model = null;
             }
         }
         self.gpa.free(self.seats);
         self.seats = &.{};
+        if (self.kv_offload) |rt| {
+            rt.destroy();
+            self.kv_offload = null;
+        }
         self.dropAhead();
         if (self.engram_pool) |pool| pool.destroy();
         for (self.engrams) |*e| w_mod.closeEngram(e);
@@ -750,6 +778,7 @@ pub const Model = struct {
         if (self.suppress_slice) |a| _ = mlx.mlx_array_free(a);
         self.suppress_slice = null;
         self.suppress_src = null;
+        self.freeFullMarkovHead();
         if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);
         if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
         self.freePassFixed();
@@ -795,6 +824,15 @@ pub const Model = struct {
         defer owned.end();
         try fixed_ring.ensureShapeSlice(&r.logits_fixed, &.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self));
         try fixed_ring.ensureShapeSlice(&r.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
+    }
+
+    pub fn freeFullMarkovHead(self: *Model) void {
+        if (self.full_markov_head) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.full_markov_head = null;
+        }
+        self.full_markov_head_src = null;
+        self.full_markov_head_cached = false;
     }
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
@@ -1036,6 +1074,12 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         .drop = opts.drop,
     };
     errdefer m.deinit();
+    if (optInSwitchOn("SUSHI_DSV41_ROUTE_STATS")) {
+        const counts = try gpa.alloc(u32, cfg.experts);
+        errdefer gpa.free(counts);
+        m.route_stats = try gpa.create(RouteStats);
+        m.route_stats.?.* = .{ .counts = counts };
+    }
     var batch: InitBatch = .{};
     m.init_batch = &batch;
     defer {
@@ -1169,7 +1213,7 @@ pub fn newState(m: *const Model) !State {
         }
     }
     state_ids += 1;
-    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds };
+    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds, .offload_rt = m.kv_offload };
     errdefer st.deinit();
     if (m.loop) |lp| {
         const extra = lp.extraLayers();
@@ -1255,9 +1299,11 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const K = ly.top_k;
     const mctx = m.moeCtx();
     const seg_max_rows: usize = if (expanded) 4 else 6;
-    const seg_ok = tp.on() and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+    const tp1_stream_seg = !tp.on() and c.expert_dec != null and @import("../expert_plan.zig").pick_tolerance == 0 and (expanded or kernels.hcExpandProbed());
+    const seg_ok = (tp.on() or tp1_stream_seg) and fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+        c.dim >= 512 and c.dim % 512 == 0 and
         m.trace == null and m.tap == null and w_mod.width_probe == null and prof(m, rows) == null and
-        pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li)) and
+        pa.mix.sp != null and (li >= c.layers or moe_mod.residentLayer(mctx, li) or tp1_stream_seg) and
         kernels.segFfnInServes(sc.s, rows, c.dim, dim(ly.gate_w, 0), K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: moe_mod.SegFfnIn = if (seg_ok)
         try moe_mod.segFfnIn(sc, mctx, li, x_attn, a, expanded, pa.mix.sp.?, sh.spec_on)
@@ -1284,6 +1330,13 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
+    if (builtin.is_test) {
+        if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
+    }
+    if (m.route_stats) |stats| {
+        if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.session.mode != .dry)
+            try stats.record(rows, r.idx);
+    }
     const sf = ffn_in.sf;
     const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
     moe_mod.expands_folded += @intFromBool(folded);
@@ -1463,10 +1516,18 @@ pub const Request = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         st.reach = 0;
-        for (st.layers) |*ls| for ([_]*?Rows{ &ls.comp, &ls.idx_k }) |slot| if (slot.*) |*rows| {
-            rows.goal = 0;
-            rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
-        };
+        for (st.layers) |*ls| {
+            if (ls.idx_k) |*rows| {
+                rows.goal = 0;
+                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+            }
+            // With SSD KV offload the compressed store lives in the offload runtime, not in
+            // `ls.comp` (its buffer is `.none`); only the index-key store is trimmed here.
+            if (st.offload_rt == null) if (ls.comp) |*rows| {
+                rows.goal = 0;
+                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+            };
+        }
     }
 
     pub fn park(self: *Request) void {
@@ -1628,13 +1689,22 @@ pub fn prepareUnboundForward(m: *Model, n: usize) !void {
         if (r == 0) continue;
         const add = (st.n + n) / r - st.n / r;
         if (add == 0) continue;
-        inline for (.{ &ls.comp, &ls.idx_k }) |opt| if (opt.*) |*rows| {
+        // With SSD KV offload the compressed store lives in the offload runtime, not in
+        // `ls.comp` (its buffer is `.none`); only grow the index-key store.
+        if (st.offload_rt == null) if (ls.comp) |*rows| {
             if (rows.used + add > rows.cap) {
                 store_mod.store_grows += 1;
                 const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
                 try rows.growTo(cap, s, true);
             }
         };
+        if (ls.idx_k) |*rows| {
+            if (rows.used + add > rows.cap) {
+                store_mod.store_grows += 1;
+                const cap = rows.pagedCap(cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal), s);
+                try rows.growTo(cap, s, true);
+            }
+        }
     }
 }
 
@@ -1655,7 +1725,9 @@ pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     }
     for (st.layers, 0..) |*ls, li| {
         const goal: usize = @intCast(m.cfg.storeRows(li, end));
-        if (ls.comp) |*rows| try rows.bind(goal, stateStream(m));
+        // With SSD KV offload `ls.comp`'s buffer is `.none` (rows live in the runtime); binding
+        // it would allocate a buffer the offload path never uses.
+        if (st.offload_rt == null) if (ls.comp) |*rows| try rows.bind(goal, stateStream(m));
         if (ls.idx_k) |*rows| try rows.bind(goal, stateStream(m));
     }
 }
@@ -1837,6 +1909,8 @@ pub const Pass = struct {
     /// The prompt tokens after this chunk, whose Engram rows are read while the chunk runs (`aheadEngram`).
     ahead: []const u32 = &.{},
     ahead_started: bool = false,
+    /// Optional row count reported to `reportChunk` when the pass replays only a CED tail (`dsv41_macro.run`).
+    report_rows: usize = 0,
     /// `[L]` bool, the rows inside an image span (none for text): they route by the image bias and take no Engram write.
     img: A = none,
     /// In-flight speculative streamed layers (`1..4` deep on Cooler without `PassFixed`, else `1`).
@@ -2592,6 +2666,7 @@ fn loadFoldedDspark(
     disownLin(&lc, old_main_proj);
 
     if (dmeta.has_markov) {
+        m.freeFullMarkovHead();
         const old_me = ds.markov_embed;
         const old_mh = ds.markov_head;
         ds.markov_embed = new_markov_embed.?;
@@ -4254,8 +4329,17 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
     }
 }
 
+// Retain the actual picks until the head completes without changing dispatch through a tap.
+pub const RoutePicks = [cfg_mod.max_layers]A;
+pub var route_picks_for_test: ?*RoutePicks = null;
+
+pub var layer_inputs_for_test: ?*[cfg_mod.max_layers]usize = null;
+
 /// What a request's own rows take before layer `li`'s block: its Engram write and the DSpark targets its state keeps.
 pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList(A), wait: bool) !void {
+    if (@import("builtin").is_test) {
+        if (layer_inputs_for_test) |counts| counts[li] += 1;
+    }
     const gpa = m.gpa;
     const L = p.ids.len;
     if (m.cfg.engram.layerAt(li)) |ei| {
@@ -4348,6 +4432,59 @@ const BuildOut = struct {
     committed: bool = true,
 };
 
+/// Physical indices repeat in the loop. Keep the Engram kickoff and first short burst,
+/// then let Cooler split longer runs at its own dispatch and freed-byte limits.
+pub fn residentRidesCB(layers: usize, li: usize, rows: usize) bool {
+    if (li == 0 or li == 3 or li + 1 >= layers) return false;
+    return if (rows <= NARROW_ROWS) (li & 15) != 15 else (li & 3) != 3;
+}
+
+const RouteStats = struct {
+    counts: []u32,
+    visits: u64 = 0,
+    total_rows: u64 = 0,
+    total_slots: u64 = 0,
+    unique_experts: u64 = 0,
+    hits: [4]u64 = @splat(0),
+
+    fn add(self: *RouteStats, rows: usize, ids: []const u32) void {
+        const counts = self.counts;
+        @memset(counts, 0);
+        for (ids) |id| {
+            if (id >= counts.len) return;
+            counts[id] += 1;
+        }
+        self.visits += 1;
+        self.total_rows += rows;
+        self.total_slots += ids.len;
+        for (counts) |n| {
+            if (n == 0) continue;
+            self.unique_experts += 1;
+            self.hits[@min(n, 4) - 1] += 1;
+        }
+    }
+
+    fn record(self: *RouteStats, rows: usize, idx: A) !void {
+        // The fallback router returns i32. A GPU cast here would be absent from the dry plan.
+        try mlx.check(mlx.mlx_array_eval(idx));
+        const ids: []const u32 = if (mlx.mlx_array_dtype(idx) == .int32)
+            @ptrCast(try mlx.hostResult(i32, idx, null))
+        else
+            try mlx.hostResult(u32, idx, null);
+        self.add(rows, ids);
+        if (self.visits == 640) {
+            self.report();
+            self.* = .{ .counts = self.counts };
+        }
+    }
+
+    fn report(self: *const RouteStats) void {
+        log.info("[dsv41-route-stats] visits={d} total_rows={d} total_slots={d} unique_experts={d} hits_eq_1={d} hits_eq_2={d} hits_eq_3={d} hits_ge_4={d}\n", .{
+            self.visits, self.total_rows, self.total_slots, self.unique_experts, self.hits[0], self.hits[1], self.hits[2], self.hits[3],
+        });
+    }
+};
+
 fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     const gpa = m.gpa;
     if (p.tail) |t| if (li == m.ced_split.?) {
@@ -4422,14 +4559,11 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         try evalAll(ev.items);
         return .{ .unres = new_unres, .committed = true };
     }
-    // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers on full-resident
-    // loads; streamed loads coalesce runs of 12 consecutive resident layers (`residentRidesCB`, e.g. Loop-3 core 24..35)
-    // into one CB per core pass. When `tp.on()`, `tp.sum` already commits at Attention and MoE, so skip the trailing
-    // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
+    // Streamed runs retain their core boundaries. TP already submits at both reductions.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else residentRidesCB(m.cfg.layers, li, L)) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     // On Cooler, skip the redundant trailing `asyncEval` when either:
@@ -4480,7 +4614,7 @@ fn preparePassHead(m: *Model, p: *Pass, want: Want) !A {
 pub fn advancePass(m: *Model, p: *Pass) !void {
     const c = &m.cfg;
     const L = p.ids.len;
-    reportChunk(m, L);
+    reportChunk(m, if (p.report_rows != 0) p.report_rows else L);
     p.st.n = p.p0 + L;
     if (p.st.ds.len > 0) {
         var msc = m.scope();
@@ -4959,4 +5093,44 @@ pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []con
         pre = try sc.keep(out.pre);
         try evalAll(&.{ x, pre });
     }
+}
+
+// Compile-time unit checks keep these pure scheduling and counting contracts next to
+// the model without requiring a Metal device or a model fixture.
+comptime {
+    for (1..68) |layers| {
+        if (residentRidesCB(layers, layers - 1, 1) or residentRidesCB(layers, layers - 1, NARROW_ROWS + 1))
+            @compileError("final resident layer must submit");
+    }
+    for (0..64) |visit| {
+        const li = if (visit < 36) visit else if (visit < 60) 24 + (visit - 36) % 12 else visit - 24;
+        const flush = switch (visit) {
+            0, 3, 15, 31, 43, 55, 63 => true,
+            else => false,
+        };
+        if (residentRidesCB(40, li, NARROW_ROWS) == flush or residentRidesCB(40, li, 1) == flush)
+            @compileError("unexpected resident loop flush boundary");
+        if (residentRidesCB(40, li, NARROW_ROWS + 1) != (li != 0 and li % 4 != 3))
+            @compileError("unexpected wide resident flush boundary");
+    }
+}
+
+comptime {
+    @setEvalBranchQuota(4000);
+    var counts: [384]u32 = undefined;
+    var stats: RouteStats = .{ .counts = &counts };
+    stats.add(5, &.{ 383, 1, 383, 1, 383, 2, 383, 2, 1, 0 });
+    stats.add(4, &.{ 383, 1, 2, 0 });
+    if (stats.visits != 2 or stats.total_rows != 9 or stats.total_slots != 14 or
+        stats.unique_experts != 8 or !std.mem.eql(u64, &stats.hits, &.{ 5, 1, 1, 1 }))
+        @compileError("unexpected per-visit routed expert multiplicities");
+}
+
+comptime {
+    var counts: [385]u32 = undefined;
+    var wide: RouteStats = .{ .counts = &counts };
+    wide.add(4, &.{ 384, 0, 384, 0 });
+    wide.add(4, &.{ 1, 385, 1, 1 });
+    if (wide.visits != 1 or wide.total_slots != 4 or wide.unique_experts != 2 or wide.hits[1] != 2)
+        @compileError("count valid experts above 383 and reject invalid visits atomically");
 }

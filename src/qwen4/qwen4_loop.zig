@@ -19,7 +19,7 @@ const bundle = @import("../loop_bundle.zig");
 pub const format = "mlx_serve_looped_qwen4_exp_v1";
 pub const manifest_filename = "loop_adapter_mlx.json";
 pub const weights_filename = "loop_adapter_mlx.safetensors";
-/// Calibrated folded trunk written by `sushi convert stq fold-loop` (offline LDA/BF16
+/// Calibrated folded trunk written by `bento fold loop` (offline LDA/BF16
 /// `W_base + (a_t @ b_eff_t)^T` fold, re-encoded to the base representation per
 /// projection) and consumed at load, mirroring DeepSeek-V4.1's `folded_trunk.safetensors`.
 pub const folded_filename = "folded_trunk.safetensors";
@@ -2930,4 +2930,39 @@ test "qwen4_loop fold: runtime digest folds folded digest distinctly, live diges
         break :blk m2.runtimeDigest(bare);
     });
     _ = &mt;
+}
+
+/// tensor/loop_ops.zig passes a single i32 to Metal. All ones applies to every token,
+/// even beyond bit 31. A null mask selects per-slot dispatch for wider mixed batches.
+pub fn joinedCdMask(tokens: usize, all_think: bool, mask: u32) ?u32 {
+    if (all_think) return std.math.maxInt(u32);
+    return if (tokens <= @bitSizeOf(u32)) mask else null;
+}
+
+test "qwen4 LoopCD joins mixed masks through 32 tokens and only all-thinking beyond" {
+    try std.testing.expectEqual(@as(?u32, 0x80000001), joinedCdMask(32, false, 0x80000001));
+    try std.testing.expect(joinedCdMask(33, false, 0xFFFFFFFF) == null);
+    try std.testing.expect(joinedCdMask(64, false, 0) == null);
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), joinedCdMask(64, true, 0xFFFFFFFF));
+}
+
+/// Longest prefix of whole slots that fits the expert kernel. An oversized
+/// slot runs alone so the caller always advances.
+pub fn moeGroupLen(rows: anytype, limit: usize) usize {
+    var tokens: usize = 0;
+    for (rows, 0..) |row, i| {
+        tokens += @intCast(row.seq);
+        if (tokens > limit) return @max(i, 1);
+    }
+    return rows.len;
+}
+
+test "qwen4 loop MoE keeps complete verify slots within the decode row limit" {
+    const Row = struct { seq: c_int };
+    const six: [4]Row = @splat(.{ .seq = 6 });
+    const mixed = [_]Row{ .{ .seq = 1 }, .{ .seq = 7 }, .{ .seq = 4 }, .{ .seq = 5 } };
+    try std.testing.expectEqual(@as(usize, 2), moeGroupLen(&six, 16));
+    try std.testing.expectEqual(@as(usize, 3), moeGroupLen(&mixed, 16));
+    try std.testing.expectEqual(@as(usize, 3), moeGroupLen(mixed[1..], 16));
+    try std.testing.expectEqual(@as(usize, 1), moeGroupLen(mixed[1..], 6));
 }

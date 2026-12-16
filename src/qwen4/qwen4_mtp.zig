@@ -489,8 +489,21 @@ const PreparedQsaTruncate = struct {
     }
 
     fn commit(self: PreparedQsaTruncate, entry: *SSMCacheEntry) void {
+        const prev = qwen4_qsa_state.qsaAccelConst(entry);
+        const saved_bound = prev.offload_bound;
+        const saved_ctx = prev.offload_ctx;
+        const saved_vt = prev.offload_vt;
+        const saved_slot = prev.offload_slot;
+        const saved_ord = prev.offload_ord;
+        if (saved_bound) {
+            const qa_pre = qwen4_qsa_state.qsaAccel(entry);
+            qa_pre.offload_bound = false;
+            qa_pre.offload_ctx = null;
+            qa_pre.offload_vt = null;
+        }
         ssmFreeQsaState(entry);
         const qa = qwen4_qsa_state.qsaAccel(entry);
+        if (saved_bound) qa.bindOffload(saved_ctx.?, saved_vt.?, saved_slot, saved_ord);
         entry.aux_state = self.aux;
         qa.key_rows = self.key_rows;
         entry.qsa_hist_rows = self.hist_rows;
@@ -504,7 +517,11 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
     const has_qsa = live.entry.aux_state.ctx != null or live.entry.qsa_pooled.ctx != null;
     if (len == 0 or !has_qsa) {
         try live.cache.truncate(len, self.s);
-        if (len == 0 and has_qsa) ssmFreeQsaState(live.entry);
+        if (len == 0 and has_qsa) {
+            ssmFreeQsaState(live.entry);
+        } else {
+            try qwen4_qsa_state.qsaAccelConst(live.entry).truncateOffload(len);
+        }
         live.qsa_marks.dropAbove(@intCast(len));
         live.seq_offset.* = len;
         return;
@@ -520,6 +537,7 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
         try live.cache.truncate(len, self.s);
         prep.commit(live.entry);
     }
+    try qwen4_qsa_state.qsaAccelConst(live.entry).truncateOffload(len);
     live.qsa_marks.dropAbove(keep);
     live.seq_offset.* = len;
 }
@@ -711,6 +729,15 @@ pub fn mtpHeadForceBatched() bool {
     return qwen4_common.mtp_head_force_batched_override orelse false;
 }
 
+fn mixedOffloadRows(cfg: *const trunk_mod.ModelConfig, rows: []const Qwen4MtpBatchRow, seqs: []const c_int) bool {
+    const mtp_layer: u32 = cfg.num_hidden_layers;
+    const first = qwen4_attn.needsOffloadAt(cfg, &rows[0].st.entry, mtp_layer, rows[0].st.seq_offset, @intCast(@max(seqs[0], 0)));
+    for (rows[1..], seqs[1..]) |r, sq| {
+        if (qwen4_attn.needsOffloadAt(cfg, &r.st.entry, mtp_layer, r.st.seq_offset, @intCast(@max(sq, 0))) != first) return true;
+    }
+    return false;
+}
+
 pub fn qwen4MtpForwardBatched(
     self: *Trunk,
     rows: []const Qwen4MtpBatchRow,
@@ -869,7 +896,14 @@ pub fn qwen4MtpForwardBatched(
         const equal_seq = for (seqs[1..rows.len]) |sq| {
             if (sq != seqs[0]) break false;
         } else true;
-        const batch_attn = equal_seq and rows.len > 1 and @import("../nax_gate.zig").verifyQmmNaxAvailable();
+        // A short prompt may have no trunk slot to pair with an MTP slab. Keep
+        // mixed eligibility on the per-slot attention path while joining the MLP.
+        const mtp_offloaded = if (self.arch_state.qwen4.kv_offload) |rt| rt.mtp_layer_ord != null else false;
+        const mixed_offload = mtp_offloaded and mixedOffloadRows(&self.config, rows, seqs[0..rows.len]);
+        // Legacy MLX uses dynamic RoPE and multi-row projections for stacked attention.
+        // Preserve its solo head arithmetic before feeding the stream back into the next draft.
+        const batch_attn = equal_seq and rows.len > 1 and !mixed_offload and
+            mlx.engine.isStream(self.s) and @import("../nax_gate.zig").verifyQmmNaxAvailable();
 
         var fused_mixer_h: mlx.mlx_array = .{ .ctx = null };
         defer if (fused_mixer_h.ctx != null) {
@@ -1087,7 +1121,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
     }
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
     const active_mrope_chunk = in_seq > 1 and if (mrope_ctx) |mc|
-        @as(usize, @intCast(@max(pos_offset, 0))) + @as(usize, @intCast(in_seq)) <= mc.total
+        mc.base + @as(usize, @intCast(@max(pos_offset, 0))) + @as(usize, @intCast(in_seq)) <= mc.total
     else
         false;
     var ex = try qwen4_plan.beginExec(self, in_seq > narrow_max or active_mrope_chunk);
@@ -1156,6 +1190,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             ctx.arch_ctx.qwen4.mrope_pos = mc.pos;
             ctx.arch_ctx.qwen4.mrope_total = mc.total;
             ctx.arch_ctx.qwen4.mrope_delta = mc.delta;
+            ctx.arch_ctx.qwen4.mrope_base = mc.base;
         }
         try beginMropeChunk(self, &ctx, @intCast(live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*))), @intCast(seq_len), mlx.mlx_array_dtype(h));
         defer endMropeChunk(&ctx);
